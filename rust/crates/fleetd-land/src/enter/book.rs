@@ -2,7 +2,7 @@
 
 use crate::joined::Builds;
 use crate::desk::branch_of;
-use crate::kinds::{Answer, Because, ChangeId, Check, Landed, Oid, Place, Proof, Refusal, TestId};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Landed, Oid, Place, Proof, Refusal, TestId};
 use crate::log::{Ending, Entry, Event, LandedRef};
 use crate::seams::{Lack, Past};
 use crate::words;
@@ -30,6 +30,25 @@ pub struct Lost {
     /// What landed on its branch since and was asked after it went out. One that holds its commit has brought it back.
     pub since: Vec<Oid>,
     seq: u64,
+    at_ms: u64,
+}
+
+/// A lane and commit asked with `--read-first` (or held read-first by a manual take-out): sticks until a seat of another family reads a tip containing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StickyReadFirst {
+    pub seq: u64,
+    pub branch: String,
+    pub tip: Oid,
+    pub author: String,
+    pub author_family: String,
+    /// Set to the take-out commit when this sticky hold came from a manual undo.
+    pub undo: Option<Oid>,
+}
+
+impl StickyReadFirst {
+    pub fn is_from_undo(&self) -> bool {
+        self.undo.is_some()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -76,10 +95,16 @@ pub struct Book {
     pub reads: Vec<(Oid, String, String, u64)>,
     /// Every no said of a commit, with its row's number.
     pub nos: Vec<(u64, words::No)>,
+    /// Every `--read-first` ask, in log order (sticks to the lane and to any tip containing the commit).
+    pub read_firsts: Vec<StickyReadFirst>,
+    /// Newest log seq of a non-undo, non-by-hand landing per branch.
+    pub branch_landed_seq: HashMap<String, u64>,
     /// The refusals for a no that an author has had: the number of the row, and its words.
     pub told_no: Vec<(u64, String)>,
     /// What each change was handed in with: the commit, the author and the family.
     pub handed: HashMap<ChangeId, (Oid, String, String)>,
+    /// The latest direct `Event::Asked` change per id (for putting an innocent change back through the ordinary door).
+    pub asked_change: HashMap<ChangeId, Change>,
     /// The families that handed each commit in.
     asked_by: HashMap<Oid, BTreeSet<String>>,
     /// Why each commit that took something out did.
@@ -92,6 +117,8 @@ pub struct Book {
     cannot_tell_streak: HashMap<TestId, u32>,
     /// Tests for which a `NO_ANSWER_TWICE` beat has already been recorded during the current cannot-tell streak.
     cannot_tell_told: HashSet<TestId>,
+    /// Earliest log sequence at which each take-out commit was recorded (for `asked_since` even without an earlier `Event::Asked`).
+    out_seq: HashMap<Oid, u64>,
 }
 
 impl Book {
@@ -111,24 +138,47 @@ impl Book {
                     if l.undoes.is_none() {
                         self.lost_passes.remove(&l.change);
                         self.is_in(&l.change);
+                        self.is_put_back(l);
+                        if !l.by_hand() {
+                            self.branch_landed_seq.insert(branch_of(&l.change).to_owned(), e.seq);
+                        }
+                    } else {
+                        self.out_seq.entry(l.place.commit.clone()).or_insert(e.seq);
                     }
                     self.landed(LandedRef::from_entry(e).expect("Event::Landed"));
                 }
                 Event::Asked(c) => {
                     self.asked_by.entry(c.tip.clone()).or_default().insert(c.author_family.clone());
                     self.handed.insert(c.id.clone(), (c.tip.clone(), c.author.clone(), c.author_family.clone()));
+                    if c.read_first {
+                        let branch = branch_of(&c.id).to_owned();
+                        if !self.has_read_first(&branch, &c.tip, None) {
+                            self.read_firsts.push(StickyReadFirst {
+                                seq: e.seq,
+                                branch,
+                                tip: c.tip.clone(),
+                                author: c.author.clone(),
+                                author_family: c.author_family.clone(),
+                                undo: None,
+                            });
+                        }
+                    }
                     match &c.through {
                         Some(t) => {
                             self.is_in(&c.id);
                             self.through.insert(c.id.clone(), t.commit.clone());
                         }
-                        None => drop(self.through.remove(&c.id)),
+                        None => {
+                            self.asked_change.insert(c.id.clone(), c.clone());
+                            drop(self.through.remove(&c.id));
+                        }
                     }
                     if self.asked.insert(c.id.clone(), (e.seq, c.tip.clone())).is_some_and(|(_, tip)| tip != c.tip) {
                         self.lost_passes.remove(&c.id);
                     }
                 }
                 Event::TakenOut { change, commit, because, reds } => {
+                    self.out_seq.entry(commit.clone()).or_insert(e.seq);
                     // The one the commit takes out is told last, so its row says that all are.
                     if self.untold.get(commit) == Some(change) {
                         self.untold.remove(commit);
@@ -138,8 +188,11 @@ impl Book {
                         }
                     }
                     let through = self.through.remove(change).is_some();
+                    if !through && matches!(because, Because::Word { by, .. } if !crate::engine::is_own_word(by)) {
+                        self.stick_if_no_stands(e.seq, change, commit);
+                    }
                     self.is_out(
-                        e.seq,
+                        (e.seq, e.at_ms),
                         change.clone(),
                         if through { Lack::Through { change: change.clone() } } else { Lack::Own { change: change.clone(), because: because.clone() } },
                         commit,
@@ -168,6 +221,18 @@ impl Book {
                     if let Some(no) = words::no(did) {
                         self.nos.push((e.seq, no));
                     }
+                    if let Some(rf) = words::read_first_asked(did) {
+                        if !self.has_read_first(&rf.branch, &rf.tip, rf.undo.as_ref()) {
+                            self.read_firsts.push(StickyReadFirst {
+                                seq: e.seq,
+                                branch: rf.branch,
+                                tip: rf.tip,
+                                author: rf.author,
+                                author_family: rf.family,
+                                undo: rf.undo,
+                            });
+                        }
+                    }
                     if let Some(change) = words::whose_pass(did) {
                         *self.lost_passes.entry(change).or_default() += 1;
                     }
@@ -185,6 +250,96 @@ impl Book {
         self.asked_by.get(commit).is_some_and(|all| all.iter().any(|f| is(f)))
     }
 
+    pub fn has_read_first(&self, branch: &str, tip: &Oid, undo: Option<&Oid>) -> bool {
+        if let Some(out) = undo {
+            return self.read_firsts.iter().any(|rf| rf.branch == branch && rf.undo.as_ref() == Some(out));
+        }
+        let landed = self.branch_landed_seq.get(branch).copied();
+        self.read_firsts.iter().any(|rf| {
+            rf.branch == branch
+                && rf.tip == *tip
+                && rf.undo.is_none()
+                && landed.is_none_or(|s| s < rf.seq)
+        })
+    }
+
+    /// Whether any `--no` of another family stands on one of `tips` (not taken back by a later read).
+    pub fn no_stands_on(&self, tips: &[&Oid], author: &str, author_family: &str) -> bool {
+        let own = |at: &Oid, reader_family: &str| {
+            self.asked_by(at, |asked| {
+                if crate::readers::is_unknown(asked) {
+                    !crate::readers::is_unknown(author_family)
+                } else {
+                    !crate::readers::is_other(reader_family, asked)
+                }
+            })
+        };
+        let matches = |oid: &Oid| tips.contains(&oid);
+        for (no_seq, no) in self.nos.iter().rev() {
+            if !matches(&no.tip) {
+                continue;
+            }
+            if !crate::readers::counts(&no.by, &no.family, author, author_family) || own(&no.tip, &no.family) {
+                continue;
+            }
+            let later: Vec<crate::readers::Reader> = self
+                .reads
+                .iter()
+                .filter(|(read_tip, by, family, read_seq)| {
+                    *read_seq > *no_seq
+                        && family != crate::readers::PERSON
+                        && matches(read_tip)
+                        && crate::readers::counts(by, family, author, author_family)
+                        && !own(read_tip, family)
+                        && !own(&no.tip, family)
+                })
+                .map(|(_, by, family, _)| (by.clone(), family.clone()))
+                .collect();
+            if !crate::readers::takes_back(no, author, author_family, &later) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// When a manual take-out removes a change while a `--no` of another family stands on its tip (or landed commit),
+    /// mark its lane sticky in `read_firsts` so its next entry waits for another family's read on the new tip.
+    fn stick_if_no_stands(&mut self, seq: u64, change: &ChangeId, out_commit: &Oid) {
+        let stay = self
+            .stays(change)
+            .find(|s| s.out.as_ref().is_some_and(|o| o.place.commit == *out_commit))
+            .or_else(|| self.stays(change).next_back());
+        let landed_commit = stay.map(|s| s.landed.place.commit.clone());
+        let landed_author = stay.map(|s| s.landed.author.clone());
+        let (tip, author, author_family) = match self.handed.get(change) {
+            Some((tip, author, family)) => (tip.clone(), author.clone(), family.clone()),
+            None => match (landed_commit.clone(), landed_author) {
+                (Some(c), Some(a)) => (c, a, crate::readers::UNKNOWN.to_owned()),
+                _ => return,
+            },
+        };
+        let mut tips = vec![&tip];
+        if let Some(ref c) = landed_commit {
+            if *c != tip {
+                tips.push(c);
+            }
+        }
+        if !self.no_stands_on(&tips, &author, &author_family) {
+            return;
+        }
+        let branch = branch_of(change).to_owned();
+        if !self.has_read_first(&branch, &tip, Some(out_commit)) {
+            self.read_firsts.push(StickyReadFirst { seq, branch, tip, author, author_family, undo: Some(out_commit.clone()) });
+        }
+    }
+
+    /// Whether this taken-out stay holds its lane read-first until another family reads the new tip.
+    pub fn is_sticky_undo(&self, stay: &Stay) -> bool {
+        stay.out.as_ref().is_some_and(|out| {
+            self.read_firsts.iter().any(|rf| rf.undo.as_ref() == Some(&out.place.commit))
+        })
+    }
+
     pub fn lost_passes(&self, change: &ChangeId) -> u32 {
         self.lost_passes.get(change).copied().unwrap_or(0)
     }
@@ -198,11 +353,24 @@ impl Book {
         }
     }
 
-    fn is_out(&mut self, seq: u64, change: ChangeId, lack: Lack, by: &Oid) {
+    /// The engine puts a change back without a new ask ([crate::seams::Enter::reenter]), so its landing says when that began. It
+    /// brings that landing of its lane alone: an earlier one that is out stays missed.
+    fn is_put_back(&mut self, l: &Landed) {
+        let (Some(lost), Some((asked, tip))) = (self.lost.get_mut(branch_of(&l.change)), self.asked.get(&l.change)) else { return };
+        let its = |o: &Lost| o.seq > *asked && o.at_ms < l.asked_at_ms && matches!(&o.lack, Lack::Own { change, .. } if *change == l.change);
+        lost.iter_mut().filter(|o| its(o)).for_each(|o| o.since.push(tip.clone()));
+    }
+
+    /// Whether this change was asked again after that commit took it out.
+    pub fn asked_since(&self, change: &ChangeId, out: &Oid) -> bool {
+        self.out_seq.get(out).zip(self.asked.get(change)).is_some_and(|(gone, (asked, _))| *asked > *gone)
+    }
+
+    fn is_out(&mut self, (seq, at_ms): (u64, u64), change: ChangeId, lack: Lack, by: &Oid) {
         let gone = self.at(by).and_then(|s| s.landed.undoes.clone());
         let stay = gone.and_then(|g| self.stays(&g).find(|s| s.out.as_ref().is_some_and(|o| o.place.commit == *by)).cloned());
         let (Some(stay), Some((_, tip))) = (stay, self.asked.get(&change).cloned()) else { return };
-        self.lost.entry(branch_of(&change).to_owned()).or_default().push(Lost { lack, tip, stay, since: Vec::new(), seq });
+        self.lost.entry(branch_of(&change).to_owned()).or_default().push(Lost { lack, tip, stay, since: Vec::new(), seq, at_ms });
     }
 
     pub fn lost(&self, branch: &str) -> Vec<Lost> {
@@ -438,6 +606,8 @@ mod tests {
                     undoes: None,
                     unread: false,
                     none_owed: None,
+                    reader_ms: 0,
+                    lines: None,
                 }),
             ));
             seq += 1;
@@ -485,6 +655,8 @@ mod tests {
                     undoes: None,
                     unread: false,
                     none_owed: None,
+                    reader_ms: 0,
+                    lines: None,
                 }),
             )
         };

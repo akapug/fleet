@@ -29,6 +29,9 @@ pub const RECLAIM_KEY: &str = "gate_reclaim";
 pub const RECLAIMED_FOR_KEY: &str = "gate_reclaimed_for";
 pub const RECLAIMED_FOR_MAX: usize = 16;
 pub const DEFAULT_TIMING_PATIENCE_S: u64 = 300;
+/// The busy cores per thread a quiet ask's node may read (`placement.timing_max_load_per_thread`): the bar it waits
+/// under for its patience, and past which its job says it was not quiet.
+pub const DEFAULT_TIMING_MAX_LOAD_PER_THREAD: f64 = 0.7;
 /// `placement.gate_io_pressure_max_pct`: a p0 land gate's I/O stall bar (full avg60 %), by default the shared 5.
 pub const DEFAULT_GATE_IO_PRESSURE_MAX_PCT: f64 = 5.0;
 
@@ -39,6 +42,7 @@ pub struct GateCalmConfig {
     pub p0_is_gate_class: bool,
     pub gate_max_runq_per_core: Option<f64>,
     pub timing_patience_s: u64,
+    pub timing_max_load_per_thread: f64,
     pub gate_io_pressure_max_pct: f64,
     pub gate_calm_hold: bool,
     pub gate_reclaim_lent: bool,
@@ -57,6 +61,7 @@ impl Default for GateCalmConfig {
             p0_is_gate_class: true,
             gate_max_runq_per_core: DEFAULT_GATE_MAX_RUNQ_PER_CORE,
             timing_patience_s: DEFAULT_TIMING_PATIENCE_S,
+            timing_max_load_per_thread: DEFAULT_TIMING_MAX_LOAD_PER_THREAD,
             gate_io_pressure_max_pct: DEFAULT_GATE_IO_PRESSURE_MAX_PCT,
             gate_calm_hold: true,
             gate_reclaim_lent: true,
@@ -77,6 +82,9 @@ pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Resul
         }
         "placement.timing_patience_s" => {
             cfg.timing_patience_s = v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds >= 0"))?;
+        }
+        TIMING_LOAD_KEY => {
+            cfg.timing_max_load_per_thread = v.as_f64().filter(|f| f.is_finite() && *f > 0.0).ok_or_else(|| format!("policy.{k} must be a number above 0"))?;
         }
         "placement.gate_io_pressure_max_pct" => {
             cfg.gate_io_pressure_max_pct = v.as_f64().filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
@@ -99,6 +107,8 @@ pub fn apply_policy_entry(cfg: &mut GateCalmConfig, k: &str, v: &Value) -> Resul
 
 /// The calm bar's setting, and so the pass-over rule of a gate refused by it (crate::pass_overs::rule_key).
 pub const RUNQ_KEY: &str = "placement.gate_max_runq_per_core";
+/// The quiet ask's own bar.
+pub const TIMING_LOAD_KEY: &str = "placement.timing_max_load_per_thread";
 /// Whether the node a waiting land gate is expected to finish on soonest takes no new ordinary start until the gate starts.
 pub const CALM_HOLD_KEY: &str = "placement.gate_calm_hold";
 /// Whether the node kept for a waiting land gate also takes back what ordinary work there uses past its claim.
@@ -131,13 +141,17 @@ pub const PLACEMENT_QUIET_FEATURE: &str = "placement-quiet/1";
 /// The job and attempt field holding the calm gate's outcome (`CalmResult::doc`).
 pub const CALM_KEY: &str = "placement_calm";
 
-/// Whether a submit asked a calm node: `placement.quiet` true, kept on the job as `placement_quiet`.
+/// Whether a submit asked a calm node: `placement.quiet` true, kept on the job as `placement_quiet`. The server alone
+/// writes that field (a caller's is dropped), and once the job is placed it says whether the node was quiet
+/// (`CalmResult::quiet`), so the field's presence is the ask.
 pub fn asks_quiet(extra: &BTreeMap<String, Value>) -> bool {
-    extra.get("placement_quiet").or_else(|| extra.get("placement").and_then(|p| p.get("quiet"))).and_then(Value::as_bool).unwrap_or(false)
+    extra.contains_key("placement_quiet") || extra.get("placement").and_then(|p| p.get("quiet")).and_then(Value::as_bool).unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CalmResult {
+    /// The setting whose bar judged: `TIMING_LOAD_KEY` for a quiet ask, `RUNQ_KEY` for a gate that asked none.
+    pub gate: &'static str,
     pub outcome: &'static str,
     pub host: String,
     pub bound_load_per_thread: Option<f64>,
@@ -164,24 +178,42 @@ impl CalmResult {
             "unmeasured"
         };
         Self {
-            outcome, host: host.to_owned(), bound_load_per_thread: Some(bound), bound_io_pressure_pct: Some(io_bar),
+            gate: RUNQ_KEY, outcome, host: host.to_owned(), bound_load_per_thread: Some(bound), bound_io_pressure_pct: Some(io_bar),
             sample_load_per_thread: load_read.map(|s| s.0), sample_age_ms: load_read.map(|s| s.1), sample_io_pressure_pct: io_read,
             waited_s, patience_s: Some(patience_s),
         }
     }
 
-    /// A quiet ask placed without the gate (a pin, the local fallback).
-    pub fn ungated(host: &str, waited_s: u64) -> Self {
-        Self {
-            outcome: "unmeasured", host: host.to_owned(), bound_load_per_thread: None, bound_io_pressure_pct: None,
-            sample_load_per_thread: None, sample_age_ms: None, sample_io_pressure_pct: None, waited_s, patience_s: None,
+    /// Whether the job may say it ran quiet: a fresh load and I/O reading of its node, both within their bounds.
+    pub fn quiet(&self) -> bool {
+        let within = |read: Option<f64>, bound: Option<f64>| read.zip(bound).is_some_and(|(r, b)| r <= b);
+        within(self.sample_load_per_thread, self.bound_load_per_thread) && within(self.sample_io_pressure_pct, self.bound_io_pressure_pct)
+    }
+
+    /// Whether a quiet ask was judged, not a gate that asked none.
+    pub fn asked_quiet(&self) -> bool { self.gate == TIMING_LOAD_KEY }
+
+    /// Why a quiet ask's node was not quiet, for the job's placement note; None when it was, or none was asked.
+    pub fn why_not_quiet(&self) -> Option<String> {
+        if !self.asked_quiet() || self.quiet() { return None; }
+        let mut why = Vec::new();
+        match self.sample_load_per_thread.zip(self.bound_load_per_thread) {
+            None => why.push("with no fresh load reading".to_owned()),
+            Some((read, bound)) if read > bound => why.push(format!("at {read:.2} per thread")),
+            Some(_) => {}
         }
+        match self.sample_io_pressure_pct.zip(self.bound_io_pressure_pct) {
+            None if self.sample_load_per_thread.is_some() => why.push("with no fresh I/O reading".to_owned()),
+            Some((read, bound)) if read > bound => why.push(format!("at I/O full {read:.1} % past {bound}")),
+            _ => {}
+        }
+        Some(format!("no quiet node in {} s; {} {}", self.waited_s, self.host, why.join(", ")))
     }
 
     /// The record kept on the job and the attempt, bound to `attempt_id` (null until an attempt starts).
     pub fn doc(&self, attempt_id: Option<&str>) -> Value {
         serde_json::json!({
-            "gate": "placement.gate_max_runq_per_core", "outcome": self.outcome, "host": self.host, "attempt_id": attempt_id,
+            "gate": self.gate, "outcome": self.outcome, "host": self.host, "attempt_id": attempt_id,
             "bound": { "load_per_thread": self.bound_load_per_thread, "io_pressure_pct": self.bound_io_pressure_pct },
             "sample": if self.sample_load_per_thread.is_some() || self.sample_io_pressure_pct.is_some() {
                 serde_json::json!({ "load_per_thread": self.sample_load_per_thread, "age_ms": self.sample_age_ms, "io_pressure_pct": self.sample_io_pressure_pct })
@@ -193,7 +225,7 @@ impl CalmResult {
 
 /// Whether a key is one `apply_policy_entry` reads, so a live `config.set` of it reaches placement (and is judged there).
 pub(crate) fn live_key(k: &str) -> bool {
-    matches!(k, "placement.p0_is_gate_class" | "placement.gate_max_runq_per_core" | "placement.timing_patience_s" | "placement.gate_io_pressure_max_pct" | CALM_HOLD_KEY | RECLAIM_LENT_KEY | RECLAIM_MAX_KEY)
+    matches!(k, "placement.p0_is_gate_class" | "placement.gate_max_runq_per_core" | "placement.timing_patience_s" | TIMING_LOAD_KEY | "placement.gate_io_pressure_max_pct" | CALM_HOLD_KEY | RECLAIM_LENT_KEY | RECLAIM_MAX_KEY)
 }
 
 /// The configured gate with any live `config.set` override of a key it reads laid over it.
@@ -203,6 +235,11 @@ pub fn effective_config(base: &GateCalmConfig, runtime: &BTreeMap<String, Value>
         let _ = apply_policy_entry(&mut cfg, k, v);
     }
     cfg
+}
+
+/// The refusal of a quiet ask on a node past `placement.timing_max_load_per_thread`.
+pub fn quiet_refusal(host: &str, per_thread: f64, bound: f64) -> String {
+    format!("{host} runs {per_thread:.2} busy cores per thread, past {bound} for a quiet node ({TIMING_LOAD_KEY})")
 }
 
 /// The refusal of a land gate on a node past `placement.gate_max_runq_per_core`.

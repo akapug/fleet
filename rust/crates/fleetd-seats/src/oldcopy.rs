@@ -65,7 +65,38 @@ pub fn measured_repo(setting: &dyn Fn(&str) -> Option<Value>, release_root: Opti
 
 /// The checkout the release at `release_root` serves, by its manifest.
 pub fn home_repo(release_root: Option<&Path>) -> Option<String> {
-    let raw = fleetd_infra::fs::read_regular(&release_root?.join("artifact-manifest.json")).ok()?;
+    let raw = fleetd_infra::filecache::read_bounded(&release_root?.join("artifact-manifest.json"), 1 << 20).ok()?;
     let doc: Value = serde_json::from_slice(&raw).ok()?;
     doc.get("home_repo")?.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// danger: stuck: shared-checkout re-reads artifact-manifest.json uncached via home_repo on every hook call
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_repo_caches_settled_manifest_with_zero_rchar() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-oldcopy-home-repo-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("artifact-manifest.json");
+        let pad = "x".repeat(6000);
+        fs::write(&manifest, serde_json::json!({"home_repo": "/repo/a", "pad": &pad}).to_string()).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert_eq!(home_repo(Some(&dir)).as_deref(), Some("/repo/a"));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..40 {
+            assert_eq!(home_repo(Some(&dir)).as_deref(), Some("/repo/a"));
+        }
+        let warm = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(warm < 4096, "40 warm home_repo calls must hit filecache (< 4 KiB, got {warm} B)");
+
+        fs::write(&manifest, serde_json::json!({"home_repo": "/repo/b", "pad": format!("{pad}z")}).to_string()).unwrap();
+        assert_eq!(home_repo(Some(&dir)).as_deref(), Some("/repo/b"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

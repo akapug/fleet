@@ -147,6 +147,20 @@ pub enum Danger {
 }
 
 impl Danger {
+    /// Canonical `snake_case` rule name matching serde and settings (e.g. `one_way_migration`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Danger::Deletes => "deletes",
+            Danger::OneWayMigration => "one_way_migration",
+            Danger::Money => "money",
+            Danger::Login => "login",
+            Danger::Public => "public",
+            Danger::Guard => "guard",
+            Danger::Door => "door",
+            Danger::Asked => "asked",
+        }
+    }
+
     /// [Touched::needs_a_word], of one danger.
     pub fn needs_a_word(self) -> Option<&'static str> {
         match self {
@@ -381,6 +395,11 @@ pub struct Project {
     pub joins: BTreeMap<String, Join>,
     #[serde(default)]
     pub publish_after: PublishAfter,
+    /// An author's seat name to so many milliseconds after it asked: until then its change is not pushed, so that its reader's
+    /// no comes while main does not have it. The checks run meanwhile and nobody else waits. A counting answer of
+    /// `fleet land read` ends it at once. No name: it goes when its checks have passed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reader_wait_ms: BTreeMap<String, u64>,
     /// Where a change is type-checked again that others landed beside while it was checked.
     #[serde(default)]
     pub joined: Joined,
@@ -487,12 +506,41 @@ pub struct Touched {
     pub parts: BTreeSet<String>,
     #[serde(default)]
     pub dangers: BTreeSet<Danger>,
+    /// By danger: the path (`PATH`, when matched by path) or line (`FILE:LINE`, when matched by words) that raised it.
+    /// Absent in older log rows: readers fall back to the danger's rule name alone.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub danger_where: BTreeMap<Danger, String>,
     /// Tests chosen for all this that the row does not name: those past [NAMED_CHOSEN].
     #[serde(default, skip_serializing_if = "crate::log::is_zero")]
     pub unnamed: u64,
 }
 
 impl Touched {
+    /// Records dangers raised by the project's judge (`Project::judge`), keeping `FILE:LINE` when named.
+    pub fn add_judged(&mut self, said: &BTreeMap<Danger, String>) {
+        for (&danger, why) in said {
+            self.dangers.insert(danger);
+            if let Some((loc, has_line)) = crate::judge::where_of(why, &self.paths) {
+                if has_line || !self.danger_where.contains_key(&danger) {
+                    self.danger_where.insert(danger, loc);
+                }
+            }
+        }
+    }
+
+    /// Formats one danger flag as `RULE: PATH` / `RULE: FILE:LINE` when known, else `RULE`.
+    pub fn danger_label(&self, danger: Danger) -> String {
+        match self.danger_where.get(&danger).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            Some(at) => format!("{}: {at}", danger.name()),
+            None => danger.name().to_owned(),
+        }
+    }
+
+    /// Formats every danger flag of this change as `RULE: PATH` / `RULE: FILE:LINE` (or bare `RULE`).
+    pub fn danger_labels(&self) -> Vec<String> {
+        self.dangers.iter().map(|&d| self.danger_label(d)).collect()
+    }
+
     /// Why no machine takes it out by itself. What deleted or migrated one way does not come back with the commit. Money and
     /// logins do, but putting their older code back while nobody looks can cost more than a red test.
     pub fn needs_a_word(&self) -> Option<&'static str> {
@@ -600,7 +648,7 @@ impl fmt::Display for WaitedOn {
     }
 }
 
-fn none_of_it(ms: &u64) -> bool {
+pub(crate) fn none_of_it(ms: &u64) -> bool {
     *ms == 0
 }
 
@@ -646,12 +694,45 @@ pub struct Landed {
     /// True when this change landed with dangers under `dangers_mode = "flag"` without another family having read it first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// How many lines the change added and took away, counted from the merge the engine already has. Absent: nobody counted
+    /// it, as in every row written before this, or where the count was not at hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<LineCounts>,
+    /// So long it was held back for its author's reader ([Project::reader_wait_ms]). A field and no word of `waited`: a program
+    /// without it passes over it, and can read the log after a way back.
+    #[serde(default, skip_serializing_if = "none_of_it")]
+    pub reader_ms: u64,
+}
+
+impl Landed {
+    /// A landing of which nothing is named or counted: no test, no wait, nothing taken out and nothing unread.
+    pub fn plain(change: ChangeId, author: String, place: Place, asked_at_ms: u64) -> Self {
+        Self { change, author, place, touched: Touched::default(), chosen: vec![], none_owed: None, asked_at_ms, waited: vec![], undoes: None, unread: false, lines: None, reader_ms: 0 }
+    }
+}
+
+/// The lines a change added and took away, split by whether the file it lands in is a test or a part of the product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineCounts {
+    /// Lines added and taken away in files that are tests.
+    pub tests: (u64, u64),
+    /// Lines added and taken away in the rest: the product, its documents, everything that is not a test.
+    pub code: (u64, u64),
 }
 
 impl Landed {
     /// It came onto main another way than by the door: with no record of its own it goes by the name of its commit.
     pub fn by_hand(&self) -> bool {
         self.change.0 == self.place.commit.as_str()
+    }
+
+    /// The one line the landed answer ends with: how many lines of test the change added and took away for how many of code.
+    /// None where nobody counted it.
+    pub fn line_words(&self) -> Option<String> {
+        let l = self.lines?;
+        let (t_add, t_gone) = l.tests;
+        let (c_add, c_gone) = l.code;
+        Some(format!("tests +{t_add} -{t_gone}, code +{c_add} -{c_gone}"))
     }
 
     /// The row as it is kept: the names past [NAMED_CHOSEN] only counted.

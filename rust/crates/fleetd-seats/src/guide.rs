@@ -3,18 +3,19 @@
 //! `fill_text`), placed between two markers. Text outside the markers is the user's and is kept byte for byte; the last
 //! block keeps its place and older managed blocks are removed. Neither file means no guide, and an existing block is taken away.
 //!
-//! WHERE IT GOES is the file the seat's own program reads at every start: - a Claude seat: [`CLAUDE_GUIDE`], a file
-//! of fleet's own in its config home's `rules/`, every `.md` of which Claude Code (2.1.348) loads beside
-//! `CLAUDE.md`. `CLAUDE.md` itself is another program's to write: Orca writes an account profile's over with one
-//! import line at every Claude start, and the guide that stood in it was gone. A render takes the block an older
-//! fleet left there out. A home whose `rules` is a link (Orca links it to the user's) keeps its guide in
-//! `CLAUDE.md`, since every session of his reads what is behind the link; - Devin: `<config_home>/devin/AGENTS.md`;
+//! WHERE IT GOES is the file the seat's own program reads at every start:
+//! - a Claude seat: [`CLAUDE_GUIDE`], a file of fleet's own in its config home's `rules/`, every `.md` of which
+//!   Claude Code (2.1.348) loads beside `CLAUDE.md`. `CLAUDE.md` itself is another program's to write: Orca writes
+//!   an account profile's over with one import line at every Claude start, and the guide that stood in it was gone.
+//!   A render takes the block an older fleet left there out. A home whose `rules` is a link (Orca links it to the
+//!   user's) keeps its guide in `CLAUDE.md`, since every session of his reads what is behind the link;
+//! - Devin: `<config_home>/devin/AGENTS.md`;
 //! - pi: the `CLAUDE.md` of the `--config-dir` its launch line names, which its seat extension loads (pi's own
-//! context files are off in a seat, so an AGENTS.md in its agent dir is never read); - any other vendor CLI: the
-//! file [`VENDOR_GUIDE_KEY`] names for it. One file may serve every seat of a CLI on the host. agy skips a rules
-//! file with no front matter, so fleet writes it ([`FRONT_MATTER`]); OpenCode reads the file because its
-//! `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md` there would stand in for
-//! the owner's own rules, which OpenCode reads only when that file is absent.
+//!   context files are off in a seat, so an AGENTS.md in its agent dir is never read);
+//! - any other vendor CLI: the file [`VENDOR_GUIDE_KEY`] names for it. One file may serve every seat of a CLI on
+//!   the host. agy skips a rules file with no front matter, so fleet writes it ([`FRONT_MATTER`]); OpenCode reads
+//!   the file because its `opencode.json` lists it (crate::vendor_trust `ensure_opencode_config`): an `AGENTS.md`
+//!   there would stand in for the owner's own rules, which OpenCode reads only when that file is absent.
 //!
 //! Beside the seats' files, a release's pass keeps the fleet's tool guide between its own two marks in each file
 //! [`TOOL_GUIDE_FILES_KEY`] names ([`keep_tool_guide`]); a file without the marks is never written.
@@ -22,9 +23,12 @@
 //! A CLI with no word, a family the record does not bind and a Devin seat with no config home get nothing written, and no
 //! guide ever goes in the owner's own rules file, whichever seat's home it is in.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::fs::configwrite::{self, Unsaved};
 use serde_json::{Map, Value};
 
@@ -386,6 +390,7 @@ fn unquote_fm_value(raw: &str) -> String {
     }
 }
 
+#[derive(Clone)]
 struct PinnedRow {
     id: String,
     entry_type: String,
@@ -396,7 +401,132 @@ struct PinnedRow {
     stamp: String,
 }
 
-fn parse_always_row(text: &str, default_type: &str, now_iso: &str) -> Option<(PinnedRow, Vec<String>)> {
+#[derive(Clone)]
+struct CachedAlwaysRow {
+    row: PinnedRow,
+    valid_until: Option<String>,
+    supersedes: Vec<String>,
+}
+
+/// Bounded per-file stat-keyed cache of parsed always-on store rows so `pinned_rules_slot`
+/// neither re-reads 2800+ store `.md` files nor evicts hot entries from the shared 16k `FILE_CACHE`.
+const PINNED_RULES_CACHE_MAX: usize = 8192;
+
+struct CachedPinnedFile {
+    tick: u64,
+    stamp: FileStamp,
+    default_type: &'static str,
+    parsed: Option<CachedAlwaysRow>,
+}
+
+#[derive(Default)]
+struct PinnedRulesCache {
+    tick: u64,
+    entries: HashMap<PathBuf, CachedPinnedFile>,
+}
+
+static PINNED_RULES_CACHE: OnceLock<Mutex<PinnedRulesCache>> = OnceLock::new();
+
+fn pinned_rules_cache() -> &'static Mutex<PinnedRulesCache> {
+    PINNED_RULES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "seats.guide.pinned_rules",
+                "guide.rs:PINNED_RULES_CACHE",
+                "stat-keyed store markdown always-on frontmatter cache",
+            )
+            .bound(PINNED_RULES_CACHE_MAX);
+            let Some(held) = PINNED_RULES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|(p, e)| {
+                        let row_b = e.parsed.as_ref().map_or(0, |a| {
+                            a.row.id.len()
+                                + a.row.entry_type.len()
+                                + a.row.statement.len()
+                                + a.row.gloss.len()
+                                + a.row.status.len()
+                                + a.row.stamp.len()
+                                + a.valid_until.as_ref().map_or(0, String::len)
+                                + a.supersedes.iter().map(|s| s.len() + 24).sum::<usize>()
+                                + 160
+                        });
+                        (p.as_os_str().len() + row_b + 96) as u64
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(PinnedRulesCache::default())
+    })
+}
+
+fn read_store_md_no_cache(path: &Path) -> Option<Vec<u8>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    let file = fleetd_infra::fs::open_no_follow(path, &mut opts, true).ok()?; // fail-open-allow: unreadable/symlink store markdown is skipped identically to filecache::read_bounded
+    let meta = file.metadata().ok()?; // fail-open-allow: stat failure skips this store markdown file
+    if !meta.is_file() || meta.len() > GUIDE_FILE_MAX_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    std::io::Read::take(file, GUIDE_FILE_MAX_BYTES + 1).read_to_end(&mut buf).ok()?; // fail-open-allow: transient read error skips this store markdown file
+    (buf.len() as u64 <= GUIDE_FILE_MAX_BYTES).then_some(buf)
+}
+
+fn cached_always_row(path: &Path, default_type: &'static str) -> Option<CachedAlwaysRow> {
+    let meta = std::fs::symlink_metadata(path).ok()?; // fail-open-allow: missing/unreadable store markdown is skipped
+    if !meta.file_type().is_file() || meta.len() > GUIDE_FILE_MAX_BYTES {
+        return None;
+    }
+    let stamp = FileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    let cache = pinned_rules_cache();
+    if settled {
+        if let Ok(mut g) = cache.lock() {
+            let hit = g
+                .entries
+                .get(path)
+                .is_some_and(|e| e.stamp == stamp && e.default_type == default_type);
+            if hit {
+                g.tick = g.tick.wrapping_add(1);
+                let tick = g.tick;
+                if let Some(e) = g.entries.get_mut(path) {
+                    e.tick = tick;
+                    return e.parsed.clone();
+                }
+            }
+        }
+    }
+    let raw = read_store_md_no_cache(path)?;
+    let parsed = std::str::from_utf8(&raw).ok().and_then(|t| parse_always_row_raw(t, default_type));
+    if settled && FileStamp::of_file(path) == Some(stamp) {
+        if let Ok(mut g) = cache.lock() {
+            if !g.entries.contains_key(path) {
+                while g.entries.len() >= PINNED_RULES_CACHE_MAX {
+                    let Some(oldest) = g.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                        break;
+                    };
+                    g.entries.remove(&oldest);
+                }
+            }
+            g.tick = g.tick.wrapping_add(1);
+            let tick = g.tick;
+            g.entries.insert(
+                path.to_path_buf(),
+                CachedPinnedFile { tick, stamp, default_type, parsed: parsed.clone() },
+            );
+        }
+    }
+    parsed
+}
+
+fn parse_always_row_raw(text: &str, default_type: &str) -> Option<CachedAlwaysRow> {
     if !text.contains("load_class:") || !text.contains("always") {
         return None;
     }
@@ -422,11 +552,7 @@ fn parse_always_row(text: &str, default_type: &str, now_iso: &str) -> Option<(Pi
     if !matches!(status.as_str(), "live" | "provisional") {
         return None;
     }
-    if let Some(until) = fields.get("valid_until").filter(|s| !s.is_empty()) {
-        if !now_iso.is_empty() && until.as_str() <= now_iso {
-            return None;
-        }
-    }
+    let valid_until = fields.remove("valid_until").filter(|s| !s.is_empty());
     let explicit_project = fields.get("project").map(String::as_str).unwrap_or("").trim();
     if !explicit_project.is_empty() && explicit_project != "*" {
         return None;
@@ -448,13 +574,22 @@ fn parse_always_row(text: &str, default_type: &str, now_iso: &str) -> Option<(Pi
         .remove("supersedes")
         .map(|s| s.split(',').map(|x| x.trim().trim_start_matches(['[', '"']).trim_end_matches([']', '"']).to_owned()).filter(|x| !x.is_empty()).collect())
         .unwrap_or_default();
-    Some((PinnedRow { id, entry_type, statement, gloss, confidence, status, stamp }, supersedes))
+    Some(CachedAlwaysRow {
+        row: PinnedRow { id, entry_type, statement, gloss, confidence, status, stamp },
+        valid_until,
+        supersedes,
+    })
 }
 
 /// Global always-on store rules for [`PINNED_RULES_SLOT`], formatted whole-or-nothing under `inject.pinned_budget`
 /// identically to the prompt pinned lane. Reads the store's markdown files directly so `fleetd-seats` stays light
 /// without depending on `fleetd-store`. Empty when the estate holds no global always-on rules.
 fn pinned_rules_slot(settings: &Map<String, Value>, global: &Path) -> String {
+    let now_iso = fleetd_infra::time::UtcTimestamp::now().map(|t| t.to_string()).unwrap_or_default();
+    pinned_rules_slot_at(settings, global, &now_iso)
+}
+
+fn pinned_rules_slot_at(settings: &Map<String, Value>, global: &Path, now_iso: &str) -> String {
     if !global.is_dir() {
         return String::new();
     }
@@ -463,7 +598,6 @@ fn pinned_rules_slot(settings: &Map<String, Value>, global: &Path) -> String {
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_PINNED_BUDGET);
-    let now_iso = fleetd_infra::time::UtcTimestamp::now().map(|t| t.to_string()).unwrap_or_default();
     let mut roots = vec![global.to_path_buf()];
     if let Ok(adopted) = std::env::var("FLEET_ADOPTED_DIR") {
         let p = PathBuf::from(adopted.trim());
@@ -481,14 +615,17 @@ fn pinned_rules_slot(settings: &Map<String, Value>, global: &Path) -> String {
                 if path.extension().and_then(|e| e.to_str()) != Some("md") {
                     continue;
                 }
-                let Ok(raw) = fleetd_infra::filecache::read_bounded(&path, GUIDE_FILE_MAX_BYTES) else { continue };
-                let Ok(text) = std::str::from_utf8(&raw) else { continue };
-                if let Some((row, sups)) = parse_always_row(text, default_type, &now_iso) {
-                    for sup in sups {
+                if let Some(cached) = cached_always_row(&path, default_type) {
+                    if let Some(until) = cached.valid_until.as_deref() {
+                        if !now_iso.is_empty() && until <= now_iso {
+                            continue;
+                        }
+                    }
+                    for sup in cached.supersedes {
                         let bare = sup.split_once(':').map_or(sup.as_str(), |(_, id)| id);
                         superseded_ids.insert(bare.to_owned());
                     }
-                    parsed.push(row);
+                    parsed.push(cached.row);
                 }
             }
         }
@@ -564,6 +701,17 @@ pub struct Target { pub path: PathBuf, pub family: Option<String>, pub home: Pat
 pub fn home_says(home: &Path, words: &str) -> bool {
     [CLAUDE_GUIDE, "CLAUDE.md"].iter().any(|leaf| configwrite::read_cached(&home.join(leaf)).is_ok_and(|got| got.content.contains(words)))
 }
+
+/// The rules file of a program that reads only so much of one, with that limit ([`crate::recipe::Family::rules_file_max`]).
+pub fn limited_rules_file(record: &Map<String, Value>) -> Option<(PathBuf, usize)> {
+    let max = crate::recipe::program_row(record)?.rules_file_max?;
+    Some((Reads::default().target(record).ok()??.path, max))
+}
+
+/// The words of the rules sign for a guide its program cuts, and for one written after its agent started. Writing the file
+/// again moves neither (crate::seatdots).
+pub const CUT_GUIDE_WORDS: &str = "bytes over what";
+pub const NEXT_START_WORDS: &str = "from its next start";
 
 /// What a guide render reads of the estate: for one start, for every record of a release's pass, or for a reader that asks
 /// whether a seat's file is current.
@@ -725,6 +873,16 @@ impl Reads {
         crate::roles::fill_text(culture, &self.slots, &said).map(|t| Some(Some(t))).map_err(|e| format!("seat guide {name}.md: {e}"))
     }
 
+    /// A start writes `record`'s program no guide at all: the culture carries none for it, or nothing names its file.
+    /// False when that cannot be told.
+    pub fn writes_none(&self, record: &Map<String, Value>) -> bool {
+        match self.target(record) {
+            Ok(Some(target)) => matches!(self.guide(&target), Ok(Some(None))),
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
     pub fn render(&self, record: &Map<String, Value>, seeded: bool, backups: Option<&Path>) -> Result<Option<PathBuf>, String> {
         let is_claude = matches!(text(record, "harness"), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
         let Some(target) = self.target(record)? else { return Ok(None) };
@@ -785,5 +943,74 @@ impl Reads {
                 (!listed).then(|| format!("{} does not list {}; the seat's next start does", config.display(), path.display()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod pinned_rules_cache_tests {
+    use super::*;
+
+    fn thread_rchar() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .ok()
+            .and_then(|s| s.lines().find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok()))
+            .unwrap_or(0)
+    }
+
+    #[cfg(target_os = "linux")]
+    // danger: stuck: guide::pinned_rules_slot walks all 2800+ store markdown files via FILE_CACHE on every /seats build and 25+ times per seat-harness dots remedy pass, thrashing the 16k FILE_CACHE and reading 10+ MB per call.
+    #[test]
+    fn pinned_rules_slot_caches_settled_files_without_polluting_filecache() {
+        let dir = std::env::temp_dir().join(format!("fleet-guide-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let premises = dir.join("premises");
+        std::fs::create_dir_all(&premises).unwrap();
+        for i in 0..250 {
+            let body = if i < 5 {
+                format!("---\nid: rule-{i}\ntype: prior\nconfidence: 1.0\nstatus: live\nload_class: always\nstatement: keep rule {i}\n---\nbody\n")
+            } else {
+                format!("---\nid: note-{i}\ntype: prior\nstatus: live\nload_class: on_demand\nstatement: quiet {i}\n---\n{}\n", "x".repeat(512))
+            };
+            std::fs::write(premises.join(format!("item-{i:03}.md")), body).unwrap();
+        }
+        let target = dir.join("outside.md");
+        std::fs::write(&target, "---\nid: leak\ntype: prior\nconfidence: 1.0\nstatus: live\nload_class: always\nstatement: nope\n---\n").unwrap();
+        std::os::unix::fs::symlink(&target, premises.join("link.md")).unwrap();
+
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let settings = Map::new();
+        let first = pinned_rules_slot(&settings, &dir);
+        assert!(first.contains("rule-0") && first.contains("rule-4") && !first.contains("leak"), "cold slot: {first}");
+        let held_for_dir = pinned_rules_cache()
+            .lock()
+            .unwrap()
+            .entries
+            .keys()
+            .filter(|p| p.starts_with(&premises))
+            .count();
+        assert_eq!(held_for_dir, 250, "all 250 settled regular store files must be cached in PINNED_RULES_CACHE");
+
+        let r0 = thread_rchar();
+        for _ in 0..20 {
+            assert_eq!(pinned_rules_slot(&settings, &dir), first);
+        }
+        let warm_rchar = thread_rchar().saturating_sub(r0);
+        assert!(warm_rchar < 32 * 1024, "20 warm pinned_rules_slot calls must stay < 32 KiB rchar, read {warm_rchar} B");
+
+        // Mutations: edit, add, remove, and valid_until expiry without file rewrite.
+        let edited = "---\nid: rule-0\ntype: prior\nconfidence: 1.0\nstatus: live\nload_class: always\nstatement: edited zero\n---\n";
+        std::fs::write(premises.join("item-000.md"), edited).unwrap();
+        assert!(pinned_rules_slot(&settings, &dir).contains("edited zero"));
+        std::fs::remove_file(premises.join("item-004.md")).unwrap();
+        assert!(!pinned_rules_slot(&settings, &dir).contains("rule-4"));
+        std::fs::write(
+            premises.join("expiring.md"),
+            "---\nid: exp-1\ntype: prior\nconfidence: 1.0\nstatus: live\nload_class: always\nvalid_until: 2099-01-01T00:00:00Z\nstatement: soon gone\n---\n",
+        ).unwrap();
+        let _clk2 = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        assert!(pinned_rules_slot_at(&settings, &dir, "2098-12-31T23:59:59Z").contains("exp-1"));
+        assert!(!pinned_rules_slot_at(&settings, &dir, "2099-01-02T00:00:00Z").contains("exp-1"), "valid_until must expire live on cached entry");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

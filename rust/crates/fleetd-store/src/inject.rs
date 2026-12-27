@@ -81,7 +81,10 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// Check zero-prose gates and build a budgeted dynamic prose block (`<= 200` tokens, `<= max_bytes`).
 pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
-    // Gate 1: `inject.enabled == false`
+    // Gate 1: `inject.enabled == false`.
+    // Deliberate divergence from shipped plain-culture `false`: `fleet inject` / `build_inject` is an explicit
+    // opt-out prose budgeter (pinned by integration/owed_d11/review/supersession tests) that runs unless the host
+    // sets `inject.enabled: false`; the live hook pipeline in `fleetd-hooks` obeys the shipped `false` default.
     let enabled = crate::settings::products::host_setting_bool(req.state_root, "inject.enabled").unwrap_or(true);
     if !enabled {
         return blocked("inject.enabled=false");
@@ -95,6 +98,8 @@ pub fn build_inject(req: &InjectRequest<'_>) -> InjectResult {
     let max_tokens =
         crate::settings::products::host_setting_usize(req.state_root, "inject.frontier_prose_max_tokens")
             .unwrap_or(DYNAMIC_PROSE_MAX_TOKENS);
+    // Deliberate divergence from shipped plain-culture `200`: `DEFAULT_INJECT_MAX_BYTES` (1600) is the CLI/library
+    // 200-token byte ceiling when `inject.max_bytes` is not overridden in host `settings.json`.
     let max_bytes = req
         .max_bytes_override
         .or_else(|| crate::settings::products::host_setting_usize(req.state_root, "inject.max_bytes"))

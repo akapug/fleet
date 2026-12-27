@@ -79,7 +79,7 @@ impl Body for Tick {
             Ok(k) => k,
             Err(why) => return Outcome::Failed(why),
         };
-        let (seats, projects) = match (self.snapshot)() {
+        let (seats, projects) = match fleetd_bones::clock::note_spent("lane_snapshot", || (self.snapshot)()) {
             Ok(got) => got,
             Err(why) => return Outcome::Failed(why),
         };

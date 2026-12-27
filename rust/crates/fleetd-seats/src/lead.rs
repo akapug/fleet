@@ -34,7 +34,7 @@ pub fn lead_for(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Val
 /// the seat is gone.
 fn standing(global: &Path, name: &str, now: f64) -> Option<(&'static str, String)> {
     if let RestReading::Read(Some(rec)) = lifecycle::read_rest(global, name) {
-        if !crate::wake::rest::over(&rec, now) {
+        if !crate::wake::rest::over(&rec, now) && !crate::wake::rest::any_word(&rec) {
             return Some((if rec.kind.as_deref() == Some("wall") { "walled" } else { "resting" }, rec.because));
         }
     }

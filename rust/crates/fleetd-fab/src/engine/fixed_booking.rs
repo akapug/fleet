@@ -34,9 +34,20 @@ pub(crate) fn dead_holds(snap: &super::StoreSnapshot, node: &crate::store::NodeR
     let Some(held) = node.extra.get(BOOK_HOLDS_KEY).and_then(Value::as_object) else { return Vec::new() };
     let now = now_ms();
     held.iter()
-        .filter(|(key, _)| !snap.bookings.on(&node.host).iter().any(|b| b.key() == **key && b.is_live_at(now) && b.extra.contains_key("fixed")))
+        .filter(|(key, _)| !snap.bookings.on(&node.host).iter().any(|b| b.key() == **key && b.is_live_at(now) && (b.is_fixed() || b.extra.contains_key("fixed"))))
         .filter_map(|(key, cpus)| Some((key.clone(), cpus.as_str()?.to_owned())))
         .collect()
+}
+
+/// The CPUs of `node` held apart by live fixed bookings (`--fixed`, already taken on the node).
+pub(crate) fn live_fixed_booking_cpus(snap: &super::StoreSnapshot, node: &crate::store::NodeRecord, now: u64) -> u32 {
+    let held: u64 = snap.bookings.on(&node.host).iter()
+        .filter(|b| b.is_live_at(now) && b.is_fixed())
+        .map(|b| b.extra.get("fixed_cpus").and_then(Value::as_str).map(cpus_in)
+            .or_else(|| b.booked_cores())
+            .unwrap_or(0))
+        .sum();
+    u32::try_from(held).unwrap_or(u32::MAX).min(node.total_cores)
 }
 
 /// The CPUs of `node` shut to fab's jobs that fab counts as open: those of its dead holds, and what to say of them.

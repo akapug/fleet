@@ -65,7 +65,10 @@ func withdrawalStands(b *fabd.Binding, project, job string) (bool, error) {
 }
 
 // cmdNodes is client.py's cmd_nodes: each node as a probe finds it now; --json for a machine reader.
-func cmdNodes(argv []string) int {
+func cmdNodes(argv []string) int { return listNodes(argv, renderNodes) }
+
+// listNodes asks node.list and prints it as `render` writes it (or the rows as JSON with --json).
+func listNodes(argv []string, render func([]any) string) int {
 	asJSON, argv := flag(argv, "--json")
 	clientRoot, _, argv, err := take(argv, "--client-root")
 	if err != nil {
@@ -95,7 +98,7 @@ func cmdNodes(argv []string) int {
 		fmt.Println(pyJSON(reply["nodes"], 0))
 		return 0
 	}
-	fmt.Print(renderNodes(nodes))
+	fmt.Print(render(nodes))
 	return 0
 }
 
@@ -133,6 +136,9 @@ func renderNodes(nodes []any) string {
 		fmt.Fprintf(&b, nodesRow, fabd.PyStr(row["node"]), upWord, orDash(row, "threads"), orDash(row, "load"),
 			gbWord(row, "mem_free_mb"), gbWord(row, "disk_free_mb"), hotWord(row), gbWord(row, "scratch_free_mb"),
 			fabd.PyStr(row["jobs"]), holdWord(row), serveWords(row), last)
+		if lent, _ := row["lent"].(map[string]any); lent != nil {
+			fmt.Fprintf(&b, "  %s lent, for %s; %s\n", fabd.PyStr(row["node"]), strings.Join(strWords(lent["projects"]), ", "), fabd.Str(lent["end"]))
+		}
 		if fabd.Truthy(row["probe_pending"]) && !late {
 			fmt.Fprintf(&b, "  %s %s\n", fabd.PyStr(row["node"]), fabd.PyStr(row["probe_pending_reason"]))
 		}

@@ -47,9 +47,10 @@ Then read repo instructions and public entry points:
 
 ## Coordination Context
 
-When coordination matters, read `fab work list`, `fleet chat claims`, and the
-relevant room (`fleet chat read --room <room>`). Do not inspect a client view as
-source of truth.
+When coordination matters, check who owns what. With Fleet: `fab work list`,
+`fleet chat claims`, and the relevant room (`fleet chat read --room <room>`).
+Without it: your task list, open issues or PRs, and shared docs. Do not inspect
+a client view as source of truth.
 
 ## Output Shape
 

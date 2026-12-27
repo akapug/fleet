@@ -17,6 +17,7 @@ pub(crate) mod chat_image;
 pub mod console_follow;
 pub mod decisions;
 pub mod door;
+mod his_asks;
 mod engine_lands;
 pub(crate) mod door_pages;
 pub(crate) mod due_truth;
@@ -93,7 +94,7 @@ pub use backing::{
 pub use chat::{ChatPage, UnreadSummary};
 pub use voice_front::LiveBriefing as VoiceBriefing;
 pub use voice_lookups::VoiceLookups;
-pub use home_work::TaskRows;
+pub use home_work::{TaskHealth, TaskRows, TasksById};
 pub use decisions::{ConsoleDoorBackend, DecisionStore};
 pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
 pub use health::{FrontGaugesSnapshot, FrontHealth, UnansweredCall};
@@ -144,6 +145,17 @@ pub type BoardReader = std::sync::Arc<dyn Fn(&str) -> Result<serde_json::Value, 
 /// The verbs this duty answers.
 pub const VERBS: [&str; 4] = ["q goal", "q board", "q dead-parts", "q turnbacks"];
 
+/// A reader is bound once, from the finished console. A second bind is a fault of the composition: said on a live
+/// server, where the first stays, and a panic in a test build.
+pub(crate) fn bound_once<T>(cell: &std::sync::OnceLock<T>, value: T, what: &str) -> bool {
+    let first = cell.set(value).is_ok();
+    if !first {
+        eprintln!("fleetd-console: {what} bound a second time; the first binding stays");
+        debug_assert!(first, "{what} bound a second time");
+    }
+    first
+}
+
 /// Whether the settings read and name no checkout for `release.follow.repo`.
 fn no_checkout_named(global: &std::path::Path) -> bool {
     let text = match fleetd_infra::fs::read_no_follow(&global.join("settings.json"), 1 << 20, false) {
@@ -167,9 +179,9 @@ impl ConsoleDuty {
         }
     }
 
-    /// Bind the served console's board reader. The first binding wins.
+    /// Bind the served console's board reader, once.
     pub fn bind_boards(&self, reader: BoardReader) {
-        let _ = self.boards.set(reader);
+        bound_once(&self.boards, reader, "the board reader");
     }
 
     fn board(&self, name: &str) -> Result<serde_json::Value, String> {

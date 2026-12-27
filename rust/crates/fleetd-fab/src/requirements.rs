@@ -123,6 +123,22 @@ pub(crate) fn effective_userns(extra: &BTreeMap<String, Value>) -> bool {
     extra.get("userns").and_then(Value::as_bool).unwrap_or(false)
 }
 
+/// `--require probe=own-kernel`: the job's command runs in a small virtual machine of its own (the program `own-kernel`,
+/// scripts/own-kernel), where a browser's sandbox, namespaces and mounts work as on a whole computer. The probe
+/// (capabilitydefaults.json) places it on a node that has the program and opens /dev/kvm to the job login. No grant: the
+/// machine's own user and files are the job's, and the node's sandbox stays around it.
+pub(crate) const OWN_KERNEL_ASK: &str = "probe=own-kernel";
+const OWN_KERNEL: &str = "own-kernel";
+
+pub(crate) fn effective_own_kernel(extra: &BTreeMap<String, Value>) -> bool { has_raw_requirement(extra, &[OWN_KERNEL_ASK]) }
+
+/// The command as such a job runs it. One that calls the program itself (`own-kernel -r -- CMD`: root of the machine) stays as it is.
+pub(crate) fn in_own_kernel(command: &mut Vec<String>) {
+    if command.first().is_some_and(|c| fleetd_infra::shell::basename(c) != OWN_KERNEL) {
+        command.splice(..0, [OWN_KERNEL.to_owned(), "--".to_owned()]);
+    }
+}
+
 fn has_raw_requirement(extra: &BTreeMap<String, Value>, asks: &[&str]) -> bool {
     [extra.get("requires"), extra.get("placement").and_then(|p| p.get("requires"))]
         .into_iter()
@@ -645,7 +661,7 @@ pub(crate) const JOB_ASK_KINDS: [&str; 6] = ["sandbox", "root", "userns", "user_
 /// The most bytes those lines hold.
 pub(crate) const JOB_ASK_LINES_LIMIT: usize = 112;
 /// $H, $P: capability_probes_sh and HOST_FACTS_SH, which come before it in one shell.
-const JOB_ASKS_SH: &str = r#"  A=-; O="${XDG_CACHE_HOME:-$H/.cache}/fleet/fab-ask-overlay"
+const JOB_ASKS_SH: &str = r#"  A=-; O="$HOME/.cache/fleet/fab-ask-overlay"
   if command -v bwrap >/dev/null 2>&1 && mkdir -p "$O" 2>/dev/null && bwrap --dev-bind / / --overlay-src "$O" --tmp-overlay /tmp --die-with-parent -- true </dev/null >/dev/null 2>&1; then A=bwrap; fi
   printf 'sandbox %s\n' "$A"
   A=-; if [ "$(stat -c %u /usr/bin/env 2>/dev/null)" = 0 ]; then A=uid0; fi

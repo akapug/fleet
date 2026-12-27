@@ -1,10 +1,46 @@
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-use crate::fs::read_regular;
+use crate::filecache::{hold_newest, touch, FileStamp};
+use crate::fs::{open_no_follow, read_regular};
 use serde_json::Value;
+
+const ORIGIN_URL_CACHE_CAP: usize = 256;
+const ORIGIN_URL_BUF_BYTES: usize = 8192;
+
+struct OriginUrlEntry {
+    path: PathBuf,
+    stamp: FileStamp,
+    url: Option<String>,
+    approx_bytes: usize,
+}
+
+fn origin_url_cache() -> &'static Mutex<Vec<OriginUrlEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<OriginUrlEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        crate::heap::register(|| {
+            use crate::heap::Reading;
+            let r = Reading::new(
+                "infra.routeread.origin_url",
+                "routeread.rs:ORIGIN_URL_CACHE",
+                "ORIGIN_URL_CACHE_CAP (256)",
+            )
+            .bound(ORIGIN_URL_CACHE_CAP);
+            let Some(held) = CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, entries| {
+                let bytes: usize = entries.iter().map(|e| e.approx_bytes).sum();
+                r.entries(entries.len()).bytes(bytes as u64)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
 
 pub const HOPS: usize = 4;
 
@@ -39,21 +75,65 @@ pub fn common_gitdir(dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn origin_url(common_dir: &Path) -> Option<String> {
-    let text = String::from_utf8_lossy(&read_regular(&common_dir.join("config")).ok()?).into_owned();
+    let config_path = common_dir.join("config");
+    let pre_stamp = FileStamp::of_file(&config_path)?;
+    if pre_stamp.settled() {
+        let mut cache = origin_url_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = cache.iter().position(|e| e.path == config_path && e.stamp == pre_stamp) {
+            let hit = cache[pos].url.clone();
+            touch(&mut cache, pos);
+            return hit;
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let file = open_no_follow(&config_path, &mut opts, true).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let open_stamp = FileStamp::from_meta(&meta);
+    let mut reader = BufReader::with_capacity(ORIGIN_URL_BUF_BYTES, file);
+    let mut raw = Vec::new();
     let mut in_origin = false;
-    for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') { in_origin = t == "[remote \"origin\"]"; continue; }
+    let mut result = None;
+    loop {
+        raw.clear();
+        let n = reader.read_until(b'\n', &mut raw).ok()?;
+        if n == 0 {
+            break;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let t = text.trim();
+        if t.starts_with('[') {
+            in_origin = t == "[remote \"origin\"]";
+            continue;
+        }
         if in_origin {
             if let Some((k, v)) = t.split_once('=') {
                 if k.trim() == "url" {
                     let v = v.trim();
-                    return if v.is_empty() { None } else { Some(v.to_string()) };
+                    result = (!v.is_empty()).then(|| v.to_string());
+                    break;
                 }
             }
         }
     }
-    None
+    if FileStamp::of_file(&config_path) == Some(open_stamp) {
+        let approx_bytes = config_path
+            .as_os_str()
+            .len()
+            .saturating_add(result.as_ref().map_or(0, String::len))
+            .saturating_add(std::mem::size_of::<OriginUrlEntry>());
+        let mut cache = origin_url_cache().lock().unwrap_or_else(|e| e.into_inner());
+        hold_newest(
+            &mut cache,
+            ORIGIN_URL_CACHE_CAP,
+            OriginUrlEntry { path: config_path, stamp: open_stamp, url: result.clone(), approx_bytes },
+            |a, b| a.path == b.path,
+        );
+    }
+    result
 }
 
 /// SCP-like `user@host:path` remote: `^[\w.+-]+@([^:]+):(.+)$` on the post-scheme text.
@@ -150,7 +230,7 @@ pub fn project_record_of_projects(root: &Path, projects: &Value, git_only: bool)
 }
 
 pub fn project_of(root: &Path, registry: &Path) -> Result<Option<String>, String> {
-    let bytes = match read_regular(registry) {
+    let bytes = match crate::filecache::read_bounded(registry, 16 << 20) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("registry unreadable: {e}")),
@@ -196,5 +276,63 @@ mod hardening_w3_tests {
         fs::write(wt2.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
         fs::write(gd.join("commondir"), b"   \n").unwrap();
         assert_eq!(common_gitdir(&wt2), None);
+    }
+
+    /// danger: stuck: routeread::origin_url reads the entire ~862 KiB .git/config uncached on every call
+    /// across /landed, /signing, hooks, and landmeter instead of streaming to [remote "origin"] and caching settled stamps.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn origin_url_streams_prefix_and_caches_settled_config() {
+        let scratch = Scratch::new();
+        let common = scratch.0.join("repo/.git");
+        fs::create_dir_all(&common).unwrap();
+        let mut cfg = String::from(
+            "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://github.com/example/big-repo.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+        );
+        for i in 0..8000 {
+            cfg.push_str(&format!("[branch \"lane/item-{i:05}\"]\n\tremote = origin\n\tmerge = refs/heads/main\n"));
+        }
+        assert!(cfg.len() > 512 * 1024, "fixture must exceed 512 KiB");
+        let cfg_path = common.join("config");
+        fs::write(&cfg_path, &cfg).unwrap();
+
+        // Cold/unsettled call must stream only the prefix containing [remote "origin"] (< 32 KiB), not all >512 KiB.
+        let r0 = crate::proc::thread_read_bytes().expect("thread_read_bytes");
+        let got_cold = origin_url(&common);
+        let cold_read = crate::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert_eq!(got_cold.as_deref(), Some("https://github.com/example/big-repo.git"));
+        assert!(
+            cold_read < 32 * 1024,
+            "cold origin_url read {cold_read} B on a {} B config (expected < 32 KiB streaming prefix)",
+            cfg.len()
+        );
+
+        // Once settled past the 2 s racy window, repeat calls must hit the stamp cache with ~0 B read.
+        let _clk = crate::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let _ = origin_url(&common); // seed settled cache
+        let r1 = crate::proc::thread_read_bytes().unwrap();
+        for _ in 0..8 {
+            assert_eq!(origin_url(&common).as_deref(), Some("https://github.com/example/big-repo.git"));
+        }
+        let warm_read = crate::proc::thread_read_bytes().unwrap().saturating_sub(r1);
+        assert!(
+            warm_read < 4096,
+            "8 warm settled origin_url calls read {warm_read} B (expected < 4 KiB)"
+        );
+
+        // Overwriting config (e.g. changing remote URL or clearing it) must invalidate immediately.
+        let updated = cfg.replace("https://github.com/example/big-repo.git", "https://github.com/example/moved-repo.git");
+        fs::write(&cfg_path, &updated).unwrap();
+        assert_eq!(origin_url(&common).as_deref(), Some("https://github.com/example/moved-repo.git"));
+
+        // Empty url inside [remote "origin"] must return None rather than scanning onward.
+        fs::write(&cfg_path, "[remote \"origin\"]\n\turl =   \n\turl = https://github.com/example/second.git\n").unwrap();
+        assert_eq!(origin_url(&common), None);
+
+        // Symlinked config must still be refused (open_no_follow parity with read_regular).
+        let link_common = scratch.0.join("link-repo/.git");
+        fs::create_dir_all(&link_common).unwrap();
+        std::os::unix::fs::symlink(&cfg_path, link_common.join("config")).unwrap();
+        assert_eq!(origin_url(&link_common), None);
     }
 }

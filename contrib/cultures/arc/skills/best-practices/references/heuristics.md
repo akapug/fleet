@@ -155,7 +155,7 @@ failed category pivots or reframes, never re-tunes.
 Prefer a refuter
 from a different model family hunting the substrate rule the proposal
 violates; "looks good" is not refutation.
-When the read happens, and what authorizes a land, is the land rule in /build.
+When the read happens, and what authorizes a land, is the land rule in `/build` (Fleet).
 Model-family diversity is preferred, not required.
 
 ## DMV: Whose time does this cost?
@@ -281,7 +281,7 @@ a rule's headline is not its scope.
 
 Before a substrate-floor commit
 or costly build/deploy, run the fastest probe that could disprove the
-design. `/build` "Toy first, then live at once" says how long, what a toy
+design. `/build` "Toy first, then live at once" (Fleet) says how long, what a toy
 is never asked, and which toys there are.
 
 ### #13 Feasibility evidence is part of the artifact.

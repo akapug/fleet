@@ -33,6 +33,33 @@ struct Seen {
     /// The file length it was read to; None before the first whole read.
     len: Option<u64>,
     why: Option<String>,
+    /// When the reading was last the whole file; None until this process has read it.
+    at: Option<Instant>,
+}
+
+thread_local! { static BESIDE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) }; }
+
+/// Runs `draw`, which somebody waits for, without following a log that grew: a reading this process holds is given
+/// and the log is followed beside it. -> `draw`'s answer, and the seconds since the oldest reading given was whole.
+pub(crate) fn beside<T>(draw: impl FnOnce() -> T) -> (T, u64) {
+    struct Over;
+    impl Drop for Over { fn drop(&mut self) { BESIDE.set(None); } }
+    let _over = Over;
+    BESIDE.set(Some(Duration::ZERO));
+    let out = draw();
+    (out, BESIDE.get().unwrap_or_default().as_secs())
+}
+
+/// Whether somebody waits for this draw ([`beside`]).
+pub(crate) fn waited() -> bool {
+    BESIDE.get().is_some()
+}
+
+/// An answer given from a reading `age` old, to a draw somebody waits for: that draw is dated at least as old.
+pub(crate) fn given_from(age: Duration) {
+    if let Some(oldest) = BESIDE.get() {
+        BESIDE.set(Some(oldest.max(age)));
+    }
 }
 
 /// One followed log's resumable fold: the tail's cursor and the lands it folded, plus when the pair
@@ -51,9 +78,9 @@ struct Followed {
 }
 
 /// Snapshot schema version: bumped whenever `Lands` gains fields or folds new event kinds
-/// (v3: `words::No` inside `Event::Beat`) that old snapshots would have skipped, so the next
-/// start reads the log cold once and backfills them.
-const SNAP_VERSION: u8 = 3;
+/// (v3: `words::No` inside `Event::Beat`; v4: `Land::danger_where` from `Touched::danger_where`)
+/// that old snapshots would have skipped, so the next start reads the log cold once and backfills them.
+const SNAP_VERSION: u8 = 4;
 
 impl Followed {
     /// The state a snapshot left for this log, or a cold one: a missing, torn, older-version or foreign snapshot is no state and the next look reads the log whole, as before.
@@ -177,7 +204,7 @@ fn follow(log: &Followed, path: &Path) {
         seen.said = Arc::new(Said { landed: w.lands.landed.clone(), back: w.lands.back.clone() });
         seen.turn += 1;
     }
-    seen.len = len;
+    (seen.len, seen.at) = (len, Some(Instant::now()));
     seen.why = None;
     drop(seen);
     // The cursor moved: snapshot the fold so the next start resumes at it instead of reading the
@@ -191,31 +218,25 @@ fn follow(log: &Followed, path: &Path) {
     }
 }
 
-/// What landed, as the seats ask it (a seat's value and its last land), by the landing's own reader of its logs
-/// (fleetd_land::lands). Bound here so that fleetd-seats and what builds on it alone do not build against the engine.
-pub fn seat_lands(global: &Path) -> fleetd_seats::bodies::Lands {
+pub fn seat_lands(global: &Path, shared: Arc<fleetd_land::lands::SharedEvery>) -> fleetd_seats::bodies::Lands {
     let folder = global.join(fleetd_land::lands::FOLDER);
-    let snap = fleetd_land::lands::snapshot_path(&folder);
-    let kept = Mutex::new((fleetd_land::lands::Every::load(&snap).unwrap_or_default(), None::<Instant>));
     Arc::new(move || {
-        let mut kept = held(&kept);
-        let (every, saved) = &mut *kept;
-        let (more, why) = match every.read(&folder) {
-            Err(fault) => (false, Some(fault.0)),
-            Ok(more) => (more, every.logs().next().is_none().then(|| format!("no log of a landing in {}", folder.display()))),
-        };
-        if more && saved.is_none_or(|at| at.elapsed() >= SNAPSHOT_EVERY) {
-            // A failed write only means the next start reads cold, as before; the mark still moves
-            // so a failing disk is not written at every call.
-            let _ = every.save(&snap);
-            *saved = Some(Instant::now());
-        }
-        let landed = every.landed().map(|(_, l)| fleetd_seats::bodies::Land {
-            seat: l.author.clone(),
-            tip: l.asked.as_ref().map_or(&l.commit, |(tip, _)| tip).to_string(),
-            at_ms: l.at_ms,
-        });
-        (landed.collect(), why)
+        shared.read_with_fault(&folder, |every, _, fault| {
+            let why = match fault {
+                Some(fault) => Some(fault.0),
+                None => every
+                    .logs()
+                    .next()
+                    .is_none()
+                    .then(|| format!("no log of a landing in {}", folder.display())),
+            };
+            let landed = every.landed().map(|(_, l)| fleetd_seats::bodies::Land {
+                seat: l.author.clone(),
+                tip: l.asked.as_ref().map_or(&l.commit, |(tip, _)| tip).to_string(),
+                at_ms: l.at_ms,
+            });
+            (landed.collect(), why)
+        })
     })
 }
 
@@ -243,9 +264,12 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
         .map(|(name, path)| {
             let log = Arc::clone(held(followed()).entry(path.clone()).or_insert_with(|| Arc::new(Followed::load(&path))));
             let len = std::fs::metadata(&path).map_err(|e| (path.clone(), e.to_string()))?.len();
-            let read_to = held(&log.seen).len;
-            if read_to != Some(len) {
-                if len.saturating_sub(read_to.unwrap_or(0)) <= INLINE_BYTES {
+            let (read_to, at) = { let seen = held(&log.seen); (seen.len, seen.at) };
+            if read_to == Some(len) {
+                held(&log.seen).at = at.map(|_| Instant::now());
+            } else {
+                let waits = BESIDE.get().is_none() || at.is_none();
+                if waits && len.saturating_sub(read_to.unwrap_or(0)) <= INLINE_BYTES {
                     follow(&log, &path);
                 } else {
                     let (log, path) = (Arc::clone(&log), path.clone());
@@ -256,6 +280,9 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
                 }
             }
             let seen = held(&log.seen).clone();
+            if let (Some(at), true) = (seen.at, seen.len != Some(len)) {
+                given_from(at.elapsed());
+            }
             if let Some(why) = seen.why {
                 return Err((path, why));
             }
@@ -349,11 +376,11 @@ mod tests {
         let cold_v1 = Followed::load(&log);
         assert!(landed_of(&cold_v1).is_empty(), "an unversioned v1 snapshot must be ignored so new fields backfill on cold read");
 
-        let mut v2: serde_json::Value = serde_json::to_value(&saved).unwrap();
-        v2["v"] = json!(2);
-        fs::write(&snap, v2.to_string()).unwrap();
-        let cold_v2 = Followed::load(&log);
-        assert!(landed_of(&cold_v2).is_empty(), "a v2 snapshot must be ignored so words::No findings backfill on cold read");
+        let mut v3: serde_json::Value = serde_json::to_value(&saved).unwrap();
+        v3["v"] = json!(3);
+        fs::write(&snap, v3.to_string()).unwrap();
+        let cold_v3 = Followed::load(&log);
+        assert!(landed_of(&cold_v3).is_empty(), "a v3 snapshot must be ignored so danger_where backfills on cold read");
 
         let _ = fs::remove_file(&snap);
         let _ = fs::remove_dir_all(&dir);

@@ -620,13 +620,29 @@ pub(crate) fn keep_directives_within(notes: &mut Vec<String>, budget: usize, key
     }
 }
 
-/// Render the bones pulse state lane (`[fleet state]...`), never collapsing an unreadable pulse. `owed` is what the
-/// prompting seat started or sent that waits on it (facts/owed_by.rs), counted into the line's obligations so it
-/// never reads 0 while any of them stand: the bones pulse counts only the kernel's own held obligations, for no
-/// seat.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StateLane {
+    /// The rendered `[fleet state] ...` line; None when the lane has nothing to say.
+    pub(crate) line: Option<String>,
+    /// The `you owe ...` clause `line` carries, verbatim: the seen file records it as heard only when the
+    /// delivered line still contains it, so a budget cut that drops it is said again next prompt.
+    pub(crate) clause: Option<String>,
+    /// The per-owner pulse says this seat owes nothing: clears a digest an earlier prompt recorded, so a
+    /// later identical owe is said again (the seat saw the zero in between).
+    pub(crate) clear_owes: bool,
+}
+
+/// Render the bones pulse state lane (`[fleet state]...`), never collapsing an unreadable pulse.
 #[cfg(test)]
-pub(crate) fn state_lane(global_dir: &Path, budget: usize, active: bool, owed: usize) -> Option<String> {
-    state_lane_with_fill(global_dir, budget, active, owed, None)
+pub(crate) fn state_lane(
+    global_dir: &Path,
+    budget: usize,
+    active: bool,
+    owed: usize,
+    seat: Option<&str>,
+    heard: Option<&str>,
+) -> StateLane {
+    state_lane_with_fill(global_dir, budget, active, owed, None, seat, heard)
 }
 
 /// State lane with an optional context-fill clause (`inject.fill_share`).
@@ -636,13 +652,52 @@ pub(crate) fn state_lane_with_fill(
     active: bool,
     owed: usize,
     fill: Option<&str>,
-) -> Option<String> {
-    if budget == 0 { return None; }
+    seat: Option<&str>,
+    heard: Option<&str>,
+) -> StateLane {
+    if budget == 0 {
+        return StateLane::default();
+    }
     let pulse_path = global_dir.join(".state").join("pulse.json");
+    let mut out = StateLane::default();
+    // The owed fold applies to the fleet count; the per-owner `you owe` clause already counts `owed` itself.
+    let mut fold = true;
     let base = match read_regular(&pulse_path) {
         Ok(bytes) => match json::decode::<Value>(&bytes) {
             Ok(Value::Object(obj)) => match obj.get("line").or_else(|| obj.get("pulse")).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                Some(text) => Some(format!("{STATE_TAG}{}", text.split_whitespace().collect::<Vec<_>>().join(" "))),
+                Some(text) => {
+                    let mut body = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if let (Some(owners), Some(seat)) = (
+                        obj.get("owners").and_then(Value::as_object),
+                        seat.filter(|s| !s.is_empty()),
+                    ) {
+                        fold = false;
+                        let row = owners.get(seat).and_then(Value::as_object);
+                        let kernel = row
+                            .and_then(|r| r.get("count"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        if kernel + owed == 0 {
+                            body = swap_owes_clause(&body, None);
+                            out.clear_owes = true;
+                        } else {
+                            let clause = owe_clause(
+                                kernel,
+                                row.and_then(|r| r.get("oldest")).and_then(Value::as_str),
+                                row.and_then(|r| r.get("since")).and_then(Value::as_f64),
+                                owed,
+                            );
+                            let digest = fleetd_infra::crypto::sha256_hex(clause.as_bytes())[..16].to_string();
+                            if heard == Some(digest.as_str()) {
+                                body = swap_owes_clause(&body, None);
+                            } else {
+                                body = swap_owes_clause(&body, Some(&clause));
+                                out.clause = Some(clause);
+                            }
+                        }
+                    }
+                    Some(format!("{STATE_TAG}{body}"))
+                }
                 None => Some(format!("{STATE_TAG}unread: pulse file has no line")),
             },
             Ok(Value::String(s)) if !s.trim().is_empty() => Some(format!("{STATE_TAG}{}", s.trim())),
@@ -658,12 +713,72 @@ pub(crate) fn state_lane_with_fill(
         Err(e) => Some(format!("{STATE_TAG}unread: pulse read failed ({e})")),
     };
     let combined = match (base, fill.filter(|s| !s.is_empty())) {
-        (Some(line), Some(f)) => format!("{} \u{00b7} {f}", fold_owed(&line, owed)),
-        (Some(line), None) => fold_owed(&line, owed),
+        (Some(line), Some(f)) => format!("{} \u{00b7} {f}", if fold { fold_owed(&line, owed) } else { line }),
+        (Some(line), None) => if fold { fold_owed(&line, owed) } else { line },
         (None, Some(f)) => format!("{STATE_TAG}{f}"),
-        (None, None) => return None,
+        (None, None) => return StateLane::default(),
     };
-    join_within_budget(&[combined], budget)
+    out.line = join_within_budget(&[combined], budget);
+    out
+}
+
+/// How a mood obligation ends, in a few words, by its id (fleetd-seats moodsub's discharge rules); None for any other.
+fn mood_way(id: &str) -> Option<String> {
+    let (kind, rest) = id.split_once('/')?;
+    let name = rest.split('/').next()?;
+    Some(match kind {
+        "mood-blocker" => format!("ends with a task --ref mood:{name}, or its next check-in without a blocker"),
+        "mood-low" => format!("ends when {name} rates itself better and no cure task is open"),
+        "mood-pain" => format!("ends with a task --ref mood:{name}"),
+        "mood-ask" => format!("ends when {name} checks in"),
+        _ => return None,
+    })
+}
+
+fn owe_clause(kernel: usize, oldest: Option<&str>, since: Option<f64>, owed: usize) -> String {
+    let yours = if owed > 0 {
+        format!(" ({owed} yours: fleet chat pending, fleet chat meld status)")
+    } else {
+        String::new()
+    };
+    if kernel > 0 {
+        let mut detail = match (oldest, since) {
+            (Some(id), Some(s)) => format!("{id} (since {})", fleetd_bones::health_passes::clock_hm(s)),
+            (Some(id), None) => id.to_string(),
+            (None, _) => String::new(),
+        };
+        if let Some(way) = oldest.and_then(mood_way) {
+            detail = format!("{detail}; {way}");
+        }
+        if detail.is_empty() {
+            format!("you owe {}{yours}", kernel + owed)
+        } else {
+            format!("you owe {}: {detail}{yours}", kernel + owed)
+        }
+    } else {
+        format!("you owe {owed}: fleet chat pending, fleet chat meld status")
+    }
+}
+
+fn swap_owes_clause(line: &str, clause: Option<&str>) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut swapped = false;
+    for seg in line.split(" \u{00b7} ") {
+        if swapped || !seg.starts_with("obligations: ") {
+            parts.push(seg);
+            continue;
+        }
+        swapped = true;
+        if let Some(c) = clause {
+            parts.push(c);
+        }
+    }
+    if !swapped {
+        if let Some(c) = clause {
+            parts.push(c);
+        }
+    }
+    parts.join(" \u{00b7} ")
 }
 
 /// `obligations: N open` becomes `obligations: N+owed open (owed yours: ...)`; a line with no obligations clause gets one.
@@ -983,17 +1098,78 @@ mod tests {
             br#"{"line":"obligations: 0 open \u00b7 BNW RED: 1 (oldest 65m: task/1)","updated_at":1700000000.0}"#,
         )
         .unwrap();
-        let lane = state_lane(&dir, 640, true, 0);
-        let owed = state_lane(&dir, 640, true, 3);
+        let lane = state_lane(&dir, 640, true, 0, None, None);
+        let owed = state_lane(&dir, 640, true, 3, None, None);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
-            lane.as_deref(),
+            lane.line.as_deref(),
             Some("[fleet state] obligations: 0 open \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
         assert_eq!(
-            owed.as_deref(),
+            owed.line.as_deref(),
             Some("[fleet state] obligations: 3 open (3 yours: fleet chat pending, fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
         );
+    }
+
+    #[test]
+    fn state_lane_scopes_obligations_to_the_prompting_seat() {
+        let dir = scratch("state-owners");
+        let state_dir = dir.join(".state");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("pulse.json"),
+            br#"{"line":"obligations: 5 open \u00b7 BNW RED: 1 (oldest 65m: task/1)","updated_at":1700000000.0,"owners":{"seat-a":{"count":2,"oldest":"task/7","since":1700000000.0},"seat-b":{"count":3,"oldest":"task/3","since":1699990000.0}}}"#,
+        )
+        .unwrap();
+        let a = state_lane(&dir, 640, true, 0, Some("seat-a"), None);
+        assert_eq!(
+            a.line.as_deref(),
+            Some("[fleet state] you owe 2: task/7 (since 22:13Z) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        let clause = "you owe 2: task/7 (since 22:13Z)";
+        assert_eq!(a.clause.as_deref(), Some(clause));
+        assert!(!a.clear_owes);
+        // What the seat owes by chat/meld folds into the same clause.
+        let a_owed = state_lane(&dir, 640, true, 1, Some("seat-a"), None);
+        assert_eq!(
+            a_owed.line.as_deref(),
+            Some("[fleet state] you owe 3: task/7 (since 22:13Z) (1 yours: fleet chat pending, fleet chat meld status) \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        // seat-b reads its own oldest.
+        let b = state_lane(&dir, 640, true, 0, Some("seat-b"), None);
+        assert!(
+            b.line.as_deref().is_some_and(|l| l.contains("you owe 3: task/3 (since ")),
+            "seat-b line: {:?}",
+            b.line
+        );
+        // A seat the owners map does not name owes only its chat/meld debts; owes nothing at all -> the
+        // clause is dropped and the lane clears the heard digest.
+        let idle = state_lane(&dir, 640, true, 0, Some("seat-c"), None);
+        assert_eq!(
+            idle.line.as_deref(),
+            Some("[fleet state] BNW RED: 1 (oldest 65m: task/1)")
+        );
+        assert!(idle.clause.is_none());
+        assert!(idle.clear_owes);
+        let chat_only = state_lane(&dir, 640, true, 2, Some("seat-c"), None);
+        assert_eq!(
+            chat_only.line.as_deref(),
+            Some("[fleet state] you owe 2: fleet chat pending, fleet chat meld status \u{00b7} BNW RED: 1 (oldest 65m: task/1)")
+        );
+        assert_eq!(
+            super::owe_clause(1, Some("mood-blocker/otter-1"), None, 0),
+            "you owe 1: mood-blocker/otter-1; ends with a task --ref mood:otter-1, or its next check-in without a blocker"
+        );
+        // The clause this context already heard is not said again; a changed one is.
+        let digest = fleetd_infra::crypto::sha256_hex(clause.as_bytes())[..16].to_string();
+        let heard = state_lane(&dir, 640, true, 0, Some("seat-a"), Some(digest.as_str()));
+        assert_eq!(
+            heard.line.as_deref(),
+            Some("[fleet state] BNW RED: 1 (oldest 65m: task/1)")
+        );
+        assert!(heard.clause.is_none());
+        assert!(!heard.clear_owes);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Absent `.state/pulse.json` stays fail-closed when active and silent when inactive.
@@ -1001,12 +1177,12 @@ mod tests {
     fn state_lane_reports_unread_when_pulse_not_published() {
         let dir = scratch("state-missing");
         assert_eq!(
-            state_lane(&dir, 640, true, 0).as_deref(),
+            state_lane(&dir, 640, true, 0, None, None).line.as_deref(),
             Some("[fleet state] unread: bones pulse not published")
         );
-        assert_eq!(state_lane(&dir, 640, false, 0), None);
+        assert!(state_lane(&dir, 640, false, 0, None, None).line.is_none());
         assert_eq!(
-            state_lane(&dir, 640, true, 2).as_deref(),
+            state_lane(&dir, 640, true, 2, None, None).line.as_deref(),
             Some("[fleet state] obligations: 2 open (2 yours: fleet chat pending, fleet chat meld status) \u{00b7} unread: bones pulse not published")
         );
         let _ = fs::remove_dir_all(&dir);

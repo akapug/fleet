@@ -680,7 +680,7 @@ pub fn facts_card(facts: Option<&Value>, self_seat: Option<&str>, source: &str, 
         }
         let mut keys: Vec<String> = by_p.keys().cloned().collect();
         keys.sort_by(|a, b| (a == "(no project)").cmp(&(b == "(no project)")).then_with(|| a.cmp(b)));
-        let projs: Vec<String> = keys.iter().map(|p| { let (n, w) = by_p[p]; if w > 0 { format!("{p} {n} ({w} working)") } else { format!("{p} {n}") } }).collect();
+        let projs: Vec<String> = keys.iter().map(|p| { let (n, w) = by_p[p]; if w > 0 { format!("{p} {n} ({w} burning)") } else { format!("{p} {n}") } }).collect();
         let (op, om) = (pg.len() - sp.len(), mg.len() - sm.len());
         let rest = if op > 0 || om > 0 { format!("; {op} other same-pool and {om} other same-model group(s) in seat.facts") } else { String::new() };
         let mut after = Vec::new();

@@ -1410,7 +1410,7 @@ mod rchar_tests {
             let line = json!({
                 "id": format!("msg-{i:05}"),
                 "at": "2026-12-25T10:00:00Z",
-                "seat": "fleet-demodc",
+                "seat": "fleet-demofc",
                 "session": "sess-1",
                 "text": format!("message number {i} {pad}")
             });
@@ -1422,7 +1422,7 @@ mod rchar_tests {
         let first_new = json!({
             "id": "msg-new-1",
             "at": "2026-12-25T10:01:00Z",
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "session": "sess-1",
             "text": "check cache warm"
         })
@@ -1453,7 +1453,7 @@ mod rchar_tests {
         let second_new = json!({
             "id": "msg-new-2",
             "at": "2026-12-25T10:02:00Z",
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "session": "sess-1",
             "text": "second incremental message"
         })

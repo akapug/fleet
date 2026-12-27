@@ -27,6 +27,7 @@ const QUESTIONS: [&str; 10] = ["didn't we", "didnt we", "did we", "wasn't this",
 /// What a seat's own command asks for the search: a new row, or a meld for a design.
 const FILES_A_ROW: [&str; 2] = ["task add", "task report"];
 const OPENS_A_MELD: [&str; 1] = ["chat meld"];
+const CARRY_MAX_S: f64 = 86_400.0;
 
 #[derive(Default)]
 struct Caller {
@@ -43,6 +44,8 @@ struct Found {
     ids: Vec<String>,
     /// See `search::handles`.
     handles: Vec<String>,
+    /// When the search finished, so a finding no call ever took is dropped rather than carried forever.
+    at: Instant,
 }
 
 fleetd_infra::heap_size!(Found; note, ids, handles);
@@ -55,6 +58,12 @@ pub(crate) struct History {
     turn: Arc<Mutex<()>>,
     #[cfg(test)]
     threads: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
+}
+
+fn prune_callers(callers: &mut BTreeMap<String, Caller>) {
+    if callers.len() >= MAX_CALLERS {
+        callers.retain(|_, c| c.ready.as_ref().is_some_and(|f| f.at.elapsed().as_secs_f64() <= CARRY_MAX_S));
+    }
 }
 
 fn hold<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -80,9 +89,7 @@ impl History {
         let command = payload.get("tool_input").and_then(|i| i.get("command")).and_then(Value::as_str).unwrap_or_default();
         let (ask, found, opened) = {
             let mut callers = hold(&self.callers);
-            if callers.len() >= MAX_CALLERS {
-                callers.retain(|_, c| !c.ready.is_some());
-            }
+            prune_callers(&mut callers);
             let caller = callers.entry(who.clone()).or_default();
             let ask = match std::mem::replace(&mut caller.begun, true) {
                 true => None,
@@ -114,27 +121,37 @@ impl History {
     }
 
     /// A builder or fixer starts: counted here, apart from the search, so a search that stopped working still shows
-    /// (housekeeping's `start-history-silent`). Counted with the setting off too, and says so.
+    /// (`timer:pass:start-history`, unified `jobs-silent`). Counted with the setting off too, and says so.
     pub(crate) fn started(global: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, seat: Option<String>) {
         let kind = text(payload, "agent_type").unwrap_or_default();
         if let Some(who) = text(payload, "agent_id").filter(|_| BUILDERS.contains(&kind)) {
-            let on = setting(settings, "assistant.start_history").and_then(Value::as_bool).unwrap_or(false);
+            let on = fleetd_infra::settings_read::off_if_unread(
+                setting(settings, "assistant.start_history").and_then(Value::as_bool),
+            );
             // With no cv here nothing is searched: said on this row, which the silence probe reads, and nowhere else.
-            let cv = setting(settings, "sessions.cv_exe").and_then(Value::as_str).unwrap_or_default();
-            let no_cv = fleetd_infra::cv::cv_here(cv).is_err();
+            let cv = fleetd_infra::settings_read::off_if_unread(
+                setting(settings, "sessions.cv_exe").and_then(Value::as_str).map(str::to_owned),
+            );
+            let no_cv = fleetd_infra::cv::cv_here(&cv).is_err();
             record(global, json!({"event": "started", "moment": "start", "who": who, "seat": seat, "kind": kind, "on": on, "no_cv": no_cv}));
         }
     }
 
     /// What is found is told by [`History::note`] at the next call, as a helper's is: a seat's own session has no
     /// subagent transcript to read its brief from, so its first call after the search carries the prompt it answers.
-    pub(crate) fn seat_moment(&self, global: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, event: crate::Event, seat: Option<String>) {
-        if !setting(settings, "assistant.start_history").and_then(Value::as_bool).unwrap_or(false) {
-            return;
+    /// A search that finishes after the seat's last call of that answer is carried here instead, to the seat's next
+    /// prompt: a finding must not die with the call that asked for it. It is said once, and dropped after
+    /// [`CARRY_MAX_S`]; a session that never speaks again is not told, and there is no hook left to say it to.
+    /// Returns what the seat hears at this moment.
+    pub(crate) fn seat_moment(&self, global: &Path, settings: &BTreeMap<String, Value>, payload: &Map<String, Value>, event: crate::Event, seat: Option<String>) -> Option<String> {
+        if !fleetd_infra::settings_read::off_if_unread(
+            setting(settings, "assistant.start_history").and_then(Value::as_bool),
+        ) {
+            return None;
         }
         // A helper is a machine stamp, and is told of its own brief by `note` alone.
         if stamped_machine(payload) {
-            return;
+            return None;
         }
         let ask = match event {
             crate::Event::UserPromptSubmit => text(payload, "prompt")
@@ -148,21 +165,31 @@ impl History {
             }
             _ => None,
         };
-        let Some(ask) = ask else {
-            return;
-        };
-        let Some(who) = text(payload, "session_id").map(seat_own) else {
-            return;
-        };
-        // One session is asked once: the next moment of the same session has already asked.
-        let moment = if event == crate::Event::UserPromptSubmit { "question" } else { "row" };
+        let who = text(payload, "session_id").map(seat_own)?;
         let mut callers = hold(&self.callers);
-        let caller = callers.entry(who.clone()).or_default();
-        if std::mem::replace(&mut caller.begun, true) {
-            return;
+        // One session is asked once: the next moment of the same session has already asked, and what its search found
+        // after the last call is carried to this one instead of being lost with it.
+        if callers.get(&who).is_some_and(|caller| caller.begun) {
+            // Notes are dropped where a call is refused (adapters.rs), so the carry is said at a prompt only.
+            if event != crate::Event::UserPromptSubmit {
+                return None;
+            }
+            let caller = callers.get_mut(&who)?;
+            let late = caller.ready.take().filter(|found| found.at.elapsed().as_secs_f64() <= CARRY_MAX_S)?;
+            caller.told.extend(late.ids.iter().enumerate().map(|(at, id)| (id.clone(), if at == 0 { late.handles.clone() } else { Vec::new() })));
+            let moment = caller.moment;
+            record(global, json!({"event": "told", "moment": moment, "who": who, "seat": seat, "ids": late.ids}));
+            return Some(late.note);
         }
+        let ask = ask?;
+        // One session is asked once: this is its moment.
+        let moment = if event == crate::Event::UserPromptSubmit { "question" } else { "row" };
+        prune_callers(&mut callers);
+        let caller = callers.entry(who.clone()).or_default();
+        caller.begun = true;
         caller.moment = moment;
         self.search(global, settings, &who, seat, ask, moment);
+        None
     }
 
     fn search(&self, global: &Path, settings: &BTreeMap<String, Value>, who: &str, seat: Option<String>, ask: search::Ask, moment: &'static str) {
@@ -187,7 +214,7 @@ impl History {
             }));
             if let Some(note) = search::render(&got) {
                 let handles = search::handles(&got.sessions[0].found, ask.text());
-                hold(&this.callers).entry(who).or_default().ready = Some(Found { note, ids, handles });
+                hold(&this.callers).entry(who).or_default().ready = Some(Found { note, ids, handles, at: Instant::now() });
             }
             });
         });
@@ -544,6 +571,150 @@ fn brief(payload: &Map<String, Value>, agent: &str) -> Option<search::Ask> {
     let kind = text(payload, "agent_type").unwrap_or_default();
     let builds = BUILDERS.contains(&kind) || first.text.contains("CURE");
     (builds && now - first.at < BRIEF_FRESH_S).then(|| search::Ask::brief(&first.text, cwd(payload)))
+}
+
+pub const BEAT_JOB: &str = "timer:pass:start-history";
+/// Default rolling window over which at least one starting builder or fixer must be told of earlier work (6 h).
+pub const BEAT_WINDOW_S: f64 = 21_600.0;
+/// Builders and fixers that must have started inside [`BEAT_WINDOW_S`] before nothing told reads RED.
+pub const BEAT_MIN_STARTS: usize = 5;
+/// Re-evaluation cadence for the rolling window when no new rows arrive (15 min).
+pub const BEAT_EVERY_S: u64 = 900;
+/// The end of the ledger a day's rows fit in many times over (about 270 KB a day at 300 starts).
+const BEAT_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Missing ledger returns an empty grey window; read errors return `Err`; `no_cv == true` stays non-RED;
+/// `watched && recent >= min_starts && recent_told == 0` sets `unacted = recent` with the diagnostic detail.
+pub fn case_window(ledger: &Path, window_s: f64, min_starts: usize, now_s: f64) -> Result<fleetd_bones::clock::CaseWindow, String> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+
+    let mut file = match fleetd_infra::fs::open_no_follow(ledger, std::fs::OpenOptions::new().read(true), true) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(fleetd_bones::clock::CaseWindow::default()),
+        Err(e) => return Err(format!("not read: {}: {e}", ledger.display())),
+    };
+    let len = file.metadata().map_err(|e| format!("not read: {}: {e}", ledger.display()))?.len();
+    let start = len.saturating_sub(BEAT_TAIL_BYTES);
+    let cut = start > 0;
+    if cut {
+        file.seek(SeekFrom::Start(start)).map_err(|e| format!("not read: {}: {e}", ledger.display()))?;
+    }
+    let mut bytes = Vec::new();
+    file.take(BEAT_TAIL_BYTES).read_to_end(&mut bytes).map_err(|e| format!("not read: {}: {e}", ledger.display()))?;
+    // fail-open-allow: a line cut by the tail's start, or half written, is no row
+    let rows: Vec<Value> = bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
+    let at = |row: &Value| row["ts"].as_f64().unwrap_or(0.0);
+    let helpers = |event: &str, since: f64| -> BTreeSet<String> {
+        rows.iter()
+            .filter(|r| r["event"] == event && at(r) >= since)
+            .filter_map(|r| r["who"].as_str())
+            .map(str::to_owned)
+            .collect()
+    };
+    let count = |since: f64| {
+        let started = helpers("started", since);
+        let of_them = |event: &str| helpers(event, since).intersection(&started).count();
+        (started.len(), of_them("told"), of_them("used"))
+    };
+    let (started, told, used) = count(now_s - 86_400.0);
+    let (recent, recent_told, _) = count(now_s - window_s);
+    let last_act = rows
+        .iter()
+        .filter(|r| r["event"] == "told")
+        .filter_map(|r| r["ts"].as_f64().filter(|t| t.is_finite() && *t > 0.0))
+        .fold(None::<f64>, |acc, t| Some(acc.map_or(t, |a| a.max(t))))
+        .map(fleetd_infra::time::safe_system_time);
+    let watched = cut || rows.iter().map(at).fold(f64::INFINITY, f64::min) <= now_s - window_s;
+    let last = rows.iter().rev().find(|r| r["event"] == "started");
+    let no_cv = last.is_some_and(|r| r["no_cv"] == true);
+    let (unacted, detail) = if !no_cv && watched && recent >= min_starts && recent_told == 0 {
+        let off = last.is_some_and(|r| r["on"] == false);
+        let why = if off {
+            "assistant.start_history is off"
+        } else {
+            "tools/start-history and tools/start-history --nothing say why"
+        };
+        let hours = window_s / 3600.0;
+        let day = format!("24 h: {started} builders and fixers started, {told} were told of earlier work, {used} used it");
+        (
+            recent as u64,
+            Some(format!("silent: {recent} started in {hours} h and none was told of earlier work: {why}. {day}")),
+        )
+    } else {
+        (0, None)
+    };
+    Ok(fleetd_bones::clock::CaseWindow {
+        seen: started.max(recent) as u64,
+        acted: told.max(recent_told) as u64,
+        unacted,
+        last_act,
+        detail,
+    })
+}
+
+/// Resident beat pass for [`BEAT_JOB`], reporting `.state/start-history.jsonl` into `Ctx::cases_window`.
+pub struct BeatPass {
+    ledger: PathBuf,
+    window_s: f64,
+    min_starts: usize,
+    every: std::time::Duration,
+    last_sig: Option<(u64, u64, u64)>,
+}
+
+impl BeatPass {
+    pub fn new(global: &Path) -> Self {
+        Self {
+            ledger: global.join(LEDGER),
+            window_s: BEAT_WINDOW_S,
+            min_starts: BEAT_MIN_STARTS,
+            every: std::time::Duration::from_secs(BEAT_EVERY_S),
+            last_sig: None,
+        }
+    }
+
+    pub fn with_window(mut self, window_s: f64, min_starts: usize) -> Self {
+        self.window_s = window_s.max(1.0);
+        self.min_starts = min_starts.max(1);
+        self
+    }
+}
+
+impl fleetd_bones::clock::Body for BeatPass {
+    fn run(&mut self, ctx: &mut fleetd_bones::clock::Ctx) -> fleetd_bones::clock::Outcome {
+        ctx.wake_in(self.every);
+        let now_s = ctx
+            .now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        match case_window(&self.ledger, self.window_s, self.min_starts, now_s) {
+            Ok(w) => {
+                let sig = (w.seen, w.acted, w.unacted);
+                let changed = self.last_sig.replace(sig).is_some_and(|prev| prev != sig);
+                ctx.cases_window(w);
+                if changed {
+                    fleetd_bones::clock::Outcome::Changed
+                } else {
+                    fleetd_bones::clock::Outcome::Unchanged
+                }
+            }
+            Err(why) => fleetd_bones::clock::Outcome::Failed(why),
+        }
+    }
+}
+
+/// Mount [`BEAT_JOB`] on the bones clock watching `<global>/.state/start-history.jsonl`.
+pub fn mount_beat(bones: &fleetd_bones::Bones, global: &Path) -> Result<(), String> {
+    bones.mount(
+        BEAT_JOB,
+        fleetd_bones::clock::Mount {
+            inputs: vec![fleetd_bones::clock::Input::File(global.join(LEDGER))],
+            due_in: Some(std::time::Duration::from_secs(BEAT_EVERY_S)),
+            at_start: true,
+            doc: "watches .state/start-history.jsonl for builders/fixers started vs told of earlier work".into(),
+            body: Box::new(BeatPass::new(global).with_window(BEAT_WINDOW_S, BEAT_MIN_STARTS)),
+        },
+    )
 }
 
 #[cfg(test)]

@@ -42,6 +42,53 @@ func TestBookEndEarlyHintNamesReturnedID(t *testing.T) {
 	}
 }
 
+func TestBookSaysWhatABookingDoes(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, root, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		if req["op"] != "node.book" || req["action"] != "set" {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+		}
+		return map[string]any{"ok": true, "book": map[string]any{
+			"id": "b1796800000-12ab34", "state": "ACTIVE", "holder": "seat-one",
+			"cores": req["cores"], "mem_gb": req["mem_gb"], "fixed_cpus": req["fixed"],
+		}}, true
+	})
+	// One row per arm: the words, and the sentence they must NOT carry.
+	for _, tc := range []struct {
+		name      string
+		args      []string
+		want      string
+		forbidden string
+	}{
+		{"lent", []string{"--cores", "4"}, "4 CPUs of n002 are yours when you need them", "leave fab's placement"},
+		{"held", []string{"--cores", "4", "--fixed"}, "4 CPUs of n002 leave fab's placement from now on", "are yours when you need them"},
+		{"mem held", []string{"--mem-gb", "8", "--fixed"}, "8 GiB of n002's memory leave fab's placement", "hold on its free headroom"},
+		{"mem lent", []string{"--mem-gb", "8"}, "8 GiB of n002's memory are a hold on its free headroom", "leave fab's placement"},
+	} {
+		args := append(append([]string{"book", "n002", "--hours", "1"}, tc.args...), "--client-root", root)
+		code, stdout, stderr := captureRouted(args)
+		if code != 0 || stderr != "" || !strings.Contains(stdout, tc.want) || strings.Contains(stdout, tc.forbidden) {
+			t.Errorf("%s: want %q without %q: code=%d stdout=%q stderr=%q", tc.name, tc.want, tc.forbidden, code, stdout, stderr)
+		}
+	}
+}
+
+func TestBookWholeActiveSaysHowManyJobsStillRun(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, root, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		if req["op"] != "node.book" || req["action"] != "set" {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+		}
+		return map[string]any{"ok": true, "jobs": []any{"fab job j1 on n002", "fab job j2 on n002"}, "book": map[string]any{
+			"id": "b1796800001-56cd78", "state": "ACTIVE", "holder": "seat-one",
+		}}, true
+	})
+	code, stdout, stderr := captureRouted([]string{"book", "n002", "--hours", "1", "--whole", "maintenance", "--client-root", root})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "2 jobs still run here") {
+		t.Fatalf("want %q in the ACTIVE line: code=%d stdout=%q stderr=%q", "2 jobs still run here", code, stdout, stderr)
+	}
+}
+
 // A node may have several bookings: started and touch pass on the one their caller names, and --started books one that has
 // begun (it was refused as "one node at a time, no other words").
 func TestBookVerbsNameTheirBooking(t *testing.T) {

@@ -212,12 +212,17 @@ impl<'a> Knobs<'a> {
         if let Some(t) = self.seat_int(seat, "tail_budget_tokens").filter(|v| *v >= 0) {
             return usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX);
         }
-        fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, TAIL_BUDGET_SETTING)
+        self.tail_profile(seat)
             .or_else(|| self.setting_int(TAIL_BUDGET_SETTING))
             .filter(|v| *v >= 0)
             .map_or(DEFAULT_TAIL_MAX_BYTES, |t| {
                 usize::try_from(t.saturating_mul(BYTES_PER_TOKEN)).unwrap_or(usize::MAX)
             })
+    }
+
+    /// The working tail's tokens the seat's profile sets, None when no profile names them.
+    fn tail_profile(&self, seat: Option<&str>) -> Option<i64> {
+        fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, TAIL_BUDGET_SETTING)
     }
 
     /// `_scan_bytes`: a read bound from its setting (a positive int), else its named default.
@@ -436,10 +441,12 @@ pub(crate) fn census() -> Vec<Reading> {
         None => text_base.entries(0).bytes(0),
     };
     let mut out = vec![text];
+    out.extend(attach::census());
     out.extend(owners::census());
     out.extend(lineage::census());
     out.extend(fallback::census());
     out.extend(delegated::census());
+    out.push(skills::census());
     out
 }
 

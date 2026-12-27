@@ -1,4 +1,9 @@
+//! ONE MORE LIMIT, NEVER A NEW ONE IN ITS PLACE: B's own number is the last in the order of today's limits (the word, the
+//! credit gate, the ceiling, the pace cut, the measured ceiling: `capacity::Inputs::limit_today`) and binds only when it is
+//! the lowest. A reading B cannot trust, or none, leaves today's answer as it is. `capacity.door_b.mode` says for each pool
+//! whether B acts there (`Mode::of_seat`).
 
+use crate::capacity::Limit;
 use crate::settings::Settings;
 use fleetd_infra::filecache::{hold_newest, touch, AppendProbe, FileStamp};
 use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, LockGuard, ReplaceOptions};
@@ -13,6 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+/// Where B acts: `off`, `shadow` or `on` for every pool, and `POOL=MODE` for one (`shadow, codex=on`). Ships empty, which is off.
 pub const MODE_KEY: &str = "capacity.door_b.mode";
 /// Law 11: per-lead model roofs (`<model-substr>=<N>`).
 pub const LEAD_MODEL_ROOF_KEY: &str = "capacity.door_b.lead_model_roof";
@@ -38,13 +44,70 @@ pub enum Mode {
     On,
 }
 
-impl Mode {
-    pub fn from_settings(s: &Settings) -> Self {
-        match s.text(MODE_KEY).trim().to_ascii_lowercase().as_str() {
-            "on" => Mode::On,
-            "shadow" => Mode::Shadow,
-            _ => Mode::Off,
+/// [`MODE_KEY`] as it reads: the mode of each pool named, of every other pool, and the words that did not read.
+struct ModeWords {
+    pools: BTreeMap<String, Mode>,
+    rest: Mode,
+    bad: Vec<String>,
+}
+
+/// A word nobody knows reads as shadow and is said, and so do two words that disagree: a slip never makes B act.
+fn mode_words(s: &Settings) -> ModeWords {
+    let (mut pools, mut rest, mut bad) = (BTreeMap::new(), None, Vec::new());
+    for word in s.text(MODE_KEY).split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let (pool, said) = word.split_once('=').map_or((None, word), |(pool, said)| (Some(pool_word(pool, s)), said));
+        let mode = Mode::of_word(said).filter(|_| pool.as_deref() != Some("")).unwrap_or_else(|| {
+            bad.push(format!("{MODE_KEY}: {word:?} is not off, shadow, on or POOL=MODE; it reads as shadow"));
+            Mode::Shadow
+        });
+        let slot = match pool {
+            Some(pool) => pools.entry(pool).or_insert(mode),
+            None => rest.get_or_insert(mode),
+        };
+        if *slot != mode {
+            bad.push(format!("{MODE_KEY}: {word:?} disagrees with a word before it; both read as shadow"));
+            *slot = Mode::Shadow;
         }
+    }
+    let rest = rest.unwrap_or(if pools.is_empty() { Mode::Off } else { Mode::Shadow });
+    ModeWords { pools, rest, bad }
+}
+
+/// A pool's name as the modes know it: its family's word, `FAMILY@PROJECT` for one homed to a project (modes.rs).
+fn pool_word(pool: &str, s: &Settings) -> String {
+    let pool = pool.trim().to_ascii_lowercase();
+    match pool.split_once('@') {
+        Some((family, project)) => format!("{}@{project}", crate::modes::family_word(family, s)),
+        None => crate::modes::family_word(&pool, s),
+    }
+}
+
+/// The pool a seat of `family` in `project` spends: its project's own when `capacity.homed_pools` homes one, else the shared.
+pub fn pool_of(family: &str, project: Option<&str>, s: &Settings) -> String {
+    let homed = project.filter(|p| homed_pools(family, s).any(|(_, home)| home.eq_ignore_ascii_case(p)));
+    pool_word(&homed.map_or_else(|| family.to_owned(), |project| format!("{family}@{project}")), s)
+}
+
+impl Mode {
+    fn of_word(word: &str) -> Option<Self> {
+        [Mode::Off, Mode::Shadow, Mode::On].into_iter().find(|m| word.eq_ignore_ascii_case(m.as_str()))
+    }
+
+    /// The mode of every pool no word names.
+    pub fn from_settings(s: &Settings) -> Self {
+        mode_words(s).rest
+    }
+
+    /// The mode of the pool a seat spends.
+    pub fn of_seat(family: &str, project: Option<&str>, s: &Settings) -> Self {
+        let words = mode_words(s);
+        words.pools.get(&pool_of(family, project, s)).copied().unwrap_or(words.rest)
+    }
+
+    /// Whether any pool stands under `mode`.
+    pub fn anywhere(self, s: &Settings) -> bool {
+        let words = mode_words(s);
+        words.rest == self || words.pools.values().any(|m| *m == self)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -56,7 +119,7 @@ impl Mode {
     }
 }
 
-/// One gate's `GET /engine` JSON reading (`cc_gate.mjs:1236-1239`).
+/// One gate's `GET /engine` JSON reading (`cc_gate.mjs:1236-1239`, cards list at `:1641`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineSample {
     pub seat: String,
@@ -65,6 +128,9 @@ pub struct EngineSample {
     pub open_requests: u64,
     pub open_tokens: u64,
     pub handover: bool,
+    /// The gate answer's `cards` list (`?for=runners`): every card, up and shut and room included.
+    /// Empty when the answer carries no list (older plain `/engine`).
+    pub cards: Vec<CardSample>,
 }
 
 /// One card family's `/engine` gate specification parsed from `capacity.door_b.card_gates`.
@@ -76,21 +142,42 @@ pub struct CardGateSpec {
     pub urls: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardSample {
+    pub name: String,
+    pub label: String,
+    /// `up` as published; `None` when the gate answer carries no such field (older plain `/engine`).
+    pub up: Option<bool>,
+    /// The shut reason as published; `None` (or JSON null) when the card is not shut.
+    pub shut: Option<String>,
+    /// Tokens that still fit a runner there, as published; `None` when not published.
+    pub runner_room: Option<u64>,
+}
+
+impl CardSample {
+    /// Which card a refusal names: the label, else the name, else the gate's own wording.
+    fn named(&self) -> &str {
+        if !self.label.is_empty() {
+            &self.label
+        } else if !self.name.is_empty() {
+            &self.name
+        } else {
+            "no card"
+        }
+    }
+}
+
 /// Free room on a local card, strictly in tokens (Law 5: never a number of places for a card).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CardRoom {
     Open {
         engine: String,
-        open_tokens: u64,
-        budget_tokens: u64,
         free_tokens: u64,
         min_helper_tokens: u64,
     },
     Full {
         engine: String,
-        open_tokens: u64,
-        budget_tokens: u64,
-        free_tokens: u64,
+        free_tokens: Option<u64>,
         min_helper_tokens: u64,
     },
     Paused {
@@ -110,12 +197,17 @@ impl CardRoom {
 
     pub fn summary(&self) -> String {
         match self {
-            CardRoom::Open { engine, free_tokens, budget_tokens, min_helper_tokens, .. } => {
-                format!("card {engine}: {free_tokens}/{budget_tokens} free tokens (floor {min_helper_tokens} tokens)")
+            CardRoom::Open { engine, free_tokens, min_helper_tokens } => {
+                format!("card {engine}: {free_tokens} free tokens (floor {min_helper_tokens} tokens)")
             }
-            CardRoom::Full { engine, free_tokens, budget_tokens, min_helper_tokens, .. } => {
-                format!("card {engine} full: {free_tokens}/{budget_tokens} free tokens under floor {min_helper_tokens} tokens")
-            }
+            CardRoom::Full { engine, free_tokens, min_helper_tokens } => match free_tokens {
+                Some(tokens) => {
+                    format!("card {engine} full: {tokens} free tokens under floor {min_helper_tokens} tokens")
+                }
+                None => {
+                    format!("card {engine} full: all its places for helpers are taken (floor {min_helper_tokens} tokens)")
+                }
+            },
             CardRoom::Paused { engine, seat } => {
                 format!("card {engine} paused on gate {seat}")
             }
@@ -167,12 +259,14 @@ impl OwnedWallCheck {
 /// Inputs to B's door judgement for one seat start.
 #[derive(Clone, Debug)]
 pub struct DoorInput<'a> {
+    /// B's mode in the pool this seat spends ([`Mode::of_seat`]).
+    pub mode: Mode,
     pub seat: &'a str,
     pub family: &'a str,
     pub model: Option<&'a str>,
     pub hand_word: Option<u64>,
     pub measured_plan: Option<u64>,
-    /// Last published `lanes_ceiling` from `seat-facts.json` even when stale (Item 4: fallback before default, never family word).
+    /// Last published `lanes_ceiling` from `seat-facts.json` even when stale, for the MEASURED decider alone: it only watches.
     pub last_published_plan: Option<u64>,
     /// Wordless account share (`planner_would_give` / `parked_would`): what the account alone gives without a hand word.
     pub measured_without_word: Option<u64>,
@@ -184,7 +278,8 @@ pub struct DoorInput<'a> {
     pub prior_size: Option<u64>,
     /// Rival decider input: wall hits since prior size (each wall steps down 1, floor 1).
     pub wall_hits: u64,
-    pub reading_uncertain_at_running: Option<u64>,
+    /// Why the pool's reading is not to be trusted now ([`pool_reading_uncertain`]).
+    pub unsure: Option<String>,
     pub card_room: Option<CardRoom>,
     pub walls: Option<WallCheck<'a>>,
     pub now: f64,
@@ -203,11 +298,6 @@ pub enum DoorVerdict {
     Unknown { reason: String },
 }
 
-impl DoorVerdict {
-    pub fn is_admit(&self) -> bool {
-        matches!(self, DoorVerdict::Admit { .. })
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoorOutcome {
@@ -244,7 +334,6 @@ pub struct ReserveRequest<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReserveOutcome {
     Admitted { take_id: String },
-    ShadowAdmitted { take_id: String, shadow_line: String },
     Lost { why: String },
     Refused { why: String },
 }
@@ -308,7 +397,7 @@ pub struct WakeReport {
     pub shadow_lines: Vec<String>,
 }
 
-/// One persisted shadow telemetry row written per real start into `<global>/.state/door-b-shadow.jsonl`.
+/// One persisted telemetry row written per real start, by fleet or by an agent itself, into `<global>/.state/door-b-shadow.jsonl`.
 #[derive(Clone, Debug)]
 pub struct ShadowStartRow {
     pub ts: f64,
@@ -316,6 +405,10 @@ pub struct ShadowStartRow {
     pub row: String,
     /// Locked `taken + own_held` at the reservation point; `None` when the census was unread.
     pub taken: Option<i64>,
+    /// The seat's limit of today, without B; `None`: no number.
+    pub limit: Option<u64>,
+    /// The pool the seat spends: `{name, mode, unsure}`.
+    pub pool: Value,
     pub ours: DoorVerdict,
     pub measured: DoorVerdict,
     pub rival: DoorVerdict,
@@ -325,6 +418,90 @@ pub struct ShadowStartRow {
     /// Post-admission launcher error when `admitted == true` and `start()` failed; `None` otherwise.
     pub launch_error: Option<String>,
     pub shadow_line: String,
+}
+
+/// What B reads for one start of `seat` beside its helpers.
+pub struct DoorReading {
+    /// The seat's limit without B.
+    pub today: Limit,
+    pub card_room: Option<CardRoom>,
+    pub prior_size: Option<u64>,
+    pub wall_hits: u64,
+    pub live_walls: Option<Result<OwnedWallCheck, String>>,
+    pub unsure: Option<String>,
+    pool: Value,
+}
+
+/// Read them. `row` is the row a start by fleet works on (`Some(None)`: it did not read); a helper an agent starts itself has
+/// none, and the native door asks neither a wall nor a card.
+pub fn read_door(root: &Path, seat: &str, now: f64, held: &crate::resident::Held, row: Option<Option<&Value>>, s: &Settings) -> DoorReading {
+    let family = held.inputs.family_of(seat).unwrap_or_default().to_ascii_lowercase();
+    let entry = held.inputs.register.as_ref().ok().and_then(|r| r.get(seat));
+    let rec = entry.and_then(|e| e.record.as_ref());
+    let project = entry.and_then(|e| e.project.as_deref()).or_else(|| rec.and_then(|r| r["project"].as_str()));
+    let gate = row.and_then(|_| parse_card_gates(s).into_iter().find(|spec| spec.family == family));
+    let unsure = pool_reading_uncertain(&held.room, &family, project, held.publication_fresh_until, now, s);
+    DoorReading {
+        today: held.inputs.limit_today(seat).map_or(Limit::Unknown, |cap| cap.limit),
+        card_room: gate.map(|spec| check_card_room(&spec, &fetch_engine_http)),
+        prior_size: yesterday_peak_in_room(&held.room, seat, now),
+        wall_hits: seat_wall_hits_24h(root, seat, Some(&held.room), now),
+        live_walls: row.map(|row| build_live_walls(seat, &family, rec, row, s)),
+        pool: json!({"name": pool_of(&family, project, s), "mode": held.inputs.door_mode(seat).as_str(), "unsure": unsure}),
+        unsure,
+    }
+}
+
+/// One start and what the real door said of it, written to the ring after the answer has left ([`Self::record`]).
+pub struct StartSample {
+    pub root: PathBuf,
+    pub seat: String,
+    pub now: f64,
+    pub held: Arc<crate::resident::Held>,
+    /// The row fleet started a helper for, and its record; `None`: an agent started the helper itself.
+    pub row: Option<(String, Option<Value>)>,
+    /// The places taken before this start; `None`: the row was busy before they were counted.
+    pub taken: Option<Result<i64, String>>,
+    pub started: Result<(), String>,
+    pub admitted: bool,
+}
+
+impl StartSample {
+    /// Judge it as B would have and write its line. A line that fails to write is dropped: the start is already answered.
+    pub fn record(self) {
+        let (seat, now) = (self.seat.as_str(), self.now);
+        let Ok(s) = self.held.inputs.settings.as_ref() else { return };
+        let read = read_door(&self.root, seat, now, &self.held, self.row.as_ref().map(|(_, rec)| rec.as_ref()), s);
+        let (actual, launch_error) = match (self.started, self.admitted) {
+            (Ok(()), _) => ("admitted".to_owned(), None),
+            (Err(why), true) => (format!("admitted_launch_failed: {why}"), Some(why)),
+            (Err(why), false) => (format!("refused: {why}"), None),
+        };
+        let taken = self.taken.unwrap_or_else(|| Err("row busy before sample".into()));
+        let judged = taken.as_ref().map(|taken| {
+            let mut input = self.held.inputs.door_b_input_with_rival(seat, *taken, read.prior_size, read.wall_hits, read.card_room, now);
+            input.unsure = read.unsure;
+            // A wall that did not read refuses as it stands; the two deciders that only watch are asked without it.
+            input.walls = read.live_walls.as_ref().and_then(|walls| walls.as_ref().ok()).map(OwnedWallCheck::as_ref);
+            let mut out = judge_door(&input, &read.today, s);
+            if let Some(Err(why)) = &read.live_walls {
+                out.door_b = DoorVerdict::Refuse { effective: None, reason: why.clone(), no_lane: false };
+                out.shadow_line = Some(format!("door_b {} {seat}: ours=refuse({why}) | measured={} | rival={}", input.mode.as_str(), verdict_tag(&out.measured), verdict_tag(&out.rival)));
+            }
+            (out.door_b, out.measured, out.rival, out.shadow_line.unwrap_or_default())
+        });
+        let (ours, measured, rival, shadow_line) = judged.unwrap_or_else(|why| {
+            let unknown = DoorVerdict::Unknown { reason: format!("taken unread: {why}") };
+            let tag = verdict_tag(&unknown);
+            let line = format!("door_b {} {seat}: ours={tag} | measured={tag} | rival={tag}", read.pool["mode"].as_str().unwrap_or_default());
+            (unknown.clone(), unknown.clone(), unknown, line)
+        });
+        let row = ShadowStartRow {
+            ts: now, seat: seat.to_owned(), row: self.row.map(|(id, _)| id).unwrap_or_default(), taken: taken.ok(),
+            limit: read.today.json().as_u64(), pool: read.pool, ours, measured, rival, actual, admitted: self.admitted, launch_error, shadow_line,
+        };
+        let _ = record_shadow_start(&self.root, &row, SHADOW_RING_MAX_LINES);
+    }
 }
 
 pub fn fresh_take_id(seat: &str, row: &str) -> String {
@@ -624,7 +801,10 @@ pub fn record_shadow_start(root: &Path, entry: &ShadowStartRow, max_lines: usize
         "ts": entry.ts,
         "seat": entry.seat,
         "row": entry.row,
+        "by": if entry.row.is_empty() { "agent" } else { "fleet" },
         "taken": entry.taken,
+        "limit": entry.limit,
+        "pool": entry.pool,
         "ours": verdict_json(&entry.ours),
         "measured": verdict_json(&entry.measured),
         "rival": verdict_json(&entry.rival),
@@ -865,6 +1045,20 @@ pub fn row_is_private(row: &Value, private_projects: &[String]) -> bool {
     }
 }
 
+/// The pools of `family` homed to one project (`capacity.homed_pools`): each one's accounts, and its project.
+fn homed_pools(family: &str, s: &Settings) -> impl Iterator<Item = (String, String)> {
+    let word = |family: &str| match family.trim().to_ascii_lowercase() {
+        family if family == "anthropic" => "claude".to_owned(),
+        family => family,
+    };
+    let want = word(family);
+    s.words("capacity.homed_pools").into_iter().filter_map(move |entry| {
+        let parts: Vec<&str> = entry.split_once('=')?.1.split(':').map(str::trim).collect();
+        let project = parts.iter().skip(2).find_map(|p| p.strip_prefix("project=")).filter(|p| !p.is_empty())?;
+        (word(parts[0]) == want).then(|| (parts[1].to_owned(), project.to_owned()))
+    })
+}
+
 pub(crate) fn homed_project_for_seat(family: &str, seat_rec: &Value, s: &Settings) -> Result<Option<String>, String> {
     let fam_lc = family.trim().to_ascii_lowercase();
     if fam_lc.is_empty() { return Err("law 10: family unread".into()); }
@@ -874,29 +1068,12 @@ pub(crate) fn homed_project_for_seat(family: &str, seat_rec: &Value, s: &Setting
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    for word in s.words("capacity.homed_pools") {
-        let Some((_pool, spec)) = word.split_once('=') else { continue };
-        let parts: Vec<&str> = spec.split(':').map(str::trim).collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let entry_fam = parts[0].to_ascii_lowercase();
-        let fam_matches = entry_fam == fam_lc
-            || (entry_fam == "anthropic" && fam_lc == "claude")
-            || (entry_fam == "claude" && fam_lc == "anthropic");
-        if !fam_matches {
-            continue;
-        }
-        let Some(proj) = parts.iter().skip(2).find_map(|p| p.strip_prefix("project=")).filter(|p| !p.is_empty()) else {
-            continue;
-        };
-        let acct_matches = !seat_acct.is_empty()
-            && parts[1].split('+').any(|a| a.trim().eq_ignore_ascii_case(seat_acct));
+    for (accounts, project) in homed_pools(&fam_lc, s) {
         if seat_acct.is_empty() {
             return Err(format!("law 10: account unread for family {family} with project-only pools"));
         }
-        if acct_matches {
-            return Ok(Some(proj.to_owned()));
+        if accounts.split('+').any(|a| a.trim().eq_ignore_ascii_case(seat_acct)) {
+            return Ok(Some(project));
         }
     }
     Ok(None)
@@ -1038,9 +1215,9 @@ pub fn pool_reading_uncertain(
     None
 }
 
-/// Item (5): list every malformed standing word across `capacity.door_b.{lead_model_roof,timed_bounds,card_gates}`.
+/// Item (5): list every malformed standing word across `capacity.door_b.{mode,lead_model_roof,timed_bounds,card_gates}`.
 pub fn bad_setting_words(s: &Settings) -> Vec<String> {
-    let mut bad = Vec::new();
+    let mut bad = mode_words(s).bad;
     for (key, grammar) in [
         (LEAD_MODEL_ROOF_KEY, "door_b_lead_model_roof"),
         (TIMED_BOUNDS_KEY, "door_b_timed_bounds"),
@@ -1055,7 +1232,7 @@ pub fn bad_setting_words(s: &Settings) -> Vec<String> {
     bad
 }
 
-/// Parse one gate's `GET /engine` JSON (`cc_gate.mjs:1236-1239`).
+/// Parse one gate's `GET /engine` JSON (`cc_gate.mjs:1236-1239`, cards list at `:1641`).
 pub fn parse_engine_json(raw: &str) -> Result<EngineSample, String> {
     let doc: Value = serde_json::from_str(raw).map_err(|e| format!("invalid /engine json: {e}"))?;
     let seat = doc.get("seat").and_then(Value::as_str).unwrap_or("").trim().to_owned();
@@ -1083,7 +1260,30 @@ pub fn parse_engine_json(raw: &str) -> Result<EngineSample, String> {
         .and_then(Value::as_u64)
         .ok_or_else(|| "missing open.tokens".to_owned())?;
     let handover = doc.get("handover").and_then(Value::as_bool).unwrap_or(false);
-    Ok(EngineSample { seat, own_engine, now, open_requests, open_tokens, handover })
+    let cards = doc
+        .get("cards")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_object)
+                .map(|card| CardSample {
+                    name: card.get("name").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+                    label: card.get("label").and_then(Value::as_str).unwrap_or("").trim().to_owned(),
+                    up: card.get("up").and_then(Value::as_bool),
+                    // Any non-null `shut` is a shut card, whatever it carries: the reason is for the word only.
+                    shut: card
+                        .get("shut")
+                        .filter(|v| !v.is_null())
+                        .map(|v| match v {
+                            Value::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
+                            other => other.to_string(),
+                        }),
+                    runner_room: card.get("runner_room").and_then(Value::as_u64),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(EngineSample { seat, own_engine, now, open_requests, open_tokens, handover, cards })
 }
 
 /// Parse `capacity.door_b.card_gates`: `<family>=<budget_tokens>[:<min_helper_tokens>]@<url1>,<url2>,...`.
@@ -1161,13 +1361,13 @@ pub fn fetch_engine_http(url: &str) -> Result<String, String> {
     Ok(body.to_owned())
 }
 
-/// Evaluate card token room across every gate in `spec`. Fail-closed on empty urls, unread gate, or paused gate.
-/// Sums `open.tokens` per `own_engine` and returns the tightest card verdict in tokens (never places).
+/// Evaluate card token room across every gate in `spec`.
 pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<String, String>) -> CardRoom {
     if spec.urls.is_empty() {
         return CardRoom::Unread { url: String::new(), why: "no gate urls configured".into() };
     }
     let mut by_engine: BTreeMap<String, u64> = BTreeMap::new();
+    let mut cards: Vec<CardSample> = Vec::new();
     for url in &spec.urls {
         let raw = match fetch(url) {
             Ok(body) => body,
@@ -1183,8 +1383,12 @@ pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<Strin
                 seat: if sample.seat.is_empty() { url.clone() } else { sample.seat },
             };
         }
+        cards.extend(sample.cards);
         let entry = by_engine.entry(sample.own_engine).or_insert(0);
         *entry = entry.saturating_add(sample.open_tokens);
+    }
+    if let Some(room) = cards_verdict(&cards, spec.min_helper_tokens) {
+        return room;
     }
     let mut worst: Option<CardRoom> = None;
     for (engine, open_tokens) in by_engine {
@@ -1192,17 +1396,13 @@ pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<Strin
         let candidate = if free_tokens >= spec.min_helper_tokens {
             CardRoom::Open {
                 engine,
-                open_tokens,
-                budget_tokens: spec.budget_tokens,
                 free_tokens,
                 min_helper_tokens: spec.min_helper_tokens,
             }
         } else {
             CardRoom::Full {
                 engine,
-                open_tokens,
-                budget_tokens: spec.budget_tokens,
-                free_tokens,
+                free_tokens: Some(free_tokens),
                 min_helper_tokens: spec.min_helper_tokens,
             }
         };
@@ -1221,6 +1421,33 @@ pub fn check_card_room(spec: &CardGateSpec, fetch: &dyn Fn(&str) -> Result<Strin
         }
     }
     worst.unwrap_or_else(|| CardRoom::Unread { url: String::new(), why: "no engine samples read".into() })
+}
+
+/// The verdict over the gate answer's `cards` list: `Open` naming the card with the most runner room
+/// when any card that is up and not shut has `runner_room` at or above `floor`; `Full` naming the
+/// closest such card (the most runner room under the floor) when none does; `None` when the list
+/// carries no card that publishes `up` (older plain `/engine` cards), so the caller keeps the limit
+/// of today. A card with no published `runner_room` never admits. `Full.free_tokens` is `None` when
+/// the closest card publishes no number: the gate leaves `runner_room` out when every place for
+/// helpers on the card is taken (cc_gate.mjs:1647), and the word says so instead of a fabricated 0.
+fn cards_verdict(cards: &[CardSample], floor: u64) -> Option<CardRoom> {
+    if !cards.iter().any(|c| c.up.is_some()) {
+        return None;
+    }
+    let eligible: Vec<&CardSample> = cards.iter().filter(|c| c.up == Some(true) && c.shut.is_none()).collect();
+    let best = eligible.iter().max_by_key(|c| c.runner_room.unwrap_or(0));
+    match best.filter(|c| c.runner_room.is_some_and(|room| room >= floor)) {
+        Some(card) => Some(CardRoom::Open {
+            engine: card.named().to_owned(),
+            free_tokens: card.runner_room.unwrap_or(0),
+            min_helper_tokens: floor,
+        }),
+        None => Some(CardRoom::Full {
+            engine: best.map_or_else(|| "no card up and not shut".to_owned(), |c| c.named().to_owned()),
+            free_tokens: best.and_then(|c| c.runner_room),
+            min_helper_tokens: floor,
+        }),
+    }
 }
 
 /// Law 10: hard walls that B never crosses (project isolation, role/work-kind, privacy).
@@ -1308,51 +1535,30 @@ fn matching_model_roof(input: &DoorInput<'_>, s: &Settings) -> Option<(u64, Stri
     best
 }
 
-pub fn resolve_effective_cap(input: &DoorInput<'_>, s: &Settings) -> EffectiveCap {
-    let default_cap = s
-        .number("subagent_cap.default")
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .unwrap_or(1.0) as u64;
-
-    // 1. Base: Law 3 uncertain reading -> replacement only; else hand word; else measured plan capped by family word
-    //    (family word is ONLY a roof!); else last published plan capped by family word; else default capped by family word
-    //    (Item 4: NEVER widen to family word when no plan is published!).
-    let (mut lanes, mut source) = if let Some(running_then) = input.reading_uncertain_at_running {
-        (running_then, format!("replacement-only at uncertain reading ({running_then})"))
+pub fn resolve_effective_cap(input: &DoorInput<'_>, s: &Settings) -> Result<EffectiveCap, String> {
+    let mut own = if let Some(why) = &input.unsure {
+        Err(format!("the pool reading is unsure: {why}"))
     } else if let Some(hand) = input.hand_word {
-        (hand, format!("seat word {}={hand}", input.seat))
+        Ok((hand, format!("seat word {}={hand}", input.seat)))
     } else if let Some(plan) = input.measured_plan {
-        if plan == 0 && input.parked_on_admitting_pool {
-            (0, "seat parked/resting (0)".to_owned())
-        } else {
-            match input.family_word {
-                Some(fw) if fw < plan => (fw, format!("family roof {}={fw} caps measured plan {plan}", input.family)),
-                _ => (plan, format!("measured plan {plan}")),
-            }
-        }
-    } else if let Some(last) = input.last_published_plan {
-        match input.family_word {
-            Some(fw) if fw < last => (fw, format!("family roof {}={fw} caps last published plan {last}", input.family)),
-            _ => (last, format!("last published plan {last}")),
-        }
+        Ok(match input.family_word {
+            _ if plan == 0 && input.parked_on_admitting_pool => (0, "seat parked/resting (0)".to_owned()),
+            Some(fw) if fw < plan => (fw, format!("family roof {}={fw} caps measured plan {plan}", input.family)),
+            _ => (plan, format!("measured plan {plan}")),
+        })
     } else {
-        match input.family_word {
-            Some(fw) if fw < default_cap => (fw, format!("family roof {}={fw} caps default cap {default_cap}", input.family)),
-            _ => (default_cap, format!("default cap {default_cap} (no plan yet)")),
-        }
+        Err(format!("unread: {}", input.measured_why.map(str::trim).filter(|w| !w.is_empty()).unwrap_or("no fresh plan is published")))
+    };
+    let under = |own: Result<(u64, String), String>, roof: Option<(u64, String)>| match (own, roof) {
+        (Ok((lanes, source)), Some((roof, said))) if roof < lanes => Ok((roof, format!("{said} caps {source}"))),
+        (Err(why), Some((roof, said))) => Ok((roof, format!("{said} ({why})"))),
+        (own, _) => own,
     };
 
     // 2. Law 11: per-lead model roof (caps base so a burst of rows cannot bury one lead).
-    if input.reading_uncertain_at_running.is_none() {
-        if let Some((roof, said)) = matching_model_roof(input, s) {
-            if roof < lanes {
-                lanes = roof;
-                source = format!("{said} caps {source}");
-            }
-        }
-    }
+    own = under(own, matching_model_roof(input, s));
 
-    // 3. Law 7: owner timed floors and roofs stand above all (expired words ignored).
+    // 3. Law 7: owner timed floors and roofs stand above B's own number (expired words ignored).
     let mut active_floor: Option<(u64, String)> = None;
     let mut active_roof: Option<(u64, String)> = None;
     for b in parse_timed_bounds(s) {
@@ -1378,19 +1584,17 @@ pub fn resolve_effective_cap(input: &DoorInput<'_>, s: &Settings) -> EffectiveCa
             }
         }
     }
-    if let Some((floor, said)) = active_floor {
-        if floor > lanes {
-            lanes = floor;
-            source = format!("{said} raises {source}");
+    if let (Ok((lanes, source)), Some((floor, said))) = (&mut own, active_floor) {
+        if floor > *lanes {
+            (*lanes, *source) = (floor, format!("{said} raises {source}"));
         }
     }
-    if let Some((roof, said)) = active_roof {
-        if roof < lanes {
-            lanes = roof;
-            source = format!("{said} caps {source}");
-        }
-    }
-    EffectiveCap { lanes, source }
+    under(own, active_roof).map(|(lanes, source)| EffectiveCap { lanes, source })
+}
+
+/// B's own number where it binds: the lowest of all limits, today's answer among them.
+pub(crate) fn binds<'e>(own: &'e Result<EffectiveCap, String>, today: &Limit) -> Option<&'e EffectiveCap> {
+    own.as_ref().ok().filter(|own| today.lanes_over(own.lanes))
 }
 
 pub fn resolve_rival_cap(input: &DoorInput<'_>, _s: &Settings) -> Option<EffectiveCap> {
@@ -1464,24 +1668,8 @@ pub fn evaluate_measured(input: &DoorInput<'_>, _s: &Settings) -> DoorVerdict {
             }
         };
     }
-    if let Some(running_then) = input.reading_uncertain_at_running {
-        if input.taken >= running_then as i64 {
-            return DoorVerdict::Refuse {
-                effective: Some(running_then),
-                reason: format!(
-                    "measured replacement-only at uncertain reading ({running_then}) (taken {} >= {running_then})",
-                    input.taken
-                ),
-                no_lane: true,
-            };
-        }
-        return DoorVerdict::Admit {
-            effective: Some(running_then),
-            reason: format!(
-                "measured replacement-only at uncertain reading ({running_then}) (taken {} < {running_then})",
-                input.taken
-            ),
-        };
+    if let Some(why) = &input.unsure {
+        return DoorVerdict::Unknown { reason: format!("unsure: {why}") };
     }
     let plan = input
         .measured_without_word
@@ -1514,93 +1702,58 @@ pub fn evaluate_measured(input: &DoorInput<'_>, _s: &Settings) -> DoorVerdict {
     }
 }
 
-fn has_active_timed_bound(input: &DoorInput<'_>, s: &Settings) -> bool {
-    parse_timed_bounds(s).iter().any(|b| {
-        input.now <= b.valid_until
-            && (b.target == "*"
-                || b.target.eq_ignore_ascii_case(input.seat)
-                || b.target.eq_ignore_ascii_case(input.family))
-    })
-}
-
-fn evaluate_door_b(input: &DoorInput<'_>, s: &Settings) -> DoorVerdict {
+/// What B says of one more helper beside `input.taken`: the hard walls and a full card refuse, and B's own number is one more
+/// limit under `today`'s, the seat's limit without B. A card that did not read says nothing.
+fn evaluate_door_b(input: &DoorInput<'_>, today: &Limit, s: &Settings) -> DoorVerdict {
     if let Some(walls) = &input.walls {
         if let Err(why) = check_walls(walls) {
             return DoorVerdict::Refuse { effective: None, reason: why, no_lane: false };
         }
     }
-    if let Some(room) = &input.card_room {
-        return match room {
-            CardRoom::Open { .. } => {
-                // Card room is open in tokens; still honor an explicit timed roof or per-lead model roof if set.
-                let has_explicit_roof = matching_model_roof(input, s).is_some()
-                    || parse_timed_bounds(s).iter().any(|b| {
-                        input.now <= b.valid_until
-                            && b.op == BoundOp::Roof
-                            && (b.target == "*"
-                                || b.target.eq_ignore_ascii_case(input.seat)
-                                || b.target.eq_ignore_ascii_case(input.family))
-                    });
-                if has_explicit_roof {
-                    let eff = resolve_effective_cap(input, s);
-                    if input.taken >= eff.lanes as i64 {
-                        return DoorVerdict::Refuse {
-                            effective: Some(eff.lanes),
-                            reason: format!("{}; taken {} >= {}", eff.source, input.taken, eff.lanes),
-                            no_lane: true,
-                        };
-                    }
-                }
-                DoorVerdict::Admit { effective: None, reason: room.summary() }
-            }
-            CardRoom::Full { .. } | CardRoom::Paused { .. } | CardRoom::Unread { .. } => {
-                DoorVerdict::Refuse { effective: None, reason: room.summary(), no_lane: true }
-            }
-        };
+    let card = input.card_room.as_ref().map(CardRoom::summary);
+    if let (Some(CardRoom::Full { .. } | CardRoom::Paused { .. }), Some(said)) = (&input.card_room, &card) {
+        return DoorVerdict::Refuse { effective: None, reason: said.clone(), no_lane: true };
     }
-    if input.reading_uncertain_at_running.is_none()
-        && input.hand_word.is_none()
-        && input.measured_plan.is_none()
-        && input.last_published_plan.is_none()
-        && !has_active_timed_bound(input, s)
-    {
-        if let Some(why) = input.measured_why.map(str::trim).filter(|w| !w.is_empty()) {
-            return DoorVerdict::Unknown { reason: format!("unread: {why}") };
+    let own = resolve_effective_cap(input, s);
+    let (lanes, source) = match (binds(&own, today), today) {
+        (Some(own), _) => (Some(own.lanes), own.source.clone()),
+        (None, Limit::Unknown) => return DoorVerdict::Unknown { reason: "today's limit did not read".into() },
+        (None, today) => {
+            let lanes = today.json().as_u64();
+            let beside = own.map_or_else(|why| why, |own| format!("B's own is {}: {}", own.lanes, own.source));
+            (lanes, format!("today's limit {} ({beside})", lanes.map_or("none".to_owned(), |n| n.to_string())))
         }
-    }
-    let eff = resolve_effective_cap(input, s);
-    if input.taken >= eff.lanes as i64 {
-        DoorVerdict::Refuse {
-            effective: Some(eff.lanes),
-            reason: format!("door B refused at {} (taken {} >= {})", eff.source, input.taken, eff.lanes),
+    };
+    let taken = input.taken;
+    match (lanes, card) {
+        (Some(lanes), _) if taken >= lanes as i64 => DoorVerdict::Refuse {
+            effective: Some(lanes),
+            reason: format!("door B refused at {source} (taken {taken} >= {lanes})"),
             no_lane: true,
-        }
-    } else {
-        DoorVerdict::Admit {
-            effective: Some(eff.lanes),
-            reason: format!("door B admitted under {} (taken {} < {})", eff.source, input.taken, eff.lanes),
-        }
+        },
+        // Law 5: a card's room is said in its tokens, never as a number of places.
+        (_, Some(card)) if input.card_room.as_ref().is_some_and(CardRoom::is_open) => DoorVerdict::Admit { effective: None, reason: card },
+        (lanes, card) => DoorVerdict::Admit {
+            effective: lanes,
+            reason: format!("door B admitted under {source} (taken {taken}){}", card.map_or(String::new(), |card| format!("; {card}"))),
+        },
     }
 }
 
-/// Judge a single door admission under `capacity.door_b.mode`.
-/// - `Off`: enforces `legacy_cap` with zero shadow output.
-/// - `Shadow`: enforces `legacy_cap` (ZERO live refusal changes) and returns a shadow comparison line with
-///   `ours`, `measured` (account-alone without hand words), and `rival`.
-/// - `On`: enforces B's verdict.
-pub fn judge_door(input: &DoorInput<'_>, legacy_cap: i64, s: &Settings) -> DoorOutcome {
-    let mode = Mode::from_settings(s);
-    let legacy = if input.taken >= legacy_cap {
-        DoorVerdict::Refuse {
-            effective: Some(legacy_cap.max(0) as u64),
-            reason: format!("legacy cap {legacy_cap} full (taken {})", input.taken),
-            no_lane: true,
+/// Judge a single door admission under B's mode in the seat's pool. `today` is the seat's limit without B.
+/// - `Off`: enforces `today` with zero shadow output.
+/// - `Shadow`: enforces `today` (ZERO live refusal changes) and returns a comparison line with `ours` (what On would
+///   answer), `measured` (account-alone without hand words), and `rival`.
+/// - `On`: enforces B's verdict, `today` among its limits.
+pub fn judge_door(input: &DoorInput<'_>, today: &Limit, s: &Settings) -> DoorOutcome {
+    let mode = input.mode;
+    let legacy = match today {
+        Limit::Unknown => DoorVerdict::Unknown { reason: "today's limit did not read".into() },
+        Limit::Uncapped => DoorVerdict::Admit { effective: None, reason: "today's limit is none".into() },
+        Limit::Lanes(n) if input.taken >= *n as i64 => {
+            DoorVerdict::Refuse { effective: Some(*n), reason: format!("legacy cap {n} full (taken {})", input.taken), no_lane: true }
         }
-    } else {
-        DoorVerdict::Admit {
-            effective: Some(legacy_cap.max(0) as u64),
-            reason: format!("legacy cap {legacy_cap} open (taken {})", input.taken),
-        }
+        Limit::Lanes(n) => DoorVerdict::Admit { effective: Some(*n), reason: format!("legacy cap {n} open (taken {})", input.taken) },
     };
     if mode == Mode::Off {
         return DoorOutcome {
@@ -1612,23 +1765,19 @@ pub fn judge_door(input: &DoorInput<'_>, legacy_cap: i64, s: &Settings) -> DoorO
             shadow_line: None,
         };
     }
-    let door_b = evaluate_door_b(input, s);
+    let door_b = evaluate_door_b(input, today, s);
     let measured = evaluate_measured(input, s);
     let rival = evaluate_rival(input, s);
-    match mode {
-        Mode::Off => unreachable!(),
-        Mode::Shadow => {
-            let shadow_line = Some(format!(
-                "door_b shadow {}: ours={} | measured={} | rival={}",
-                input.seat,
-                verdict_tag(&door_b),
-                verdict_tag(&measured),
-                verdict_tag(&rival),
-            ));
-            DoorOutcome { mode, enforced: legacy, door_b, measured, rival, shadow_line }
-        }
-        Mode::On => DoorOutcome { mode, enforced: door_b.clone(), door_b, measured, rival, shadow_line: None },
-    }
+    let shadow_line = Some(format!(
+        "door_b {} {}: ours={} | measured={} | rival={}",
+        mode.as_str(),
+        input.seat,
+        verdict_tag(&door_b),
+        verdict_tag(&measured),
+        verdict_tag(&rival),
+    ));
+    let enforced = if mode == Mode::On { door_b.clone() } else { legacy };
+    DoorOutcome { mode, enforced, door_b, measured, rival, shadow_line }
 }
 
 /// Law 2: order ready rows by priority (`P0 < P1 < P2 < P3`), oldest `ready_at` first, tie-break to fewest running.
@@ -1656,7 +1805,7 @@ pub fn reserve_at_door<'a>(
     state_root: &Path,
     req: &ReserveRequest<'_>,
     input_fn: impl FnOnce(i64) -> DoorInput<'a>,
-    legacy_cap: i64,
+    today: &Limit,
     s: &Settings,
 ) -> Result<ReserveOutcome, String> {
     let path = spawnreserve::path(state_root);
@@ -1679,7 +1828,7 @@ pub fn reserve_at_door<'a>(
             .filter(|t| t.belongs_to(None, Some(req.seat)))
             .count() as i64;
         let input = input_fn(own_held);
-        let outcome = judge_door(&input, legacy_cap, s);
+        let outcome = judge_door(&input, today, s);
         match &outcome.enforced {
             DoorVerdict::Admit { .. } => {
                 let take = Take {
@@ -1692,14 +1841,7 @@ pub fn reserve_at_door<'a>(
                     kind: Some("lane-fill".to_owned()),
                 };
                 takes.insert(take.id.clone(), take);
-                if outcome.mode == Mode::Shadow && !outcome.door_b.is_admit() {
-                    ReserveOutcome::ShadowAdmitted {
-                        take_id: req.take_id.to_owned(),
-                        shadow_line: outcome.shadow_line.unwrap_or_default(),
-                    }
-                } else {
-                    ReserveOutcome::Admitted { take_id: req.take_id.to_owned() }
-                }
+                ReserveOutcome::Admitted { take_id: req.take_id.to_owned() }
             }
             DoorVerdict::Refuse { no_lane: true, .. } => ReserveOutcome::Lost { why: NO_LANE.to_owned() },
             DoorVerdict::Refuse { reason, .. } | DoorVerdict::Unknown { reason } => {
@@ -1844,8 +1986,7 @@ pub fn board_shadow_summary(
     now: f64,
     s: &Settings,
 ) -> Option<Value> {
-    let mode = Mode::from_settings(s);
-    if mode == Mode::Off {
+    if !Mode::Shadow.anywhere(s) && !Mode::On.anywhere(s) {
         return None;
     }
     let specs = parse_card_gates(s);
@@ -1874,6 +2015,10 @@ pub fn board_shadow_summary(
                         continue;
                     }
                 }
+                let mode = inputs.door_mode(seat_name);
+                if mode == Mode::Off {
+                    continue;
+                }
                 let Some(taken) = seat_taken.get(seat_name).copied() else {
                     door_lines.push(format!(
                         "door_b {} {seat_name}: ours=unknown(taken unread) | measured=unknown(taken unread) | rival=unknown(taken unread)",
@@ -1882,12 +2027,7 @@ pub fn board_shadow_summary(
                     continue;
                 };
                 let family = seat.family.as_deref().unwrap_or("");
-                let legacy_cap = inputs
-                    .spawn_limit(seat_name)
-                    .ok()
-                    .and_then(|c| c.lanes())
-                    .map(|n| n as i64)
-                    .unwrap_or(0);
+                let today = inputs.limit_today(seat_name).map_or(Limit::Unknown, |cap| cap.limit);
                 let prior_size = room
                     .and_then(|r| r.seat_helpers.get(seat_name))
                     .and_then(|pts| yesterday_peak_from_samples(pts, now))
@@ -1910,12 +2050,12 @@ pub fn board_shadow_summary(
                     }
                 }
                 if let Some(r) = room {
-                    if pool_reading_uncertain(r, family, seat.project.as_deref(), None, now, s).is_some() {
-                        input.reading_uncertain_at_running = Some(taken.max(0) as u64);
+                    input.unsure = pool_reading_uncertain(r, family, seat.project.as_deref(), None, now, s);
+                    if input.unsure.is_some() {
                         uncertain.push(seat_name.clone());
                     }
                 }
-                let outcome = judge_door(&input, legacy_cap, s);
+                let outcome = judge_door(&input, &today, s);
                 if let Some(line) = outcome.shadow_line {
                     door_lines.push(line);
                 }
@@ -1944,7 +2084,7 @@ pub fn board_shadow_summary(
         }
         Err(why) => {
             register_error = Some(why.as_str());
-            door_lines.push(format!("door_b {}: register unread ({why})", mode.as_str()));
+            door_lines.push(format!("door_b: register unread ({why})"));
         }
     }
 
@@ -1998,13 +2138,18 @@ pub fn board_shadow_summary(
     let wake_preview = dispatch_wakes(Mode::Shadow, &wake_rows, &owner_rooms, &running, &mut preview_state, |_| Ok(()))
         .unwrap_or_default();
 
-    let unread_words = bad_setting_words(s);
+    let mut unread_words = bad_setting_words(s);
+    if let Ok(register) = &inputs.register {
+        let pools: BTreeSet<String> = register.values().map(|seat| pool_of(seat.family.as_deref().unwrap_or(""), seat.project.as_deref(), s)).collect();
+        let named = mode_words(s).pools.into_keys().filter(|pool| !pools.contains(pool));
+        unread_words.extend(named.map(|pool| format!("{MODE_KEY}: no seat spends a pool named {pool:?}")));
+    }
     let soak_summary = summarize_shadow_ring(root)
         .ok()
         .flatten()
         .map(|sum| sum.to_json());
     Some(json!({
-        "mode": mode.as_str(),
+        "mode": s.text(MODE_KEY),
         "deciders": ["ours", "measured", "rival"],
         "next_row": next_row,
         "cards": card_lines,

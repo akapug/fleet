@@ -211,6 +211,17 @@ fn pid_alive(pid: Option<&Value>) -> bool {
     pid.and_then(Value::as_i64).filter(|p| *p > 0).is_some_and(|p| Path::new("/proc").join(p.to_string()).exists())
 }
 
+/// Each item's own id, printed after its time: by it the carry plugin leaves out what the turns kept whole beside the carry
+/// hold already (register.ts `unrepeated`). Asked for by a profile that sizes this list; without marks every item stays. A
+/// withdrawn statement gets none, so its tombstone stays.
+pub(super) fn mark_tail(items: &mut [Value]) {
+    for item in items.iter_mut().filter(|i| !py_str(i.get("text"), "").contains(super::WITHDRAWN_TOMBSTONE_PREFIX)) {
+        if let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.contains([' ', ']', '\n'])).map(str::to_owned) {
+            item["mark"] = Value::from(format!(" {id}"));
+        }
+    }
+}
+
 /// `_tail_section`: the recent working tail's lines, newest items kept inside `budget`, oldest omitted with a count.
 pub fn tail_section(c: &Carry<'_>, budget: usize) -> Vec<String> {
     if budget == 0 {
@@ -235,7 +246,7 @@ pub fn tail_section(c: &Carry<'_>, budget: usize) -> Vec<String> {
         .recent_tail
         .iter()
         .filter(|i| i.is_object() && !py_str(i.get("text"), "").trim().is_empty())
-        .map(|i| format!("  - [{} {}]: {}", py_str(i.get("kind"), "tail"), py_str(i.get("ts"), ""), py_str(i.get("text"), "")))
+        .map(|i| format!("  - [{} {}{}]: {}", py_str(i.get("kind"), "tail"), py_str(i.get("ts"), ""), py_str(i.get("mark"), ""), py_str(i.get("text"), "")))
         .collect();
     if formatted.is_empty() {
         return Vec::new();

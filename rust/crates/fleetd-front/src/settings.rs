@@ -156,12 +156,12 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "fleetd.stop_budget_s",
         kind: Kind::Seconds { default: 5.0, min: 0.0, max: 85.0 },
-        doc: "The whole stop's budget.",
+        doc: "The whole stop's budget, not counting the wait for calls under way (fleetd.stop_active_s).",
     },
     Spec {
-        key: "fleetd.stop_drain_fraction",
-        kind: Kind::Fraction { default: 0.2, min: 0.0, max: 0.9 },
-        doc: "The share of the stop budget admitted calls get to finish before they are cut.",
+        key: "fleetd.stop_active_s",
+        kind: Kind::Seconds { default: 20.0, min: 0.0, max: 85.0 },
+        doc: "The longest a stop waits for admitted calls still working, spent only while one is; parked waits never hold it. The service unit's TimeoutStopSec must be longer.",
     },
     Spec {
         key: "fleetd.stop_poll_s",
@@ -336,7 +336,7 @@ pub struct Settings {
     pub write_timeout: Duration,
     pub conn_stack_bytes: usize,
     pub stop_budget: Duration,
-    pub stop_drain_fraction: f64,
+    pub stop_active: Duration,
     /// The stride between checks of admitted calls during the stop drain.
     pub stop_poll: Duration,
     pub identities_file: String,
@@ -474,6 +474,7 @@ impl Settings {
         let request_timeout = secs("fleetd.request_timeout_s");
         let write_timeout = secs("fleetd.write_timeout_s");
         let stop_budget = secs("fleetd.stop_budget_s");
+        let stop_active = secs("fleetd.stop_active_s");
         let stop_poll = secs("fleetd.stop_poll_s");
         let handler_timeout = secs("fleetd.handler_timeout_s");
         let release_export_check_timeout = secs("fleetd.release_export_check_timeout_s");
@@ -488,9 +489,6 @@ impl Settings {
         let handover_call_wait = secs("fleetd.handover_call_wait_s");
         let store_lock_wait = secs("fleetd.store_lock_wait_s");
         let watchdog = secs("fleetd.watchdog_s");
-        let stop_drain_fraction = get("fleetd.stop_drain_fraction")
-            .as_f64()
-            .expect("checked as a fraction");
         let mut text = |key: &str| get(key).as_str().expect("checked as a file").to_owned();
         let identities_file = text("fleetd.identities_file");
         let domain_file = text("fleetd.domain_file");
@@ -516,7 +514,7 @@ impl Settings {
             write_timeout,
             conn_stack_bytes,
             stop_budget,
-            stop_drain_fraction,
+            stop_active,
             stop_poll,
             identities_file,
             domain_file,
@@ -684,9 +682,18 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_unit_stop_timeout_outlasts_the_front_stop() {
+        let shipped: Value = serde_json::from_str(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")).unwrap();
+        let unit = shipped["keys"]["servicetier.resident_stop_timeout_s"]["default"].as_u64().expect("shipped");
+        let s = Settings::defaults();
+        let front = s.stop_active + s.stop_budget + crate::handover::EXIT_TAIL;
+        assert!(Duration::from_secs(unit) > front, "TimeoutStopSec {unit} s is not past the front's {front:?} stop");
+    }
+
+    #[test]
     fn a_refused_value_reads_its_default_and_reports_reason() {
         let (s, said) = with(json!({
-            "fleetd.max_connections": "many", "fleetd.stop_budget_s": 100, "fleetd.stop_drain_fraction": 0.95,
+            "fleetd.max_connections": "many", "fleetd.stop_budget_s": 100,
             "fleetd.request_timeout_s": 0.05, "fleetd.page_hold_s": true, "fleetd.chat_dir": "",
             "fleetd.ready_warm_wait_ms": 1.5, "fleetd.page_bytes": 16777217u64,
         }));
@@ -704,7 +711,6 @@ mod tests {
             "fleetd.ready_warm_wait_ms: REFUSED (fleetd.ready_warm_wait_ms must be a whole number, not 1.5); the default stands",
             "fleetd.request_timeout_s: REFUSED (fleetd.request_timeout_s 0.05 is under its floor of 0.1); the default stands",
             "fleetd.stop_budget_s: REFUSED (fleetd.stop_budget_s 100 is over its ceiling of 85); the default stands",
-            "fleetd.stop_drain_fraction: REFUSED (fleetd.stop_drain_fraction 0.95 is over its ceiling of 0.9); the default stands",
         ]);
         assert_eq!(
             with(json!({"fleetd.max_connections": 0})).1,

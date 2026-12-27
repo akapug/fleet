@@ -131,6 +131,7 @@ export const descriptor: RungDescriptor = {
     "setting:hub_cost.start_light_in_deploy_clone",
     "setting:hub_cost.deploy_clones",
     "setting:hub_cost.long_lived",
+    "setting:hub_cost.stdio_plain",
     "setting:hub_cost.local_memory_mib",
     "setting:hub_cost.memory_mib_flags",
     "setting:hub_cost.transport_shapes",
@@ -2388,6 +2389,7 @@ function nativeStartReason(
   setting: (key: string) => Json,
   startHeavy: readonly string[],
   longLived: readonly string[],
+  stdioPlain: readonly string[],
   transportShapes: readonly string[],
   transportHelpers: readonly string[],
   scriptCap: number,
@@ -2455,7 +2457,8 @@ function nativeStartReason(
       break;
     }
   }
-  if (opensAny(spelled, longLived, memo) || hasStdio) {
+  const stdioMarked = hasStdio && !stdioPlain.includes(firstWordOf(spelled));
+  if (opensAny(spelled, longLived, memo) || stdioMarked) {
     return {
       reason: "long-lived MCP/language-server workload `" + spelled + "`; local backgrounding is not placement",
       cell: "start.hub_cost.long_lived." + spelled,
@@ -2490,7 +2493,7 @@ function nativeStartReason(
         if (child.origin === "remote") continue;
         const sh = nativeShape(child, launchers, want);
         if (sh === null || !sh[0]) continue;
-        const hit = nativeStartReason(host, child, sh[0], sh[1], child.cwd || cwd, setting, startHeavy, longLived,
+        const hit = nativeStartReason(host, child, sh[0], sh[1], child.cwd || cwd, setting, startHeavy, longLived, stdioPlain,
           transportShapes, transportHelpers, scriptCap, launchers, want, depth - 1, unsettled, memo);
         if (hit) {
           bodyHit = hit;
@@ -2502,7 +2505,7 @@ function nativeStartReason(
         if (child.origin === "remote") continue;
         const sh = nativeShape(child, launchers, want);
         if (sh === null || !sh[0]) continue;
-        const hit = nativeStartReason(host, child, sh[0], sh[1], child.cwd || cwd, setting, startHeavy, longLived,
+        const hit = nativeStartReason(host, child, sh[0], sh[1], child.cwd || cwd, setting, startHeavy, longLived, stdioPlain,
           transportShapes, transportHelpers, scriptCap, launchers, want, depth - 1, unsettled, memo);
         if (hit) {
           bodyHit = hit;
@@ -4825,6 +4828,8 @@ function scriptRewritten(host: Host, found: readonly KeyedCommand[], hit: HeavyH
   });
 }
 
+const PA_SELF_BOUND_EPOCH_S = 1798203500;
+
 /** `pa_nav --action grep` is the one bounded spelling; every other action runs unbounded. */
 function paNavActionIsGrep(args: readonly KeyedWord[]): boolean {
   for (let i = 0; i < args.length; i++) {
@@ -4840,6 +4845,96 @@ function paNavActionIsGrep(args: readonly KeyedWord[]): boolean {
   return false;
 }
 
+/** Whether `entry` invokes the self-bounded `pa grep` or `pa pa_nav --action grep` search spelling. */
+function isPaSearchCommand(entry: KeyedCommand): boolean {
+  if (entry.program !== PA_HOST || entry.words.length < 3) return false;
+  const words = entry.words;
+  if (words[0].dynamic || words[1].dynamic || words[1].text !== "pa") return false;
+  const verb = words[2];
+  if (verb.dynamic || verb.glob || verb.split) return false;
+  return verb.text === "grep" || (verb.text === "pa_nav" && paNavActionIsGrep(words.slice(3)));
+}
+
+/** Whether `words` spells a `--path` or `--root` flag at all (even with a dynamic value). */
+function paHasDirFlag(words: readonly KeyedWord[]): boolean {
+  return words.some((w) => !w.dynamic && !w.split && !w.glob && (
+    PA_DIR_FLAGS.has(w.text) || w.text.startsWith("--path=") || w.text.startsWith("--root=")
+  ));
+}
+
+/** Folders a `pa` search command targets, resolved against `base` (null when unread). */
+function paSearchDirs(words: readonly KeyedWord[], base: string | null, home: string | null): string[] {
+  const dirs: string[] = [];
+  for (const t of paDirs(words)) {
+    if (base === null && !t.startsWith("/") && !t.startsWith("~")) continue;
+    const p = expandUserPath(t, base, home);
+    if (p !== null && !p.includes("\u0000")) dirs.push(p);
+  }
+  if (dirs.length === 0 && !paHasDirFlag(words) && base !== null) dirs.push(base);
+  return dirs;
+}
+
+function paSearchOutsideVerdict(
+  host: Host,
+  entry: KeyedCommand,
+  base: string | null,
+  lookupTree: (dir: string | null) => { readonly root: string | null; readonly files: number; readonly repo: string | null },
+  setting: (key: string) => Json,
+): Verdict | null {
+  const reason = paSearchOutsideRefusal(host, entry, base, lookupTree, setting);
+  return reason === null ? null : { kind: "refuse", reason, cell: "pa_search." + entry.shape[0] };
+}
+
+function paSearchOutsideRefusal(
+  host: Host,
+  entry: KeyedCommand,
+  base: string | null,
+  lookupTree: (dir: string | null) => { readonly root: string | null; readonly files: number; readonly repo: string | null },
+  setting: (key: string) => Json,
+): string | null {
+  if (!isPaSearchCommand(entry) || wantsHelp(entry.words.slice(1))) return null;
+  const home = stringOrNull(host.fact("env", "HOME"));
+  const dirs = paSearchDirs(entry.words, base, home);
+  if (dirs.length === 0) return null;
+  let protectedRoots: readonly string[];
+  try {
+    protectedRoots = protectedRootsOf(host);
+  } catch (raised) {
+    if (raised !== SCAN_DEFER) throw raised;
+    protectedRoots = ["/", "/home"];
+  }
+  const outside: string[] = [];
+  for (const dir of dirs) {
+    if (lookupTree(dir).root !== null) continue;
+    const st = host.fact("path.stat", { path: dir, follow: true });
+    if (!st.exists || st.kind !== "dir") continue;
+    const real = host.fact("path.realpath", dir);
+    const resolved = typeof real === "string" ? real : dir;
+    if (scanBroad(resolved, protectedRoots)) {
+      return "Refused before exec: `" + entry.shape[0] + "` targets a protected root (`" + dir
+        + "`). Narrow `--path` to one git checkout or a folder of git repositories (hub_cost.pa_search).";
+    }
+    outside.push(resolved);
+  }
+  if (outside.length === 0) return null;
+  if (measuredWalk(host, "grep", outside, new Map(), false, setting, null) === null) return null;
+  const answer = host.fact("hubcost.pa_search", { dirs: outside, program: entry.words[0].text });
+  if (answer === null || typeof answer !== "object" || !Array.isArray(answer.dirs) || answer.dirs.length !== outside.length) {
+    return "Refused before exec: `" + entry.shape[0] + "` is outside any git checkout and its folder census could not complete (hub_cost.pa_search). Narrow `--path` to one git checkout, or stage the input: " + STAGED + ".";
+  }
+  for (const row of answer.dirs) {
+    if (row.self !== false || row.complete !== true || !(row.repos > 3 && row.repos > row.plain)) {
+      return "Refused before exec: `" + entry.shape[0] + "` is outside any git checkout and `" + row.dir
+        + "` is not a folder of git repositories (hub_cost.pa_search). Narrow `--path` to one git checkout or a folder of repositories, or stage the input: " + STAGED + ".";
+    }
+  }
+  const server = answer.server;
+  if (server === null || typeof server !== "object" || typeof server.mtime_ns !== "number" || server.mtime_ns / 1e9 < PA_SELF_BOUND_EPOCH_S) {
+    return "Refused before exec: `" + entry.shape[0] + "` outside a git checkout requires a self-bounded CLI build (hub_cost.pa_search). Update the CLI or narrow `--path` to one git checkout.";
+  }
+  return null;
+}
+
 function paSearchNote(
   host: Host,
   entry: KeyedCommand,
@@ -4848,20 +4943,10 @@ function paSearchNote(
   why: string,
   base: string | null,
 ): string | null {
-  if (why !== "measured" || entry.program !== PA_HOST || entry.words.length < 3) return null;
+  if (why !== "measured" || !isPaSearchCommand(entry)) return null;
   const words = entry.words;
-  if (words[0].dynamic || words[1].dynamic || words[1].text !== "pa") return null;
-  const verb = words[2];
-  if (verb.dynamic || verb.glob || verb.split) return null;
-  if (verb.text !== "grep" && !(verb.text === "pa_nav" && paNavActionIsGrep(words.slice(3)))) return null;
   const home = stringOrNull(host.fact("env", "HOME"));
-  const dirs: string[] = [];
-  for (const t of paDirs(words)) {
-    if (base === null && !t.startsWith("/") && !t.startsWith("~")) continue;
-    const p = expandUserPath(t, base, home);
-    if (p !== null && !p.includes("\u0000")) dirs.push(p);
-  }
-  if (dirs.length === 0 && base !== null) dirs.push(base);
+  const dirs = paSearchDirs(words, base, home);
   const answer = host.fact("hubcost.pa_search", { dirs, program: words[0].text });
   if (answer === null || typeof answer !== "object" || !Array.isArray(answer.dirs)) return null;
   if (answer.dirs.length !== dirs.length) return null;
@@ -4948,7 +5033,14 @@ function scanUnknown(text: string): ScanWord {
   return { text, dynamic: true, glob: false, split: false, literal_prefix: null };
 }
 
+/** The path bash gives a stream: `<(cmd)` and `>(cmd)` are `/dev/fd/N`. The number is not known, and no reader opens it. */
+const STREAM_PATH = "/dev/fd/63";
+
 function scanWordOf(w: ShellReadWord): ScanWord {
+  if (w.dynamic && !w.glob && !w.split && (w.literal_prefix ?? null) === null) {
+    const text = w.text.replace(/^([^<>]*)[<>]\([\s\S]*\)$/, (_, before: string) => before + STREAM_PATH);
+    if (text !== w.text) return scanLiteral(text);
+  }
   return { text: w.text, dynamic: w.dynamic, glob: Boolean(w.glob), split: Boolean(w.split), literal_prefix: w.literal_prefix ?? null };
 }
 
@@ -5243,7 +5335,14 @@ function recursionSpelled(program: string, args: readonly ScanWord[]): boolean {
   return program !== "grep" || grepRecursion(args)[0];
 }
 
-/** `_scan_roots`: a scanner's operands, or null for a nonrecursive read. */
+/** An operand that is one stream, whatever the program: no tree, and nothing a stat here could say, since `/dev/fd/N`
+ *  would name this server's own descriptor. `-` is standard input to grep and rg, a file's name to the others. */
+function streamOperand(program: string, w: ScanWord): boolean {
+  if (w.dynamic || w.glob || w.split) return false;
+  return /^\/dev\/(?:stdin|fd\/[0-9]+)$/.test(w.text) || (w.text === "-" && (program === "grep" || program === "rg"));
+}
+
+/** `_scan_roots`: the trees a scanner's operands name (none when each is a stream), or null for a nonrecursive read. */
 function scanRoots(program: string, args: readonly ScanWord[]): readonly ScanWord[] | null {
   if (!["find", "bfs", "fd", "rg", "grep", "du"].includes(program)) return null;
   if (args.length > 0 && (args[0].text === "--help" || args[0].text === "--version") && !args[0].dynamic) return null;
@@ -5265,7 +5364,7 @@ function scanRoots(program: string, args: readonly ScanWord[]): readonly ScanWor
     || args.some((w) => w.text.startsWith("--files0-from") || w.text.startsWith("-files0-from"))) {
     return [scanUnknown("$computed")];
   }
-  if (program === "bfs" || program === "fd") return parseAlternateScan(args, program)[0];
+  if (program === "bfs" || program === "fd") return parseAlternateScan(args, program)[0].filter((w) => !streamOperand(program, w));
   const roots: ScanWord[] = [];
   let pattern = program !== "rg" && program !== "grep";
   let operands = false;
@@ -5325,7 +5424,7 @@ function scanRoots(program: string, args: readonly ScanWord[]): readonly ScanWor
     else roots.push(w);
     i += 1;
   }
-  return roots.length > 0 ? roots : [scanLiteral(".")];
+  return roots.length > 0 ? roots.filter((w) => !streamOperand(program, w)) : [scanLiteral(".")];
 }
 
 const GREP_VALUES: ReadonlySet<string> = SCAN_VALUES.grep;
@@ -6289,7 +6388,7 @@ function rootsReason(host: Host, program: string, paths: readonly (string | null
 const WALK_CONTENT: ReadonlySet<string> = new Set(["grep", "rg", "Grep"]);
 
 /** A walk the root rule would refuse for starting outside every checkout, MEASURED instead of refused by where it
- *  starts. Rebalance 12-21 (fleet-demoqc-expert, friction ledger 12-14..12-21): 131 of the two most-refused seats' 481
+ *  starts. Rebalance 12-21 (fleet-demorc-expert, friction ledger 12-14..12-21): 131 of the two most-refused seats' 481
  *  refusals were hub_cost.unsettled_recursive, and of the 48 refused roots that could be re-read, 15 held at most 2000
  *  entries (a receipts folder, a temp fixture, one premise folder): legitimate small reads retried as `git grep` or not
  *  at all. Each root outside every checkout is walked here by the host (`path.walk`: names only, never contents),
@@ -8031,6 +8130,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   const testReroute = stringList(setting("hub_cost.test_reroute"), "hub_cost.test_reroute").map((w) => w.trim()).filter(Boolean);
   const startHeavy = stringList(setting("hub_cost.start_heavy"), "hub_cost.start_heavy").map((w) => w.trim()).filter(Boolean);
   const longLived = stringList(setting("hub_cost.long_lived"), "hub_cost.long_lived").map((w) => w.trim()).filter(Boolean);
+  const stdioPlain = stringList(setting("hub_cost.stdio_plain"), "hub_cost.stdio_plain").map((w) => w.trim()).filter(Boolean);
   const transportShapes = stringList(setting("hub_cost.transport_shapes"), "hub_cost.transport_shapes").map((w) => w.trim()).filter(Boolean);
   const transportHelpers = stringList(setting("hub_cost.transport_helpers"), "hub_cost.transport_helpers").map((w) => w.trim()).filter(Boolean);
   const hostPrograms = new Set(stringList(setting("hub_cost.host_programs"), "hub_cost.host_programs"));
@@ -8129,9 +8229,13 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       (p) => (!p || !p.startsWith("/") ? p : host.fact("path.realpath", p)),
       // Reroute moves ONLY `entry` to the node; sibling commands and output redirects stay on the hub.
       // Check only `entry`'s own program, words, env assignments, and input redirects (`<`).
+      // Use `folderById` (already narrowed on disk via `commandFolders` / `canReachCds`) instead of raw
+      // `cwd_unsettled`, so straight-line `cd D\n`, `cd D && a; b`, and `cd D && a || b` chains reroute
+      // once every `cd` target is proven reachable while dynamic, missing, or conditional `cd`s stay refused.
       (entry) => {
         const rawCmd = rawById.get(entry.id);
-        if (!rawCmd || rawCmd.cwd_unsettled || (facts.cwd !== null && rawCmd.cwd === null) ||
+        const curDir = folderById.get(entry.id) ?? null;
+        if (!rawCmd || ((facts.cwd !== null || rawCmd.cwd_unsettled) && curDir === null) ||
             (Array.isArray(rawCmd.cwds) && rawCmd.cwds.length === 0)) {
           return true;
         }
@@ -8157,6 +8261,8 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   for (const entry of found) {
     const rawCmd = rawById.get(entry.id);
     if (!rawCmd || !entry.shape[0]) continue;
+    const paVerdict = paSearchOutsideVerdict(host, entry, folderById.get(entry.id) ?? null, lookupTree, setting);
+    if (paVerdict !== null) return paVerdict;
     if (entry.root === null && !placeless.has(entry.id) && isSingleNamedGoTest(rawCmd, entry.shape[1])) {
       exemptLocalGoTests.add(entry.id);
       continue;
@@ -8170,6 +8276,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
       setting,
       startHeavy,
       longLived,
+      stdioPlain,
       transportShapes,
       transportHelpers,
       scriptCap,
@@ -8431,7 +8538,7 @@ function judgeNative(facts: Facts, host: Host, toolUseId: string | null, unsettl
   notes.unshift(...loose.notes);
   if (bounded.why !== null) {
     if (keys.length === 0) return walkRefused();
-    notes.push("[fleet] " + bounded.why.slice(0, -WALK_MARK.length - 1) + ": it runs, and the whole call is stopped at "
+    notes.push("[fleet] " + bounded.why.slice(0, -WALK_MARK.length - 1) + ": it runs; it is stopped only if it takes more than "
       + pyFloatStr(Number(setting("hub_cost.walk_cpu_s"))) + " s of CPU (hub_cost.walk_cpu_s) or " + pyFloatStr(Number(setting("hub_cost.walk_wall_s")))
       + " s in all (hub_cost.walk_wall_s). Inside a repo `git grep` reads the index and needs no stop.");
   }

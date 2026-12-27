@@ -12,11 +12,21 @@
 
 use crate::enter_merge::{oid, unquoted, Asked, Merger};
 use crate::kinds::Oid;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 
 type Said<T> = Result<T, String>;
+
+/// Every commit reachable from `tip` and not from `main` (including `tip` itself when not on `main`).
+pub fn above(git: &Merger, main: &Oid, tip: &Oid) -> Said<HashSet<Oid>> {
+    let ask = || git.git(&["rev-list", "--topo-order", tip.as_str(), &format!("^{main}")]);
+    let mut all = HashSet::new();
+    for line in git.remembered(Asked::Above, tip, main, ask)?.lines() {
+        all.insert(oid(line)?);
+    }
+    Ok(all)
+}
 
 /// The newest commit under `tip` that main has not and that `wanted` knows.
 pub fn under(git: &Merger, main: &Oid, tip: &Oid, wanted: impl Fn(&Oid) -> bool) -> Said<Option<Oid>> {
@@ -33,7 +43,12 @@ pub fn under(git: &Merger, main: &Oid, tip: &Oid, wanted: impl Fn(&Oid) -> bool)
 /// Whether `tip` changes main as `read` did.
 pub fn same(git: &Merger, main: &Oid, read: &Oid, tip: &Oid) -> Said<bool> {
     let (Some(from), Some(to)) = (fork(git, main, read)?, fork(git, main, tip)?) else { return Ok(false) };
-    let (was, is) = (diff(git, &from, read, &[])?, diff(git, &to, tip, &[])?);
+    same_on(git, (&from, read), (&to, tip))
+}
+
+/// Whether `tip` changes `to` as `read` changes `from`, where `to` is `from` with what main brought since.
+pub fn same_on(git: &Merger, (from, read): (&Oid, &Oid), (to, tip): (&Oid, &Oid)) -> Said<bool> {
+    let (was, is) = (diff(git, from, read, &[])?, diff(git, to, tip, &[])?);
     let (was, is) = (files(&was)?, files(&is)?);
     if !was.keys().eq(is.keys()) || !was.values().zip(is.values()).all(|(a, b)| a.head == b.head && a.binary == b.binary) {
         return Ok(false);
@@ -44,7 +59,7 @@ pub fn same(git: &Merger, main: &Oid, read: &Oid, tip: &Oid) -> Said<bool> {
         return Ok(false);
     }
     let paths: Vec<Vec<u8>> = other.iter().map(|((name, _), _)| path(name)).collect();
-    let moved = if from == to || paths.is_empty() { Vec::new() } else { diff(git, &from, &to, &paths)? };
+    let moved = if from == to || paths.is_empty() { Vec::new() } else { diff(git, from, to, &paths)? };
     let moved = files(&moved)?;
     for ((name, a), b) in other {
         let main = moved.get(name);

@@ -351,9 +351,26 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         let stale = text(r, "stale_binary").map(|p| format!(" [{p}]")).unwrap_or_default();
         let moving = text(r, "pending_move").map(|p| format!(" [{p}]")).unwrap_or_default();
         lines.push(format!("{:<wide$}  {:<13} {:<13} {}{maintenance}{resting}{queued}{moving}{stale} | {phrase}", text(r, "seat").unwrap_or_default(),
-            text(r, "harness").unwrap_or_else(|| "-".into()), text(r, "state").unwrap_or_default(), text(r, "reason").unwrap_or_default(), wide = wide));
+            text(r, "harness").unwrap_or_else(|| "-".into()), said(duty, r["seat"].as_str().unwrap_or(""), r["state"].as_str().unwrap_or(""), r["reason"].as_str().unwrap_or("")), text(r, "reason").unwrap_or_default(), wide = wide));
     }
     CliAnswer::out(0, lines)
+}
+
+/// The words a person reads for `seat`'s state ([`crate::state::shown`]), with "Walled" beside one whose account is out (an open wall door entry) and that takes no turn.
+pub(super) fn said(duty: &SeatsDuty, seat: &str, state: &str, reason: &str) -> String {
+    said_at(duty, seat, state, reason, UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64))
+}
+
+pub(super) fn said_at(duty: &SeatsDuty, seat: &str, state: &str, reason: &str, now: f64) -> String {
+    if state == crate::state::CUT_OFF {
+        if let (Some(until), _) = crate::health::dated_wait(reason, now, None) {
+            return format!("Walled until {}", fleetd_infra::time::Zone::local().clock_12h(until as i64));
+        }
+    }
+    let walled = state != crate::state::WORKING
+        && crate::walldoor::Door::new(&duty.global_dir).held_shared().is_some_and(|held| crate::walldoor::Door::open_wall_in(&held, seat, now).is_some());
+    let word = crate::state::shown(state);
+    if walled { format!("{word}, Walled") } else { word.to_owned() }
 }
 
 const BOARD_USAGE: &str = "usage: fleet seat board [--json]";
@@ -376,8 +393,10 @@ pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         return CliAnswer::out(0, vec![json!({"counts": counts, "seats": seats, "basic": true, "mcp_unread": MCP_UNREAD}).to_string()]);
     }
     let mut lines = vec!["fleet seat board (basic: seats by state; no scorecard, load or lane math)".to_owned()];
-    lines.extend(counts.iter().map(|(state, n)| format!("  {state}: {n}")));
-    lines.extend(views.iter().map(|v| format!("  {} {}", v.seat, v.state)));
+    let mut words: BTreeMap<String, u64> = BTreeMap::new();
+    for v in &views { *words.entry(said(duty, &v.seat, v.state, &v.reason)).or_default() += 1; }
+    lines.extend(words.iter().map(|(word, n)| format!("  {word}: {n}")));
+    lines.extend(views.iter().map(|v| format!("  {} {}", v.seat, said(duty, &v.seat, v.state, &v.reason))));
     lines.push(format!("  {MCP_UNREAD}"));
     CliAnswer::out(0, lines)
 }
@@ -446,7 +465,7 @@ pub(super) fn seat_list(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             w["model"].as_str().unwrap_or("-"),
             w["program"].as_str().unwrap_or("-"),
             w["window"].as_str().unwrap_or("-"),
-            if new { "Not started" } else { v.state },
+            if new { "Not started".to_owned() } else { said(duty, &v.seat, v.state, &v.reason) },
             crate::seathome::home_of(Some(&duty.global_dir), &v.seat, &v.record).words(),
             if new { format!("`fleet seat spawn {}` starts it", v.seat) } else { v.reason.clone() },
             wide = wide));
@@ -554,7 +573,7 @@ fn chat_seats(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     for (seat, family, room, state, reason) in rows {
         let rm = if room.is_empty() { String::new() } else { format!(" [{room}]") };
         lines.push(format!("  {seat} {family}{rm}"));
-        lines.push(format!("  state: {state} ({reason})"));
+        lines.push(format!("  state: {} ({reason})", said(duty, seat, state, reason)));
     }
     CliAnswer::out(0, lines)
 }
@@ -625,7 +644,7 @@ pub(super) fn seat_where(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         Some(h) => format!("orca handle {h}"), None => "no pane handle on its record".into(),
     };
     let prefix = match &renamed { Some(f) => format!("{f} was renamed {bound}"), None => asked.to_owned() };
-    let mut line = format!("{prefix}: {head} — {live}; role {role}; state {state}");
+    let mut line = format!("{prefix}: {head} — {live}; role {role}; state {}", said(duty, &bound, state, &reason));
     if facts.details.contains_key("restart") { line.push_str(&format!(" ({reason})")); }
     for k in ["harness", "worktree", "room"] {
         if let Some(v) = record.get(k).and_then(Value::as_str) { line.push_str(&format!("; {k} {v}")); }

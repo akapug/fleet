@@ -6,7 +6,7 @@ use fleetd_infra::pyjson::{dumps, dumps_spaced, PyJson};
 use fleetd_infra::regex::{python, Regex};
 use fleetd_infra::time::{civil_from_days, now_epoch as now};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -60,6 +60,8 @@ const NORMAL_KEYS: [&str; 9] = ["ts", "at", "sig", "sign_hex", "server_time_ms",
 const VERB_MEMBERS: [&str; 3] = ["verb", "words", "args"];
 const VERB_WORDS: usize = 3;
 const KEY_MEMBERS: [&str; 2] = ["key", "keys"];
+/// Flag names, and other words' kinds, a record keeps of one command call.
+const SHAPE_MAX: usize = 24;
 
 struct Patterns {
     op: Regex,
@@ -67,6 +69,13 @@ struct Patterns {
     value: Regex,
     time_iso: Regex,
     clock: Regex,
+    uuid: Regex,
+    flag: Regex,
+    number: Regex,
+    id: Regex,
+    event: Regex,
+    tool: Regex,
+    unit: Regex,
 }
 
 fn patterns() -> &'static Patterns {
@@ -83,6 +92,14 @@ fn patterns() -> &'static Patterns {
             )),
             time_iso: re(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"),
             clock: re(r"\b\d{2}:\d{2}(?::\d{2})?Z\b"),
+            uuid: re(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+            flag: re(r"^--[a-z][a-z0-9-]{0,40}$"),
+            number: re(r"^[+-]?\d+(\.\d+)?$"),
+            id: re(r"^([A-Za-z][A-Za-z_-]*[/#_-]\d+|[A-Za-z]+[_-][0-9a-f]{8,})$"),
+            // Some harnesses name themselves before the event (`devin:PreToolUse`), some begin it small.
+            event: re(r"^([a-z]{2,12}:)?[A-Za-z]{3,31}$"),
+            tool: re(r"^([A-Z][A-Za-z]{1,31}|[a-z][a-z_]{1,31}|mcp__[A-Za-z0-9_-]{1,59})$"),
+            unit: re(r"^[A-Za-z0-9@._:\\-]{1,128}$"),
         }
     })
 }
@@ -188,6 +205,101 @@ fn value_redaction(op: &str, fields: &Map<String, Value>, answer: &Value) -> Opt
         }
     }
     None
+}
+
+/// What a command word is, never what it says.
+fn word_kind(word: &str) -> &'static str {
+    let p = patterns();
+    let hex = word.bytes().all(|b| b.is_ascii_hexdigit()) && word.bytes().any(|b| b.is_ascii_digit());
+    if p.number.is_match(word) {
+        "number"
+    } else if word.len() == 36 && p.uuid.is_match(word) {
+        "id"
+    } else if hex && (7..=64).contains(&word.len()) {
+        "sha"
+    } else if p.id.is_match(word) {
+        "id"
+    } else if word.contains('/') || word.starts_with('~') || word == "." || word == ".." {
+        "path"
+    } else {
+        "word"
+    }
+}
+
+/// A command call's form: its flag names (cut at `=`, sorted, once each) and the kind of every other word, in order.
+fn command_shape(words: &[String]) -> PyJson {
+    let mut flags = BTreeSet::new();
+    let mut kinds = Vec::new();
+    for word in words {
+        let name = word.split_once('=').map_or(word.as_str(), |(name, _)| name);
+        if patterns().flag.is_match(name) {
+            flags.insert(name);
+        } else if kinds.len() < SHAPE_MAX {
+            kinds.push(PyJson::str(word_kind(word)));
+        }
+    }
+    let flags = flags.into_iter().take(SHAPE_MAX).map(PyJson::str).collect();
+    PyJson::Object(vec![("flags".to_owned(), PyJson::Array(flags)), ("kinds".to_owned(), PyJson::Array(kinds))])
+}
+
+/// A hook call's event and tool names, each only when it looks like one; nothing else of its payload is read.
+fn hook_form(fields: &Map<String, Value>) -> Option<PyJson> {
+    let p = patterns();
+    let payload = fields.get("payload");
+    let member = |name: &str| payload.and_then(|doc| doc.get(name)).and_then(Value::as_str);
+    let event = fields.get("event").and_then(Value::as_str).or_else(|| member("hook_event_name"));
+    let form: Vec<(String, PyJson)> = [("event", event.filter(|e| p.event.is_match(e))), ("tool", member("tool_name").filter(|t| p.tool.is_match(t)))]
+        .into_iter()
+        .filter_map(|(k, v)| v.map(|v| (k.to_owned(), PyJson::str(v))))
+        .collect();
+    (!form.is_empty()).then_some(PyJson::Object(form))
+}
+
+/// The service, timer or scope a `/proc/<pid>/cgroup` text puts its process in, the ids and numbers of its name as `N`
+/// so one kind of unit is one name.
+fn unit_name(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let unit = path.trim().rsplit('/').find(|part| [".service", ".scope", ".timer"].iter().any(|end| part.ends_with(end)))?;
+    if !patterns().unit.is_match(unit) {
+        return None;
+    }
+    let (stem, kind) = unit.rsplit_once('.')?;
+    let stem = patterns().uuid.replace_all(stem, "N");
+    let is_id = |token: &str| {
+        let digits = token.bytes().filter(u8::is_ascii_digit).count();
+        // A transient unit's name is a letter before its number (`run-r1f2e`, `run-u12`).
+        let tail = token.strip_prefix(['r', 'u', 'i', 'p']).unwrap_or(token);
+        let hex = tail.len() >= 4 && tail.bytes().all(|b| b.is_ascii_hexdigit());
+        digits > 0 && (digits >= 3 || digits == token.len() || hex || tail.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let mut out = String::new();
+    for piece in stem.split_inclusive(['-', '_', '.', '@', ':', '\\']) {
+        let token = piece.trim_end_matches(['-', '_', '.', '@', ':', '\\']);
+        out.push_str(if is_id(token) { "N" } else { token });
+        out.push_str(&piece[token.len()..]);
+    }
+    Some(format!("{out}.{kind}"))
+}
+
+/// The unit of a caller's process now; "unknown" when it has gone or names none.
+fn unit_of(pid: i32) -> String {
+    Some(pid)
+        .filter(|pid| *pid > 0)
+        .and_then(|pid| read_regular(Path::new(&format!("/proc/{pid}/cgroup"))).ok())
+        .and_then(|text| unit_name(&String::from_utf8_lossy(&text)))
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// The kernel's peer of one connection, and its unit once somebody has read it.
+pub struct Sighting {
+    pid: i32,
+    unit: OnceLock<String>,
+}
+
+impl Sighting {
+    fn unit(&self) -> &str {
+        self.unit.get_or_init(|| unit_of(self.pid))
+    }
 }
 
 pub fn normalize(value: &Value, home: &str) -> Value {
@@ -429,6 +541,8 @@ pub struct Offer {
     pub fields: Map<String, Value>,
     /// (principal id, seat id) of an authenticated caller.
     pub caller: Option<(String, Option<String>)>,
+    /// What [`Recorder::sight`] gave for this connection; None for a caller of another uid.
+    pub from: Option<Arc<Sighting>>,
     /// The answer's bytes as they were written.
     pub body: Vec<u8>,
     pub request_bytes: usize,
@@ -446,6 +560,8 @@ pub struct Offer {
 #[derive(Default)]
 struct Queue {
     items: VecDeque<(f64, Offer)>,
+    /// Callers whose unit is to be read, before any queued line.
+    seen: Vec<Arc<Sighting>>,
     held: usize,
     gap: u64,
     closed: bool,
@@ -514,6 +630,19 @@ impl Recorder {
         let handle = std::thread::Builder::new().name("front-record".into()).spawn(move || writer.run())?;
         *self.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
         Ok(())
+    }
+
+    /// Have the writer read the unit of a caller that is still waiting for its answer: after its answer, what a
+    /// deferred hook call settles can outlast the caller's process. One lock and a push; never a read here.
+    pub fn sight(&self, pid: i32) -> Arc<Sighting> {
+        let sighting = Arc::new(Sighting { pid, unit: OnceLock::new() });
+        if let Ok(mut q) = self.shared.queue.lock() {
+            if !q.closed && q.seen.len() < QUEUE_MAX {
+                q.seen.push(Arc::clone(&sighting));
+                self.shared.ready.notify_one();
+            }
+        }
+        sighting
     }
 
     /// Queue one answered call. Never blocks past one lock; true when queued. Past QUEUE_MAX calls or QUEUE_BYTES the
@@ -638,9 +767,9 @@ impl Writer {
         let period = self.shared.period;
         let mut read_at = Instant::now();
         loop {
-            let (batch, gap) = {
+            let (seen, batch, gap) = {
                 let mut q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-                while q.items.is_empty() && !q.closed {
+                while q.items.is_empty() && q.seen.is_empty() && !q.closed {
                     let Some(remaining) = period.checked_sub(read_at.elapsed()).filter(|d| !d.is_zero()) else {
                         break;
                     };
@@ -652,8 +781,11 @@ impl Writer {
                 let batch: Vec<(f64, Offer)> = q.items.drain(..).collect();
                 q.held = 0;
                 q.busy = !batch.is_empty();
-                (batch, std::mem::take(&mut q.gap))
+                (std::mem::take(&mut q.seen), batch, std::mem::take(&mut q.gap))
             };
+            for sighting in seen {
+                sighting.unit();
+            }
             let tick_due = read_at.elapsed() >= period;
             fleetd_infra::dutyio::fold("front-record", || self.step(batch, gap, tick_due));
             if tick_due {
@@ -673,8 +805,10 @@ impl Writer {
         if gap > 0 {
             self.write(now(), vec![("gap", PyJson::int(gap as i64)), ("why", PyJson::str("the queue was full"))]);
         }
-        for (at, offer) in batch {
-            let doc = self.record(offer);
+        // Every caller's unit first, before any line's hashing: a caller that has its answer soon goes.
+        let units: Vec<String> = batch.iter().map(|(_, offer)| offer.from.as_ref().map_or("unknown", |from| from.unit()).to_owned()).collect();
+        for ((at, offer), unit) in batch.into_iter().zip(units) {
+            let doc = self.record(offer, unit);
             self.write(at, doc);
         }
         if tick_due {
@@ -713,7 +847,7 @@ impl Writer {
         self.knobs.allow.contains(&format!("{op}:{member}")) || (member != "answer" && self.knobs.allow.contains(&format!("{op}:*")))
     }
 
-    fn record(&self, offer: Offer) -> Vec<(&'static str, PyJson)> {
+    fn record(&self, offer: Offer, unit: String) -> Vec<(&'static str, PyJson)> {
         let op = offer.op.as_deref();
         let whole = op.is_some_and(|op| self.keeps_values(op));
         let answer: Option<Value> = if whole { serde_json::from_slice(&offer.body).ok() } else { None };
@@ -736,11 +870,18 @@ impl Writer {
             doc.push(("principal", PyJson::str(principal)));
             doc.push(("seat", PyJson::opt(seat.as_deref())));
         }
+        doc.push(("unit", PyJson::Str(unit)));
         if offer.no_key {
             doc.push(("no_key", PyJson::Bool(true)));
         }
         let members = offer.fields.iter().filter(|(name, _)| name.as_str() != "op");
         doc.push(("fields", PyJson::Object(members.clone().map(|(n, v)| (n.clone(), PyJson::int(canonical_len(v) as i64))).collect())));
+        if let Some(words) = fleetd_infra::duty::words(&offer.fields) {
+            doc.push(("shape", command_shape(&words)));
+        }
+        if let Some(form) = matches!(op, "hook" | "hook.policy").then(|| hook_form(&offer.fields)).flatten() {
+            doc.push(("hook", form));
+        }
         let values: Vec<(String, PyJson)> = members
             .clone()
             .filter(|(name, _)| name.as_str() != STRIP && self.allowed(op, name))
@@ -1089,7 +1230,7 @@ mod tests {
         let mut fields = Map::new();
         fields.insert("op".into(), Value::from("ping"));
         fields.insert("n".into(), Value::from(n));
-        Offer { op: Some("ping".into()), fields, caller: None, body: br#"{"ok":true}"#.to_vec(), request_bytes: 0, write: false, waits: false, deferred: false, joined: false, no_key: false, verb: None, io: None }
+        Offer { op: Some("ping".into()), fields, caller: None, from: None, body: br#"{"ok":true}"#.to_vec(), request_bytes: 0, write: false, waits: false, deferred: false, joined: false, no_key: false, verb: None, io: None }
     }
 
     fn full_day() -> Value {
@@ -1174,13 +1315,35 @@ mod tests {
             let mut call = ping(0);
             call.fields.insert("text".into(), Value::from("a private word"));
             call.body = br#"{"ok":true,"said":"a private answer"}"#.to_vec();
-            let line = dumps(&PyJson::Object(w.record(call).into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
+            let line = dumps(&PyJson::Object(w.record(call, "unknown".to_owned()).into_iter().map(|(k, v)| (k.to_owned(), v)).collect()));
             (line.contains("a private word"), line.contains("a private answer"))
         };
         assert_eq!(kept(serde_json::json!([])), (false, false));
         assert_eq!(kept(serde_json::json!(["other:*"])), (false, false));
         assert_eq!(kept(serde_json::json!(["ping:text"])), (true, false));
         assert_eq!(kept(serde_json::json!(["ping:answer"])), (false, true));
+    }
+
+    // danger: secret: the form of a call is its flag names, kinds and hook names, never a word anyone wrote
+    #[test]
+    fn the_form_of_a_call_never_holds_a_planted_secret() {
+        const PLANT: &str = "Zq7planted0value";
+        let rig = rig("form", full_day());
+        let w = Writer::new(Arc::clone(&rig.recorder(SETTINGS_S).shared), Knobs::read(&rig.paths().settings));
+        let line = |op: &str, fields: Value| {
+            let mut call = ping(0);
+            call.op = Some(op.into());
+            call.fields = fields.as_object().unwrap().clone();
+            dumps(&PyJson::Object(w.record(call, unit_of(std::process::id() as i32)).into_iter().map(|(k, v)| (k.to_owned(), v)).collect()))
+        };
+        let words = serde_json::json!(["task", "show", "task/12", "--as", PLANT, PLANT, format!("--token={PLANT}"), format!("--{PLANT}")]);
+        let command = line("cli.run", serde_json::json!({"words": words}));
+        assert!(!command.contains(PLANT) && command.contains(r#""flags":["--as","--token"]"#), "{command}");
+        let payload = serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": PLANT}});
+        let hook = line("hook", serde_json::json!({"event": PLANT, "payload": payload}));
+        assert!(!hook.contains(PLANT) && hook.contains(r#""tool":"Bash""#), "{hook}");
+        let named = line("hook", serde_json::json!({"event": "devin:PreToolUse", "payload": {"tool_name": "exec"}}));
+        assert!(named.contains(r#""event":"devin:PreToolUse","tool":"exec""#), "{named}");
     }
 
     #[test]
@@ -1618,6 +1781,7 @@ mod hardening_tests {
             op: Some("ping".into()),
             fields: Map::new(),
             caller: None,
+            from: None,
             body: br#"{"ok":true}"#.to_vec(),
             request_bytes: usize::MAX,
             write: false,
@@ -1659,6 +1823,7 @@ mod hardening_tests {
             op: Some("cli.run".into()),
             fields: fields.clone(),
             caller: None,
+            from: None,
             body: br#"{"error":"handler_deadline","ok":false}"#.to_vec(),
             request_bytes: 64,
             write: true,
@@ -1668,7 +1833,7 @@ mod hardening_tests {
             no_key: false,
             verb: Some("gate".into()),
             io: None,
-        });
+        }, "unknown".to_owned());
         assert!(first.iter().any(|(k, v)| *k == "verb" && matches!(v, PyJson::Str(s) if s == "gate")));
         assert!(!first.iter().any(|(k, _)| *k == "joined"), "initial try must omit joined");
 
@@ -1676,6 +1841,7 @@ mod hardening_tests {
             op: Some("cli.run".into()),
             fields,
             caller: None,
+            from: None,
             body: br#"{"error":"handler_deadline","ok":false}"#.to_vec(),
             request_bytes: 64,
             write: true,
@@ -1685,7 +1851,7 @@ mod hardening_tests {
             no_key: false,
             verb: Some("gate".into()),
             io: None,
-        });
+        }, "unknown".to_owned());
         assert!(joined.iter().any(|(k, v)| *k == "joined" && matches!(v, PyJson::Bool(true))));
         assert!(joined.iter().any(|(k, v)| *k == "verb" && matches!(v, PyJson::Str(s) if s == "gate")));
         writer.write(1_797_183_000.0, joined);

@@ -178,21 +178,7 @@ impl Console {
     /// Run on the existing fixed pool rather than starting a thread per request.
     /// A queued lookup that outlives its request never starts, or grants access.
     pub(super) fn lookup_device(&self, peer: SocketAddr) -> Option<DeviceMatch> {
-        let lookup = Arc::clone(self.owner_device.as_ref()?);
-        let deadline = std::time::Instant::now().checked_add(self.settings.request_timeout())?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if !self.fills.submit(Box::new(move || {
-            if std::time::Instant::now() < deadline {
-                let _ = tx.send(lookup(peer));
-            }
-        })) {
-            return None;
-        }
-        let result = rx
-            .recv_timeout(deadline.checked_duration_since(std::time::Instant::now())?)
-            .ok()?;
-        deadline.checked_duration_since(std::time::Instant::now())?;
-        result
+        look_up(self.owner_device.as_ref()?, &self.fills, self.settings.request_timeout(), peer)
     }
 
     // The separate owner form is available with the shipped inline policy.
@@ -289,6 +275,15 @@ impl Console {
         response
     }
 
+    pub(super) fn device_cookie_valid(
+        &self,
+        request: &HttpRequest,
+        device: &OwnerDevice,
+    ) -> bool {
+        let token = cookie_value(request.header("cookie"), "fleet_owner");
+        !token.is_empty() && self.authority.valid_device_cookie(&token, &device.binding)
+    }
+
     pub(super) fn device_write(
         &self,
         request: &HttpRequest,
@@ -300,6 +295,37 @@ impl Console {
         }
         self.device_cookie(request, device)
     }
+
+    /// Same checks as [`Self::device_write`], without extending the bound session or returning a cookie.
+    pub(super) fn device_write_no_renew(
+        &self,
+        request: &HttpRequest,
+        device: &OwnerDevice,
+        listener: ListenerKind,
+    ) -> bool {
+        same_page(request, listener)
+            && request.header("x-fleet-page").is_some_and(|t| token_equal(t, &self.write_token))
+            && self.device_cookie_valid(request, device)
+    }
+}
+
+/// [`Console::lookup_device`], also for who asks after its request is over.
+pub(super) fn look_up(lookup: &Lookup, fills: &crate::cache::FillPool, timeout: std::time::Duration, peer: SocketAddr) -> Option<DeviceMatch> {
+    let lookup = Arc::clone(lookup);
+    let deadline = std::time::Instant::now().checked_add(timeout)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if !fills.submit(Box::new(move || {
+        if std::time::Instant::now() < deadline {
+            let _ = tx.send(lookup(peer));
+        }
+    })) {
+        return None;
+    }
+    let result = rx
+        .recv_timeout(deadline.checked_duration_since(std::time::Instant::now())?)
+        .ok()?;
+    deadline.checked_duration_since(std::time::Instant::now())?;
+    result
 }
 
 // Host has already passed Console::admitted. Fetch metadata is not always sent

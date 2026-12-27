@@ -182,6 +182,9 @@ const OWNER_SELECTORS: readonly string[] = ["-u", "--euid", "-U", "--uid"];
 const KILLALL_FLAGS: readonly string[] = ["-e", "--exact", "-g", "--process-group", "-i", "--interactive",
   "-q", "--quiet", "-v", "--verbose", "-w", "--wait"];
 const KILLALL_VALUE: readonly string[] = ["-y", "--younger-than", "-o", "--older-than", "-n", "--ns", "-Z", "--context"];
+const KILLALL_LONG_VALUE_PREFIXES: readonly string[] = ["--younger-than=", "--older-than=", "--ns=", "--context="];
+const KILLALL_SHORT_FLAGS = "egiIlqrVvw";
+const KILLALL_SHORT_VALUE = "usyonZ";
 
 /** `_signal_zero(text)`: signal 0 delivers nothing. */
 function signalZero(text: string): boolean {
@@ -239,7 +242,7 @@ function pkillArgv(words: readonly ShellReadWord[], euid: () => string): ReachAr
   return { argv: own(argv, euid) };
 }
 
-/** `_killall_count(words)`: per name, a `pgrep` argv; the total is the fact's answer for each. */
+/** `_killall_count(words)`: per name, a `pgrep` argv; or `["-u", user]` when `-u`/`--user` is given with no name. */
 function killallArgvs(words: readonly ShellReadWord[], euid: () => string): ReachArgv[] | { readonly why: string } {
   let regexp = false, nocase = false, operands = false;
   let user: string | null = null;
@@ -261,22 +264,84 @@ function killallArgvs(words: readonly ShellReadWord[], euid: () => string): Reac
     if (text === "-l" || text === "--list" || text === "-V" || text === "--version") return [{ zero: true }];
     if (text === "-r" || text === "--regexp") {
       regexp = true;
-    } else if (text === "-I" || text === "--ignore-case") {
-      nocase = true;
-    } else if ((text === "-u" || text === "--user") && i + 1 < n) {
-      user = words[i + 1].text;
       i += 1;
-    } else if ((text === "-s" || text === "--signal") && i + 1 < n) {
-      if (signalZero(words[i + 1].text)) return [{ zero: true }];
-      i += 1;
-    } else if (KILLALL_VALUE.includes(text)) {
-      i += 1;
-    } else if (SIGNAL_WORD.test(text)) {
-      if (signalZero(text)) return [{ zero: true }];
-    } else if (!KILLALL_FLAGS.includes(text)) {
-      return { why: "an option this reader does not know" };
+      continue;
     }
-    i += 1;
+    if (text === "-I" || text === "--ignore-case") {
+      nocase = true;
+      i += 1;
+      continue;
+    }
+    if (text === "-u" || text === "--user") {
+      if (i + 1 < n && words[i + 1].text.length > 0) user = words[i + 1].text;
+      i += 2;
+      continue;
+    }
+    if (text.startsWith("--user=")) {
+      const val = text.slice("--user=".length);
+      if (val.length > 0) user = val;
+      i += 1;
+      continue;
+    }
+    if (text === "-s" || text === "--signal") {
+      if (i + 1 < n && signalZero(words[i + 1].text)) return [{ zero: true }];
+      i += 2;
+      continue;
+    }
+    if (text.startsWith("--signal=")) {
+      if (signalZero(text.slice("--signal=".length))) return [{ zero: true }];
+      i += 1;
+      continue;
+    }
+    if (KILLALL_VALUE.includes(text)) {
+      i += 2;
+      continue;
+    }
+    if (KILLALL_LONG_VALUE_PREFIXES.some((p) => text.startsWith(p))) {
+      i += 1;
+      continue;
+    }
+    if (SIGNAL_WORD.test(text)) {
+      if (signalZero(text)) return [{ zero: true }];
+      i += 1;
+      continue;
+    }
+    if (KILLALL_FLAGS.includes(text)) {
+      i += 1;
+      continue;
+    }
+    if (!text.startsWith("--") && text.length > 1) {
+      const letters = text.slice(1);
+      let consumedNext = false;
+      for (let at = 0; at < letters.length; at++) {
+        const letter = letters[at];
+        if (letter === "l" || letter === "V") return [{ zero: true }];
+        if (letter === "r") {
+          regexp = true;
+        } else if (letter === "I") {
+          nocase = true;
+        } else if (KILLALL_SHORT_VALUE.includes(letter)) {
+          const rest = letters.slice(at + 1);
+          const val = rest.length > 0 ? rest : (i + 1 < n ? words[i + 1].text : "");
+          if (rest.length === 0) consumedNext = true;
+          if (letter === "u" && val.length > 0) {
+            user = val;
+          } else if (letter === "s" && val.length > 0 && signalZero(val)) {
+            return [{ zero: true }];
+          }
+          break;
+        } else if (!KILLALL_SHORT_FLAGS.includes(letter)) {
+          return { why: "an option this reader does not know" };
+        }
+      }
+      i += consumedNext ? 2 : 1;
+      continue;
+    }
+    return { why: "an option this reader does not know" };
+  }
+  if (names.length === 0) {
+    if (user !== null) return [{ argv: own(["-u", user], euid) }];
+    return [];
   }
   const out: ReachArgv[] = [];
   for (const name of names) {
@@ -429,10 +494,205 @@ interface JudgeCmd {
   readonly args: readonly ShellReadWord[];
 }
 
+/** The identity words that name the caller: $USER, $LOGNAME, $UID, $EUID (with or without braces), $(id -u), $(id -un), $(whoami), and backtick forms. */
+const IDENTITY_WORDS: readonly string[] = [
+  "$USER", "${USER}", "$LOGNAME", "${LOGNAME}", "$UID", "${UID}", "$EUID", "${EUID}",
+  "$(id -u)", "$(id -un)", "$(whoami)",
+  "`id -u`", "`id -un`", "`whoami`",
+];
+
+/** True when `word` is a dynamic expansion whose whole text is one of `IDENTITY_WORDS` (never a literal `'$USER'`). */
+function isIdentityWord(word: ShellReadWord): boolean {
+  return word.dynamic && !word.glob && IDENTITY_WORDS.includes(word.text);
+}
+
+/** Emit a flag and its following argument, replacing the argument with `euid()` when `isOwner` and it is an identity word. */
+function copyOptionValue(
+  out: ShellReadWord[],
+  args: readonly ShellReadWord[],
+  i: number,
+  isOwner: boolean,
+  euid: () => string,
+): readonly [number, boolean] {
+  out.push(args[i]);
+  if (i + 1 >= args.length) return [i + 1, false];
+  if (isOwner && isIdentityWord(args[i + 1])) {
+    out.push(literalWord(euid()));
+    return [i + 2, true];
+  }
+  out.push(args[i + 1]);
+  return [i + 2, false];
+}
+
+/** Match an attached owner-selector word (`--euid=$USER`, `--user=$USER`, `-u$USER`) whose prefix is strictly literal. */
+function attachedOwnerFlag(word: ShellReadWord, prefixes: readonly string[]): string | null {
+  if (!word.dynamic || word.glob) return null;
+  for (const prefix of prefixes) {
+    if (word.literal_prefix === prefix && word.text.startsWith(prefix) && IDENTITY_WORDS.includes(word.text.slice(prefix.length))) {
+      return prefix.endsWith("=") ? prefix.slice(0, -1) : prefix;
+    }
+  }
+  return null;
+}
+
+function settleIdentityWords(host: Host, program: string, args: readonly ShellReadWord[]): readonly ShellReadWord[] {
+  const n = args.length;
+  let cachedEuid: string | null = null;
+  const euid = (): string => {
+    if (cachedEuid === null) cachedEuid = host.fact("pkill.euid");
+    return cachedEuid;
+  };
+  let changed = false;
+  const out: ShellReadWord[] = [];
+  let i = 0;
+
+  if (program === KILLALL) {
+    while (i < n) {
+      const word = args[i];
+      const text = word.text;
+      if (!word.dynamic && text === "--") {
+        out.push(...args.slice(i));
+        break;
+      }
+      if (!word.dynamic && SIGNAL_WORD.test(text)) {
+        out.push(word);
+        i += 1;
+        continue;
+      }
+      if (!word.dynamic && (text === "-u" || text === "--user")) {
+        const [next, hit] = copyOptionValue(out, args, i, true, euid);
+        changed = changed || hit;
+        i = next;
+        continue;
+      }
+      const flag = attachedOwnerFlag(word, ["--user=", "-u"]);
+      if (flag !== null) {
+        out.push(literalWord(flag), literalWord(euid()));
+        changed = true;
+        i += 1;
+        continue;
+      }
+      if (!word.dynamic && (KILLALL_VALUE.includes(text) || text === "-s" || text === "--signal")) {
+        const [next] = copyOptionValue(out, args, i, false, euid);
+        i = next;
+        continue;
+      }
+      if (text.startsWith("-") && !text.startsWith("--") && text.length > 1) {
+        const letters = text.slice(1);
+        let handled = false;
+        for (let at = 0; at < letters.length; at++) {
+          const letter = letters[at];
+          if (KILLALL_SHORT_VALUE.includes(letter)) {
+            const isOwner = letter === "u";
+            const rest = letters.slice(at + 1);
+            const prefix = text.slice(0, 1 + at + 1);
+            if (rest.length === 0) {
+              if (!word.dynamic && isOwner && i + 1 < n && isIdentityWord(args[i + 1])) {
+                if (at > 0) out.push(literalWord("-" + letters.slice(0, at)));
+                out.push(literalWord("-u"), literalWord(euid()));
+                changed = true;
+                i += 2;
+              } else if (!word.dynamic) {
+                const [next] = copyOptionValue(out, args, i, false, euid);
+                i = next;
+              } else {
+                out.push(word);
+                i += 1;
+              }
+            } else if (isOwner && word.dynamic && !word.glob && word.literal_prefix === prefix && IDENTITY_WORDS.includes(rest)) {
+              if (at > 0) out.push(literalWord("-" + letters.slice(0, at)));
+              out.push(literalWord("-u"), literalWord(euid()));
+              changed = true;
+              i += 1;
+            } else {
+              out.push(word);
+              i += 1;
+            }
+            handled = true;
+            break;
+          }
+          if (!KILLALL_SHORT_FLAGS.includes(letter)) break;
+        }
+        if (handled) continue;
+      }
+      out.push(word);
+      i += 1;
+    }
+    return changed ? out : args;
+  }
+
+  while (i < n) {
+    const word = args[i];
+    const text = word.text;
+    if (!word.dynamic && text === "--") {
+      out.push(...args.slice(i));
+      break;
+    }
+    if (!word.dynamic && SIGNAL_WORD.test(text)) {
+      out.push(word);
+      i += 1;
+      continue;
+    }
+    if (!word.dynamic && TAKES_VALUE.includes(text)) {
+      const [next, hit] = copyOptionValue(out, args, i, OWNER_SELECTORS.includes(text), euid);
+      changed = changed || hit;
+      i = next;
+      continue;
+    }
+    const flag = attachedOwnerFlag(word, ["--euid=", "--uid="]);
+    if (flag !== null) {
+      out.push(literalWord(flag), literalWord(euid()));
+      changed = true;
+      i += 1;
+      continue;
+    }
+    if (text.startsWith("-") && !text.startsWith("--") && text.length > 1) {
+      const letters = text.slice(1);
+      let handled = false;
+      for (let at = 0; at < letters.length; at++) {
+        const letter = letters[at];
+        if (!SHORT_VALUE.includes(letter)) continue;
+        const isOwner = letter === "u" || letter === "U";
+        const rest = letters.slice(at + 1);
+        const prefix = text.slice(0, 1 + at + 1);
+        if (rest.length === 0) {
+          if (!word.dynamic && isOwner && i + 1 < n && isIdentityWord(args[i + 1])) {
+            if (at > 0) out.push(literalWord("-" + letters.slice(0, at)));
+            out.push(literalWord("-" + letter), literalWord(euid()));
+            changed = true;
+            i += 2;
+          } else if (!word.dynamic) {
+            const [next] = copyOptionValue(out, args, i, false, euid);
+            i = next;
+          } else {
+            out.push(word);
+            i += 1;
+          }
+        } else if (isOwner && word.dynamic && !word.glob && word.literal_prefix === prefix && IDENTITY_WORDS.includes(rest)) {
+          if (at > 0) out.push(literalWord("-" + letters.slice(0, at)));
+          out.push(literalWord("-" + letter), literalWord(euid()));
+          changed = true;
+          i += 1;
+        } else {
+          out.push(word);
+          i += 1;
+        }
+        handled = true;
+        break;
+      }
+      if (handled) continue;
+    }
+    out.push(word);
+    i += 1;
+  }
+  return changed ? out : args;
+}
+
 function judgeCommands(host: Host, commands: readonly JudgeCmd[], unsettled: [string, string][]): Verdict | null {
   for (const c of commands) {
     if (!MATCHERS.includes(c.program)) continue;
-    const pattern = readPattern(c.args);
+    const args = settleIdentityWords(host, c.program, c.args);
+    const pattern = readPattern(args);
     if (pattern.dynamic) {
       // Either the pattern is computed, or a computed word may have been the `-f` itself. Both are UNKNOWN, and UNKNOWN
       // is unsettled, never a refusal.
@@ -440,7 +700,7 @@ function judgeCommands(host: Host, commands: readonly JudgeCmd[], unsettled: [st
       continue;
     }
     if (pattern.text === null) {
-      const refused = reachRefusal(host, c.program, c.origin, c.args);
+      const refused = reachRefusal(host, c.program, c.origin, args);
       if (refused) return refused;
       continue;
     }
@@ -459,12 +719,13 @@ function judgeCommands(host: Host, commands: readonly JudgeCmd[], unsettled: [st
           "command line, or use `" + c.program + " -x NAME`.",
       };
     }
-    const refused = reachRefusal(host, c.program, c.origin, c.args);
+    const refused = reachRefusal(host, c.program, c.origin, args);
     if (refused) return refused;
   }
   for (const c of commands) {
     if (c.program === KILLALL) {
-      const refused = reachRefusal(host, c.program, c.origin, c.args);
+      const args = settleIdentityWords(host, c.program, c.args);
+      const refused = reachRefusal(host, c.program, c.origin, args);
       if (refused) return refused;
     }
   }

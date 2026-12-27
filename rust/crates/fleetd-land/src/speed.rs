@@ -112,7 +112,7 @@ impl SpeedState {
                         self.prev_behind = Some((*round, at_ms));
                     } else if did.starts_with(watch::BEGINS) {
                         self.prev_behind = Some((0, at_ms));
-                    } else if did.starts_with(behind::NO_ROUND) || did.starts_with(watch::OFF) {
+                    } else if did.starts_with(behind::NO_ROUND) || did.starts_with(watch::OFF) || did.starts_with(behind::WAIT) {
                         self.prev_behind = None;
                     } else if !did.starts_with("still ") {
                         self.prev_behind = Some((*round, at_ms));

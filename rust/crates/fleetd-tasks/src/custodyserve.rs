@@ -2183,7 +2183,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demohc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demojc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2195,7 +2195,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demohc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demojc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -34,6 +34,7 @@ pub(crate) struct Going {
     pub trouble: Option<String>,
     /// The helper places it leaves free while tasks wait, where that is so.
     pub idle: Option<String>,
+    pub promises: Vec<(String, String)>,
 }
 
 /// "How it is going": a row an agent, which opens its lane at the box where he writes; then the way to every agent.
@@ -49,6 +50,14 @@ pub(crate) fn going(agents: &[Going]) -> String {
         );
         if let Some(why) = &a.trouble { let _ = write!(out, "<p class=\"bad\">{why}</p>"); }
         if let Some(idle) = &a.idle { let _ = write!(out, "<p class=\"idle\">{}</p>", esc(idle)); }
+        if !a.promises.is_empty() {
+            let items: Vec<String> = a
+                .promises
+                .iter()
+                .map(|(age, sentence)| format!("{} <small>({} ago)</small>", esc(sentence), esc(age)))
+                .collect();
+            let _ = write!(out, "<p class=\"promises\"><b>Open promises:</b> {}</p>", items.join("; "));
+        }
         out.push_str("</div>");
     }
     out + "</div><p><a href=\"/seats\">All agents</a></p>"

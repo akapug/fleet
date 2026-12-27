@@ -7,7 +7,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         // Every keep flag is named, beside the bounds its value is held to: the accepted shape is the same whether the
         // caller named a flag or not, so a refusal never shows a usage that does not offer what it refuses.
         let bounds = crate::foldcarry::keep_bounds_lines();
-        let mut shape = String::from("[--dry-run] [--switch]");
+        let mut shape = String::from("[--dry-run] [--switch] [--recipe <name>]");
         for flag in &crate::foldcarry::keep_flag_words() {
             let found = bounds.iter().find(|line| line.starts_with(&format!("{flag} ")));
             let line: String = match found {
@@ -28,12 +28,24 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Err(why) => return CliAnswer::refuse(2, format!("fleet seat fold: {why}; {}", usage())),
     };
     let (rest, from) = crate::foldcarry::take_flag(&rest);
+    let (rest, recipe, recipe_err) = take_recipe(&rest);
+    if let Some(why) = recipe_err {
+        return CliAnswer::refuse(2, format!("fleet seat fold: {why}; {}", usage()));
+    }
+    if let Some(name) = recipe.as_deref() {
+        if let Err(why) = crate::fold::recipe_of(Some(&json!({"recipe": name}))) {
+            return CliAnswer::refuse(2, format!("fleet seat fold: {why}; {}", usage()));
+        }
+    }
     let Scan::Words(words, flags) = parse(&rest, &["--dry-run", "--json", "--switch"]) else {
         // A flag this verb does not take (an unbuilt mode, a typo) is named back, so the caller sees the accepted form.
         return CliAnswer::refuse(2, format!("fleet seat fold: that flag is not taken; {}", usage()));
     };
-    if !keep.is_empty() && (from.is_some() || words.first().map(String::as_str) == Some("status")) {
-        return CliAnswer::refuse(2, format!("fleet seat fold: a keep flag shapes a fold, and neither --from-session nor status makes one; {}", usage()));
+    if (!keep.is_empty() || recipe.is_some()) && (from.is_some() || words.first().map(String::as_str) == Some("status")) {
+        return CliAnswer::refuse(2, format!("fleet seat fold: a keep flag or --recipe shapes a fold, and neither --from-session nor status makes one; {}", usage()));
+    }
+    if !keep.is_empty() && recipe.is_some() {
+        return CliAnswer::refuse(2, format!("fleet seat fold: --keep-* flags tune the legacy fold's windows; --recipe fresh keeps its own rule; {}", usage()));
     }
     let as_json = flags.contains("--json");
     if words.first().map(String::as_str) == Some("status") {
@@ -216,7 +228,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         stats: Default::default(), walk: Value::Null, est: 0, real: 0, src_chars: 0, fold_chars: 0,
         fold_signature_chars: 0, per_char: 0.0, per_signature_char: 0.0, requests: 0, dropped_payloads: 0,
         lean: None, expert: None, carried: None, reports: Vec::new(), beacon_wakes: 0, carried_crons: Vec::new(),
-        source_window: None,
+        source_window: None, fresh: false,
     };
     // The child's job (foldchild::answer_for reads exactly these; a placing job also crate::foldplace::Place::of's).
     let mut job = json!({"source": path.to_string_lossy(), "new_id": new_id, "made_at": made_at, "inputs": inputs,
@@ -230,6 +242,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
                              "journal_dir": journal_dir,
                              "lean_options": lean_options,
                              "expert_pack_max_bytes": expert_pack_max_bytes,
+                             "recipe": recipe,
                          }, "carried": carried});
     let owner_record = fleetd_infra::ownerwords::record_path(
         &duty.global_dir,
@@ -338,6 +351,33 @@ fn fold_job(duty: &SeatsDuty, seat: &str, kind: &str, limits: &crate::foldjob::L
 /// `fleet seat fold <seat> --from-session [<id>]` (crate::foldcarry): an earlier conversation of the seat, the one named or
 /// its record's `session_prev`, read through `cv distill` in a fold job and cut to a carry file, and the one line that names
 /// it typed into the seat's pane (a dry run says the line and types nothing). The earlier conversation is never resumed.
+/// Take `--recipe <name>` and `--recipe=<name>` out of the fold verb's words: `(rest, recipe, error)`.
+/// `parse` knows flags, not values, so the pair is lifted first, the way `take_flag` lifts `--from-session`.
+fn take_recipe(rest: &[String]) -> (Vec<String>, Option<String>, Option<String>) {
+    let (mut words, mut recipe, mut i) = (Vec::new(), None, 0);
+    while i < rest.len() {
+        let word = rest[i].as_str();
+        if let Some(name) = word.strip_prefix("--recipe=") {
+            if name.is_empty() {
+                return (words, recipe, Some("--recipe= needs a recipe name".to_owned()));
+            }
+            recipe = Some(name.to_owned());
+        } else if word == "--recipe" {
+            match rest.get(i + 1).filter(|next| !next.starts_with("--")) {
+                Some(name) => {
+                    recipe = Some(name.clone());
+                    i += 1;
+                }
+                None => return (words, recipe, Some("--recipe needs a recipe name".to_owned())),
+            }
+        } else {
+            words.push(rest[i].clone());
+        }
+        i += 1;
+    }
+    (words, recipe, None)
+}
+
 fn seat_carry(duty: &SeatsDuty, seat: &str, named: Option<String>, dry: bool, as_json: bool) -> CliAnswer {
     let verb = "fleet seat fold --from-session";
     let Some(record) = duty.register().get_map(seat).ok().flatten() else {

@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::changes_cache::{py_eq_fingerprint, words_added};
 use super::products::Product;
@@ -48,8 +48,9 @@ pub(super) struct SwingRow {
     pub product: String,
     pub project: Option<String>,
     pub op: String,
-    pub from: String,
-    pub to: String,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub span: Option<(PathBuf, u64, u32)>,
     pub who: Option<String>,
     pub why: String,
     pub was_fp: [u8; 32],
@@ -120,13 +121,20 @@ fn returns_of(mut rows: Vec<SwingRow>, key: String) -> Vec<Swing> {
         held.insert(row.was_fp, (row.ts.clone(), row.why.clone()));
         held.insert(row.new_fp, (row.ts.clone(), row.why.clone()));
         let Some((was_ts, was_why)) = came_back else { continue };
+        let (from, to) = match (row.from, row.to) {
+            (Some(f), Some(t)) => (f, t),
+            _ => row
+                .span
+                .and_then(|(p, at, len)| super::changes_cache::read_repr_pair_at(&p, at, len))
+                .unwrap_or_default(),
+        };
         out.push(Swing {
             key: key.clone(),
             ts: row.ts,
             product: row.product,
             op: row.op,
-            from: row.from,
-            to: row.to,
+            from,
+            to,
             who: row.who.unwrap_or_default(),
             why: row.why,
             was_ts,
@@ -153,6 +161,7 @@ fn rows_by_key(path: &Path) -> BTreeMap<String, Vec<SwingRow>> {
                         who: row.who.clone(),
                         from: hist.change_from.clone(),
                         to: hist.change_to.clone(),
+                        span: hist.change_from.is_none().then(|| (path.to_path_buf(), hist.line_at, hist.line_len)),
                         why: hist.why.clone(),
                         was_fp: row.was_fp,
                         new_fp: row.new_fp,
@@ -192,8 +201,9 @@ fn rows_by_key(path: &Path) -> BTreeMap<String, Vec<SwingRow>> {
             product: text("product"),
             project: obj.get("project").and_then(Value::as_str).map(str::to_string),
             op: obj.get("op").or_else(|| obj.get("action")).and_then(Value::as_str).unwrap_or("").to_string(),
-            from: val::repr_py(was),
-            to: val::repr_py(new),
+            from: Some(val::repr_py(was)),
+            to: Some(val::repr_py(new)),
+            span: None,
             who: obj.get("who").or_else(|| obj.get("by")).and_then(Value::as_str).map(str::to_string),
             why,
             was_fp: py_eq_fingerprint(was),
@@ -210,6 +220,55 @@ fn rows_by_key(path: &Path) -> BTreeMap<String, Vec<SwingRow>> {
 
 /// The writes of `key` in one product's settings ledger, oldest first, for the host (`project` None) or one project: a refused write and a dial's reading back are none.
 pub fn changes_of(ledger: &Path, product: &str, key: &str, project: Option<&str>) -> Vec<Json> {
+    match super::changes_cache::load(ledger) {
+        Ok(super::changes_cache::LedgerRead::Absent) | Err(_) => return Vec::new(),
+        Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
+            let Some(items) = cached.change_rows_by_key.get(key) else {
+                return Vec::new();
+            };
+            let spans: Vec<(u64, u32)> = items
+                .iter()
+                .filter(|row| row.changes_of_eligible && row.project.as_deref() == project)
+                .filter_map(|row| {
+                    let hist = cached.history.get(row.history_idx)?;
+                    if hist.product.as_deref().is_none_or(|p| p.is_empty() || p == product) {
+                        Some((hist.line_at, hist.line_len))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if spans.is_empty() {
+                return Vec::new();
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            // fail-open-allow: a history that does not open offers no earlier value; the write and the form work as before
+            let Ok(file) = fleetd_infra::fs::open_no_follow(ledger, &mut opts, true) else {
+                return Vec::new();
+            };
+            if !file.metadata().is_ok_and(|m| m.is_file()) {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity(spans.len());
+            for (at, len) in spans {
+                let Some(raw) = super::changes_cache::read_line_span(&file, at, len) else {
+                    continue;
+                };
+                let Ok(text) = std::str::from_utf8(&raw) else {
+                    continue;
+                };
+                let Ok(row) = serde_json::from_str::<Json>(text.trim()) else {
+                    continue;
+                };
+                if row.get("change").and_then(Json::as_array).is_some_and(|c| c.len() == 2) {
+                    out.push(row);
+                }
+            }
+            return out;
+        }
+        Ok(super::changes_cache::LedgerRead::TooLarge) => {}
+    }
     // fail-open-allow: a history that does not open offers no earlier value; the write and the form work as before
     let Ok(file) = fs::File::open(ledger) else { return Vec::new() };
     let text = |row: &Json, field: &str| row.get(field).and_then(Json::as_str).unwrap_or("").to_owned();
@@ -319,6 +378,7 @@ pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
                         op: row.op.clone(),
                         from: hist.change_from.clone(),
                         to: hist.change_to.clone(),
+                        span: hist.change_from.is_none().then(|| (path.to_path_buf(), hist.line_at, hist.line_len)),
                         who: row.who.clone(),
                         why: hist.why.clone(),
                         was_fp: row.was_fp,
@@ -376,8 +436,9 @@ pub(super) fn read_rows(path: &Path, key: &str) -> Vec<SwingRow> {
             ts: text("ts"),
             product: text("product"),
             project: obj.get("project").and_then(Value::as_str).map(str::to_string),
-            from: val::repr_py(was),
-            to: val::repr_py(new),
+            from: Some(val::repr_py(was)),
+            to: Some(val::repr_py(new)),
+            span: None,
             who,
             why,
             was_fp: py_eq_fingerprint(was),

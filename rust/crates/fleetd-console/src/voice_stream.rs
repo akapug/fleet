@@ -640,7 +640,7 @@ pub(crate) fn parse_directive_line(raw: &str) -> Option<Directive> {
             if tail.is_empty() {
                 return None;
             }
-            // Handle sloppy `SEAT|fleet-democc-expert reason` or `project-a: project-a-lead reason`.
+            // Handle sloppy `SEAT|fleet-demodc-expert reason` or `project-a: project-a-lead reason`.
             let cleaned = strip_placeholder_prefix(tail);
             let (target, reason) = split_target_and_reason(&cleaned);
             if target.is_empty() {
@@ -896,6 +896,11 @@ pub(crate) fn is_cut_sentence(text: &str) -> bool {
         return true;
     }
     let ends_terminal = trimmed.ends_with('.') || trimmed.ends_with('?') || trimmed.ends_with('!');
+    // "... twelve hours or so" is an end, though it ends like half of one.
+    let norm = format!(" {}", crate::voice_call::normalize_sentence(trimmed));
+    if [" or so", " and so on", " and so forth", " or not", " or something"].iter().any(|end| norm.ends_with(end)) {
+        return false;
+    }
     let last_word = trimmed
         .trim_end_matches(|c: char| !c.is_alphanumeric() && c != '\'')
         .split_whitespace()
@@ -1293,6 +1298,17 @@ pub(crate) fn asked_whom(utterance: &str, receivers: &[String]) -> Option<String
     })
 }
 
+/// Whom his sentence speaks of, wherever the name stands in it: "is the harbor agent still working".
+pub(crate) fn named_in(utterance: &str, receivers: &[String]) -> Option<String> {
+    let norm = crate::voice_call::normalize_sentence(utterance);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    (0..words.len()).find_map(|at| {
+        let rest = &words[at..];
+        let article = usize::from(matches!(rest.first(), Some(&("the" | "my" | "our"))));
+        named_receiver(rest, receivers).map(|n| rest[article..n].join(" "))
+    })
+}
+
 /// "Check with the lead", "find out from worker one": an order to ask somebody that [`hand_on`] does not count as one.
 pub(crate) fn wants_somebody_asked(utterance: &str, receivers: &[String]) -> bool {
     let norm = crate::voice_call::normalize_sentence(utterance);
@@ -1499,10 +1515,10 @@ impl SpokenCap {
         Self { all: wants_it_all(asked), most, sentences: 0, words: 0, withheld: Vec::new() }
     }
 
-    /// Whether the next sentence of the answer is spoken; one that is not is withheld.
+    /// Whether the next sentence of the answer is spoken; one that is not, or that would go over the limit, is withheld.
     pub(crate) fn admits(&mut self, sentence: &str) -> bool {
         let count = sentence.split_whitespace().count();
-        if !self.all && (self.sentences >= MAX_SPOKEN_SENTENCES || self.words >= MAX_SPOKEN_WORDS || !self.fits(count)) {
+        if !self.all && (!self.withheld.is_empty() || self.sentences >= MAX_SPOKEN_SENTENCES || !self.fits(count, self.most.unwrap_or(MAX_SPOKEN_WORDS))) {
             self.withheld.push(sentence.to_owned());
             return false;
         }
@@ -1511,13 +1527,13 @@ impl SpokenCap {
         true
     }
 
-    fn fits(&self, count: usize) -> bool {
-        self.sentences == 0 || self.most.is_none_or(|most| self.words + count <= most)
+    fn fits(&self, count: usize, most: usize) -> bool {
+        self.sentences == 0 || self.words + count <= most
     }
 
     /// The answer is over: the short question to him it ended with, which is spoken after all, and the rest that is not.
     pub(crate) fn close(mut self) -> (Option<String>, String) {
-        let short = |count: usize| count <= MAX_CLOSING_QUESTION_WORDS && self.fits(count);
+        let short = |count: usize| count <= MAX_CLOSING_QUESTION_WORDS && self.most.is_none_or(|most| self.fits(count, most));
         let asks = self.withheld.last().is_some_and(|s| s.ends_with('?') && short(s.split_whitespace().count()));
         let question = if asks { self.withheld.pop() } else { None };
         (question, self.withheld.join(" "))
@@ -1539,6 +1555,39 @@ impl SpokenCap {
     }
 }
 
+/// A lead's answer to a report he asked for, up to this long, is read whole.
+const MOST_REPORT_SENTENCES: usize = 5;
+const MOST_REPORT_WORDS: usize = 110;
+
+/// `(read, rest)` of such an answer. What is held back of a longer one are its figures, never the things he asked for.
+pub(crate) fn cut_report(text: &str) -> (String, String) {
+    let all = crate::voice_call::split_sentences_for_dedup(text);
+    let words = |s: &str| s.split_whitespace().count();
+    let figures = |s: &str| {
+        let n = s.split_whitespace().filter(|w| w.chars().any(|c| c.is_ascii_digit())).count();
+        n >= 2 && n * 6 >= words(s)
+    };
+    let mut kept = vec![true; all.len()];
+    let over = |kept: &[bool]| {
+        let (n, total) = all.iter().zip(kept).filter(|(_, k)| **k).fold((0, 0), |(n, total), (s, _)| (n + 1, total + words(s)));
+        n > 1 && (n > MOST_REPORT_SENTENCES || total > MOST_REPORT_WORDS)
+    };
+    // The figures go first, from the last; only then whatever stands last.
+    for only_figures in [true, false] {
+        for at in (0..all.len()).rev() {
+            if over(&kept) && (!only_figures || figures(&all[at])) {
+                kept[at] = false;
+            }
+        }
+    }
+    let pick = |want: bool| all.iter().zip(&kept).filter(|(_, k)| **k == want).map(|(s, _)| s.as_str()).collect::<Vec<_>>().join(" ");
+    let (mut read, rest) = (pick(true), pick(false));
+    if !rest.is_empty() {
+        read = format!("{read} {MORE_LINE}");
+    }
+    (read, rest)
+}
+
 /// Of the sentences [`claims_agent_asked`] finds: one that says what was done before, not what is done now.
 pub(crate) fn claims_asked_before(sentence: &str) -> bool {
     let lower = sentence.to_lowercase().replace('\u{2019}', "'");
@@ -1548,7 +1597,10 @@ pub(crate) fn claims_asked_before(sentence: &str) -> bool {
 /// True when a spoken sentence claims we asked/passed to an agent (Contract §0e #2: hold back
 /// until the room row actually exists!).
 pub(crate) fn claims_agent_asked(sentence: &str) -> bool {
-    let lower = sentence.to_ascii_lowercase().replace('\u{2019}', "'");
+    let mut lower = sentence.to_ascii_lowercase().replace('\u{2019}', "'");
+    for his in ["you were asking ", "you're asking ", "you are asking ", "you asking "] {
+        lower = lower.replace(his, "");
+    }
     // "I'll tell the lead" is one too; "I'll tell you" and "I'll let you know" are not.
     const TELLS: &[&str] = &[
         "i'll tell ", "i will tell ", "i'm telling ", "telling the ", "i told ", "i've told ", "i'll let ", "i will let ", "i've let ", "i let ",
@@ -1580,7 +1632,7 @@ pub(crate) fn claims_agent_asked(sentence: &str) -> bool {
 }
 
 /// Strip leading articles and trailing space-separated role words (`"the gpu AI lead"` -> `"gpu AI"`)
-/// without altering hyphenated seat names like `"fleet-demowb-expert"`.
+/// without altering hyphenated seat names like `"fleet-demoxb-expert"`.
 pub(crate) fn strip_spoken_seat_qualifiers(raw: &str) -> String {
     let mut s = raw.trim().trim_start_matches('@').trim();
     loop {
@@ -1614,7 +1666,7 @@ pub(crate) fn strip_spoken_seat_qualifiers(raw: &str) -> String {
 /// `"LeadClaud"` -> `"lead-claude-next"`, `"the gpu AI lead"` -> `"gpu-ai-claude"`) strictly
 /// against the active routing table seats.
 ///
-/// Rejects nonexistent invented seats like `"fleet-demowb-expert"` (Contract §5) because generic
+/// Rejects nonexistent invented seats like `"fleet-demoxb-expert"` (Contract §5) because generic
 /// tokens (`fleet`, `expert`, `seat`, `lead`) do not count as distinguishing matches!
 pub(crate) fn match_seat_by_sound(requested: &str, valid_seats: &[String]) -> Option<String> {
     let raw_req = requested.trim().trim_start_matches('@').trim();
@@ -1779,7 +1831,7 @@ fn phonetic_key(s: &str) -> String {
     out
 }
 
-fn levenshtein(a: &str, b: &str) -> usize {
+pub(crate) fn levenshtein(a: &str, b: &str) -> usize {
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
@@ -2331,7 +2383,7 @@ mod tests {
         let mut p = TalkStreamParser::new();
         let mut ev = Vec::new();
         p.push("<think>secret plan</think>**Row a072830f** landed 3.5 MB/s.\n", &mut ev);
-        p.push("@pass SEAT|fleet-democc-expert check backlog\n", &mut ev);
+        p.push("@pass SEAT|fleet-demodc-expert check backlog\n", &mut ev);
         p.push("@look tasks --lander\n", &mut ev);
         p.push("@look lead project-a\n", &mut ev);
         p.push("@look said voice line\n", &mut ev);
@@ -2352,7 +2404,7 @@ mod tests {
         assert_eq!(
             passes[0],
             &StreamEvent::Directive(Directive::Pass(PassCmd {
-                target: "fleet-democc-expert".into(),
+                target: "fleet-demodc-expert".into(),
                 reason: "check backlog".into(),
             }))
         );
@@ -2369,8 +2421,8 @@ mod tests {
     fn match_seat_by_sound_matches_mishearings_and_rejects_nonexistent_seats() {
         let table = vec![
             "beta-claude-next".to_owned(),
-            "fleet-democc-expert".to_owned(),
-            "fleet-demoqc-expert".to_owned(),
+            "fleet-demodc-expert".to_owned(),
+            "fleet-demorc-expert".to_owned(),
             "harbor-neon".to_owned(),
             "project-a-platform-claude".to_owned(),
         ];
@@ -2383,7 +2435,7 @@ mod tests {
             Some("beta-claude-next")
         );
         // Nonexistent seat names must NEVER match land/seats expert!
-        assert_eq!(match_seat_by_sound("fleet-demowb-expert", &table), None);
+        assert_eq!(match_seat_by_sound("fleet-demoxb-expert", &table), None);
         assert_eq!(match_seat_by_sound("ghost-404", &table), None);
         // A common word is no name: his order would go out in his name to an agent he did not name.
         let short = ["harbor-neon", "wren-codex"].map(str::to_owned);
@@ -2456,7 +2508,7 @@ mod tests {
     // danger: reached-people: a row stands in his name that he did not order, and an agent acts on it
     #[test]
     fn only_an_order_of_his_goes_out_as_his_word() {
-        let names: Vec<String> = ["fleet-democc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
+        let names: Vec<String> = ["fleet-demodc-expert", "worker-one", "harbor-neon", "orchard-inc", "orchard", "meadow"].map(str::to_owned).to_vec();
         let his = [
             "Tell the fleet lead the README has to be half as long.",
             "Tell the lead I want the README shorter.",
@@ -2562,7 +2614,7 @@ mod tests {
         for words in ["I'll let the fleet lead know.", "I\u{2019}ll tell them now.", "Telling the lead now.", "I'll pass that on."] {
             assert!(claims_agent_asked(words), "{words}");
         }
-        for words in ["I'll tell you when it's back.", "I'll let you know.", "All tests are passing now."] {
+        for words in ["I'll tell you when it's back.", "I'll let you know.", "All tests are passing now.", "You were asking what to pack for the mountains.", "What were you asking about?"] {
             assert!(!claims_agent_asked(words), "{words}");
         }
     }

@@ -136,6 +136,31 @@ fn a_seat_question_is_told_on_its_own_moment_row() {
 }
 
 #[test]
+fn a_search_that_late_is_still_told_at_the_next_prompt() {
+    let host = host("seat-late");
+    let asked = json!({"session_id": "own-late", "prompt": "did we not already do this? the keeper blamed the newest land and reverted a good change",
+        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "ls"}});
+    host.history.seat_moment(&host.global, &host.settings, asked.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    // The seat's last tool result came before the search finished, so `note` had nothing to carry.
+    let running = std::mem::take(&mut *hold(&host.history.threads));
+    running.into_iter().for_each(|t| t.join().unwrap());
+    assert_eq!(host.events(), ["found"], "the finding is here and nobody was told of it: {:?}", host.events());
+    // The seat's next prompt is quiet, and asks nothing: it still hears what the search found.
+    let quiet = json!({"session_id": "own-late", "prompt": "land the change and report what landed",
+        "cwd": host.root.join("src/shop"), "tool_name": "Bash", "tool_input": {"command": "git status"}});
+    let carried = host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into()));
+    let carried = carried.expect("the seat's next prompt carries what the search found after its last call");
+    assert!(carried.contains("had work like this on 11-16"), "{carried}");
+    assert_eq!(host.events(), ["found", "told"], "the carried finding is said at the next prompt: {:?}", host.events());
+    assert_eq!(host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into())), None, "said once");
+    // And a day on, it is dropped rather than carried forever.
+    let who = seat_own("own-late");
+    hold(&host.history.callers).get_mut(&who).unwrap().ready = Some(Found { note: "stale".into(), ids: vec![], handles: vec![], at: Instant::now() - std::time::Duration::from_secs((CARRY_MAX_S + 1.0) as u64) });
+    assert_eq!(host.history.seat_moment(&host.global, &host.settings, quiet.as_object().unwrap(), crate::Event::UserPromptSubmit, Some("fleet-test".into())), None, "dropped after a day");
+    assert_eq!(host.events(), ["found", "told"], "nothing more is said: {:?}", host.events());
+}
+
+#[test]
 fn a_seat_filing_a_new_row_asks_too() {
     let host = host("seat-row");
     let payload = json!({"session_id": "own-row", "cwd": host.root.join("src/shop"), "tool_name": "Bash",
@@ -403,4 +428,26 @@ fn start_history_skips_tail_reads_for_nonmatching_candidates() {
     fs::write(&deep, format!("{muser}{end_row}{deep_pad}")).unwrap();
     let (_, ended) = search::ends(&deep).expect("deep tail must still find report inside 512 KiB");
     assert!(ended.contains("884208e473"), "deep tail missed report: {ended}");
+}
+
+/// danger: lost-data: past MAX_CALLERS, the inverted retain drops undelivered findings and keeps idle callers forever
+#[test]
+fn callers_eviction_keeps_ready_findings_and_drops_idle_callers() {
+    let host = host("evict");
+    {
+        let mut callers = hold(&host.history.callers);
+        for i in 0..MAX_CALLERS {
+            callers.insert(format!("idle-{i}"), Caller { begun: true, ..Caller::default() });
+        }
+        callers.insert(
+            "waiting".into(),
+            Caller {
+                begun: true,
+                ready: Some(Found { note: "prior finding".into(), ids: vec!["agent-1".into()], handles: vec![], at: Instant::now() }),
+                ..Caller::default()
+            },
+        );
+    }
+    assert_eq!(host.call(Some("waiting"), "ls").as_deref(), Some("prior finding"));
+    assert!(hold(&host.history.callers).len() < MAX_CALLERS, "idle callers must be evicted once MAX_CALLERS is reached");
 }

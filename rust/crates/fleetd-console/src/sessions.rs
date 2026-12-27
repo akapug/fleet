@@ -111,6 +111,17 @@ impl SessionStore {
         Ok(token)
     }
 
+    /// Verify both inputs without extending the session.
+    pub fn valid_bound(&self, token: &str, device: &str) -> bool {
+        if token.trim().is_empty() || device.trim().is_empty() {
+            return false;
+        }
+        let want = bound_key(&sha256_hex(token.as_bytes()), device);
+        let mut t = self.lock();
+        let now = prune(&mut t);
+        now > 0.0 && t.iter().any(|(h, _)| constant_eq(h.as_bytes(), want.as_bytes()))
+    }
+
     /// Verify both inputs on every use. Coalesce writes for half the bound TTL or
     /// one hour, whichever is shorter, so a page's requests do not each force a sync.
     pub fn renew_bound(&self, token: &str, device: &str) -> io::Result<bool> {

@@ -21,7 +21,7 @@ use fleetd_land::project::Kept;
 use fleetd_land::speed::{SpeedSamples, LAND_WINDOW, OUT_WINDOW, ROUND_WINDOW, WEEK_MS};
 use fleetd_land::watch::Silent;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -38,6 +38,12 @@ const QUIET_S: f64 = 600.0;
 const RED_LIES_MS: u64 = 600_000;
 /// So many lines of a red check's job go with the telling of it.
 const TOLD_LINES: usize = 12;
+/// Max source lines inspected from a finding's reported line (covers multi-line expressions).
+const BLAME_SPAN: usize = 16;
+/// Upper bound on one git blame or tree lookup in a project's land store.
+const BLAME_LIMIT: Duration = Duration::from_secs(15);
+/// Max uncached prior lint job logs read in one cold-start backward walk to locate when a finding first appeared.
+const PREV_LOG_PROBE_MAX: usize = 16;
 /// What the way out owes is read from the whole log, and this often.
 const OWES_MS: u64 = 600_000;
 /// A landing-speed metric over this multiple of its own 7-day baseline for `SLOW_LOOKS` consecutive looks is told once.
@@ -45,6 +51,68 @@ const SLOW_FACTOR: f64 = 1.5;
 const SLOW_LOOKS: u32 = 2;
 
 pub type Held = Arc<Mutex<Stands>>;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NotTestedBar {
+    pub max_landings: usize,
+    pub max_age_s: f64,
+}
+
+impl Default for NotTestedBar {
+    fn default() -> Self {
+        Self { max_landings: 20, max_age_s: 7200.0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MainBars {
+    /// Minutes from a test's first red on main to its green seen there, at the half and at nine of ten.
+    pub half_min: f64,
+    pub nine_min: f64,
+    /// Share of the minutes with no red test on main.
+    pub no_red_pct: f64,
+    /// Red spells over 15 minutes.
+    pub spells: u64,
+}
+
+impl Default for MainBars {
+    fn default() -> Self {
+        Self { half_min: 3.0, nine_min: 8.0, no_red_pct: 90.0, spells: 3 }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NotTested {
+    since: Option<Oid>,
+    landings: usize,
+    age_min: u64,
+    first_untested_ms: u64,
+}
+
+impl NotTested {
+    fn spell_key(&self) -> String {
+        self.since
+            .as_ref()
+            .map_or_else(|| format!("none-{}", self.first_untested_ms), |c| c.as_str().to_owned())
+    }
+
+    fn lead(&self, name: &str, head: &str) -> String {
+        let noun = if self.landings == 1 { "landing" } else { "landings" };
+        match &self.since {
+            Some(since) => format!(
+                "main NOT TESTED since {}, {} {noun} behind main of {name} (main at {head}, oldest untested {} min ago)",
+                since.as_str().get(..12).unwrap_or_default(),
+                self.landings,
+                self.age_min,
+            ),
+            None => format!(
+                "main NOT TESTED (no whole round has ended yet), {} {noun} on main of {name} (main at {head}, oldest untested {} min ago)",
+                self.landings,
+                self.age_min,
+            ),
+        }
+    }
+}
 
 /// What the watch holds of every project whose settings lie beside a log.
 #[derive(Debug, Default)]
@@ -67,6 +135,7 @@ struct Follow {
     why: Option<String>,
     /// Why no engine could start there, and since when.
     refused: Option<(f64, String)>,
+    lint_finding: Option<String>,
     /// Settled `PROJECT.json` stamp -> `(log_path, trunk)` so unchanged ticks skip re-reading `PROJECT.json`.
     settings_cache: Option<(FileStamp, PathBuf, String)>,
     /// Settled `(PROJECT.json stamp, land.next.projects words)` -> cached `starts` refusal reason.
@@ -94,6 +163,11 @@ impl Follow {
     fn day(&self, now: f64) -> [u64; 3] {
         let (end, day) = (ms(now), ms(now - DAY_S));
         let begin = self.watch.from.map_or(end, |from| from.max(day));
+        self.window_minutes(begin, end, now)
+    }
+
+    /// Of one window [begin, end], in whole minutes: red, neither red nor known, and covered by the log at all.
+    fn window_minutes(&self, begin: u64, end: u64, now: f64) -> [u64; 3] {
         let minutes = |mut spans: Vec<(u64, u64)>| {
             spans.sort_unstable();
             let (mut sum, mut at) = (0, begin);
@@ -103,14 +177,73 @@ impl Follow {
             }
             sum / 60_000
         };
-        let mut red = self.watch.reds.mended.clone();
+        let mut red = self.watch.reds.mended.iter().filter(|&&(from, _)| from < end).cloned()
+            .collect::<Vec<_>>();
         red.extend(self.watch.reds.open.iter().map(|r| (r.since_ms, end)));
         let mut both = [red.clone(), self.watch.quiet.clone()].concat();
-        if now - s(self.watch.to) > QUIET_S {
+        if now - s(self.watch.to) > QUIET_S && end > self.watch.to {
             both.push((self.watch.to, end));
         }
         let red = minutes(red);
         [red, minutes(both) - red, end.saturating_sub(begin) / 60_000]
+    }
+
+    fn window_spells(&self, reds: &[OpenRed], check: Option<&(u64, String)>, begin: u64, end: u64) -> (u64, u64) {
+        let mut spans: Vec<(u64, u64)> = self.watch.reds.mended.iter()
+            .map(|&(from, to)| (from.max(begin), to.min(end)))
+            .chain(reds.iter().map(|r| (r.since_ms.max(begin), end)))
+            .chain(check.map_or_else(Vec::new, |(at_ms, _)| vec![((*at_ms).max(begin), end)]))
+            .filter(|(from, to)| from < to)
+            .collect();
+        spans.sort_unstable();
+        let (mut spells, mut over, mut cur) = (0u64, 0u64, None::<(u64, u64)>);
+        for (from, to) in spans {
+            match &mut cur {
+                Some((_, open_to)) if from <= *open_to => *open_to = (*open_to).max(to),
+                _ => {
+                    if let Some((f0, t0)) = cur.take() {
+                        spells += 1;
+                        over += u64::from(t0 - f0 > 15 * 60_000);
+                    }
+                    cur = Some((from, to));
+                }
+            }
+        }
+        if let Some((f0, t0)) = cur.take() {
+            spells += 1;
+            over += u64::from(t0 - f0 > 15 * 60_000);
+        }
+        (spells, over)
+    }
+
+    fn window_bars(&self, reds: &[OpenRed], check: Option<&(u64, String)>, begin: u64, end: u64, now: f64, bars: &MainBars) -> String {
+        // The replay begins at `from`; a window wholly before it was never read. A window that reaches into it
+        // reads from its beginning, and the minutes before that are unknown, never covered.
+        if self.watch.from.is_none_or(|from| from >= end) {
+            return "unknown".to_owned();
+        }
+        let begin = begin.max(self.watch.from.unwrap_or(begin));
+        let [red, unknown, covered] = self.window_minutes(begin, end, now);
+        let mut greens: Vec<f64> = self.watch.reds.mended.iter()
+            .filter(|&&(from, _)| from >= begin && from < end)
+            .map(|&(from, to)| (to.saturating_sub(from)) as f64 / 60_000.0)
+            .collect();
+        greens.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let at = |q: f64| {
+            let i = ((q * greens.len() as f64).ceil() as usize).clamp(1, greens.len());
+            greens[i - 1]
+        };
+        let half = if greens.is_empty() { "unknown".to_owned() } else { format!("{:.0} min", at(0.5)) };
+        let nine = if greens.is_empty() { "unknown".to_owned() } else { format!("{:.0} min", at(0.9)) };
+        let no_red = if covered == 0 {
+            "unknown".to_owned()
+        } else {
+            let free = covered.saturating_sub(red).saturating_sub(unknown);
+            format!("{:.0}% (bar {:.0}%)", 100.0 * free as f64 / covered as f64, bars.no_red_pct)
+        };
+        let (_spells, over15) = self.window_spells(reds, check, begin, end);
+        format!("half {half} (bar {:.0} min), nine-of-ten {nine} (bar {:.0} min), no-red {no_red}, spells over 15 min {over15} (bar {})",
+            bars.half_min, bars.nine_min, bars.spells)
     }
 
     fn still(&self, now: f64) -> Vec<String> {
@@ -135,10 +268,35 @@ impl Follow {
         [self.still(now), self.last_one(now).into_iter().collect(), self.owes.1.clone()].concat()
     }
 
-    /// The rest of the green line: how many of the head's listed tests have an answer that holds
+    fn head_short(&self) -> &str {
+        self.watch.head_commit.as_ref().map_or_else(
+            || self.watch.landed.last().map_or("a main where nothing has landed yet", |l| l.commit.as_str().get(..12).unwrap_or_default()),
+            |c| c.as_str().get(..12).unwrap_or_default(),
+        )
+    }
+
+    fn not_tested(&self, now: f64, bar: NotTestedBar) -> Option<NotTested> {
+        let lag = &self.watch.round_lag;
+        if lag.own_tests || lag.landings == 0 {
+            return None;
+        }
+        let first_untested_ms = lag.first_untested_ms?;
+        let age_ms = ms(now).saturating_sub(first_untested_ms);
+        if lag.landings <= bar.max_landings && age_ms <= ms(bar.max_age_s) {
+            return None;
+        }
+        Some(NotTested {
+            since: lag.since.clone(),
+            landings: lag.landings,
+            age_min: age_ms / 60_000,
+            first_untested_ms,
+        })
+    }
+
+    /// The rest of the green or not-tested line: how many of the head's listed tests have an answer that holds
     /// there, and how the last whole round of tests behind ended. "Green" is no test red; this says
     /// how much of the head is actually answered, so a head with half its answers never reads whole.
-    fn green_said(&self, now: f64) -> String {
+    fn round_said(&self, now: f64, allow_green: bool) -> String {
         let answered = match &self.watch.head_stand {
             Some(stand) => format!(", {} of {} have answered there", stand.tests - stand.red.len() - stand.open.len(), stand.tests),
             None => ", its tests are not listed yet".to_owned(),
@@ -148,7 +306,7 @@ impl Follow {
                 let outcome = if t.red > 0 {
                     format!("{} red", t.red)
                 } else if t.due == 0 && t.late == 0 && t.unanswered == 0 && t.skipped == 0 {
-                    "green".to_owned()
+                    if allow_green { "green".to_owned() } else { "all passed".to_owned() }
                 } else {
                     format!("{} of {} answered, {} due", ended.answered, ended.asked, t.due)
                 };
@@ -156,7 +314,14 @@ impl Follow {
             }
             None => "; no whole round has ended yet".to_owned(),
         };
-        format!("{answered}{round}")
+        let wait = match self.watch.behind_wait.as_deref() {
+            Some(did) => match fleetd_land::behind::wait_until(did) {
+                Some(at_ms) => format!("; next round at the earliest {}, nothing is red", pt(at_ms, now)),
+                None => format!("; {did}"),
+            },
+            None => String::new(),
+        };
+        format!("{answered}{round}{wait}")
     }
 }
 
@@ -270,10 +435,16 @@ impl Stands {
                     follow.settings_cache = after_settled.map(|st| (st, kept.log.clone(), kept.project.trunk.clone()));
                     follow.sync_log(&kept.log, kept.project.trunk, now_ms, left_after_ms);
                 }
-                Err(Fault(why)) => {
-                    follow.settings_cache = None;
-                    follow.why = Some(format!("RED: {why}"));
-                }
+                Err(Fault(why)) => match crate::land::stand::without_file(fleet_home, &name) {
+                    Ok((log, trunk)) => {
+                        follow.settings_cache = after_settled.map(|st| (st, log.clone(), trunk.clone()));
+                        follow.sync_log(&log, trunk, now_ms, left_after_ms);
+                    }
+                    Err(_) => {
+                        follow.settings_cache = None;
+                        follow.why = Some(format!("RED: {why}"));
+                    }
+                },
             }
             let starts_err = match &raw {
                 Ok(bytes) => {
@@ -290,10 +461,27 @@ impl Stands {
             self.projects.insert(name, follow);
         }
         self.non_project_json = next_non_project;
+        // One whose engine needs no file (or whose file omits "project") has its orders folder, with the engine's own word in it.
+        let orders = std::fs::read_dir(fleet_home.join(fleetd_land::desk::DIR)).into_iter().flatten().flatten().map(|e| e.path());
+        for path in orders.filter(|p| p.extension().is_some_and(|x| x == "orders")) {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            if self.projects.contains_key(&name) || !crate::land::stand::stood(fleet_home, &name) {
+                continue;
+            }
+            let mut follow = before.remove(&name).unwrap_or_default();
+            match crate::land::stand::without_file(fleet_home, &name) {
+                Ok((log, trunk)) => {
+                    follow.sync_log(&log, trunk, now_ms, left_after_ms);
+                    follow.refused = None;
+                }
+                Err(Fault(why)) => follow.why = Some(format!("RED: no engine can start here: {why}")),
+            }
+            self.projects.insert(name, follow);
+        }
         // One that has landed here before; the settings also name projects that never do in this home.
         for name in crate::land::stand::names_from(projects_words.as_deref().unwrap_or(&[])) {
             let path = fleet_home.join(fleetd_land::desk::DIR).join(format!("{name}.json"));
-            if matches!(path.try_exists(), Ok(false)) && fleetd_land::desk::log_of(fleet_home, &name).exists() {
+            if matches!(path.try_exists(), Ok(false)) && !crate::land::stand::stood(fleet_home, &name) && fleetd_land::desk::log_of(fleet_home, &name).exists() {
                 let follow = Follow { why: Some(format!("RED: no engine can start here: {} is not there", path.display())), ..before.remove(&name).unwrap_or_default() };
                 self.projects.insert(name, follow);
             }
@@ -347,7 +535,12 @@ impl Stands {
 
     /// `fleet q main [PROJECT] [--json]`: the worst project first. `--json` says the same facts as one array, one
     /// object a project, for a reader that draws them (the console's /landed and Home).
+    #[cfg(test)]
     fn main_lines(&self, args: &[String], now: f64) -> Result<Vec<String>, String> {
+        self.main_lines_with(args, now, NotTestedBar::default(), MainBars::default())
+    }
+
+    pub fn main_lines_with(&self, args: &[String], now: f64, bar: NotTestedBar, bars: MainBars) -> Result<Vec<String>, String> {
         if let Some(why) = self.asleep(now) {
             return Err(format!("main UNKNOWN: {why}"));
         }
@@ -357,10 +550,7 @@ impl Stands {
         for (name, f) in self.projects.iter().filter(|(name, _)| args.is_empty() || args.contains(name)) {
             // The head is the newest commit that landed, an undo's too: `lands` keeps no landing of
             // its own for one, and the answers said of it are of that commit.
-            let head = f.watch.head_commit.as_ref().map_or_else(
-                || f.watch.landed.last().map_or("a main where nothing has landed yet", |l| l.commit.as_str().get(..12).unwrap_or_default()),
-                |c| c.as_str().get(..12).unwrap_or_default(),
-            );
+            let head = f.head_short();
             let (still, mut reds) = (f.still(now), f.watch.reds.open.clone());
             reds.sort_by_key(|r| r.since_ms);
             let check = f.watch.red_lint.as_ref().map(|r| {
@@ -369,23 +559,58 @@ impl Stands {
                 (r.since_ms, format!("the check behind main of {name} is RED since {at}; newest answer: job {} at {now}", r.newest_job))
             });
             let since = |at_ms: u64| format!("main RED since {} ({:.0} min)", clock_day_hm(Some(s(at_ms))), (now - s(at_ms)) / 60.0);
-            let since_ms = reds.first().map(|r| r.since_ms).or_else(|| check.as_ref().map(|(at_ms, _)| *at_ms));
-            let state = if since_ms.is_some() { "red" } else if still.is_empty() { "green" } else { "unknown" };
+            // The older of the two: a test that turned red a minute ago makes no day-old red of the check young.
+            let since_ms = reds.first().map(|r| r.since_ms).into_iter().chain(check.as_ref().map(|(at_ms, _)| *at_ms)).min();
+            let not_tested = (since_ms.is_none() && still.is_empty()).then(|| f.not_tested(now, bar)).flatten();
+            let state = if since_ms.is_some() {
+                "red"
+            } else if !still.is_empty() {
+                "unknown"
+            } else if not_tested.is_some() {
+                "not_tested"
+            } else {
+                "green"
+            };
             let mut fact = serde_json::json!({"project": name, "state": state, "since": since_ms.map(s), "tests": reds.len(), "check": check.is_some(),
                 "detail": reds.iter().map(|r| r.test.to_string()).collect::<Vec<_>>()});
+            if let Some(nt) = &not_tested {
+                fact["not_tested_since"] = nt.since.as_ref().map(|c| c.as_str().get(..12).unwrap_or_default()).into();
+                fact["not_tested_landings"] = nt.landings.into();
+            }
+            let cut = f.watch.round.as_ref().filter(|(_, _, ended)| ended.answered < ended.asked);
+            if let Some((_, t, _)) = cut {
+                fact["round_due_streak"] = f.watch.round_due_streak.max(1).into();
+                fact["round_due"] = t.due.into();
+            }
+            let due_round = cut.map(|(_, _, ended)| {
+                let n = f.watch.round_due_streak.max(1);
+                format!("; the last {n} round(s) ended at their time limit, {} test(s) without an answer", ended.asked - ended.answered)
+            });
             let first = match reds.first() {
-                Some(red) => (0, format!("{}: {} test(s) of {name}, main at {head}", since(red.since_ms), reds.len())),
-                None if check.is_some() => check.as_ref().map(|(at_ms, said)| (0, format!("{}: no test of {name} is red, but {said}; main at {head}", since(*at_ms)))).unwrap_or_default(),
-                None if still.is_empty() => (2, format!("main green at {head}: no test of {name} is red{}", f.green_said(now))),
-                None => (1, format!("main UNKNOWN at {head}: the landing system of {name} stands still, so nothing tests it")),
+                Some(red) => (0, format!("{}: {} test(s) of {name}, main at {head}{}", since(since_ms.unwrap_or(red.since_ms)), reds.len(), due_round.as_deref().unwrap_or(""))),
+                None if check.is_some() => check.as_ref().map(|(at_ms, said)| {
+                    let finding = f.lint_finding.as_ref().map_or_else(String::new, |w| format!("{w}: "));
+                    (0, format!("{}: {finding}{said}; no test of {name} is red; main at {head}", since(*at_ms)))
+                }).unwrap_or_default(),
+                None if !still.is_empty() => (1, format!("main UNKNOWN at {head}: the landing system of {name} stands still, so nothing tests it")),
+                None => match &not_tested {
+                    Some(nt) => (1, format!("{}: no test of {name} is red{}", nt.lead(name, head), f.round_said(now, false))),
+                    None => (2, format!("main green at {head}: no test of {name} is red{}", f.round_said(now, true))),
+                },
             };
             let [red, unknown, covered] = f.day(now);
-            let recent = f.watch.reds.mended.iter().filter(|(_, to)| s(*to) >= now - DAY_S).count() + reds.len();
-            let day = format!("over 24h: red {red} min in {recent} episode(s), unknown {unknown} min, covered {covered} of 1440 min");
+            // Spells, not episodes: overlapping red spans of the last day (each test's mended and open
+            // spans, and the red check behind main) join into one spell; a spell over 15 min is counted apart.
+            let (end, begin) = (ms(now), f.watch.from.map_or(ms(now), |from| from.max(ms(now - DAY_S))));
+            let (spells, over15) = f.window_spells(&reds, check.as_ref(), begin, end);
+            let day = format!("over 24h: red {red} min in {spells} spell(s), {over15} of them over 15 min, unknown {unknown} min, covered {covered} of 1440 min; bars 24h: {}, prev 24h: {}",
+                f.window_bars(&reds, check.as_ref(), begin, end, now, &bars),
+                f.window_bars(&reds, check.as_ref(), ms(now - 2.0 * DAY_S), ms(now - DAY_S), now, &bars));
             // Beside red tests it has a line of its own.
             let check = check.filter(|_| !reds.is_empty()).map(|(_, said)| said);
             let more = still.into_iter().chain(reds.iter().map(|r| red_line(r, now))).chain(check).map(|l| format!("  {l}"));
-            (fact["line"], fact["red_min"], fact["covered_min"]) = (first.1.clone().into(), red.into(), covered.into());
+            (fact["line"], fact["red_min"], fact["covered_min"], fact["spells"], fact["spells_over_15"]) =
+                (first.1.clone().into(), red.into(), covered.into(), spells.into(), over15.into());
             said.push((first, std::iter::once(day).chain(more).collect::<Vec<_>>(), fact));
         }
         // A word that is no project is looked for in the names of the open reds of the projects left (contains);
@@ -505,7 +730,7 @@ fn red_line(r: &OpenRed, now: f64) -> String {
     let suspects: Vec<&str> = r.suspects.iter().map(|c| c.0.as_str()).collect();
     let kept = r.kept_by.as_ref().map_or_else(String::new, |why| format!(": {why}"));
     format!("RED {} for {:.0} min, first at {} in job {}: {}{kept}; landed since its last green: {}", r.test, (now - s(r.since_ms)) / 60.0,
-        r.first_red.as_str().get(..12).unwrap_or_default(), r.job, hunted(r.ended.map(|(end, _)| end), r.guilty.is_some()), suspects.join(" "))
+        r.first_red.as_str().get(..12).unwrap_or_default(), r.job, hunted(r.ended.map(|(end, _)| end), r.guilty.is_some(), r.kept_by.as_deref()), suspects.join(" "))
 }
 
 /// The job: it looks, and tells the seat of the landing what needs a person, once an hour for each project.
@@ -515,16 +740,19 @@ pub(super) struct Watch {
     pub(super) conf: Conf,
     pub(super) room: Option<Arc<dyn RoomPost>>,
     told: HashMap<String, u64>,
-    /// By project: the failing lines its authors were last told of, positions taken out.
-    lints: HashMap<String, String>,
+    /// By project: per-red-stretch findings already told, asked lanes, and cached job parses.
+    lints: HashMap<String, ProjectLints>,
     /// What the job of a red check printed. None: it did not read.
     log_of: JobLog,
+    /// First-parent git blame `(commit_oid, line_text)` starting at `(file, line)` of a checked commit.
+    blame_of: BlameOf,
     /// How many looks in a row the front could not sign, and the hour in which that was last told.
     unsigned: (u32, Option<u64>),
     /// By the commit of a refused change that nobody took up again: when its author was told. None: nothing more is owed.
     left: HashMap<Oid, Option<u64>>,
     /// Per `(project, metric)`: consecutive looks over 1.5x of its 7-day baseline and whether this episode was told.
     slow: HashMap<(String, SpeedMetric), SlowState>,
+    not_tested: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -593,27 +821,712 @@ fn check_speed_metric(samples: &[(u64, f64)], recent_n: usize, q: f64, now_ms: u
     Some(SlowHit { recent: recent_val, week: week_val, since_ms, end_ms })
 }
 
-/// The failing lines with their positions taken out, so that a line which merely MOVED down the
-/// file is not new news: what the check says is the news, not where in the file it says it.
-fn told_sig(lines: &str) -> String {
-    lines
-        .lines()
-        .map(|l| l.split(':').filter(|f| !f.chars().all(|c| c.is_ascii_digit())).collect::<Vec<_>>().join(":"))
+#[derive(Debug, Default)]
+struct ProjectLints {
+    first: String,
+    /// `(intro_commit, finding_key)` already notified during this red stretch.
+    told: HashSet<(String, String)>,
+    /// `(intro_commit, check_name)` -> max reported count notified for truncated `FAIL <check>` blocks.
+    told_truncated: HashMap<(String, String), usize>,
+    /// `(change_id, finding_key)` already asked during this red stretch, so no lane is asked twice for one finding.
+    asked_lanes: HashSet<(String, String)>,
+    /// Cached parsed findings per fab job id, so each job log is fetched at most once.
+    jobs: HashMap<String, Option<ParsedFindings>>,
+}
+
+impl ProjectLints {
+    fn for_stretch(first: String) -> Self {
+        Self { first, ..Self::default() }
+    }
+
+    fn already_told(&self, intro: &str, finding: &LintFinding) -> bool {
+        match &finding.kind {
+            FindingKind::Truncated { check, count } => self
+                .told_truncated
+                .get(&(intro.to_owned(), check.clone()))
+                .is_some_and(|prev| *prev >= *count),
+            FindingKind::Exact { check } => {
+                self.told.contains(&(intro.to_owned(), finding.key.clone()))
+                    || check
+                        .as_deref()
+                        .is_some_and(|c| self.told_truncated.contains_key(&(intro.to_owned(), c.to_owned())))
+            }
+        }
+    }
+
+    fn record_told(&mut self, intro: &str, finding: &LintFinding, lanes: &[(fleetd_land::kinds::ChangeId, String)]) {
+        match &finding.kind {
+            FindingKind::Truncated { check, count } => {
+                self.told_truncated
+                    .entry((intro.to_owned(), check.clone()))
+                    .and_modify(|prev| *prev = (*prev).max(*count))
+                    .or_insert(*count);
+            }
+            FindingKind::Exact { .. } => {
+                self.told.insert((intro.to_owned(), finding.key.clone()));
+            }
+        }
+        for (change, _) in lanes {
+            self.asked_lanes.insert((change.0.clone(), finding.key.clone()));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FindingKind {
+    Exact { check: Option<String> },
+    Truncated { check: String, count: usize },
+}
+
+#[derive(Debug, Clone)]
+struct LintFinding {
+    key: String,
+    kind: FindingKind,
+    display: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParsedFindings {
+    findings: Vec<LintFinding>,
+    exact_keys: HashSet<String>,
+    truncated_checks: HashMap<String, usize>,
+}
+
+impl ParsedFindings {
+    fn holds(&self, finding: &LintFinding) -> bool {
+        match &finding.kind {
+            FindingKind::Truncated { check, count } => {
+                self.truncated_checks.get(check).is_some_and(|prev| *prev >= *count)
+            }
+            FindingKind::Exact { check } => {
+                self.exact_keys.contains(&finding.key)
+                    || check.as_deref().is_some_and(|c| self.truncated_checks.contains_key(c))
+            }
+        }
+    }
+}
+
+const LEAD_FINDING_NAMES: usize = 3;
+const MAX_LEAD_CHARS: usize = 120;
+
+fn clip_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// Extracts a short finding token (`NAME`, `NAME file:line`, or `file:line`) from one diagnostic
+/// line, cutting before any brace/control char and raw message text, capped at `MAX_LEAD_CHARS`.
+fn trim_finding_name(raw: &str) -> String {
+    let head = raw.split(['{', '}', '\n', '\r', '\t']).next().unwrap_or("").trim();
+    let mut parts = head.split_whitespace();
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let first_clean = first.trim_end_matches([':', ',', ';']);
+    if first_clean.is_empty() {
+        return String::new();
+    }
+    if !first.contains([':', '/']) {
+        if let Some(raw_second) = parts.next() {
+            let second = raw_second.trim_end_matches([':', ',', ';']);
+            if !second.is_empty() && (first_clean == "FAIL" || second.contains([':', '/', '.'])) {
+                return clip_chars(&format!("{first_clean} {second}"), MAX_LEAD_CHARS);
+            }
+        }
+    }
+    clip_chars(first_clean, MAX_LEAD_CHARS)
+}
+
+fn finding_name(f: &LintFinding) -> String {
+    if f.key == "unreadable" {
+        return "unreadable".to_owned();
+    }
+    if let Some(name) = f.key.strip_prefix("part:") {
+        return name.to_owned();
+    }
+    if f.key == "nopiece" {
+        return String::new();
+    }
+    if let Some(line) = f.display.iter().find(|l| !l.starts_with("FAIL ")) {
+        let name = trim_finding_name(line);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    if let Some(header) = f.display.first() {
+        let name = trim_finding_name(header);
+        if !name.is_empty() {
+            return name;
+        }
+    }
+    let fallback = trim_finding_name(f.key.strip_prefix("line:").or_else(|| f.key.strip_prefix("fail:")).unwrap_or(&f.key));
+    if fallback.is_empty() { "lint-finding".to_owned() } else { fallback }
+}
+
+/// A rule name: an all-caps token with a letter, as fleet's lint codes stand (`STORE_UNDECLARED`, `CUSTOM_JSON`).
+fn rule_token(w: &str) -> bool {
+    let tok = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';' | ':'));
+    tok.len() > 1
+        && tok.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && tok.chars().any(|c| c.is_ascii_uppercase())
+}
+
+/// True when a finding's own lines name something: a source `FILE:LINE` (or the compiler's `-->`), a rule name (`STORE_UNDECLARED`, `CUSTOM_JSON`), or a test name (`m::it_holds`).
+fn names_a_finding(f: &LintFinding) -> bool {
+    if f.key == "unreadable" {
+        return true;
+    }
+    if f.key == "nopiece" || f.key.starts_with("part:") {
+        return true;
+    }
+    f.display.iter().filter(|l| !l.starts_with("FAIL ")).any(|l| {
+        let words: Vec<&str> = l.split_whitespace().collect();
+        words.first().is_some_and(|w| *w == "-->")
+            || words.iter().any(|w| {
+                fleetd_land::lints::named_file(w).is_some_and(|(_, line)| line.is_some()) || w.contains("::") || rule_token(w)
+            })
+    })
+}
+
+/// First distinct finding names for a one-line notice or `fleet q main` lead, bounded to at most
+/// `LEAD_FINDING_NAMES` items and strictly `<= MAX_LEAD_CHARS` characters overall.
+fn lead_finding_names(findings: &[LintFinding]) -> String {
+    let mut unique: Vec<String> = Vec::new();
+    for f in findings {
+        let name = finding_name(f);
+        if !name.is_empty() && !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    if unique.is_empty() {
+        return String::new();
+    }
+    let total = unique.len();
+    for k in (1..=total.min(LEAD_FINDING_NAMES)).rev() {
+        let head = unique[..k].join("; ");
+        let extra = total - k;
+        let out = if extra > 0 { format!("{head} (+{extra} more)") } else { head };
+        if out.chars().count() <= MAX_LEAD_CHARS {
+            return out;
+        }
+    }
+    let extra = total - 1;
+    let suffix = if extra > 0 { format!(" (+{extra} more)") } else { String::new() };
+    let budget = MAX_LEAD_CHARS.saturating_sub(suffix.chars().count());
+    format!("{}{suffix}", clip_chars(&unique[0], budget))
+}
+
+/// Normalizes a single diagnostic line so line/column/row-number shifts or catalog-wording tweaks do not look like a new finding.
+fn normalize_finding_line(line: &str) -> String {
+    let trimmed = line.split(": no production source under ").next().unwrap_or(line);
+    let no_pos = trimmed
+        .split(':')
+        .filter(|f| !f.chars().all(|c| c.is_ascii_digit()))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join(":");
+    let mut words = Vec::new();
+    let mut prev_row = false;
+    for w in no_pos.split_whitespace() {
+        if prev_row && w.trim_end_matches(':').chars().all(|c| c.is_ascii_digit()) {
+            if w.ends_with(':') {
+                if let Some(last) = words.last_mut() {
+                    *last = format!("{last}:");
+                }
+            }
+            prev_row = false;
+            continue;
+        }
+        prev_row = w == "row";
+        if w.chars().any(|c| c.is_ascii_digit()) && !w.chars().any(|c| c.is_ascii_alphabetic()) {
+            continue;
+        }
+        words.push(w.to_owned());
+    }
+    words.join(" ")
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LintSummary {
+    front_ok: bool,
+    clippy_ok: bool,
+    warnings: usize,
+    checks_ok: bool,
+    mac_ok: bool,
+}
+
+fn is_lint_summary(line: &str) -> bool {
+    line.starts_with("front-starts-once ") && line.contains(", clippy ")
+}
+
+fn parse_lint_summary(line: &str) -> Option<LintSummary> {
+    if !is_lint_summary(line) {
+        return None;
+    }
+    let mut s = LintSummary { mac_ok: true, ..LintSummary::default() };
+    for part in line.split(',').map(str::trim) {
+        if let Some(v) = part.strip_prefix("front-starts-once ") {
+            s.front_ok = v == "0";
+        } else if let Some(v) = part.strip_prefix("clippy ") {
+            s.clippy_ok = v == "0";
+        } else if let Some(v) = part.strip_suffix(" warnings") {
+            s.warnings = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = part.strip_prefix("checks/run ") {
+            s.checks_ok = v == "0";
+        } else if let Some(v) = part.strip_prefix("mac ") {
+            s.mac_ok = v == "0";
+        }
+    }
+    Some(s)
+}
+
+fn is_compiler_warning(line: &str) -> bool {
+    line.contains(": warning:") || line.trim_start().starts_with("warning:")
+}
+
+fn is_lint_noise(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || line.starts_with("fabd-node: ")
+        || line.starts_with("fab: ")
+        || t.strip_prefix("DEAD_PARTS").is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+        || (t.starts_with("{\"count\":") && t.contains("\"head\":"))
+        || line.starts_with("stage-fleetd: no ")
+        || line.starts_with("stage-fleetd: artifact-manifest.json names commit ")
+        || line.starts_with("front-starts-once: the front started and answered in ")
+        || line.starts_with("mac-check-gate: PASS")
+        || t.starts_with("Compiling ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Finished ")
+        || t.starts_with("Blocking ")
+        || t.starts_with("Updating ")
+        || t.starts_with("Downloading ")
+}
+
+fn parse_reported_count(rest: &str) -> Option<usize> {
+    let mut parts = rest.split_whitespace();
+    let count = parts.next()?.parse::<usize>().ok()?;
+    parts.next().filter(|w| w.starts_with("finding(s)"))?;
+    Some(count)
+}
+
+/// Parses a lint job log into distinct normalized findings, filtering per-commit telemetry/progress noise.
+/// The status lines of a leg log, each as `(piece, ended_code, line)`: `LEG fmt ended 1 after 9 s`
+/// and `py-sync rc=0 start=... end=...`. A piece stands in this list only by its OWN line's code,
+/// so a `rc=0` line never reads as red. A log without such lines is not a leg log and keeps the
+/// old tail-of-log reading.
+fn leg_statuses(raw: &[&str]) -> Vec<(String, u32, String)> {
+    let mut out = Vec::new();
+    for line in raw {
+        if let Some(rest) = line.strip_prefix("LEG ") {
+            let mut it = rest.split_whitespace();
+            let Some(name) = it.next() else { continue };
+            if it.next() == Some("ended") {
+                if let Some(code) = it.next().and_then(|c| c.parse::<u32>().ok()) {
+                    out.push((name.to_owned(), code, (*line).to_owned()));
+                }
+            }
+            continue;
+        }
+        let mut it = line.split_whitespace();
+        let Some(name) = it.next() else { continue };
+        if let Some(code) = it.next().and_then(|w| w.strip_prefix("rc=")).and_then(|c| c.parse::<u32>().ok()) {
+            out.push((name.to_owned(), code, (*line).to_owned()));
+        }
+    }
+    out
+}
+
+fn parse_findings(log: &str) -> ParsedFindings {
+    let raw: Vec<&str> = log.lines().collect();
+    let mut out = ParsedFindings::default();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let summary = raw.iter().rev().find_map(|line| parse_lint_summary(line));
+
+    // 1) Structured `FAIL <check>:` blocks from `checks/run`.
+    let mut i = 0;
+    while i < raw.len() {
+        let line = raw[i];
+        let Some((check_raw, rest)) = line.strip_prefix("FAIL ").and_then(|s| s.split_once(':')) else {
+            i += 1;
+            continue;
+        };
+        let check = check_raw.trim();
+        let reported = parse_reported_count(rest);
+        let mut items = Vec::new();
+        i += 1;
+        while i < raw.len() && raw[i].starts_with("  ") {
+            let item = raw[i];
+            let body = item.trim_start();
+            if !body.is_empty() && !body.starts_with("remedy ") && !body.starts_with("WARN ") {
+                items.push(item);
+            }
+            i += 1;
+        }
+        if let Some(n) = reported.filter(|n| !items.is_empty() && items.len() < *n) {
+            let key = format!("fail:{check}:truncated");
+            out.truncated_checks.entry(check.to_owned()).and_modify(|prev| *prev = (*prev).max(n)).or_insert(n);
+            if seen_keys.insert(key.clone()) {
+                let mut display = vec![line.to_owned()];
+                display.extend(items.iter().take(TOLD_LINES.saturating_sub(1)).map(|s| (*s).to_owned()));
+                out.findings.push(LintFinding { key, kind: FindingKind::Truncated { check: check.to_owned(), count: n }, display });
+            }
+            continue;
+        }
+        if items.is_empty() {
+            let key = format!("fail:{check}:{}", normalize_finding_line(rest));
+            out.exact_keys.insert(key.clone());
+            if seen_keys.insert(key.clone()) {
+                out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: Some(check.to_owned()) }, display: vec![line.to_owned()] });
+            }
+            continue;
+        }
+        let mut need_header = true;
+        for item in items {
+            let key = format!("fail:{check}:{}", normalize_finding_line(item));
+            out.exact_keys.insert(key.clone());
+            if seen_keys.insert(key.clone()) {
+                let display = if std::mem::take(&mut need_header) { vec![line.to_owned(), item.to_owned()] } else { vec![item.to_owned()] };
+                out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: Some(check.to_owned()) }, display });
+            }
+        }
+    }
+    if !out.findings.is_empty() {
+        return out;
+    }
+
+    // The leg log names its pieces by their own status lines. A piece is named only when its own line says it ended
+    // other than 0 (`LEG x ended 1`, `x rc=1`, `clippy 1`); a log whose every status line reads 0 names no piece, and
+    // the pieces that passed are never named.
+    let statuses = leg_statuses(&raw);
+    if !statuses.is_empty() {
+        let mut red: Vec<(String, String)> = statuses.into_iter().filter(|(_, code, _)| *code != 0).map(|(name, _, line)| (name, line)).collect();
+        // A leg log that also carries the lint summary names its red summary pieces too.
+        if let Some(s) = summary {
+            for (name, ok) in [
+                ("front-starts-once", s.front_ok),
+                ("clippy", s.clippy_ok),
+                ("checks/run", s.checks_ok),
+                ("mac", s.mac_ok),
+            ] {
+                if !ok {
+                    red.push((name.to_owned(), String::new()));
+                }
+            }
+        }
+        if red.is_empty() {
+            out.findings.push(LintFinding { key: "nopiece".into(), kind: FindingKind::Exact { check: None }, display: vec!["(every piece's own line says it ended 0)".into()] });
+        } else {
+            for (name, line) in red {
+                let key = format!("part:{name}");
+                out.exact_keys.insert(key.clone());
+                if seen_keys.insert(key.clone()) {
+                    out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![line] });
+                }
+            }
+        }
+        return out;
+    }
+
+    // 2) Fallback for unstructured lint failures (e.g. compiler warnings, awk/shell/clippy/mac errors).
+    let diag: Vec<&str> = raw
+        .iter()
+        .copied()
+        .filter(|l| !is_lint_noise(l) && !is_lint_summary(l) && !l.starts_with("exit status "))
+        .collect();
+    let warnings_only = summary.is_some_and(|s| s.front_ok && s.clippy_ok && s.checks_ok && s.mac_ok && s.warnings > 0);
+    let warning_lines: Vec<&str> = diag.iter().copied().filter(|l| is_compiler_warning(l)).collect();
+    let (kept, from_front): (Vec<&str>, bool) = if warnings_only && !warning_lines.is_empty() {
+        (warning_lines, true)
+    } else if summary.is_some_and(|s| s.clippy_ok && !(s.checks_ok && s.warnings > 0))
+        && diag.iter().any(|l| !is_compiler_warning(l))
+    {
+        (diag.into_iter().filter(|l| !is_compiler_warning(l)).collect(), false)
+    } else if diag.is_empty() {
+        (raw.iter().copied().filter(|l| !is_lint_noise(l)).collect(), false)
+    } else {
+        let all_warnings = !diag.is_empty() && diag.iter().all(|l| is_compiler_warning(l));
+        (diag, all_warnings)
+    };
+    let chosen: &[&str] = if from_front {
+        &kept
+    } else {
+        &kept[kept.len().saturating_sub(TOLD_LINES)..]
+    };
+    for line in chosen {
+        let key = format!("line:{}", normalize_finding_line(line));
+        out.exact_keys.insert(key.clone());
+        if seen_keys.insert(key.clone()) {
+            out.findings.push(LintFinding { key, kind: FindingKind::Exact { check: None }, display: vec![(*line).to_owned()] });
+        }
+    }
+    out
 }
 
 type JobLog = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
-/// The end of what the job's command printed: where a check says what failed.
-fn failing_lines(log: &str) -> String {
-    let own: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("fabd-node: ") && !l.starts_with("fab: ")).collect();
-    own[own.len().saturating_sub(TOLD_LINES)..].iter().map(|l| l.chars().take(220).collect::<String>()).collect::<Vec<_>>().join("\n")
-}
-
 fn job_log(from: &Path) -> JobLog {
     let from = from.to_path_buf();
     Arc::new(move |job| super::projectlands::fab_cli(&from, &["job", "log", job]))
+}
+
+type BlamedLines = Vec<(String, String)>;
+type BlameOf = Arc<dyn Fn(&str, &str, &str, usize) -> Option<BlamedLines> + Send + Sync>;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BlameTarget {
+    /// Blame resolved the finding's `FILE:LINE` to specific landing(s) in the window.
+    Blamed(Vec<(fleetd_land::kinds::ChangeId, String)>),
+    /// No `FILE:LINE`, unreadable store/blame, or the line did not change since the last clean check.
+    Window,
+}
+
+/// Extracts `(raw_path, line)` from a finding's diagnostic text when it names a source `FILE:LINE` (or `FILE:LINE:COL`).
+fn finding_file_line(finding: &LintFinding) -> Option<(String, usize)> {
+    if finding.key == "unreadable" || matches!(finding.kind, FindingKind::Truncated { .. }) {
+        return None;
+    }
+    for line in finding.display.iter().filter(|l| !l.starts_with("FAIL ")) {
+        if let Some((path, Some(line_no))) = line.split_whitespace().filter_map(fleetd_land::lints::named_file).find(|(_, n)| n.is_some()) {
+            return Some((path.to_owned(), line_no));
+        }
+    }
+    None
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            return line[..i].trim();
+        }
+        i += 1;
+    }
+    line.trim()
+}
+
+fn paren_bracket_depth(lines: &[(String, String)]) -> i32 {
+    let mut depth = 0i32;
+    for (_, raw) in lines {
+        let bytes = strip_line_comment(raw).as_bytes();
+        let mut in_str = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                i += 1;
+                continue;
+            }
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\'') {
+                    i += 4;
+                    continue;
+                }
+                if bytes.get(i + 2) == Some(&b'\'') {
+                    i += 3;
+                    continue;
+                }
+            }
+            if b == b'(' || b == b'[' {
+                depth += 1;
+            } else if b == b')' || b == b']' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+    }
+    depth
+}
+
+/// Whether the expression/statement started at `so_far[0]` continues onto `rest[0]` (e.g. Rust method chains
+/// where clippy points at the expression start line while a later `.map_or_else(...)` line changed).
+fn continues_statement(so_far: &[(String, String)], rest: &[(String, String)]) -> bool {
+    if rest.is_empty() {
+        return false;
+    }
+    if paren_bracket_depth(so_far) > 0 {
+        return true;
+    }
+    let Some(last) = so_far.iter().rev().map(|(_, l)| strip_line_comment(l)).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    if last.ends_with(';') || last.ends_with('{') || last.ends_with('}') {
+        return false;
+    }
+    if rest[0].1.trim().is_empty() {
+        return false;
+    }
+    let Some(next) = rest.iter().take_while(|(_, l)| !l.trim().is_empty()).map(|(_, l)| strip_line_comment(l)).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    if next.starts_with('}') {
+        return false;
+    }
+    let next_cont = next.starts_with('.')
+        || next.starts_with('?')
+        || next.starts_with("&&")
+        || next.starts_with("||")
+        || next.starts_with("->")
+        || next.starts_with("=>")
+        || next.starts_with("::")
+        || next.starts_with("+ ")
+        || next.starts_with("* ")
+        || next.starts_with("/ ")
+        || next.starts_with("==")
+        || next.starts_with("!=")
+        || next.starts_with("<=")
+        || next.starts_with(">=")
+        || next.starts_with("where ");
+    let last_cont = last.ends_with('\\')
+        || last.ends_with('.')
+        || last.ends_with("::")
+        || last.ends_with("->")
+        || last.ends_with("=>")
+        || last.ends_with('=')
+        || last.ends_with("&&")
+        || last.ends_with("||")
+        || last.ends_with('+')
+        || last.ends_with('*')
+        || last.ends_with('/')
+        || last.ends_with('&')
+        || last.ends_with('|');
+    next_cont || last_cont
+}
+
+/// Maps first-parent blamed lines starting at the finding's `line` to landing(s) inside `window`.
+/// Exact line `lines[0]` wins immediately; if it predates the window, continuation lines of the same
+/// multi-line expression/statement are checked. Returns `None` when nothing in the statement changed in `window`.
+fn blamed_window_lanes(
+    window: &[(fleetd_land::kinds::ChangeId, String, Oid)],
+    lines: &[(String, String)],
+) -> Option<Vec<(fleetd_land::kinds::ChangeId, String)>> {
+    let first = lines.first()?;
+    let by_commit: HashMap<&str, (&fleetd_land::kinds::ChangeId, &str)> = window
+        .iter()
+        .map(|(change, author, commit)| (commit.as_str(), (change, author.as_str())))
+        .collect();
+    if let Some((change, author)) = by_commit.get(first.0.as_str()) {
+        return Some(vec![((*change).clone(), (*author).to_owned())]);
+    }
+    let mut matched: Vec<(fleetd_land::kinds::ChangeId, String)> = Vec::new();
+    let mut i = 0;
+    while i + 1 < lines.len() && continues_statement(&lines[..=i], &lines[i + 1..]) {
+        if let Some((change, author)) = by_commit.get(lines[i + 1].0.as_str()) {
+            if !matched.iter().any(|(c, _)| c == *change) {
+                matched.push(((*change).clone(), (*author).to_owned()));
+            }
+        }
+        i += 1;
+    }
+    (!matched.is_empty()).then_some(matched)
+}
+
+fn git_in_store(store: &Path, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new("git");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
+        cmd.env_remove(name);
+    }
+    cmd.arg("--git-dir").arg(store).args(args);
+    // fail-open-allow: an unreadable or slow store falls back to asking all window lanes
+    let out = fleetd_infra::child::bounded(&mut cmd, input, BLAME_LIMIT).ok()?;
+    out.status.is_some_and(|s| s.success()).then_some(out.out)
+}
+
+fn resolve_path_in_store(store: &Path, commit: &str, raw_path: &str) -> Option<String> {
+    let rust_path = format!("rust/{raw_path}");
+    let query = format!("{commit}:{raw_path}\n{commit}:{rust_path}\n");
+    if let Some(out) = git_in_store(store, &["cat-file", "--batch-check=%(objecttype)"], Some(query.as_bytes())) {
+        let mut lines = String::from_utf8_lossy(&out).lines().map(str::to_owned).collect::<Vec<_>>().into_iter();
+        if lines.next().as_deref() == Some("blob") {
+            return Some(raw_path.to_owned());
+        }
+        if lines.next().as_deref() == Some("blob") {
+            return Some(rust_path);
+        }
+    }
+    let tree = git_in_store(store, &["ls-tree", "-r", "--name-only", commit], None)?;
+    let suffix = format!("/{raw_path}");
+    let mut found: Option<String> = None;
+    for path in String::from_utf8_lossy(&tree).lines() {
+        if path == raw_path || path.ends_with(&suffix) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(path.to_owned());
+        }
+    }
+    found
+}
+
+fn parse_blame_porcelain(out: &[u8], start_line: usize) -> Option<Vec<(String, String)>> {
+    let text = String::from_utf8_lossy(out);
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        if let Some(code) = line.strip_prefix('\t') {
+            let oid = current.take()?;
+            entries.push((oid, code.strip_suffix('\r').unwrap_or(code).to_owned()));
+            continue;
+        }
+        if current.is_some() {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let oid = words.next()?;
+        let _orig = words.next()?;
+        let final_line = words.next()?.parse::<usize>().ok()?;
+        if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        if final_line != start_line + entries.len() {
+            return None;
+        }
+        current = Some(oid.to_owned());
+    }
+    (!entries.is_empty()).then_some(entries)
+}
+
+fn blame_in_store(fleet_home: &Path) -> BlameOf {
+    let fleet_home = fleet_home.to_path_buf();
+    Arc::new(move |project, commit, raw_path, line| {
+        let store = fleetd_land::desk::store_of(&fleet_home, project).join(".git");
+        if !store.exists() {
+            return None;
+        }
+        let path = resolve_path_in_store(&store, commit, raw_path)?;
+        let range = format!("{line},+{BLAME_SPAN}");
+        let out = git_in_store(&store, &["blame", "--first-parent", "--porcelain", "-L", &range, commit, "--", &path], None)?;
+        parse_blame_porcelain(&out, line)
+    })
 }
 
 /// The refused changes of one project that nobody took up again, each with when it was refused.
@@ -623,34 +1536,40 @@ struct Left {
     changes: Vec<(u64, Change, Refusal)>,
 }
 
-/// The lints hold no landing, so a red of them is told once to everybody whose change can have brought it.
+/// The lints hold no landing, so each new red finding is told once to the lanes landed after the last check without it.
 struct RedLints {
     project: String,
     first: String,
-    /// The NEWEST failed answer's job and commit: where the red stands now. `first` is where
-    /// it began, which is a different head once the check has gone red twice on other code.
+    /// The NEWEST failed answer's job and commit: where the red stands now.
     job: String,
     newest: String,
-    /// What landed since they passed, and whose it is.
-    since: Vec<(String, String)>,
+    /// Failed heads in this red stretch, oldest to newest, each with what landed since the prior answered head.
+    runs: Vec<fleetd_land::lints::RedRun>,
 }
 
 impl RedLints {
     fn of(project: &str, red: &Option<fleetd_land::lints::RedOwned>) -> Option<Self> {
         let red = red.as_ref()?;
-        let since = red.since.iter().map(|(change, author)| (change.0.clone(), author.clone())).collect();
-        Some(Self { project: project.to_owned(), first: red.first.to_string(), job: red.newest_job.clone(), newest: red.newest_commit.to_string(), since })
+        Some(Self {
+            project: project.to_owned(),
+            first: red.first.to_string(),
+            job: red.newest_job.clone(),
+            newest: red.newest_commit.to_string(),
+            runs: red.runs.clone(),
+        })
     }
 }
 
 impl Watch {
     fn new(held: &Held, binds: &Binds, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Self {
-        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), unsigned: (0, None), left: HashMap::new(), slow: HashMap::new() }
+        Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), blame_of: blame_in_store(&binds.fleet_home), unsigned: (0, None), left: HashMap::new(), slow: HashMap::new(), not_tested: HashMap::new() }
     }
 
     fn round(&mut self, now: f64) -> Result<(), String> {
-        let after_ms = ms(self.conf.now().left_after_s);
-        let (needs, lints, left, past, speed) = {
+        let conf = self.conf.now();
+        let after_ms = ms(conf.left_after_s);
+        let bar = conf.not_tested_bar();
+        let (needs, lints, left, past, speed, not_tested) = fleetd_bones::clock::note_spent("stands_look", || {
             let mut held = hold(&self.held);
             held.look_with(&self.binds.fleet_home, now, Some(after_ms));
             let needs: Vec<_> = held.projects.iter().map(|(name, f)| (name.clone(), f.needs(now))).collect();
@@ -660,12 +1579,29 @@ impl Watch {
             }).collect();
             let past: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.watch.past.clone())).collect();
             let speed: Vec<_> = held.projects.iter().filter(|(_, f)| f.why.is_none()).map(|(name, f)| (name.clone(), f.watch.speed.clone())).collect();
-            (needs, lints, left, past, speed)
-        };
-        let front = needs.is_empty() || self.tell_front(ms(now) / 3_600_000);
+            let not_tested: Vec<_> = held
+                .projects
+                .iter()
+                .filter(|(_, f)| f.why.is_none() && f.still(now).is_empty())
+                .map(|(name, f)| {
+                    let head = f.head_short();
+                    let due = f.not_tested(now, bar).map(|nt| (nt.spell_key(), nt.lead(name, head)));
+                    (name.clone(), due)
+                })
+                .collect();
+            (needs, lints, left, past, speed, not_tested)
+        });
+        let front = needs.is_empty() || fleetd_bones::clock::note_spent("tell_front", || self.tell_front(ms(now) / 3_600_000));
         let front = if front { Ok(()) } else { Err("nobody was told that the front can not sign".to_owned()) };
-        // Each is told, whatever became of the one before it.
-        let all = [front, self.tell(needs, now), self.tell_lints(lints), self.tell_left(left, ms(now), after_ms), self.tell_past(&past, ms(now)), self.tell_speed(speed, now)];
+        // Each is told, whatever became of the one before it; each tell's reads are named on the pass record.
+        let all = [front,
+            fleetd_bones::clock::note_spent("tell_needs", || self.tell(needs, now)),
+            fleetd_bones::clock::note_spent("tell_lints", || self.tell_lints(lints)),
+            fleetd_bones::clock::note_spent("tell_left", || self.tell_left(left, ms(now), after_ms)),
+            fleetd_bones::clock::note_spent("tell_past", || self.tell_past(&past, ms(now))),
+            fleetd_bones::clock::note_spent("tell_speed", || self.tell_speed(speed, now)),
+            fleetd_bones::clock::note_spent("tell_not_tested", || self.tell_not_tested(not_tested)),
+        ];
         let failed: Vec<String> = all.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -764,33 +1700,205 @@ impl Watch {
     }
 
     fn tell_lints(&mut self, reds: Vec<RedLints>) -> Result<(), String> {
+        let live: HashSet<&str> = reds.iter().map(|r| r.project.as_str()).collect();
+        self.lints.retain(|p, _| live.contains(p.as_str()));
+        for (name, f) in hold(&self.held).projects.iter_mut() {
+            if !live.contains(name.as_str()) {
+                f.lint_finding = None;
+            }
+        }
+        let lead = self.landing_seat();
         let mut failed = Vec::new();
-        for RedLints { project, first, job, newest, since } in reds {
-            // The NEWEST answer speaks, and the same lines are never told twice: a red stretch
-            // that has gone red twice on other code must say the code that stands red now.
-            let lines = (self.log_of)(&job).map_or_else(|| "(what it printed did not read)".to_owned(), |log| failing_lines(&log));
-            let sig = told_sig(&lines);
-            if self.lints.get(&project) == Some(&sig) {
-                continue;
+        for RedLints { project, first, job, newest, runs } in reds {
+            let Some(newest_idx) = runs.len().checked_sub(1) else { continue };
+            let state = self.lints.entry(project.clone()).or_insert_with(|| ProjectLints::for_stretch(first.clone()));
+            if state.first != first {
+                *state = ProjectLints::for_stretch(first.clone());
             }
-            let lead = self.landing_seat();
-            let mut seats: Vec<&str> = since.iter().filter_map(|(_, author)| author.split_whitespace().next()).collect();
-            if seats.is_empty() {
-                seats.push(&lead);
-            }
-            seats.sort_unstable();
-            seats.dedup();
-            let landed: Vec<String> = since.iter().map(|(change, author)| format!("{change} of {author}")).collect();
-            let landed = if landed.is_empty() { "it has never passed here".to_owned() } else { format!("landed since it passed: {}", landed.join(", ")) };
-            let told = |seat: &str| {
-                let key = format!("land-lints/{project}/{seat}/{newest}");
-                let text = format!("[ACT] @{seat} the check behind main of {project} is red since {first}; newest answer {job} at {newest}. {landed}. If it is yours, cure it in a landing of its own; nothing waits for it and nothing is taken out for it. fab job log {job}\n{lines}");
-                (self.binds.tell)(seat, &text, &key).is_ok()
+            let run_jobs: HashSet<&str> = runs.iter().map(|r| r.job.as_str()).collect();
+            state.jobs.retain(|k, _| run_jobs.contains(k.as_str()));
+            let newest_parsed = match state.jobs.get(&job).cloned() {
+                Some(cached) => cached,
+                None => {
+                    let parsed = (self.log_of)(&job).map(|log| parse_findings(&log));
+                    if parsed.is_some() {
+                        state.jobs.insert(job.clone(), parsed.clone());
+                    }
+                    parsed
+                }
             };
-            // One that nobody of that name reads goes to the lead.
-            if seats.iter().filter(|s| !told(s)).count() == 0 || told(&lead) {
-                self.lints.insert(project, sig);
+            let findings = match newest_parsed {
+                Some(parsed) if !parsed.findings.is_empty() => parsed.findings,
+                _ if !state.told.is_empty() || !state.told_truncated.is_empty() => continue,
+                _ => vec![LintFinding {
+                    key: "unreadable".into(),
+                    kind: FindingKind::Exact { check: None },
+                    display: vec!["(what it printed did not read)".into()],
+                }],
+            };
+            let what = if findings.iter().any(|f| f.key == "nopiece") {
+                format!("job {job} is red, its log names no piece")
+            } else if findings.iter().all(|f| !names_a_finding(f)) {
+                format!("job {job} is red, its log names no finding")
             } else {
+                lead_finding_names(&findings)
+            };
+            if let Some(f) = hold(&self.held).projects.get_mut(&project) {
+                f.lint_finding = (!what.is_empty()).then_some(what);
+            }
+
+            let mut probes = 0usize;
+            let mut blame_cache: HashMap<(String, usize), Option<BlamedLines>> = HashMap::new();
+            let mut groups: BTreeMap<(usize, usize, BlameTarget), Vec<LintFinding>> = BTreeMap::new();
+            for finding in findings {
+                let mut first_with = newest_idx;
+                let mut clean_idx = None;
+                let mut bounded_out = false;
+                for i in (0..newest_idx).rev() {
+                    let prev_job = &runs[i].job;
+                    let prev_parsed = if let Some(cached) = state.jobs.get(prev_job) {
+                        cached.clone()
+                    } else if probes >= PREV_LOG_PROBE_MAX {
+                        bounded_out = true;
+                        break;
+                    } else {
+                        probes += 1;
+                        let parsed = (self.log_of)(prev_job).map(|log| parse_findings(&log));
+                        state.jobs.insert(prev_job.clone(), parsed.clone());
+                        parsed
+                    };
+                    match prev_parsed {
+                        Some(prev) if prev.holds(&finding) => first_with = i,
+                        Some(_) => {
+                            clean_idx = Some(i);
+                            break;
+                        }
+                        None => {}
+                    }
+                }
+                let (from_idx, to_idx) = if bounded_out && clean_idx.is_none() {
+                    (0, 0)
+                } else {
+                    (clean_idx.map_or(0, |c| c + 1), first_with)
+                };
+                let intro = runs[to_idx].commit.as_str();
+                if state.already_told(intro, &finding) {
+                    continue;
+                }
+                let window: Vec<(fleetd_land::kinds::ChangeId, String, Oid)> = runs[from_idx..=to_idx]
+                    .iter()
+                    .flat_map(|r| {
+                        r.landed
+                            .iter()
+                            .zip(r.landed_commits.iter())
+                            .map(|((change, author), commit)| (change.clone(), author.clone(), commit.clone()))
+                    })
+                    .collect();
+                let target = if window.is_empty() {
+                    BlameTarget::Window
+                } else if let Some((raw_path, line)) = finding_file_line(&finding) {
+                    let lines = blame_cache
+                        .entry((raw_path.clone(), line))
+                        .or_insert_with(|| (self.blame_of)(&project, &newest, &raw_path, line));
+                    lines
+                        .as_deref()
+                        .and_then(|blamed| blamed_window_lanes(&window, blamed))
+                        .map_or(BlameTarget::Window, BlameTarget::Blamed)
+                } else {
+                    BlameTarget::Window
+                };
+                let target_lanes: Vec<&fleetd_land::kinds::ChangeId> = match &target {
+                    BlameTarget::Blamed(lanes) => lanes.iter().map(|(c, _)| c).collect(),
+                    BlameTarget::Window => window.iter().map(|(c, _, _)| c).collect(),
+                };
+                if !target_lanes.is_empty()
+                    && target_lanes
+                        .iter()
+                        .all(|c| state.asked_lanes.contains(&(c.0.clone(), finding.key.clone())))
+                {
+                    continue;
+                }
+                groups.entry((from_idx, to_idx, target)).or_default().push(finding);
+            }
+
+            let mut project_failed = false;
+            for ((from_idx, to_idx, target), group) in groups {
+                let intro = runs[to_idx].commit.as_str();
+                let is_blamed = matches!(target, BlameTarget::Blamed(_));
+                let all_lanes: Vec<(fleetd_land::kinds::ChangeId, String)> = match target {
+                    BlameTarget::Blamed(lanes) => lanes,
+                    BlameTarget::Window => runs[from_idx..=to_idx]
+                        .iter()
+                        .flat_map(|r| r.landed.iter().cloned())
+                        .collect(),
+                };
+                let due_lanes: Vec<(fleetd_land::kinds::ChangeId, String)> = if all_lanes.is_empty() {
+                    Vec::new()
+                } else {
+                    all_lanes
+                        .iter()
+                        .filter(|(c, _)| group.iter().any(|f| !state.asked_lanes.contains(&(c.0.clone(), f.key.clone()))))
+                        .cloned()
+                        .collect()
+                };
+                if !all_lanes.is_empty() && due_lanes.is_empty() {
+                    continue;
+                }
+                let mut seats: Vec<&str> = due_lanes.iter().filter_map(|(_, author)| author.split_whitespace().next()).collect();
+                if seats.is_empty() {
+                    seats.push(&lead);
+                }
+                seats.sort_unstable();
+                seats.dedup();
+                let landed_list: Vec<String> = due_lanes.iter().map(|(c, a)| format!("{} of {a}", c.0)).collect();
+                let landed = if landed_list.is_empty() {
+                    "it has never passed here".to_owned()
+                } else if is_blamed {
+                    format!("line brought by: {}", landed_list.join(", "))
+                } else if from_idx == 0 {
+                    format!("landed since it passed: {}", landed_list.join(", "))
+                } else {
+                    let prev = runs[from_idx - 1].commit.as_str().get(..12).unwrap_or_default();
+                    format!("landed since {prev} (last check without this finding): {}", landed_list.join(", "))
+                };
+                let mut display_lines = Vec::new();
+                for f in &group {
+                    for l in &f.display {
+                        if display_lines.len() >= TOLD_LINES {
+                            break;
+                        }
+                        let clipped: String = l.chars().take(220).collect();
+                        if !display_lines.contains(&clipped) {
+                            display_lines.push(clipped);
+                        }
+                    }
+                }
+                let lines = display_lines.join("\n");
+                let named = if group.iter().any(|f| f.key == "nopiece") {
+                    format!("job {job} is red, its log names no piece")
+                } else if group.iter().all(|f| !names_a_finding(f)) {
+                    format!("job {job} is red, its log names no finding")
+                } else {
+                    lead_finding_names(&group)
+                };
+                let mut keys: Vec<&str> = group.iter().map(|f| f.key.as_str()).collect();
+                keys.sort_unstable();
+                keys.dedup();
+                let sig_hash = &fleetd_infra::crypto::sha256_hex(keys.join("\n").as_bytes())[..12];
+                let told = |seat: &str| {
+                    let key = format!("land-lints/{project}/{seat}/{intro}/{sig_hash}");
+                    let text = format!("[ACT] @{seat} {named}: the check behind main of {project} is red since {first}; newest answer {job} at {newest}. {landed}. If it is yours, cure it in a landing of its own; nothing waits for it and nothing is taken out for it. fab job log {job}\n{lines}");
+                    (self.binds.tell)(seat, &text, &key).is_ok()
+                };
+                if seats.iter().filter(|s| !told(s)).count() == 0 || told(&lead) {
+                    for f in &group {
+                        state.record_told(intro, f, &due_lanes);
+                    }
+                } else {
+                    project_failed = true;
+                }
+            }
+            if project_failed {
                 failed.push(project);
             }
         }
@@ -814,6 +1922,29 @@ impl Watch {
             }
         }
         if failed.is_empty() { Ok(()) } else { Err(format!("nobody was told that the landing system stands still: {}", failed.join(" "))) }
+    }
+
+    fn tell_not_tested(&mut self, projects: Vec<(String, Option<(String, String)>)>) -> Result<(), String> {
+        let mut failed = Vec::new();
+        for (project, due) in projects {
+            let Some((spell, lead)) = due else {
+                self.not_tested.remove(&project);
+                continue;
+            };
+            if self.not_tested.get(&project).map(String::as_str) == Some(spell.as_str()) {
+                continue;
+            }
+            let seat = self.landing_seat();
+            let text = format!("[ACT] @{seat} {project}: {lead}. fleet q main {project}; fleet land heads {project}");
+            let key = format!("land-not-tested/{project}/{spell}");
+            let told = if seat.is_empty() { (self.binds.push)(&text) } else { (self.binds.tell)(&seat, &text, &key).is_ok() };
+            if told {
+                self.not_tested.insert(project, spell);
+            } else {
+                failed.push(project);
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(format!("nobody was told that main is not tested: {}", failed.join(" "))) }
     }
 
     /// Emits one line to the landing engine's owner whenever a speed metric stays over 1.5x its 7-day baseline
@@ -907,7 +2038,10 @@ impl Body for View {
     fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
         let now = secs(SystemTime::now());
         Some(match self.which {
-            Which::Main => hold(&self.held).main_lines(args, now),
+            Which::Main => {
+                let conf = self.conf.now();
+                hold(&self.held).main_lines_with(args, now, conf.not_tested_bar(), conf.bars())
+            },
             Which::Lands if super::projectlands::asks(args) => super::projectlands::answer(args, now, self.conf.now().project_lands_hours, &self.registry, &super::projectlands::fab_cli),
             Which::Lands => hold(&self.held).lands(args, now),
         })
@@ -1217,6 +2351,22 @@ mod tests {
         hold(&held).look(&home.0, at(21));
         let (well, said) = hold(&held).still(at(21));
         assert!(well == Some(false) && said.contains("toy.json is not there") && !said.contains("never"), "{said}");
+        // A partial settings file (without "project" or without "log") is still seen by the watch.
+        let project = json!({"url": "/x", "trunk": "main", "secrets": [], "types": [], "test": ["x"], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1});
+        std::fs::write(home.0.join("_global/settings.json"), json!({"land.next.projects": [format!("toy={project}")]}).to_string()).unwrap();
+        let fab = home.0.join("_global/artifacts/fleet/runtime/live/entry-points/fab");
+        std::fs::create_dir_all(fab.parent().unwrap()).unwrap();
+        std::fs::write(&fab, "").unwrap();
+        let orders = home.0.join(fleetd_land::desk::DIR).join("toy.orders");
+        std::fs::create_dir_all(&orders).unwrap();
+        std::fs::write(orders.join("engine"), "").unwrap();
+        home.log(5, &beats_at(22));
+        for partial in [json!({"engine": {"out": {"green_runs": 5}}}), json!({"project": {"name": "toy", "url": "/x", "trunk": "main", "secrets": [], "types": [], "test": ["x"], "parts": [], "door_core_ms": 1, "chosen_core_ms": 1}})] {
+            std::fs::write(&settings, partial.to_string()).unwrap();
+            hold(&held).look(&home.0, at(23));
+            let (well, said) = hold(&held).still(at(23));
+            assert!(well == Some(true) && hold(&held).projects.contains_key("toy"), "partial {partial}: {well:?} {said}");
+        }
     }
 
     /// danger: false-green: a red test of main that nobody mends must become a red line, whatever became of its hunt
@@ -1255,7 +2405,51 @@ mod tests {
         let change = plain.iter().find(|l| l.contains("lane/a")).unwrap();
         assert!(change.trim_start().starts_with("toy "), "every change line says whose it is: {change}");
         // Red from minute 3 to 33; from 3 to 25 nobody wrote a row either, which is no second count.
-        assert_eq!(hold(&held).main_lines(&[], at(34)).unwrap()[1], "over 24h: red 30 min in 1 episode(s), unknown 0 min, covered 34 of 1440 min");
+        assert_eq!(hold(&held).main_lines(&[], at(34)).unwrap()[1], "over 24h: red 30 min in 1 spell(s), 1 of them over 15 min, unknown 0 min, covered 34 of 1440 min; bars 24h: half 30 min (bar 3 min), nine-of-ten 30 min (bar 8 min), no-red 12% (bar 90%), spells over 15 min 1 (bar 3), prev 24h: unknown");
+
+        let round = |min: u64, asked: u64, answered: u64, due: u64| {
+            let did = format!("head {}: {answered} passed, 0 failed, 0 not answered in 1 core s; {due} due, 0 late, 0 red", oid('e'));
+            (min, json!({"beat": {"part": "behind", "round": 1, "did": did, "ended": {"asked": asked, "answered": answered}}}))
+        };
+        // A red test stands beside the rounds: the sentence rides the project's red line, so the project must be
+        // red. The fold mends a test and never re-opens the same one, so the standing red is a test of its own,
+        // failed at minute 36 on a commit that landed ('c'), and never answered again.
+        let stood_red = (36, json!({"answered": {"check": {"test": ["p", "suite", "m::stands_red"]},
+            "place": {"commit": oid('c'), "tree": oid('d'), "parent": oid('b')},
+            "answer": "failed", "runner": "r", "job": "job_2", "started_ms": T, "ended_ms": T + 36 * MIN, "core_ms": 1}}));
+        // The parts stand fresh at minute 37: a part whose last beat is older than SILENT_MS reads as standing
+        // still, and the project would read UNKNOWN beside its red (STILL_MS is 8 min). The behind part is the
+        // rounds themselves; enter and take_out beat beside them.
+        let fresh = |min: u64| ["enter", "take_out"].map(|part| (min, json!({"beat": {"part": part, "round": 1, "did": "went round"}}))).to_vec();
+        // The first argument is the SEQ the log continues from (scan_delta faults on a seq that is not the next),
+        // not the minute: the rows above reached seq 6, so these start at 7 and the next block at 12.
+        // Two rounds cut at the time limit, each 5 asked and 1 answered (4 without an answer), 4 due.
+        home.log(7, &fresh(35).into_iter().chain([round(35, 5, 1, 4), round(36, 5, 1, 4), stood_red]).collect::<Vec<_>>());
+        hold(&held).look(&home.0, at(37));
+        let line = hold(&held).main_lines(&[], at(37)).unwrap().remove(0);
+        assert!(line.contains("; the last 2 round(s) ended at their time limit, 4 test(s) without an answer"), "{line}");
+        let j: Value = serde_json::from_str(&hold(&held).main_lines(&["--json".into()], at(37)).unwrap()[0]).unwrap();
+        assert_eq!((&j[0]["round_due_streak"], &j[0]["round_due"]), (&json!(2), &json!(4)), "{j}");
+        // Round 95's end: asked 20122 = answered 20122, yet 23 due. It answered all it asked, so it is NOT cut,
+        // and the sentence must NOT fire — `due` alone is not a time limit.
+        home.log(12, &[round(38, 20122, 20122, 23)]);
+        hold(&held).look(&home.0, at(39));
+        let line = hold(&held).main_lines(&[], at(39)).unwrap().remove(0);
+        assert!(!line.contains("ended at their time limit"), "a round that answered all it asked is not cut, however many are due: {line}");
+
+        let mended = (46, json!({"answered": {"check": {"test": ["p", "suite", "m::stands_red"]},
+            "place": {"commit": oid('c'), "tree": oid('d'), "parent": oid('b')},
+            "answer": "passed", "runner": "r", "job": "job_2", "started_ms": T, "ended_ms": T + 46 * MIN, "core_ms": 1}}));
+        home.log(13, &[mended].into_iter().chain(fresh(46)).collect::<Vec<_>>());
+        hold(&held).look(&home.0, at(47));
+        let day = hold(&held).main_lines(&[], at(47)).unwrap().remove(1);
+        assert!(day.contains("bars 24h: half 10 min (bar 3 min), nine-of-ten 30 min (bar 8 min)"), "{day}");
+        assert!(day.contains("prev 24h: unknown"), "a window the replay never read says unknown, not green: {day}");
+        // With the bars asked of the settings, the numbers stand beside their bars, and a setting moves a bar.
+        let tight = Conf::read(&|k| match k { "main_watch.bars_half_min" => Some(json!(1.0)), "main_watch.bars_nine_min" => Some(json!(2.0)), "main_watch.bars_no_red_pct" => Some(json!(95)), "main_watch.bars_spells" => Some(json!(5)), _ => None });
+        let day = hold(&held).main_lines_with(&[], at(47), NotTestedBar::default(), tight.bars()).unwrap().remove(1);
+        assert!(day.contains("half 10 min (bar 1 min), nine-of-ten 30 min (bar 2 min)"), "{day}");
+        assert!(day.contains("spells over 15 min 1 (bar 5)"), "{day}");
     }
 
     /// danger: reached-people: the lints failed on 34 heads in a row while `fleet q main` said green
@@ -1286,10 +2480,15 @@ mod tests {
             ..binds_of(&home.0)
         };
         let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
-        watch.log_of = Arc::new(|job| Some(format!("fabd-node: noise\nsrc/x.rs:1:2: warning: unused in {job}\n")));
+        let logs: Arc<HashMap<String, String>> = Arc::new(HashMap::from([
+            ("job_b2".into(), "FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted\n".into()),
+            ("job_c".into(), "FAIL state-census: 1 finding(s)\n  STATE_ORPHAN chatdelivery.rs:464: orphan\n".into()),
+        ]));
+        let lr = Arc::clone(&logs);
+        watch.log_of = Arc::new(move |job| lr.get(job).cloned());
         watch.round(at(6)).unwrap();
         let first = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
-        assert!(first.starts_with("main RED since ") && first.contains("job_b2") && first.contains("since bbbbbbbbbbbb"), "{first}");
+        assert!(first.starts_with("main RED since ") && first.contains(": STORE_UNDECLARED lanefill.rs:3606: the check behind main of toy is RED since") && !first.contains("unlisted") && first.contains("job_b2"), "{first}");
         let facts: Value = serde_json::from_str(&hold(&held).main_lines(&["--json".to_owned()], at(6)).unwrap()[0]).unwrap();
         assert_eq!((&facts[0]["state"], &facts[0]["tests"], &facts[0]["check"], &facts[0]["line"]), (&json!("red"), &json!(0), &json!(true), &json!(first)), "{facts}");
         assert!(facts[0]["since"].as_f64().is_some_and(|t| t < at(6)), "{facts}");
@@ -1301,7 +2500,11 @@ mod tests {
         let told = hold(&told).clone();
         // The red moved to job_c, so this is new news and is told again: once per answer, never once ever.
         assert_eq!(told.len(), 2, "{told:?}");
-        assert!(told[0].contains("src/x.rs:1:2: warning: unused in job_b2") && !told[0].contains("noise"), "{}", told[0]);
+        assert!(told[0].contains("[ACT] @ann STORE_UNDECLARED lanefill.rs:3606: the check behind main of toy is red since") && !told[0].contains("STATE_ORPHAN"), "{}", told[0]);
+        assert!(told[1].contains("[ACT] @ann STATE_ORPHAN chatdelivery.rs:464: the check behind main of toy is red since") && !told[1].contains("STORE_UNDECLARED"), "{}", told[1]);
+        // The q main line stands the new finding where the old one stood.
+        let first_now = hold(&held).main_lines(&[], at(9)).unwrap().remove(0);
+        assert!(first_now.starts_with("main RED since ") && first_now.contains("STATE_ORPHAN chatdelivery.rs:464") && !first_now.contains("STORE_UNDECLARED") && !first_now.contains("orphan"), "{first_now}");
         assert!(told[1].contains("newest answer job_c") && !told[1].contains("job_b2"), "{}", told[1]);
     }
 
@@ -1759,5 +2962,744 @@ mod tests {
         let got_c2 = hold(&told_c).clone();
         assert_eq!(got_c2.len(), 1, "red-to-out look 2 must emit once: {got_c2:?}");
         assert!(got_c2[0].1.contains("first red to out 8.0 min (7d 2.0 min)"), "{}", got_c2[0].1);
+    }
+
+    #[test]
+    fn replay_12_25_notices_asks_each_lane_once_and_names_each_culprit() {
+        let home = Home::new("lints-15309-replay");
+        let held = Held::default();
+        home.log(1, &beats());
+        let st = std::cell::Cell::new((5u64, 1u64, 1u64));
+        let land = |ch: &str, au: &str| {
+            let (q, m, h) = st.get();
+            let (p, c) = (format!("{:040x}", 0x1000 + h - 1), format!("{:040x}", 0x1000 + h));
+            let pl = json!({"commit": c, "tree": oid('d'), "parent": p});
+            home.log(q, &[
+                (m + 1, json!({"landed": {"change": ch, "author": au, "place": pl, "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T, "waited": []}})),
+                (m + 1, json!({"answered": {"check": {"test": ["p", "suite", "m::it_holds"]}, "place": pl, "answer": "passed", "runner": "r", "job": "jt", "started_ms": T, "ended_ms": T + (m + 1) * MIN, "core_ms": 1}})),
+            ]);
+            st.set((q + 2, m + 1, h + 1));
+            (c, p)
+        };
+        let lint = |c: &str, p: &str, ans: &str, j: &str| {
+            let (q, m, h) = st.get();
+            home.log(q, &[(m + 1, json!({"answered": {"check": "lints", "place": {"commit": c, "tree": oid('d'), "parent": p}, "answer": ans, "runner": "r", "job": j, "started_ms": T, "ended_ms": T + (m + 1) * MIN, "core_ms": 1}}))]);
+            st.set((q + 1, m + 1, h));
+        };
+        let (h0, p0) = land("lane/base", "ann");
+        lint(&h0, &p0, "passed", "jp");
+        let (mut he, mut pe) = (String::new(), String::new());
+        for (l, s) in [("lane/drop-tip", "bob"), ("lane/cred-pat", "cid"), ("lane/front-skill", "dan"), ("lane/room-box", "ann")] {
+            (he, pe) = land(l, s);
+        }
+        lint(&he, &pe, "failed", "jr1");
+        lint(&he, &pe, "failed", "jr2");
+
+        let dp = |h: &str| json!({"count": 207, "lines": 1776, "head": h}).to_string();
+        let sr = |n: usize, suf: &str| (0..n).map(|i| format!("  SETTING_NO_READER s.json: k_{i:02}: no production source under {suf}\n")).collect::<String>();
+        let logs: Arc<HashMap<String, String>> = Arc::new(HashMap::from([
+            ("jr2".into(), format!("FAIL reach: 1 finding(s)\n  UNREACHABLE a.rs:172: Foo\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1\n", dp(&oid('a')))),
+            ("jmid".into(), format!("FAIL store-placement: 1 finding(s)\n  STORE_UNLISTED .state/t.json: unlisted\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1\n", dp(&oid('b')))),
+            ("j723".into(), format!("FAIL state-census: 1 finding(s)\n  STATE_ORPHAN global:.state/f.jsonl: read at f.rs:12\nFAIL settings-readers: 58 finding(s)\n{}exit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 3 warnings, checks/run 1\n", sr(37, "tools"), dp(&oid('1')))),
+            ("j821".into(), format!("FAIL settings-readers: 58 finding(s)\n{}exit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 3 warnings, checks/run 1\n", sr(39, "tools, plugins"), dp(&oid('2')))),
+            ("j933".into(), format!("stage-fleetd: artifact-manifest.json names commit {}\nfront-starts-once: the front started and answered in 1.2 s, after 253.2 s of building\ncrates/a.rs:11:5: warning: unused\nawk: cmd. line:1: NR<=400{{print}} END{{if(NR>400)print ...\nawk: cmd. line:1: ^ syntax error\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 1 warnings, checks/run 1\n", oid('3'), dp(&oid('3')))),
+            ("j933b".into(), format!("stage-fleetd: artifact-manifest.json names commit {}\nfront-starts-once: the front started and answered in 1.0 s, after 210.0 s of building\nawk: cmd. line:1: NR<=400{{print}} END{{if(NR>400)print ...\nawk: cmd. line:1: ^ syntax error\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1\n", oid('4'), dp(&oid('4')))),
+            ("j1043".into(), format!("stage-fleetd: artifact-manifest.json names commit {}\nFAIL leak: 1 finding(s)\n  LEAK_ALLOW_STALE checks/leak-allow.json row 73: EMAIL a/git_attr.rs admits nothing\nexit status 1\nDEAD_PARTS\n{}\nmac-check-gate: PASS (total=127s)\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1, mac 0\n", oid('5'), dp(&oid('5')))),
+            ("jfa".into(), format!("FAIL reach: 1 finding(s)\n  UNREACHABLE a.rs:172: Foo\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1\n", dp(&oid('6')))),
+            ("jfb".into(), format!("FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted\nexit status 1\nDEAD_PARTS\n{}\nfront-starts-once 0, clippy 0, 0 warnings, checks/run 1\n", dp(&oid('7')))),
+        ]));
+        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |s: &str, t: &str, k: &str| {
+                if k.starts_with("land-lints/") { hold(&sink).push((s.to_owned(), k.to_owned(), t.to_owned())); }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let lr = Arc::clone(&logs);
+        watch.log_of = Arc::new(move |j| lr.get(j).cloned());
+        let drain = || std::mem::take(&mut *hold(&told));
+        let seats = |r: &[(String, String, String)]| r.iter().map(|(s, ..)| s.clone()).collect::<Vec<_>>();
+        let nm = || st.get().1 + 1;
+
+        watch.round(at(nm())).unwrap();
+        let r0 = drain();
+        assert!(r0.iter().any(|(s, _, t)| s == "bob" && t.contains("lane/drop-tip")) && r0.iter().any(|(s, _, t)| s == "dan" && t.contains("lane/front-skill")), "{r0:?}");
+
+        let (hm, pm) = land("lane/store-one", "eve");
+        lint(&hm, &pm, "failed", "jmid");
+        watch.round(at(nm())).unwrap();
+        let rm = drain();
+        assert_eq!(seats(&rm), ["eve"], "{rm:?}");
+        assert!(rm[0].2.contains("lane/store-one") && !rm[0].2.contains("front-skill"), "{}", rm[0].2);
+
+        let _ = land("lane/sr-check", "cid");
+        let (h7, p7) = land("lane/fric-fix", "bob");
+        lint(&h7, &p7, "failed", "j723");
+        watch.round(at(nm())).unwrap();
+        let r1 = drain();
+        assert_eq!(seats(&r1), ["bob", "cid"], "{r1:?}");
+        assert!(r1.iter().all(|(_, _, t)| !t.contains("front-skill")), "{r1:?}");
+
+        let (h8, p8) = land("lane/innocent-821", "fay");
+        lint(&h8, &p8, "failed", "j821");
+        watch.round(at(nm())).unwrap();
+        assert!(drain().is_empty(), "8:21 same truncated settings-readers asks nobody");
+
+        let (h9, p9) = land("lane/awk-culprit", "gus");
+        lint(&h9, &p9, "failed", "j933");
+        watch.round(at(nm())).unwrap();
+        let r3 = drain();
+        assert_eq!(seats(&r3), ["gus"], "{r3:?}");
+        assert!(r3[0].2.contains("lane/awk-culprit") && !r3[0].2.contains("front-skill"), "{}", r3[0].2);
+
+        let (h9b, p9b) = land("lane/after-awk", "eve");
+        lint(&h9b, &p9b, "failed", "j933b");
+        watch.round(at(nm())).unwrap();
+        assert!(drain().is_empty(), "same awk asks nobody again");
+
+        let (h10, p10) = land("lane/upstream-trust", "hal");
+        lint(&h10, &p10, "failed", "j1043");
+        watch.round(at(nm())).unwrap();
+        let r4 = drain();
+        assert_eq!(seats(&r4), ["hal"], "{r4:?}");
+        assert!(r4[0].2.contains("lane/upstream-trust") && !r4[0].2.contains("front-skill"), "{}", r4[0].2);
+        let k10 = r4[0].1.clone();
+
+        let mut cold = Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None);
+        let lr2 = Arc::clone(&logs);
+        cold.log_of = Arc::new(move |j| lr2.get(j).cloned());
+        cold.round(at(nm() + 1)).unwrap();
+        let rc = drain();
+        assert_eq!((seats(&rc), rc[0].1.as_str()), (vec!["hal".into()], k10.as_str()), "{rc:?}");
+
+        let (hok, pok) = land("lane/fix-leak", "hal");
+        lint(&hok, &pok, "passed", "jok");
+        watch.round(at(nm() + 2)).unwrap();
+        assert!(drain().is_empty());
+        let (hn, pn) = land("lane/new-culprit", "dan");
+        lint(&hn, &pn, "failed", "j1043");
+        lint(&hn, &pn, "failed", "j1043");
+        watch.round(at(nm() + 3)).unwrap();
+        let rn = drain();
+        assert_eq!(seats(&rn), ["dan"], "{rn:?}");
+        assert!(rn[0].2.contains("lane/new-culprit"), "{}", rn[0].2);
+
+        let (ha, pa) = land("lane/finding-a", "ivy");
+        lint(&ha, &pa, "failed", "jfa");
+        watch.round(at(nm() + 4)).unwrap();
+        let ra = drain();
+        assert_eq!(seats(&ra), ["ivy"], "{ra:?}");
+        assert!(ra[0].2.contains("[ACT] @ivy UNREACHABLE a.rs:172: the check behind main of toy is red since"), "{}", ra[0].2);
+        let (hb, pb) = land("lane/finding-b", "kim");
+        lint(&hb, &pb, "failed", "jfb");
+        watch.round(at(nm() + 5)).unwrap();
+        let rb = drain();
+        assert_eq!(seats(&rb), ["kim"], "{rb:?}");
+        assert!(rb[0].2.contains("[ACT] @kim STORE_UNDECLARED lanefill.rs:3606: the check behind main of toy is red since"), "{}", rb[0].2);
+        assert!(!rb[0].2.contains("UNREACHABLE"), "{}", rb[0].2);
+    }
+
+    /// danger: refusal: apart_ms WAIT beat must keep land-still green and appear in `fleet q main` without reading as a standstill
+    #[test]
+    fn apart_ms_wait_beat_is_healthy_in_land_still_and_shown_in_q_main() {
+        let home = Home::new("apart-wait");
+        let h1 = "1111111111111111111111111111111111111111";
+        let h2 = "2222222222222222222222222222222222222222";
+        let p0 = "0000000000000000000000000000000000000001";
+        let wait_beat = fleetd_land::behind::say_wait(T + 30 * MIN);
+        let beat = |m: u64, part: &str, did: &str, ended: Option<Value>| {
+            let mut b = json!({"part": part, "round": m, "did": did});
+            if let Some(e) = ended {
+                b["ended"] = e;
+            }
+            (m, json!({"beat": b}))
+        };
+        let land = |m: u64, c: &str, p: &str, name: &str| {
+            (m, json!({"landed": {"change": name, "author": "ann", "place": {"commit": c, "tree": c, "parent": p}, "touched": {"paths": ["a.rs"], "parts": ["app"], "dangers": []}, "chosen": [], "asked_at_ms": T + m * MIN, "waited": []}}))
+        };
+        home.log(1, &[
+            land(0, h1, p0, "lane/one"),
+            (0, json!({"listed": {"place": {"commit": h1, "tree": h1, "parent": p0}, "reads": [[["app", "s", "t1"], "d1"]], "guards": [], "gone": []}})),
+            (0, json!({"answered": {"check": {"test": ["app", "s", "t1"]}, "place": {"commit": h1, "tree": h1, "parent": p0}, "answer": "passed", "inputs": "d1", "runner": "b1", "job": "j1", "started_ms": T, "ended_ms": T, "core_ms": 1}})),
+            beat(1, "behind", &format!("head {h1}: 1 passed, 0 failed, 0 not answered in 0 core s; 0 due, 0 late, 0 red"), Some(json!({"asked": 1, "answered": 1}))),
+            land(2, h2, h1, "lane/two"),
+            beat(2, "behind", &wait_beat, None),
+            beat(15, "enter", "changes can come in", None),
+            beat(15, "take_out", "0 open reds", None),
+            beat(15, "behind", &wait_beat, None),
+        ]);
+        let mut stands = Stands::default();
+        let now = s(T + 16 * MIN);
+        stands.look(&home.0, now);
+        let (ok, why) = stands.still(now);
+        assert_eq!(ok, Some(true), "apart_ms pause must not trip land-still: {why}");
+        let lines = stands.main_lines(&[], now).unwrap();
+        let joined = lines.join("\n");
+        assert!(joined.contains("main green at 222222222222"), "{joined}");
+        assert!(joined.contains("next round at the earliest "), "{joined}");
+        assert!(joined.contains("nothing is red"), "{joined}");
+        assert!(!joined.contains("UNKNOWN") && !joined.contains("stands still"), "{joined}");
+    }
+
+    /// The notice must print the first compiler warnings and never `DEAD_PARTS`.
+    #[test]
+    fn warnings_only_red_check_prints_first_warnings_and_never_dead_parts_json() {
+        let header = concat!(
+            "fabd-node: warm target slot 6 leased\n",
+            "   Compiling fleetd-console v0.1.9 (/tmp/fab-sccache/src/rust/crates/fleetd-console)\n",
+            "    Finished `dev` profile [unoptimized] target(s) in 3m 12s\n",
+            "stage-fleetd: artifact-manifest.json names commit eeca963c85847e8f77759b78982c7e4ea1745b30\n",
+            "front-starts-once: the front started and answered in 0.8 s, after 193.3 s of building\n",
+        );
+        let dead_parts = json!({
+            "count": 206,
+            "lines": 1429,
+            "head": "eeca963c85847e8f77759b78982c7e4ea1745b30",
+            "largest": [],
+        })
+        .to_string();
+        let footer = |n: usize| {
+            format!(
+                "DEAD_PARTS {dead_parts}\n\
+                 mac-check-gate: PASS (aarch64-apple-darwin=122s x86_64-apple-darwin=122s, total=122s)\n\
+                 front-starts-once 0, clippy 0, {n} warnings, checks/run 0, mac 0\n\
+                 fabd-node: link slots: 23 links waited 0.1 s\n"
+            )
+        };
+        let first_21: Vec<String> = (1..=21)
+            .map(|i| format!("crates/fleetd-console/tests/t{i:02}.rs:{i}:5: warning: unused import: `std::fs`"))
+            .collect();
+        let last_2 = [
+            "crates/fleetd-hooks/tests/p1_ts_hook_guards.rs:313:4: warning: function `gh_api_world` is never used".to_owned(),
+            "crates/fleetd-seats/tests/mood_blocker_owned_by_its_own_row_13992c.rs:284:40: warning: very complex type used. Consider factoring parts into `type` definitions".to_owned(),
+        ];
+        let log_21 = format!("{header}{}\n{}", first_21.join("\n"), footer(21));
+        let log_23 = format!("{header}{}\n{}\n{}", first_21.join("\n"), last_2.join("\n"), footer(23));
+
+        let parsed = parse_findings(&log_23);
+        assert_eq!(parsed.findings.len(), 23, "all 23 warnings must be parsed as normalized findings: {:?}", parsed.findings);
+        assert!(parsed.findings[0].display[0].contains("t01.rs:1:5: warning:"), "{:?}", parsed.findings[0]);
+        assert!(parsed.findings[22].display[0].contains("mood_blocker_owned_by_its_own_row_13992c.rs:284:40: warning:"), "{:?}", parsed.findings[22]);
+        assert!(parsed.findings.iter().all(|f| !f.display.iter().any(|l| l.contains("DEAD_PARTS"))), "{:?}", parsed.findings);
+
+        let home = Home::new("lints-warnings-only-1226");
+        let held = Held::default();
+        let lint = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        let land_by = |id: &str, author: &str, c: char, parent: char, min: u64| {
+            let mut row = landed(id, c, parent, min);
+            row.1["landed"]["author"] = json!(author);
+            row
+        };
+        home.log(1, &beats());
+        home.log(5, &[
+            land_by("lane/base", "ann", 'a', 'e', 1), answered('a', 'e', "passed", 2), lint('a', 'e', "passed", "job_ok", 2),
+            land_by("lane/console-warn", "seat-a", 'b', 'a', 3), answered('b', 'a', "passed", 4),
+            lint('b', 'a', "failed", "job_w21a", 4), lint('b', 'a', "failed", "job_w21", 5),
+        ]);
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |seat: &str, text: &str, key: &str| {
+                if key.starts_with("land-lints/") {
+                    hold(&sink).push((seat.to_owned(), text.to_owned()));
+                }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let logs = Arc::new(HashMap::from([("job_w21".to_owned(), log_21), ("job_w23".to_owned(), log_23)]));
+        let lr = Arc::clone(&logs);
+        watch.log_of = Arc::new(move |j| lr.get(j).cloned());
+
+        watch.round(at(6)).unwrap();
+        let r1 = std::mem::take(&mut *hold(&told));
+        assert_eq!(r1.len(), 1, "{r1:?}");
+        assert_eq!(r1[0].0, "seat-a");
+        assert!(r1[0].1.contains("t01.rs:1:5: warning:") && r1[0].1.contains("t12.rs:12:5: warning:"), "must print the first warnings: {}", r1[0].1);
+        assert!(r1[0].1.contains("(+19 more): the check behind main"), "first line must cap lead finding names within 120 chars: {}", r1[0].1);
+        assert!(!r1[0].1.contains("t13.rs:13:5: warning:") && !r1[0].1.contains("DEAD_PARTS"), "must cap at first TOLD_LINES and never print DEAD_PARTS: {}", r1[0].1);
+        let q_main_line = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
+        assert!(q_main_line.starts_with("main RED since ") && q_main_line.contains("(+19 more): the check behind main") && !q_main_line.contains("t03.rs") && !q_main_line.contains("warning:"), "{q_main_line}");
+
+        // A second lane adds 2 warnings at the end: only its author hears the 2 new warnings, never DEAD_PARTS.
+        home.log(12, &[
+            land_by("lane/two-more", "seat-b", 'c', 'b', 7), answered('c', 'b', "passed", 8), lint('c', 'b', "failed", "job_w23", 8),
+        ]);
+        watch.round(at(9)).unwrap();
+        let r2 = std::mem::take(&mut *hold(&told));
+        assert_eq!(r2.len(), 1, "{r2:?}");
+        assert_eq!(r2[0].0, "seat-b");
+        assert!(r2[0].1.contains("gh_api_world") && r2[0].1.contains("very complex type"), "{}", r2[0].1);
+        assert!(!r2[0].1.contains("DEAD_PARTS") && !r2[0].1.contains("t01.rs"), "{}", r2[0].1);
+    }
+
+    #[test]
+    fn finding_name_cuts_raw_text_braces_and_caps_lead_at_120_chars() {
+        let blob = "x".repeat(4_000);
+        let named_json = format!("CUSTOM_JSON {}", json!({"count": 206, "blob": &blob}));
+        let bare_json = json!({"raw": true, "blob": &blob}).to_string();
+        let long_warn = "crates/fleetd-seats/tests/mood_blocker_owned_by_its_own_row_13992c.rs:284:40: warning: very complex type used. Consider factoring parts into `type` definitions";
+
+        let parsed_named = parse_findings(&format!("{named_json}\n"));
+        let n1 = finding_name(&parsed_named.findings[0]);
+        assert_eq!(n1, "CUSTOM_JSON", "must cut before brace and raw JSON: {n1}");
+
+        let parsed_bare = parse_findings(&format!("{bare_json}\n"));
+        let n2 = finding_name(&parsed_bare.findings[0]);
+        assert!(!n2.contains('{') && !n2.contains('}') && n2.chars().count() <= 120, "raw JSON must never leak: {n2}");
+
+        let parsed_warn = parse_findings(&format!("{long_warn}\n"));
+        let n3 = finding_name(&parsed_warn.findings[0]);
+        assert_eq!(n3, "crates/fleetd-seats/tests/mood_blocker_owned_by_its_own_row_13992c.rs:284:40", "warning finding must keep file:line only: {n3}");
+
+        let parsed_rule = parse_findings("FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted raw details\n");
+        assert_eq!(finding_name(&parsed_rule.findings[0]), "STORE_UNDECLARED lanefill.rs:3606");
+
+        let parsed_long = parse_findings(&format!("{}\n{}\n", "A".repeat(200), "B".repeat(200)));
+        let lead_long = lead_finding_names(&parsed_long.findings);
+        assert!(lead_long.chars().count() <= 120 && lead_long.ends_with(" (+1 more)"), "lead must be <= 120 chars: len={} {lead_long}", lead_long.chars().count());
+
+        let five_warns: Vec<String> = (1..=5)
+            .map(|i| format!("crates/fleetd-seats/tests/very_long_warning_module_name_{i:02}.rs:{i}:40: warning: very complex type used here"))
+            .collect();
+        let parsed_warns = parse_findings(&five_warns.join("\n"));
+        let lead_warns = lead_finding_names(&parsed_warns.findings);
+        assert!(lead_warns.chars().count() <= 120, "lead over long warnings must be <= 120 chars: len={} {lead_warns}", lead_warns.chars().count());
+        assert!(!lead_warns.contains("warning:"), "lead must never include raw warning text: {lead_warns}");
+
+        let leg_log = format!("Diff in src/journal.rs:3956:\n{}
+    Checking cfg-if v1.0.4
+{}
+{}
+LEG clippy ended 0 after 68 s
+{}
+{}
+",
+            "LEG fmt ended 1 after 9 s",
+            "uv-version rc=0 start=2026-12-26T18:24:44Z end=2026-12-26T18:24:45Z",
+            "py-sync rc=0 start=2026-12-26T18:24:47Z end=2026-12-26T18:24:48Z",
+            "SDK-GATE-END-UTC 2026-12-26T18:30:31Z OVERALL=0 COULD-NOT-LOOK=0",
+            "front-starts-once 0, clippy 0, 0 warnings, checks/run 0, mac 0");
+        let parsed_leg = parse_findings(&leg_log);
+        assert_eq!(parsed_leg.findings.len(), 1, "only the piece whose own line ended other than 0 is named: {:?}", parsed_leg.findings);
+        assert_eq!(finding_name(&parsed_leg.findings[0]), "fmt", "the lead must say fmt: {}", lead_finding_names(&parsed_leg.findings));
+        assert!(parsed_leg.findings.iter().all(names_a_finding), "a named piece names: {:?}", parsed_leg.findings);
+        let leg_all_green = leg_log.replace("LEG fmt ended 1 after 9 s", "LEG fmt ended 0 after 9 s");
+        let parsed_green = parse_findings(&leg_all_green);
+        assert_eq!(parsed_green.findings.len(), 1, "an all-zero leg log names one nopiece: {:?}", parsed_green.findings);
+        assert_eq!(parsed_green.findings[0].key, "nopiece", "an all-zero leg log names no piece: {:?}", parsed_green.findings[0]);
+        assert!(lead_finding_names(&parsed_green.findings).is_empty(), "nopiece must not stand up as a name");
+
+        // End-to-end check on Watch + main_lines with a 4,000-char JSON line.
+        let home = Home::new("lints-15368-cap");
+        let held = Held::default();
+        let lint = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lint('a', 'e', "passed", "job_ok", 2),
+            landed("lane/b", 'b', 'a', 3), answered('b', 'a', "passed", 4),
+            lint('b', 'a', "failed", "job_j1", 4), lint('b', 'a', "failed", "job_j2", 5),
+        ]);
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |_: &str, text: &str, key: &str| {
+                if key.starts_with("land-lints/") {
+                    hold(&sink).push(text.to_owned());
+                }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let log_body = format!("{named_json}\n");
+        watch.log_of = Arc::new(move |_| Some(log_body.clone()));
+        watch.round(at(6)).unwrap();
+
+        let q_main_line = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
+        assert!(q_main_line.starts_with("main RED since "), "q main line must start with 'main ': {q_main_line}");
+        assert!(q_main_line.contains("CUSTOM_JSON: the check behind main of toy is RED since"), "{q_main_line}");
+        assert!(!q_main_line.contains('{') && q_main_line.len() < 400, "q main line must not carry raw JSON: {q_main_line}");
+
+        let rows = hold(&told).clone();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let notice_first = rows[0].lines().next().unwrap_or("");
+        assert!(notice_first.contains("[ACT] @ann CUSTOM_JSON: the check behind main of toy is red since"), "{notice_first}");
+        assert!(!notice_first.contains('{'), "notice line 1 must not carry raw JSON: {notice_first}");
+    }
+
+    #[test]
+    fn a_log_that_names_no_finding_says_the_job_is_red_instead_of_its_scraps() {
+        // The scraps of a sibling project's fmt diff name nothing: a boolean, a policy word, a closing paren.
+        let scraps = "             false,\n             \"strict_sender_order (policy key 16) requires app_root_version v7\",\n         ),\n";
+        let parsed_scraps = parse_findings(scraps);
+        assert!(!parsed_scraps.findings.is_empty() && parsed_scraps.findings.iter().all(|f| !names_a_finding(f)), "scraps must name nothing: {:?}", parsed_scraps.findings);
+        assert!(names_a_finding(&parse_findings("FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted\n").findings[0]), "a rule name names");
+        assert!(names_a_finding(&parse_findings("crates/x/tests/t.rs:12:5: warning: unused\n").findings[0]), "a file:line names");
+        assert!(names_a_finding(&parse_findings("test m::it_holds ... FAILED\n").findings[0]), "a test name names");
+
+        let home = Home::new("lints-15368-scraps");
+        let held = Held::default();
+        let lint = |c: char, parent: char, answer: &str, job: &str, min: u64| {
+            let mut row = answered(c, parent, answer, min);
+            row.1["answered"]["check"] = json!("lints");
+            row.1["answered"]["job"] = json!(job);
+            row
+        };
+        home.log(1, &beats());
+        home.log(5, &[
+            landed("lane/a", 'a', 'e', 1), answered('a', 'e', "passed", 2), lint('a', 'e', "passed", "job_ok", 2),
+            landed("lane/b", 'b', 'a', 3), answered('b', 'a', "passed", 4),
+            lint('b', 'a', "failed", "job_s1", 5), lint('b', 'a', "failed", "job_s2", 6),
+        ]);
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |_: &str, text: &str, key: &str| {
+                if key.starts_with("land-lints/") {
+                    hold(&sink).push(text.to_owned());
+                }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let scraps_log = scraps.to_owned();
+        watch.log_of = Arc::new(move |_| Some(scraps_log.clone()));
+        watch.round(at(7)).unwrap();
+
+        let first = hold(&held).main_lines(&[], at(7)).unwrap().remove(0);
+        assert!(first.starts_with("main RED since "), "q main line must start with 'main ': {first}");
+        assert!(first.contains("job job_s2 is red, its log names no finding: the check behind main of toy is RED since"), "{first}");
+        assert!(!first.contains("false") && !first.contains("strict_sender_order"), "the scraps must never stand as a name: {first}");
+
+        let rows = hold(&told).clone();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let notice_first = rows[0].lines().next().unwrap_or("");
+        assert!(notice_first.contains("[ACT] @ann job job_s2 is red, its log names no finding: the check behind main of toy is red since"), "{notice_first}");
+        assert!(!notice_first.contains("strict_sender_order"), "the notice must never stand scraps up as a name: {notice_first}");
+    }
+
+    #[test]
+    fn blame_asks_only_the_blamed_author_and_dedups_same_first_red() {
+        let home = Home::new("lints-15390-blame");
+        let work = home.0.join(fleetd_land::desk::DIR).join("toy");
+        std::fs::create_dir_all(&work).unwrap();
+        let git = |args: &[&str]| -> String {
+            let mut cmd = std::process::Command::new("git");
+            for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
+                cmd.env_remove(k);
+            }
+            let out = cmd.current_dir(&work).args(args)
+                .env("GIT_AUTHOR_NAME", "t").env("GIT_AUTHOR_EMAIL", "dev@example.invalid")
+                .env("GIT_COMMITTER_NAME", "t").env("GIT_COMMITTER_EMAIL", "dev@example.invalid")
+                .output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let put = |rel: &str, body: &str| {
+            let p = work.join(rel);
+            if let Some(d) = p.parent() { std::fs::create_dir_all(d).unwrap(); }
+            std::fs::write(p, body).unwrap();
+        };
+        git(&["init", "-b", "main"]);
+        let pad: String = (1..=5977).map(|i| format!("// {i}\n")).collect();
+        let lib_old = format!("{pad}Some(f) => {{\n    let b = dir()\n        .and_then(|g| load(&g))\n        .map_or_else(|_| def().stop, |s| s.stop);\n    f.run(&e, wait(b))\n}}\n");
+        let lib_new = format!("{pad}Some(f) => {{\n    let b = dir()\n        .and_then(|g| load(&g))\n        .map_or_else(|_| def(), |s| s);\n    f.run(&e, wait(b.stop + b.active))\n}}\n");
+        put("rust/crates/fleetd-front/src/lib.rs", &lib_old);
+        put("rust/crates/fleetd-gates/src/lanefill.rs", "fn k() {\n    let a = 1;\n    let b = 2;\n}\n");
+        put("rust/crates/fleetd-gates/src/old_only.rs", "fn o() {\n    let a = 1;\n    let b = 2;\n}\n");
+        put("u.txt", "0\n");
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        let merge = |br: &str, fs: &[(&str, &str)]| -> (String, String) {
+            let p = git(&["rev-parse", "HEAD"]);
+            git(&["checkout", "-b", br]);
+            for (r, b) in fs { put(r, b); }
+            git(&["add", "."]);
+            git(&["commit", "-m", br]);
+            git(&["checkout", "main"]);
+            git(&["merge", "--no-ff", br, "-m", &format!("land {br}")]);
+            (git(&["rev-parse", "HEAD"]), p)
+        };
+        let held = Held::default();
+        home.log(1, &beats());
+        let st = std::cell::Cell::new((5u64, 1u64));
+        let land = |ch: &str, au: &str, c: &str, p: &str| {
+            let (q, m) = st.get();
+            let pl = json!({"commit": c, "tree": oid('d'), "parent": p});
+            home.log(q, &[
+                (m + 1, json!({"landed": {"change": ch, "author": au, "place": pl, "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T, "waited": []}})),
+                (m + 1, json!({"answered": {"check": {"test": ["p", "suite", "m::it_holds"]}, "place": pl, "answer": "passed", "runner": "r", "job": "jt", "started_ms": T, "ended_ms": T + (m + 1) * MIN, "core_ms": 1}})),
+            ]);
+            st.set((q + 2, m + 1));
+        };
+        let lint = |c: &str, p: &str, ans: &str, j: &str| {
+            let (q, m) = st.get();
+            home.log(q, &[(m + 1, json!({"answered": {"check": "lints", "place": {"commit": c, "tree": oid('d'), "parent": p}, "answer": ans, "runner": "r", "job": j, "started_ms": T, "ended_ms": T + (m + 1) * MIN, "core_ms": 1}}))]);
+            st.set((q + 1, m + 1));
+        };
+        land("lane/base", "ann", &base, &oid('a'));
+        lint(&base, &oid('a'), "passed", "j0");
+
+        let (h1, p1) = merge("lane/u1", &[("u.txt", "1\n")]); land("lane/u1", "ann", &h1, &p1);
+        let (h2, p2) = merge("lane/drain", &[("rust/crates/fleetd-front/src/lib.rs", &lib_new)]); land("lane/drain", "bob", &h2, &p2);
+        let (h3, p3) = merge("lane/u2", &[("u.txt", "2\n")]); land("lane/u2", "cid", &h3, &p3);
+        let (h4, p4) = merge("lane/u3", &[("u.txt", "3\n")]); land("lane/u3", "dan", &h4, &p4);
+        lint(&h4, &p4, "failed", "j1a");
+        lint(&h4, &p4, "failed", "j1");
+        let w = "crates/fleetd-front/src/lib.rs:5979:38: warning: unused \"map closure\" when calling `Result::map_or_else` value\nfront-starts-once 0, clippy 0, 1 warnings, checks/run 0, mac 0\n";
+        let logs: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::from([("j1".into(), w.into())])));
+        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |s: &str, t: &str, k: &str| { if k.starts_with("land-lints/") { hold(&sink).push((s.into(), k.into(), t.into())); } Ok(()) }),
+            ..binds_of(&home.0)
+        };
+        std::fs::create_dir_all(home.0.join("fab/_global")).unwrap();
+        std::fs::write(home.0.join("fab/_global/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "lead"}"#).unwrap();
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let lr = Arc::clone(&logs);
+        watch.log_of = Arc::new(move |j| hold(&lr).get(j).cloned());
+        let drain = || std::mem::take(&mut *hold(&told));
+        let seats = |r: &[(String, String, String)]| r.iter().map(|(s, ..)| s.clone()).collect::<Vec<_>>();
+        let nm = || st.get().1 + 1;
+
+        watch.round(at(nm())).unwrap();
+        let r1 = drain();
+        assert_eq!(seats(&r1), ["bob"], "only blamed author bob must be asked: {r1:?}");
+        assert!(r1[0].2.contains("lane/drain") && !r1[0].2.contains("lane/u1"), "{}", r1[0].2);
+
+        // Same first red: subsequent run with unreadable prior log shifts intro, yet already-asked bob must NOT be asked again (nor lead paged).
+        let (h5, p5) = merge("lane/u4", &[("u.txt", "4\n")]); land("lane/u4", "eve", &h5, &p5);
+        lint(&h5, &p5, "failed", "j1b");
+        watch.lints.get_mut("toy").unwrap().jobs.clear();
+        hold(&logs).remove("j1");
+        hold(&logs).insert("j1b".into(), w.into());
+        watch.round(at(nm() + 1)).unwrap();
+        assert!(drain().is_empty(), "already-asked lane for same first red must not be asked again");
+
+        // Direct + basename hits in one window split by blamed author; innocent third author gets nothing.
+        let (hc, pc) = merge("lane/fix", &[("rust/crates/fleetd-front/src/lib.rs", &lib_old)]); land("lane/fix", "bob", &hc, &pc);
+        lint(&hc, &pc, "passed", "jc1");
+        let (h6, p6) = merge("lane/b-lf", &[("rust/crates/fleetd-gates/src/lanefill.rs", "fn k() {\n    let a = 1;\n    let b = 9;\n}\n")]); land("lane/b-lf", "bob", &h6, &p6);
+        let (h7, p7) = merge("lane/c-oo", &[("rust/crates/fleetd-gates/src/old_only.rs", "fn o() {\n    let a = 1;\n    let b = 8;\n}\n")]); land("lane/c-oo", "cid", &h7, &p7);
+        let (h8, p8) = merge("lane/d-in", &[("u.txt", "5\n")]); land("lane/d-in", "dan", &h8, &p8);
+        lint(&h8, &p8, "failed", "j2a");
+        lint(&h8, &p8, "failed", "j2");
+        hold(&logs).insert("j2".into(), "FAIL s: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3: u\nFAIL d: 1 finding(s)\n  BAD rust/crates/fleetd-gates/src/old_only.rs:3: x\n".into());
+        watch.round(at(nm() + 2)).unwrap();
+        let r3 = drain();
+        assert_eq!(seats(&r3), ["bob", "cid"], "{r3:?}");
+        assert!(r3[0].2.contains("STORE_UNDECLARED") && !r3[0].2.contains("BAD"), "{}", r3[0].2);
+        assert!(r3[1].2.contains("BAD") && !r3[1].2.contains("STORE_UNDECLARED"), "{}", r3[1].2);
+    }
+
+    #[test]
+    fn blame_falls_back_on_unchanged_or_lineless_finding() {
+        let home = Home::new("lints-15390-fallback");
+        let held = Held::default();
+        home.log(1, &beats());
+        let (c0, c1, c2) = (oid('a'), oid('b'), oid('c'));
+        let pl = |c: &str, p: &str| json!({"commit": c, "tree": oid('d'), "parent": p});
+        let land_row = |m: u64, ch: &str, au: &str, c: &str, p: &str| (m, json!({"landed": {"change": ch, "author": au, "place": pl(c, p), "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T, "waited": []}}));
+        let ok_row = |m: u64, c: &str, p: &str| (m, json!({"answered": {"check": {"test": ["p", "suite", "m::it_holds"]}, "place": pl(c, p), "answer": "passed", "runner": "r", "job": "jt", "started_ms": T, "ended_ms": T + m * MIN, "core_ms": 1}}));
+        let lint_row = |m: u64, c: &str, p: &str, ans: &str, j: &str| (m, json!({"answered": {"check": "lints", "place": pl(c, p), "answer": ans, "runner": "r", "job": j, "started_ms": T, "ended_ms": T + m * MIN, "core_ms": 1}}));
+        home.log(5, &[
+            land_row(1, "lane/base", "ann", &c0, &oid('1')), ok_row(1, &c0, &oid('1')), lint_row(2, &c0, &oid('1'), "passed", "j0"),
+            land_row(3, "lane/eve", "eve", &c1, &c0), ok_row(3, &c1, &c0),
+            land_row(4, "lane/fay", "fay", &c2, &c1), ok_row(4, &c2, &c1),
+            lint_row(5, &c2, &c1, "failed", "j1a"), lint_row(6, &c2, &c1, "failed", "j1"),
+        ]);
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |s: &str, t: &str, k: &str| { if k.starts_with("land-lints/") { hold(&sink).push((s.into(), t.into())); } Ok(()) }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        watch.log_of = Arc::new(|_| Some("FAIL o: 1 finding(s)\n  OLD src/old.rs:2: old\nFAIL n: 1 finding(s)\n  NO_LINE .state/t.json: no line\n".into()));
+        // Line 2 predates the clean check (`oid('9')`) and ends with `;`, so neighbor line 3 (changed by `c1`) must NOT spill into line 2.
+        let c1_clone = c1.clone();
+        watch.blame_of = Arc::new(move |_, _, _, _| Some(vec![(oid('9'), "    let unchanged = 1;".into()), (c1_clone.clone(), "    let neighbor = 7;".into())]));
+        watch.round(at(7)).unwrap();
+        let rows = hold(&told).clone();
+        let seats: Vec<&str> = rows.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(seats, ["eve", "fay"], "unchanged line and no-line must ask all window lanes: {rows:?}");
+        assert!(rows.iter().all(|(_, t)| t.contains("OLD") && t.contains("NO_LINE")), "{rows:?}");
+    }
+
+    #[test]
+    fn stale_whole_round_says_not_tested_and_tells_keeper_once_per_spell() {
+        let home = Home::new("not-tested-15398");
+        std::fs::create_dir_all(home.0.join("fab/_global")).unwrap();
+        std::fs::write(home.0.join("fab/_global/settings.json"), r#"{"tasks.trunk_keeper.escalation_seat": "seat-land"}"#).unwrap();
+
+        let held = Held::default();
+        let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |s: &str, t: &str, k: &str| {
+                if k.starts_with("land-not-tested/") { hold(&sink).push((s.into(), k.into(), t.into())); }
+                Ok(())
+            }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let sha_of = |n: u64| format!("{:012x}{:028x}", 0x1000_0000_0000u64 + n, n);
+        let base = "799bf860ad4c60017667223aee4faa90c6015fe5".to_owned();
+        let beats_m = |m: u64| ["enter", "behind", "take_out", "scans"].map(|p| (m, json!({"beat": {"part": p, "round": m + 1, "did": "went round"}}))).to_vec();
+        let round_m = |m: u64, h: &str| (m, json!({"beat": {"part": "behind", "round": m + 1, "did": format!("head {h}: 17 passed, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red"), "ended": {"asked": 17, "answered": 17}}}));
+        let land_m = |m: u64, ch: &str, c: &str, p: &str| (m, json!({"landed": {"change": ch, "author": "ann", "place": {"commit": c, "tree": oid('d'), "parent": p}, "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T + m * MIN, "waited": []}}));
+        let mut seq = 1u64;
+        let mut add = |rows: &[(u64, Value)]| { home.log(seq, rows); seq += rows.len() as u64; };
+
+        // 1) 0 landings after an old round (5 h) stays green, 0 rows.
+        let mut r = beats_m(0);
+        r.extend([land_m(1, "lane/base", &base, &sha_of(0)), round_m(2, &base)]);
+        r.extend(beats_m(300));
+        add(&r);
+        watch.round(at(301)).unwrap();
+        let l0 = hold(&held).main_lines(&[], at(301)).unwrap().remove(0);
+        assert!(l0.starts_with("main green at 799bf860ad4c") && hold(&told).is_empty(), "{l0}");
+
+        // 2) 3 recent landings stay green; custom setting bar (2 landings) flags it NOT TESTED.
+        let (mut prev, mut r) = (base.clone(), Vec::new());
+        for i in 1..=3u64 { let c = sha_of(i); r.push(land_m(305 + i, &format!("lane/r{i}"), &c, &prev)); prev = c; }
+        r.extend(beats_m(315));
+        add(&r);
+        watch.round(at(316)).unwrap();
+        let lf = hold(&held).main_lines(&[], at(316)).unwrap().remove(0);
+        assert!(lf.starts_with(&format!("main green at {}", &prev[..12])) && hold(&told).is_empty(), "{lf}");
+        let tight = Conf::read(&|k| match k { "land.not_tested_landings" => Some(json!(2)), "land.not_tested_after_s" => Some(json!(300)), _ => None });
+        let lt = hold(&held).main_lines_with(&[], at(316), tight.not_tested_bar(), MainBars::default()).unwrap().remove(0);
+        assert!(lt.starts_with("main NOT TESTED since 799bf860ad4c, 3 landings") && !lt.contains("green"), "{lt}");
+
+        // 3) >20 landings behind (even with another round on old `base`) -> NOT TESTED + ONE keeper row across hours.
+        let mut r = Vec::new();
+        for i in 4..=21u64 { let c = sha_of(i); r.push(land_m(316 + i, &format!("lane/r{i}"), &c, &prev)); prev = c; }
+        r.push(round_m(340, &base));
+        r.extend(beats_m(340));
+        add(&r);
+        watch.round(at(341)).unwrap();
+        let l21 = hold(&held).main_lines(&[], at(341)).unwrap().remove(0);
+        assert!(l21.starts_with("main NOT TESTED since 799bf860ad4c, 21 landings") && !l21.contains("green"), "{l21}");
+        let j: Value = serde_json::from_str(&hold(&held).main_lines(&["--json".into()], at(341)).unwrap()[0]).unwrap();
+        assert_eq!((&j[0]["state"], &j[0]["not_tested_since"], &j[0]["not_tested_landings"]), (&json!("not_tested"), &json!("799bf860ad4c"), &json!(21)), "{j}");
+        for h in [1u64, 2, 3] { add(&beats_m(341 + h * 60)); watch.round(at(342 + h * 60)).unwrap(); }
+        let r1 = hold(&told).clone();
+        assert_eq!(r1.len(), 1, "one row per spell, not one an hour: {r1:?}");
+        assert_eq!((r1[0].0.as_str(), r1[0].1.as_str()), ("seat-land", "land-not-tested/toy/799bf860ad4c60017667223aee4faa90c6015fe5"));
+        assert!(r1[0].2.starts_with("[ACT] @seat-land toy: main NOT TESTED since 799bf860ad4c, 21 landings"), "{}", r1[0].2);
+        // Cold restart reuses the exact same durable operation key so chat dedups it.
+        Watch::new(&Held::default(), &binds, &Conf::read(&|_| None), None).round(at(523)).unwrap();
+        assert_eq!(hold(&told).last().unwrap().1, r1[0].1);
+
+        // 4) Catch-up returns to green; >2h with 1 landing triggers NOT TESTED and ONE new keeper row.
+        let mut r = vec![round_m(530, &prev)];
+        r.extend(beats_m(530));
+        add(&r);
+        watch.round(at(531)).unwrap();
+        assert!(hold(&held).main_lines(&[], at(531)).unwrap()[0].starts_with(&format!("main green at {}", &prev[..12])));
+        let mut r = vec![land_m(535, "lane/slow", &sha_of(99), &prev)];
+        r.extend(beats_m(660));
+        add(&r);
+        watch.round(at(661)).unwrap();
+        let la = hold(&held).main_lines(&[], at(661)).unwrap().remove(0);
+        assert!(la.starts_with(&format!("main NOT TESTED since {}, 1 landing", &prev[..12])) && !la.contains("green"), "{la}");
+        let r2 = hold(&told).clone();
+        assert_eq!(r2.len(), 3, "new spell after catch-up must tell keeper once again: {r2:?}");
+        assert_ne!(r2[0].1, r2[2].1);
+    }
+
+    #[test]
+    fn a_finding_is_the_same_by_its_word_and_file_never_its_numbers() {
+        // The two real answers with invented numbers: same words, only the counts differ.
+        let grew = |n: usize, over: usize| {
+            format!("FAIL reach: 1 finding(s)\n  DEPTH_GREW dead parts: the dead parts grew to {n} lines, the committed total in checks/reach-callers-baseline.json (207 parts, 1776 lines) held {} ({over} over); the tree holds {n} lines, which is what DEAD_PARTS prints and the Work page shows; retire old pieces (delete the dead part, or wire it) so the count only falls\nexit status 1\n", n - over)
+        };
+        let first = parse_findings(&grew(1525, 25));
+        let second = parse_findings(&grew(1533, 33));
+        assert_eq!(first.findings.len(), 1, "{:?}", first.findings);
+        assert_eq!(first.findings[0].key, second.findings[0].key, "a count that moved is the same finding: {:?} vs {:?}", first.findings[0].key, second.findings[0].key);
+        assert!(first.findings[0].key.contains("DEPTH_GREW dead parts"), "{}", first.findings[0].key);
+        // A word that is not a number still tells findings apart.
+        let reworded = parse_findings("FAIL reach: 1 finding(s)\n  DEPTH_GREW dead parts: the dead parts grew to 1540 lines on another day\n");
+        assert_ne!(reworded.findings[0].key, first.findings[0].key, "a say that says something else is another finding");
+        let other = parse_findings("FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted\n");
+        assert_ne!(other.findings[0].key, first.findings[0].key);
+
+        let home = Home::new("lints-depth-grew-1226");
+        let held = Held::default();
+        home.log(1, &beats());
+        let (c0, c1, c2, c3, c4) = (oid('a'), oid('b'), oid('c'), oid('d'), oid('e'));
+        let pl = |c: &str, p: &str| json!({"commit": c, "tree": oid('d'), "parent": p});
+        let land_row = |m: u64, ch: &str, au: &str, c: &str, p: &str| (m, json!({"landed": {"change": ch, "author": au, "place": pl(c, p), "touched": {"paths": ["a.rs"], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": T, "waited": []}}));
+        let ok_row = |m: u64, c: &str, p: &str| (m, json!({"answered": {"check": {"test": ["p", "suite", "m::it_holds"]}, "place": pl(c, p), "answer": "passed", "runner": "r", "job": "jt", "started_ms": T, "ended_ms": T + m * MIN, "core_ms": 1}}));
+        let lint_row = |m: u64, c: &str, p: &str, ans: &str, j: &str| (m, json!({"answered": {"check": "lints", "place": pl(c, p), "answer": ans, "runner": "r", "job": j, "started_ms": T, "ended_ms": T + m * MIN, "core_ms": 1}}));
+        let mut seq = 5u64;
+        let mut add = |rows: &[(u64, Value)]| {
+            home.log(seq, rows);
+            seq += rows.len() as u64;
+        };
+        add(&[
+            land_row(1, "lane/base", "ann", &c0, &oid('1')), ok_row(1, &c0, &oid('1')), lint_row(2, &c0, &oid('1'), "passed", "j0"),
+            land_row(3, "lane/first", "ann", &c1, &c0), ok_row(3, &c1, &c0), lint_row(4, &c1, &c0, "failed", "j1"),
+            land_row(5, "lane/mid", "bob", &c2, &c1), ok_row(5, &c2, &c1), lint_row(6, &c2, &c1, "failed", "j2"),
+        ]);
+        let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let sink = Arc::clone(&told);
+        let binds = Binds {
+            tell: Arc::new(move |s: &str, t: &str, k: &str| { if k.starts_with("land-lints/") { hold(&sink).push((s.into(), t.into())); } Ok(()) }),
+            ..binds_of(&home.0)
+        };
+        let mut watch = Watch::new(&held, &binds, &Conf::read(&|_| None), None);
+        let logs: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let lr = Arc::clone(&logs);
+        watch.log_of = Arc::new(move |j| hold(&lr).get(j).cloned());
+        let drain = || std::mem::take(&mut *hold(&told));
+        hold(&logs).insert("j1".into(), grew(1525, 25));
+        hold(&logs).insert("j2".into(), grew(1533, 33));
+
+        // The red is told once, naming the lane that landed before the first check holding it.
+        watch.round(at(7)).unwrap();
+        let r1 = drain();
+        assert_eq!(r1.len(), 1, "{r1:?}");
+        assert_eq!(r1[0].0, "ann", "{}", r1[0].1);
+        assert!(r1[0].1.contains("DEPTH_GREW dead parts") && r1[0].1.contains("landed since it passed: lane/first of ann") && !r1[0].1.contains("lane/mid"), "{}", r1[0].1);
+
+        add(&[
+            land_row(8, "lane/mid2", "cid", &c3, &c2), ok_row(8, &c3, &c2), lint_row(9, &c3, &c2, "failed", "j3"),
+        ]);
+        hold(&logs).insert("j3".into(), grew(1540, 40));
+        watch.round(at(10)).unwrap();
+        assert!(drain().is_empty(), "the same finding by its word and file, whatever its numbers, is already told");
+
+        add(&[
+            land_row(11, "lane/late", "dan", &c4, &c3), ok_row(11, &c4, &c3), lint_row(12, &c4, &c3, "failed", "j4"),
+        ]);
+        hold(&logs).insert("j4".into(), "FAIL store-placement: 1 finding(s)\n  STORE_UNDECLARED lanefill.rs:3606: unlisted\n".into());
+        watch.round(at(13)).unwrap();
+        let r2 = drain();
+        assert_eq!(r2.len(), 1, "{r2:?}");
+        assert_eq!(r2[0].0, "dan");
+        assert!(r2[0].1.contains("STORE_UNDECLARED lanefill.rs:3606"), "{}", r2[0].1);
+        assert!(r2[0].1.contains("(last check without this finding): lane/late of dan"), "{}", r2[0].1);
+        assert!(!r2[0].1.contains("lane/mid2") && !r2[0].1.contains("lane/mid") && !r2[0].1.contains("lane/first"), "{}", r2[0].1);
     }
 }

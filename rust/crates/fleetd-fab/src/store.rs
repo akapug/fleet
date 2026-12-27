@@ -500,6 +500,8 @@ impl NodeBooking {
         let made = self.extra.get(crate::placement_health::BOOKED_FROM_KEY);
         ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
     }
+    /// It is `actor`'s own, as `fab book HOST end --id B` asks it: in its name, made by it, or made from the same seat or session.
+    pub fn is_own_of(&self, actor: &str, from: &Value) -> bool { self.owner == actor || self.made_by(actor) || self.made_from(from) }
     /// Asked with `--whole WHY`: a restart, a cool-down or a reading that wants the node empty. Idle is what it is for,
     /// so it is lent to nobody and stands until its hours end or its holder ends it.
     pub fn asked_whole(&self) -> bool { self.extra.get("whole").and_then(Value::as_str).is_some() }
@@ -648,7 +650,7 @@ pub struct Receipt {
 /// (`cancel_request`, read by server.rs authorized_receipt), and a room write's is its operation (relay.rs replay_op).
 const LASTING_OPS: &[&str] = &[
     "job.submit", "job.resize", "job.priority", "job.reconcile", "project.onboard", "grant.share", "grant.unshare",
-    "admin.project.add", "admin.project.delete", "admin.repo.add", "admin.principal.add", "admin.principal.delete",
+    "admin.project.add", "admin.project.delete", "admin.project.onboard", "admin.repo.add", "admin.principal.add", "admin.principal.delete",
     "admin.key.add", "admin.token.add", "admin.credential.revoke", "admin.domain.admin.add", "admin.domain.admin.remove",
     "admin.grant.add", "admin.grant.revoke",
 ];
@@ -702,6 +704,8 @@ pub struct StoreSnapshot {
     /// Bookings a higher one took their place from: each stands again once nothing on its node clashes with it.
     #[serde(default)] pub displaced_bookings: Bookings,
     #[serde(default)] pub booking_ends: Vec<BookingEndRecord>,
+    /// The project names an admin removed ({by, at_ms}), until one adds the name again: no onboarding brings one back.
+    #[serde(default)] pub removed_projects: BTreeMap<String, Value>,
     #[serde(default)] pub room_grants: Vec<RoomGrant>, #[serde(default)] pub room_deliveries: Rows<RoomDelivery>,
     #[serde(default)] pub room_ops: Vec<RoomOp>, pub state_leases: BTreeMap<String, StateLease>,
     pub witness_heads: BTreeMap<String, WitnessHead>, pub witness_history: BTreeMap<String, Vec<WitnessHead>>,
@@ -726,7 +730,7 @@ impl StoreSnapshot {
             audit_seq: 0, audit_head_hash: ZERO_HASH.to_owned(), settings: BTreeMap::new(), principals,
             projects: BTreeMap::new(), repos: BTreeMap::new(), grants: Vec::new(), forge_keys: BTreeMap::new(),
             jobs: Rows::default(), attempts: Rows::default(), nodes: BTreeMap::new(), node_holds: BTreeMap::new(),
-            red_holds: BTreeMap::new(), under_holds: BTreeMap::new(),
+            red_holds: BTreeMap::new(), under_holds: BTreeMap::new(), removed_projects: BTreeMap::new(),
             bookings: Bookings::default(), displaced_bookings: Bookings::default(), booking_ends: Vec::new(), room_grants: Vec::new(), room_deliveries: Rows::default(),
             room_ops: Vec::new(), state_leases: BTreeMap::new(), witness_heads: BTreeMap::new(),
             witness_history: BTreeMap::new(), receipts: BTreeMap::new(), wall_samples: RunHistory::default(), finished_held_since_ms: None,

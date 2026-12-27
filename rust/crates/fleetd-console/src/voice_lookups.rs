@@ -2,6 +2,7 @@
 //! prefers in-process console readers, and never invokes a shell or passes user words as CLI flags.
 //! Failed or empty look-ups return an explicit anti-hallucination ready sentence (Contract §0e #1).
 
+use crate::pages_people_trace::Seen;
 use crate::voice_call::age_words;
 use crate::voice_stream::{LookCmd, LookKind};
 use fleetd_chat::render::{truthy, Row};
@@ -31,6 +32,7 @@ const REGISTRY_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Callback signature for reading transcript ACL status lines for a slice of `(seat, program, face)`.
 pub type StatusReader = Arc<dyn Fn(&[(&str, &str, &str)]) -> Vec<Value> + Send + Sync>;
+type AgentsReader = Arc<dyn Fn() -> Option<(Vec<Seen>, u64)> + Send + Sync>;
 type StatusFn<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Value>;
 
 /// In-process console readers optionally bound onto `ChatPage` / `VoiceFront` so look-ups and
@@ -39,8 +41,12 @@ type StatusFn<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Value>;
 pub struct VoiceLookups {
     /// All-projects open task rows (`fab task list --json --all-projects`), bound from `Console::tasks`.
     pub tasks: Option<crate::home_work::TaskRows>,
+    /// The rows of the same record by id, ended ones too: the titles of what landed.
+    pub named: Option<crate::home_work::TasksById>,
     /// Transcript ACL status reader (`BackingStore::statuses`), bound from `Console`.
     pub statuses: Option<StatusReader>,
+    /// The agents as the Agents page's held read draws them, and that read's age in seconds; `None` inside when it holds none.
+    pub(crate) agents: Option<AgentsReader>,
     /// Returns true while a replaced front from a handover reload is still alive and draining.
     /// `None` (or returning `false`) means no prior front is draining, so startup restart recovery runs at once.
     pub replaced_alive: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
@@ -64,9 +70,92 @@ pub(crate) struct AskedTime {
     now: i64,
     since: i64,
     /// The span in his words: "last night".
-    span: &'static str,
+    span: std::borrow::Cow<'static, str>,
+    /// How many hours back, when he named them: a count is then of these and of no others.
+    hours: Option<i64>,
     /// Whether he named it himself. Without a word of his the last day counts as now.
     named: bool,
+    /// He asked for counts: every project's is then told, not only the two busiest.
+    every_project: bool,
+}
+
+/// The hours of "the last 12 hours", "past twenty-four hours", "half a day", "last day"; none named: None.
+fn asked_hours(words: &str) -> Option<i64> {
+    if words.contains(" half a day ") {
+        return Some(12);
+    }
+    if words.contains(" last day ") || words.contains(" past day ") {
+        return Some(24);
+    }
+    let words: Vec<&str> = words.split_whitespace().collect();
+    words.iter().enumerate().filter(|(_, w)| matches!(**w, "last" | "past")).find_map(|(at, _)| {
+        let rest = &words[at + 1..];
+        let end = rest.iter().take(3).position(|w| matches!(*w, "hour" | "hours"))?;
+        if end == 0 {
+            return (rest[0] == "hour").then_some(1);
+        }
+        number(&rest[..end].concat())
+    })
+    // "12h", as he or the model writes it short.
+    .or_else(|| words.iter().find_map(|w| number(w.strip_suffix('h')?)))
+}
+
+/// "since 9 pm", "since 930", "since noon": the last time the clock stood there, and how it is said.
+fn asked_since(words: &str, zone: &Zone, now: i64) -> Option<(i64, String)> {
+    let mut rest = words.split_whitespace().skip_while(|w| *w != "since").skip(1);
+    let (word, next) = (rest.next()?, rest.next().unwrap_or(""));
+    let digits: String = word.chars().take_while(char::is_ascii_digit).collect();
+    let half = [&word[digits.len()..], next].into_iter().find(|w| matches!(*w, "am" | "pm"));
+    let (hour, minute) = match word {
+        "noon" => (12, 0),
+        "midnight" => (0, 0),
+        _ => {
+            let n: i64 = digits.parse().ok()?;
+            if digits.len() > 2 { (n / 100, n % 100) } else { (n, 0) }
+        }
+    };
+    if hour > 23 || minute > 59 {
+        return None;
+    }
+    // Without "am" or "pm" it is the later of the two that has passed.
+    let hours = match half {
+        Some("am") => vec![hour % 12],
+        Some("pm") => vec![hour % 12 + 12],
+        None if (1..=12).contains(&hour) && word != "noon" => vec![hour % 12, hour % 12 + 12],
+        _ => vec![hour],
+    };
+    let (y, m, d) = zone.date_at(now);
+    let midnight = zone.wall_to_utc(days_from_civil(y, m, d) * 86_400);
+    let at = hours.into_iter().map(|h| midnight + h * 3600 + minute * 60).map(|at| if at > now { at - 86_400 } else { at }).max()?;
+    Some((at, format!("since {}", zone.clock_12h(at))))
+}
+
+/// What stands where a project's name goes, without the span written around it: "all 12h" -> "all".
+fn without_span(raw: &str) -> String {
+    const SPAN: &[&str] = &[
+        "in", "over", "during", "for", "of", "the", "past", "last", "since", "hour", "hours", "hr", "hrs", "day", "half", "a", "today",
+        "tonight", "overnight", "yesterday", "night", "morning", "afternoon", "evening", "this", "week", "am", "pm", "noon", "midnight", "or", "so",
+    ];
+    let spans = |word: &&str| {
+        let word = crate::voice_call::normalize_sentence(word);
+        let digits = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        SPAN.contains(&word.as_str()) || number(&word).is_some() || (digits.len() < word.len() && matches!(digits, "" | "h" | "hr" | "hrs" | "am" | "pm"))
+    };
+    let words: Vec<&str> = raw.split_whitespace().collect();
+    let from = words.iter().position(|w| !spans(w)).unwrap_or(words.len());
+    let to = words.iter().rposition(|w| !spans(w)).map_or(from, |at| at + 1);
+    words[from..to].join(" ")
+}
+
+/// One to forty-eight, in figures or in words ("fortyeight": the hyphen is gone by now).
+fn number(word: &str) -> Option<i64> {
+    const ONES: [&str; 19] = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
+    let one = |w: &str| ONES.iter().position(|o| *o == w).map(|at| at as i64 + 1);
+    let tens = [("twenty", 20), ("thirty", 30), ("forty", 40)].iter().find_map(|(ten, n)| {
+        let rest = word.strip_prefix(ten)?;
+        if rest.is_empty() { Some(*n) } else { one(rest).filter(|o| *o < 10).map(|o| n + o) }
+    });
+    word.parse().ok().or_else(|| one(word)).or(tens).filter(|n| (1..=48).contains(n))
 }
 
 /// Words that only say when: they find no row.
@@ -87,14 +176,19 @@ impl AskedTime {
         let midnight = zone.wall_to_utc(days_from_civil(y, m, d) * 86_400);
         // An evening begins at five; before noon "tonight" is the one just past.
         let evening = |days_ago: i64| midnight - days_ago * 86_400 + 17 * 3600;
+        if let Some(hours) = asked_hours(&words) {
+            let span = if hours == 1 { "the last hour".into() } else { format!("the last {hours} hours").into() };
+            return Self { zone: Arc::new(zone), now, since: now - hours * 3600, span, hours: Some(hours), named: true, every_project: false };
+        }
+        if let Some((since, span)) = asked_since(&words, &zone, now) {
+            return Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false };
+        }
         let (since, span) = if says(&["overnight", "last night"]) {
             (evening(1), "last night")
         } else if says(&["tonight"]) {
             (evening(i64::from(now < midnight + 12 * 3600)).min(now - 6 * 3600), "tonight")
         } else if says(&["yesterday"]) {
             (midnight - 86_400, "yesterday or today")
-        } else if says(&["last hour", "past hour"]) {
-            (now - 3600, "the last hour")
         } else if says(&["this morning", "this afternoon", "today"]) {
             (midnight, "today")
         } else if says(&["right now", "currently", "at the moment"]) {
@@ -104,9 +198,9 @@ impl AskedTime {
         } else if says(&["ever"]) {
             (0, "any day")
         } else {
-            return Self { zone: Arc::new(zone), now, since: now - 86_400, span: "the last day", named: false };
+            return Self { zone: Arc::new(zone), now, since: now - 86_400, span: "the last day".into(), hours: None, named: false, every_project: false };
         };
-        Self { zone: Arc::new(zone), now, since, span, named: true }
+        Self { zone: Arc::new(zone), now, since, span: span.into(), hours: None, named: true, every_project: false }
     }
 
     fn told(&self, at: i64) -> String {
@@ -177,7 +271,7 @@ fn run_lookups_within(
         .map(|cmd| {
             let (tell, told) = std::sync::mpsc::channel();
             let (store, lookups, lead, cmd) = (store.clone(), lookups.clone(), lead_seat.to_owned(), cmd.clone());
-            let time = AskedTime::of(&store, &format!("{asked} {}", cmd.arg));
+            let time = asked_time(&store, asked, &cmd.arg);
             let _ = std::thread::Builder::new().name("voice-look".into()).spawn(move || {
                 fleetd_infra::dutyio::fold("voice-front", || {
                     let _ = tell.send(run_one_lookup(&store, &lookups, &lead, &cmd, &time));
@@ -229,7 +323,7 @@ fn run_one_lookup(
     let started = Instant::now();
     let what = format!("{} {}", cmd.kind.as_str(), cmd.arg).trim().to_owned();
     let (ok, text, source) = match cmd.kind {
-        LookKind::Landed => look_landed(store, lead_seat, &cmd.arg, time),
+        LookKind::Landed => look_landed(store, lookups, lead_seat, &cmd.arg, time, false),
         LookKind::Tasks => look_tasks(store, lookups, &cmd.arg, time),
         LookKind::Lead => look_lead(store, lookups, lead_seat, &cmd.arg, time),
         LookKind::Said => look_said(store, &cmd.arg, time),
@@ -266,7 +360,7 @@ pub(crate) fn told_plainly(results: &[LookResult]) -> String {
                     .take(3)
                     .map(|l| l.split_once(" Say that first;").map_or(l, |(head, _)| head))
                     .collect();
-                clip_chars(&crate::voice_stream::clean_spoken_talk(&plain.join("\n")), 320)
+                clip_chars(&crate::voice_stream::clean_spoken_talk(&plain.join("\n")), 480)
             }
         })
         .collect();
@@ -274,7 +368,7 @@ pub(crate) fn told_plainly(results: &[LookResult]) -> String {
 }
 
 /// The newest `keep` rows of a room, newest first, from its end alone.
-fn recent_rows(store: &ChatStore, room: &str, keep: usize) -> Vec<Row> {
+pub(crate) fn recent_rows(store: &ChatStore, room: &str, keep: usize) -> Vec<Row> {
     use std::io::{Read, Seek, SeekFrom};
     let read = || -> std::io::Result<Vec<u8>> {
         let mut file = fleetd_infra::fs::open_no_follow(&store.room_path(room), std::fs::OpenOptions::new().read(true), true)?;
@@ -319,6 +413,14 @@ impl ProjectMatch {
             Self::Unknown(q) => Some(format!("I do not know a project named {q}.")),
         }
     }
+}
+
+/// A look at a project nobody has, by a name that speaks of him or his decisions, asks what waits for him.
+pub(crate) fn means_what_waits(store: &ChatStore, lead_seat: &str, cmd: &LookCmd) -> bool {
+    const OF_HIM: &[&str] = &["owner", "owners", "owner's", "decide", "decision", "decisions"];
+    matches!(cmd.kind, LookKind::Landed | LookKind::Lead | LookKind::Agents)
+        && cmd.arg.to_ascii_lowercase().split_whitespace().any(|w| OF_HIM.contains(&w))
+        && resolve_project_name(&discover_projects(store, lead_seat), &cmd.arg).is_err()
 }
 
 /// Active spoken + raw project names for receiver matching (`classify_pass_policy`).
@@ -692,10 +794,16 @@ pub(crate) fn resolve_project_name(
     projects: &BTreeMap<String, ProjectInfo>,
     raw: &str,
 ) -> Result<Option<String>, String> {
-    match match_project_name(projects, raw) {
+    let mut found = match_project_name(projects, raw);
+    let mut said = raw.to_owned();
+    if !matches!(found, ProjectMatch::All | ProjectMatch::Found(_)) && without_span(raw) != raw.trim() {
+        said = without_span(raw);
+        found = match_project_name(projects, &said);
+    }
+    match found {
         ProjectMatch::All => Ok(None),
         ProjectMatch::Found(id) => Ok(Some(id)),
-        other => Err(other.clarification().unwrap_or_else(|| format!("I do not know a project named {raw}."))),
+        other => Err(other.clarification().unwrap_or_else(|| format!("I do not know a project named {said}."))),
     }
 }
 
@@ -777,7 +885,147 @@ pub(crate) fn collect_project_headlines(
     ranked.into_iter().take(12).map(|(_, line)| line).collect()
 }
 
-fn look_landed(store: &ChatStore, lead_seat: &str, raw_project: &str, time: &AskedTime) -> (bool, String, String) {
+/// The newest landings of a span whose subjects are read to choose what is told.
+const WEIGHED: usize = 1000;
+
+/// What a landing does, to be heard: no lane name, no task number, nothing in brackets.
+fn spoken_what(raw: &str) -> String {
+    let (mut depth, mut out) = (0_usize, String::new());
+    for c in raw.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => out.push(c),
+            _ => {}
+        }
+    }
+    let words: Vec<&str> = out.split_whitespace().filter(|w| !w.contains("lane/") && !w.starts_with("task/")).collect();
+    let all = words.join(" ");
+    // Its first sentence; of a long one the part up to a comma, else whole words.
+    let first = all.split(". ").next().and_then(|s| s.split("; ").next()).unwrap_or_default();
+    let mut said = String::new();
+    for word in first.split(' ') {
+        if said.len() + word.len() > 90 {
+            said.truncate(said.rfind(", ").unwrap_or(said.len()));
+            break;
+        }
+        said.push_str(word);
+        said.push(' ');
+    }
+    said.trim_end_matches([' ', '.', ',', ':', ';']).to_owned()
+}
+
+/// The tasks he asked for, each with the gist of what he asked (`.state/his-asks.jsonl`; a later row of an ask wins).
+fn his_asked(global: &Path) -> BTreeMap<String, String> {
+    // fail-open-allow: with no record of his asks, the priority of a task alone says what is major
+    let text = std::fs::read_to_string(global.join(crate::his_asks::FILE)).unwrap_or_default();
+    let rows: BTreeMap<String, Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|row| Some((row.get("id")?.as_str()?.to_owned(), row)))
+        .collect();
+    rows.values().filter_map(|row| Some((row.get("task")?.as_str()?.to_owned(), row.get("gist").and_then(Value::as_str).unwrap_or("").to_owned()))).collect()
+}
+
+/// The task a lane or a subject names: `task/7`, `task-7`.
+fn named_task(text: &str) -> Option<String> {
+    ["task/", "task-"].iter().find_map(|head| {
+        let number: String = text.split_once(head)?.1.chars().take_while(char::is_ascii_digit).collect();
+        (!number.is_empty()).then(|| format!("task/{number}"))
+    })
+}
+
+/// Up to three of `lands` (newest first) as what they do: the title of the task a landing names (else what he asked for), else the subject of its commit.
+fn things_landed<'a>(store: &ChatStore, lookups: &VoiceLookups, lands: &[(u64, &'a str, &fleetd_land::lands::Land)]) -> Vec<(u64, &'a str, String)> {
+    let lands: Vec<_> = lands.iter().filter(|(.., l)| l.out.is_none()).take(WEIGHED).collect();
+    let asked: Vec<_> = lands.iter().map(|(_, project, l)| (*project, *l)).collect();
+    let subjects = crate::veto::first_lines(store.fleet_global(), &asked);
+    let lands: Vec<_> = lands.into_iter().map(|(at, project, l)| {
+        let subject = subjects.get(crate::veto::tip_of(l)).map_or("", String::as_str);
+        (at, project, subject, named_task(&l.branch).or_else(|| named_task(subject)))
+    }).collect();
+    let ids: Vec<String> = lands.iter().filter_map(|l| l.3.clone()).collect();
+    let tasks = lookups.named.as_ref().and_then(|read| read(&ids).ok()).unwrap_or_default();
+    let tasks: BTreeMap<&str, &Value> = tasks.iter().filter_map(|t| Some((t.get("id")?.as_str()?, t))).collect();
+    let his = his_asked(store.fleet_global());
+    let mut weighed: Vec<(u8, u64, &str, String)> = Vec::new();
+    for (at, project, subject, id) in lands {
+        let lower = subject.to_ascii_lowercase();
+        if lower.starts_with("take out ") || lower.starts_with("revert") {
+            continue;
+        }
+        let task = id.as_deref().and_then(|id| tasks.get(id).copied());
+        let gist = id.as_deref().and_then(|id| his.get(id));
+        let title = task.and_then(|t| t.get("title")?.as_str()).map(spoken_what).filter(|t| !t.is_empty());
+        let title = title.or_else(|| gist.map(|g| spoken_what(g)).filter(|g| !g.is_empty()));
+        let (weight, what) = match title {
+            Some(title) => match task.and_then(|t| t.get("priority")?.as_str()) {
+                _ if gist.is_some() => (6, title),
+                Some("P0") => (5, title),
+                Some("P1") => (4, title),
+                _ => (3, title),
+            },
+            // A merge or a landing's own commit says nothing of what changed.
+            None if lower.starts_with("merge ") || lower.starts_with("land ") => continue,
+            None => {
+                let clean_up = ["test", "chore", "docs", "refactor", "ci", "build", "style", "ledger"];
+                let kind = lower.split(['(', ':', '!']).next().unwrap_or("");
+                (u8::from(!clean_up.contains(&kind)), spoken_what(&crate::veto::plain_subject(subject)))
+            }
+        };
+        if !what.is_empty() && !weighed.iter().any(|w| w.3 == what) {
+            weighed.push((weight, *at, *project, what));
+        }
+    }
+    let least = match weighed.iter().map(|w| w.0).max() {
+        Some(4..) => 4,
+        Some(3) => 3,
+        _ => 0,
+    };
+    weighed.retain(|w| w.0 >= least);
+    weighed.sort_by_key(|(weight, at, ..)| std::cmp::Reverse((*weight, *at)));
+    let mut seen = BTreeSet::new();
+    let (mut told, rest): (Vec<_>, Vec<_>) = weighed.into_iter().partition(|(weight, _, project, _)| *weight > 0 && seen.insert(spoken_project_name(project)));
+    told.truncate(3);
+    told.extend(rest.into_iter().take(3 - told.len()));
+    told.into_iter().map(|(_, at, project, what)| (at, project, what)).collect()
+}
+
+/// "3 had alpha" said as a sentence or two: the two busiest of more projects, all when he asks for counts.
+fn spoken_by_project(by: &[(usize, String)], every: bool) -> String {
+    let had: Vec<String> = by.iter().map(|(n, name)| format!("{name} had {n}")).collect();
+    match had.as_slice() {
+        [] | [_] => String::new(),
+        [first, second] => format!(" {} and {second}.", capitalized(first)),
+        [first @ .., last] if every => format!(" {} and {last}.", capitalized(&first.join(", "))),
+        _ => format!(" The busiest were {} with {} and {} with {}.", by[0].1, by[0].0, by[1].1, by[1].0),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut said = text.to_owned();
+    if let Some(first) = said.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    said
+}
+
+/// The answer to "what landed" or a status over a span, said by code: what was done, then how many, with the span he asked about.
+pub(crate) fn landed_answer(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, asked: &str) -> Option<String> {
+    let (ok, text, _) = look_landed(store, lookups, lead_seat, "all", &asked_time(store, asked, asked), true);
+    (ok && !text.starts_with(READY)).then_some(text)
+}
+
+/// The time of a look-up: a span he named in this sentence wins over one the model wrote.
+fn asked_time(store: &ChatStore, asked: &str, written: &str) -> AskedTime {
+    let mut time = Some(AskedTime::of(store, asked)).filter(|t| t.named).unwrap_or_else(|| AskedTime::of(store, written));
+    let said = format!(" {} ", crate::voice_call::normalize_sentence(asked));
+    time.every_project = [" how many ", " count ", " counts ", " numbers ", " each project ", " per project "].iter().any(|w| said.contains(w));
+    time
+}
+
+/// `spoken`: the answer as he hears it, else the lines the model tells it from.
+fn look_landed(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, raw_project: &str, time: &AskedTime, spoken: bool) -> (bool, String, String) {
     let projects_map = discover_projects(store, lead_seat);
     let target = match resolve_project_name(&projects_map, raw_project) {
         Ok(p) => p,
@@ -803,42 +1051,82 @@ fn look_landed(store: &ChatStore, lead_seat: &str, raw_project: &str, time: &Ask
         let what = target.as_deref().map(spoken_project_name).unwrap_or_else(|| "any project".to_owned());
         return (true, ready_empty(&format!("I have no landing log for {what}, so I cannot say what landed there.")), "lands".into());
     }
-    let count_window = |hours: u64| -> String {
-        let since = now_ms.saturating_sub(hours * 3_600_000);
+    // Who landed how much since then, the busiest first.
+    let by_since = |since: u64| -> (usize, Vec<(usize, String)>) {
         let mut by: Vec<(usize, &str)> = filtered
             .iter()
             .map(|p| (p.said.landed.iter().filter(|l| l.at_ms >= since).count(), p.name.as_str()))
             .filter(|(n, _)| *n > 0)
             .collect();
         by.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
-        let total: usize = by.iter().map(|(n, _)| *n).sum();
-        if by.is_empty() {
-            "0".to_owned()
-        } else {
-            let each: Vec<String> = by
-                .iter()
-                .map(|(n, name)| format!("{} {n}", spoken_project_name(name)))
-                .collect();
-            format!("{total} ({})", each.join(", "))
+        (by.iter().map(|(n, _)| *n).sum(), by.into_iter().map(|(n, name)| (n, spoken_project_name(name))).collect())
+    };
+    let count_since = |since: u64| -> String {
+        let (total, by) = by_since(since);
+        if total == 0 {
+            return "0".to_owned();
         }
+        let each: Vec<String> = by.iter().take(if time.every_project { by.len() } else { 2 }).map(|(n, name)| format!("{name} {n}")).collect();
+        format!("{total} ({})", each.join(", "))
     };
     let mut newest: Vec<_> = filtered
         .iter()
         .flat_map(|p| p.said.landed.iter().map(move |l| (l.at_ms, p.name.as_str(), l)))
         .collect();
     newest.sort_by_key(|(at, ..)| std::cmp::Reverse(*at));
-    let mut out = vec![
-        format!("Landed last hour: {}", count_window(1)),
-        format!("Landed last 24 hours: {}", count_window(24)),
-    ];
-    for (at, pname, l) in newest.into_iter().take(10) {
-        out.push(format!(
-            "- {}[{}] {} by {}",
-            time.before_row(i64::try_from(at / 1000).ok()),
-            spoken_project_name(pname),
-            clip_chars(&single_line(&l.branch), 80),
-            l.author
-        ));
+    let hours_ago = |hours: u64| now_ms.saturating_sub(hours * 3_600_000);
+    // "when": the span as it is said after "landed".
+    let (since, when) = match time.hours {
+        Some(hours) => (hours_ago(hours.unsigned_abs()), format!("in {}", time.span)),
+        // "today", "since 9 PM": of exactly that time. "right now" names none.
+        None if time.named && time.span != "the last hours" => {
+            let span = match time.span.as_ref() {
+                "last night" => "since last night".to_owned(),
+                "any day" => "in all".to_owned(),
+                span if span.starts_with("the ") => format!("in {span}"),
+                span => span.to_owned(),
+            };
+            (time.since.unsigned_abs() * 1000, span)
+        }
+        None => (hours_ago(24), "in the last 24 hours".to_owned()),
+    };
+    let unnamed = time.hours.is_none() && (!time.named || time.span == "the last hours");
+    let counts = if unnamed {
+        format!("Landed in the last hour: {}; in the last 24 hours: {}", count_since(hours_ago(1)), count_since(since))
+    } else {
+        format!("Landed {when}: {}", count_since(since))
+    };
+    // What was done comes before how much, and the voice says them in this order.
+    let within = newest.partition_point(|(at, ..)| *at >= since);
+    let things = things_landed(store, lookups, &newest[..within]);
+    // Nothing in the span: the last thing before it, with its day, so that it is not told as news.
+    let before = if within == 0 { things_landed(store, lookups, &newest).into_iter().next() } else { None };
+    let at_s = |at: u64| i64::try_from(at / 1000).unwrap_or_default();
+    if spoken {
+        let mut said: Vec<String> = things.iter().map(|(_, project, what)| format!("{}, in {}.", capitalized(what), spoken_project_name(project))).collect();
+        let (total, by) = by_since(since);
+        said.push(if total == 0 {
+            format!("Nothing landed {when}.")
+        } else {
+            let head = capitalized(&when);
+            let last_hour = if unnamed { by_since(hours_ago(1)).0 } else { 0 };
+            let recent = if last_hour > 0 { format!(", {last_hour} of them in the last hour") } else { String::new() };
+            let plural = if total == 1 { "" } else { "s" };
+            format!("{head} {total} thing{plural} landed{recent}.{}", spoken_by_project(&by, time.every_project))
+        });
+        if let Some((at, project, what)) = before {
+            said.push(format!("The last one before that was on {}. {}, in {}.", time.told(at_s(at)), capitalized(&what), spoken_project_name(project)));
+        }
+        return (true, said.join(" "), "lands".into());
+    }
+    let mut out = Vec::new();
+    if !things.is_empty() {
+        let each: Vec<String> = things.iter().map(|(_, project, what)| format!("{what} ({})", spoken_project_name(project))).collect();
+        out.push(format!("Landed, by what each does: {}", each.join("; ")));
+    }
+    out.push(counts);
+    if let Some((at, project, what)) = before {
+        out.push(format!("The last before that: {}{what} ({})", time.before_row(Some(at_s(at))), spoken_project_name(project)));
     }
     (true, out.join("\n"), "lands".into())
 }
@@ -929,6 +1217,9 @@ fn look_tasks(store: &ChatStore, lookups: &VoiceLookups, raw_words: &str, time: 
     (true, lines.join("\n"), "tasks".into())
 }
 
+/// One everyday word that is only a part of a name ("the front", "support", "next") names no agent.
+const NAME_PARTS: &[&str] = &["front", "door", "next", "builder", "builders", "control", "mission", "support", "api", "local", "harness", "dev"];
+
 /// Match a spoken name against active (non-retired, non-archived) agents' OWN names BEFORE
 /// falling back to project names (e.g. `"gpu ai"`, `"gpu-ai"`, `"the gpu AI lead"` -> `"gpu-ai-claude"`).
 /// When `only` is given, only those names count: the register also keeps the records of agents that are gone.
@@ -948,10 +1239,8 @@ pub(crate) fn match_active_agent_name(
     ) {
         return None;
     }
-    // One everyday word that is only a part of a name ("the front", "support", "next") names no agent.
-    const PARTS: &[&str] = &["front", "door", "next", "builder", "builders", "control", "mission", "support", "api", "local", "harness", "dev"];
     let word = compact_alnum(&crate::voice_stream::strip_spoken_seat_qualifiers(trimmed));
-    if PARTS.contains(&word.as_str()) {
+    if NAME_PARTS.contains(&word.as_str()) {
         return None;
     }
     let global = store.fleet_global();
@@ -1277,6 +1566,113 @@ fn look_agents(store: &ChatStore, lookups: &VoiceLookups, lead_seat: &str, raw_p
         }
     }
     (true, lines.join("\n"), "agents".into())
+}
+
+/// Whom "is X still working" or "what is X doing" speaks of, a trailing "on COMPUTER" kept; true: only somebody is awake.
+fn asked_about(words: &str) -> Option<(String, bool)> {
+    let said = crate::voice_call::normalize_sentence(&words.replace('-', " "));
+    let said = ["hey ", "and ", "so ", "okay ", "ok "].iter().fold(said.as_str(), |s, head| s.strip_prefix(head).unwrap_or(s));
+    let doing = said.strip_prefix("what is ").or_else(|| said.strip_prefix("whats "));
+    let mut words: Vec<&str> = doing.or_else(|| said.strip_prefix("is "))?.split(' ').collect();
+    let verbs: &[&str] = if doing.is_some() { &["doing"] } else { &["working", "awake", "asleep", "resting", "running", "alive"] };
+    let at = words.iter().rposition(|w| verbs.contains(w))?;
+    let after: Vec<&str> = words.split_off(at).into_iter().skip(1).filter(|w| !matches!(*w, "right" | "now")).collect();
+    let someone = matches!(said.split(' ').find(|w| verbs.contains(w)), Some("awake" | "asleep"));
+    words.retain(|w| *w != "still");
+    if !(after.is_empty() || after[0] == "on" && after.len() <= 3) { return None; }
+    words.extend(&after);
+    let first = *words.first()?;
+    (!matches!(first, "a" | "an" | "any" | "every" | "each" | "some" | "which" | "you" | "it" | "that" | "this" | "he" | "she" | "they" | "anyone" | "anybody" | "everyone" | "everybody" | "everything" | "something"))
+        .then(|| (words.join(" "), someone))
+}
+
+/// One true sentence on the agent he asks about, from the Agents page's own rows; no model words it. `None`: his words
+/// are not such a question, or name no agent and nothing says they meant one.
+pub(crate) fn agent_answer(lookups: &VoiceLookups, words: &str) -> Option<String> {
+    let (subject, someone) = asked_about(words)?;
+    let agentish = subject.split(' ').any(|w| matches!(w, "agent" | "worker" | "lead" | "seat"));
+    let (seen, held_s) = lookups.agents.as_ref()?()?;
+    if seen.is_empty() {
+        return agentish.then(|| format!("What {subject} is doing is not known: the Agents page could not read the agents."));
+    }
+    let names: Vec<String> = seen.iter().map(|a| a.seat.clone()).collect();
+    let key = compact_alnum(&crate::voice_stream::strip_spoken_seat_qualifiers(&subject));
+    // One everyday word that is a part of a name ("the front", "support") names no agent.
+    if !agentish && NAME_PARTS.contains(&key.as_str()) {
+        return None;
+    }
+    let mut fit: Vec<&Seen> = seen.iter().filter(|a| compact_alnum(&a.seat) == key).collect();
+    if fit.is_empty() {
+        let rest: Vec<&str> = subject.split(' ').filter(|w| !matches!(*w, "the" | "a" | "our" | "my" | "agent" | "on" | "of" | "for" | "in" | "project" | "computer" | "lead")).collect();
+        let lead = subject.split(' ').any(|w| w == "lead");
+        let on_machine = seen.iter().any(|a| rest.iter().any(|w| compact_alnum(&a.machine) == *w));
+        if !rest.is_empty() && (agentish || on_machine) {
+            fit = seen.iter().filter(|a| {
+                let own = format!("{} {} {}", a.seat, a.project, a.machine).to_ascii_lowercase().replace('-', " ");
+                (!lead || a.role.eq_ignore_ascii_case("lead")) && rest.iter().all(|w| own.split(' ').any(|o| o == *w))
+            }).collect();
+        }
+    }
+    if fit.is_empty() {
+        let hit = crate::voice_stream::match_seat_by_sound(&subject, &names);
+        fit = seen.iter().filter(|a| hit.as_ref() == Some(&a.seat)).collect();
+    }
+    // A name heard a little wrong ("harbor qn2" for harbor-qwen-2): the nearest one, and what was heard is said with it. The model would guess.
+    let part_of_a_name = subject.split(' ').any(|w| w.len() > 3 && !NAME_PARTS.contains(&w) && seen.iter().any(|a| format!("{}-{}", a.seat, a.project).split('-').any(|p| p.eq_ignore_ascii_case(w))));
+    let mut heard = String::new();
+    let called = subject.trim_start_matches("the ").trim_end_matches(" agent");
+    if fit.is_empty() && (agentish || someone || part_of_a_name) {
+        let far = |a: &Seen| crate::voice_stream::levenshtein(&compact_alnum(&a.seat), &key);
+        if let Some(least) = seen.iter().filter(|a| far(a) * 3 <= a.seat.len()).map(far).min() {
+            fit = seen.iter().filter(|a| far(a) == least).collect();
+            heard = format!("I heard {called}. ");
+        }
+    }
+    let spoken = |name: &str| name.replace('-', " ");
+    let state = |a: &Seen| match a.word.as_str() {
+        "Not read" => "was not read, so its state is not known".to_owned(),
+        fleetd_seats::state::ELSEWHERE => format!("runs on {}, so its state is not known from here", if a.machine.is_empty() { "another computer" } else { &a.machine }),
+        word => format!("is {}", word.to_lowercase()),
+    };
+    let sentence = match fit.as_slice() {
+        // "the lead" alone is the model's to place: it knows whose lead is meant.
+        [] if (agentish || someone) && !matches!(subject.as_str(), "the lead" | "lead" | "the agent") => format!("I know no agent called {called}."),
+        [] => return None,
+        [one] => {
+            let mut head = format!("{} {}", spoken(&one.seat), state(one));
+            if let Some(first) = head.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            format!("{head}; {}.", last_said(lookups, one, 40usize.saturating_sub(head.split(' ').count())))
+        }
+        many => {
+            let named: Vec<String> = many.iter().take(3).map(|a| format!("{} {}", spoken(&a.seat), state(a))).collect();
+            let (last, first) = named.split_last()?;
+            let more = match many.len() - named.len() { 0 => String::new(), n => format!(", with {n} more") };
+            let count = if many.len() == 2 { "Two".to_owned() } else { many.len().to_string() };
+            format!("{count} agents fit: {}, and {last}{more}.", first.join(", "))
+        }
+    };
+    // A read this old is no answer about now unless its age is said.
+    Some(if held_s < 120 { heard + &sentence } else { format!("{heard}As it stood {}: {sentence}", ago(held_s)) })
+}
+
+fn ago(s: u64) -> String {
+    if s < 60 { return "just now".to_owned(); }
+    let (n, unit) = match s { 0..=3599 => (s / 60, "minute"), 3600..=86_399 => (s / 3600, "hour"), _ => (s / 86_400, "day") };
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+fn last_said(lookups: &VoiceLookups, agent: &Seen, room: usize) -> String {
+    let asked = [(agent.seat.as_str(), agent.program.as_str(), agent.face.as_str())];
+    let said = lookups.statuses.as_ref().and_then(|read| read(&asked).into_iter().next()).unwrap_or_default();
+    let words = said["status"].as_str().map(str::to_owned).or_else(|| crate::chat::answer_line(&serde_json::json!({"said": said})).map(|(line, _)| line));
+    let Some(words) = words else { return agent.turn_s.map_or_else(|| "what it said last was not read".to_owned(), |s| format!("its last turn was {}", ago(s))) };
+    let when = said["at"].as_f64().map(|at| format!(", {}", ago((now_epoch_s() - at).max(0.0) as u64)));
+    let words: Vec<&str> = words.split_whitespace().collect();
+    let cut = words.len().min(room.saturating_sub(7));
+    let words = words[..cut].join(" ");
+    format!("it last said{}: {}", when.unwrap_or_else(|| " at a time not read".to_owned()), words.trim_end_matches(['.', '!', '?', ',', ';', ':']))
 }
 
 /// Non-DM rooms only (never `dm-*`, never hidden `.files`).
@@ -1624,6 +2020,74 @@ mod tests {
         assert!(!same_project(&projects, "alpha", "beta") && !same_project(&projects, "beta", "gamma"));
     }
 
+    // danger: reached-people: the counts of a day were told to him as those of the twelve hours he asked about
+    #[test]
+    fn a_count_carries_the_hours_he_asked_for() {
+        let root = std::env::temp_dir().join(format!("voice-look-hours-{}-{}", std::process::id(), now_epoch_ms()));
+        std::fs::create_dir_all(root.join("land")).unwrap();
+        let rows: String = [2, 13, 30].iter().enumerate().map(|(seq, hours)| {
+            let landed = json!({"change": format!("lane/{seq}"), "author": "seat-a", "place": {"commit": "a".repeat(40), "tree": "d".repeat(40), "parent": "e".repeat(40)},
+                "touched": {"paths": [], "parts": [], "dangers": []}, "asked_at_ms": 1});
+            format!("{}\n", json!({"seq": seq + 1, "at_ms": now_epoch_ms() - hours * 3_600_000, "event": {"landed": landed}}))
+        }).collect();
+        std::fs::write(root.join("land/alpha.jsonl"), rows).unwrap();
+        let store = ChatStore::new(root.join("chat"), &root);
+        let counts = |asked: &str| look_landed(&store, &VoiceLookups::default(), "", "all", &AskedTime::of(&store, asked), false).1;
+        for (asked, said) in [("over the last twelve hours", "12 hours: 1 ("), ("the past 48 hours", "48 hours: 3 ("), ("the last forty-eight hours", "48 hours: 3 ("), ("in half a day", "12 hours: 1 ("), ("what landed", "24 hours: 2 (")] {
+            let text = counts(asked);
+            assert!(text.contains(&format!("in the last {said}")), "{asked}: {text}");
+        }
+        assert!(!counts("over the last twelve hours").contains("24 hours"));
+        for (asked, arg, said) in [("and then", "all 12h", "Landed in the last 12 hours: 1 ("), ("and today", "all 48h", "Landed today: "), ("in the last 48h", "12h", "Landed in the last 48 hours: 3 (")] {
+            let got = run_lookups_parallel(&store, &VoiceLookups::default(), "", &[LookCmd { kind: LookKind::Landed, arg: arg.into() }], asked);
+            assert!(got[0].ok && got[0].text.lines().any(|l| l.starts_with(said)), "{asked} / {arg}: {}", got[0].text);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: reached-people: a report over half a day opened with counts and lane names, and no word of what was done
+    #[test]
+    fn a_report_tells_what_landed_before_it_counts_and_names_no_lane() {
+        let root = std::env::temp_dir().join(format!("voice-look-things-{}-{}", std::process::id(), now_epoch_ms()));
+        let subjects = [
+            ("alpha", vec![("lane/task-7-kettle", "fix: k (task/7)"), ("lane/teapot", "feat(tea): the teapot pours without dripping"), ("lane/sweep", "chore: sweep the shed")]),
+            ("beta", vec![("lane/gate", "fix(gate): the garden gate shuts by itself"), ("lane/gone", "take out lane/gate: seat-b said so")]),
+            ("gamma", vec![("lane/brush", "docs: a note on brushes")]),
+        ];
+        for (project, lands) in &subjects {
+            let repo = root.join("land").join(project);
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let out = std::process::Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+                assert!(out.status.success(), "git {args:?}");
+                String::from_utf8(out.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q"]);
+            let rows: String = lands.iter().enumerate().map(|(seq, (change, subject))| {
+                git(&["commit", "-q", "--allow-empty", "-m", subject]);
+                let landed = json!({"change": change, "author": "seat-a", "place": {"commit": git(&["rev-parse", "HEAD"]), "tree": "d".repeat(40), "parent": "e".repeat(40)},
+                    "touched": {"paths": [], "parts": [], "dangers": []}, "asked_at_ms": 1});
+                format!("{}\n", json!({"seq": seq + 1, "at_ms": now_epoch_ms() - (100 - seq as u64) * 60_000, "event": {"landed": landed}}))
+            }).collect();
+            std::fs::write(root.join(format!("land/{project}.jsonl")), rows).unwrap();
+        }
+        let store = ChatStore::new(root.join("chat"), &root);
+        let lookups = VoiceLookups {
+            named: Some(Arc::new(|_| Ok(vec![json!({"id": "task/7", "priority": "P0", "title": "The kettle stops itself (seen twice)"})]))),
+            ..VoiceLookups::default()
+        };
+        let ask = |asked: &str| run_lookups_parallel(&store, &lookups, "", &[LookCmd { kind: LookKind::Landed, arg: "all".into() }], asked)[0].text.clone();
+        let text = ask("a status of all projects over the last twelve hours");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, [
+            // The changes with no task are only counted beside an urgent one.
+            "Landed, by what each does: The kettle stops itself (alpha)",
+            "Landed in the last 12 hours: 6 (alpha 3, beta 2)",
+        ]);
+        assert!(ask("how many landed in the last twelve hours").ends_with("6 (alpha 3, beta 2, gamma 1)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     // danger: stuck: a task list that never answers leaves him with "let me check" and then nothing
     #[test]
     fn a_look_up_that_never_comes_back_is_told_as_a_failure() {
@@ -1637,7 +2101,9 @@ mod tests {
                 let _ = held.lock().unwrap().recv();
                 Ok(Vec::new())
             })),
+            named: None,
             statuses: None,
+            agents: None,
             replaced_alive: None,
         };
         let cmds = [LookCmd { kind: LookKind::Tasks, arg: "lander".into() }];
@@ -1688,7 +2154,9 @@ mod tests {
                     json!({"id": "pa/42", "project": "project-a-platform", "priority": "P1", "state": "active", "owner": "pa-lead", "title": "Ship invite mail template"}),
                 ])
             })),
+            named: None,
             statuses: None,
+            agents: None,
             replaced_alive: None,
         };
         let (ok1, text1, _) = look_tasks(&store, &lookups, "lander", &AskedTime::of(&store, ""));
@@ -1698,7 +2166,9 @@ mod tests {
 
         let failing = VoiceLookups {
             tasks: Some(Arc::new(|| Err("task store unavailable".into()))),
+            named: None,
             statuses: None,
+            agents: None,
             replaced_alive: None,
         };
         let (ok3, text3, _) = look_tasks(&store, &failing, "lander", &AskedTime::of(&store, ""));

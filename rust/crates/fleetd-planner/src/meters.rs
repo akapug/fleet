@@ -432,7 +432,7 @@ fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
             number("orcaread.max_age_s", 1200.0),
             Some(number("usageread.interval_s", 600.0)),
         ),
-        "capboard" => (number("proxyusage.axes_max_age_s", 3600.0), None),
+        "capboard" => (number("proxyusage.axes_max_age_s", fleetd_infra::settings_read::fleet_default_f64("proxyusage.axes_max_age_s")), None),
         _ => (3600.0, None),
     }
 }
@@ -700,7 +700,7 @@ pub fn read(root: &Path, s: &Settings, now: f64, held: &Held) -> Result<Vec<Valu
         Ok(r) => (r, None),
         Err(why) => (None, Some(why)),
     };
-    let keyspend_sample_s = s.number("bones.key429.sample_s").unwrap_or(3600.0);
+    let keyspend_sample_s = s.number("bones.key429.sample_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.key429.sample_s"));
     let money = load_record(
         &s.path(root, "planner.money_record"),
         "the money readers' snapshot",
@@ -834,7 +834,7 @@ pub fn keyspend_notes(root: &Path, s: &Settings, now: f64) -> Vec<String> {
         Ok(rec) => rec,
         Err(why) => return vec![format!("UNKNOWN: the key spend meter did not read ({why})")],
     };
-    let sample_s = s.number("bones.key429.sample_s").unwrap_or(3600.0);
+    let sample_s = s.number("bones.key429.sample_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.key429.sample_s"));
     let (got, why) = keyspend_readings(&rows, record.as_ref(), now, sample_s);
     if got.is_empty() {
         let why = why.unwrap_or_else(|| "no key spend reading".into());

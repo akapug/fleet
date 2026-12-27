@@ -82,6 +82,15 @@ struct Pruned {
     json: Vec<JsonCacheEntry>,
 }
 
+impl Drop for Pruned {
+    fn drop(&mut self) {
+        let freed = (std::mem::take(&mut self.memo), std::mem::take(&mut self.hidden), std::mem::take(&mut self.json));
+        if freed.0.is_empty() && freed.1.is_empty() { return; }
+        // No thread to be had: freed here, as before.
+        let _ = std::thread::Builder::new().name("console-prune".into()).spawn(move || drop(freed));
+    }
+}
+
 struct ColdFlight {
     started_at: SystemTime,
     waiters: AtomicUsize,
@@ -382,6 +391,14 @@ impl PageCache {
         };
         drop(pruned);
         out
+    }
+
+    /// The held read of `key` whatever its age, and how many seconds ago it was read (a last front's own read by its own time).
+    pub(crate) fn held(&self, key: &str) -> Option<(Held, u64)> {
+        let filled = lock(&self.state).memo.iter().find(|e| e.key == key)?.filled_at;
+        let (held, _) = self.get(key, f64::MAX)?;
+        let kept_s = held.facts.get("kept_at").and_then(serde_json::Value::as_f64).map_or(0.0, |at| (now_unix_s() - at).max(0.0));
+        Some((held, filled.elapsed().as_secs().max(kept_s as u64)))
     }
 
     pub fn lookup(&self, key: &str, ttl_s: f64) -> CacheLookup {
@@ -846,7 +863,7 @@ impl PageCache {
         if EXPERT_ROUTES.contains(&path) { self.forget(&["experts"]); }
         if ACTUATOR_ROUTES.contains(&path) { self.forget(&["actuators", "actuators-state", "actuators-digest", "deps-switches", "health", "health:ops_readings"]); }
         if CHAT_ROUTES.contains(&path) { self.forget_chat(); }
-        if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you", "home"]); }
+        if DECIDE_ROUTES.contains(&path) { self.forget(&["on-you"]); }
         if LAND_VETO_ROUTES.contains(&path) { self.forget(&["work", "landed", "home"]); }
         // The presses that stand on a held page: the page read after one shows what it changed, not the read before it.
         self.forget(match path {
@@ -1436,6 +1453,82 @@ impl PageCache {
                 .bytes(json_bytes as u64)
                 .bound_bytes(self.max_json_bytes as u64),
         ]
+    }
+}
+
+/// A reading of Home's that can stand behind somebody else's work (a held lock, a slow disk). For a draw somebody waits
+/// for it is made beside the draw, which waits for it until its time and then takes the last one.
+pub(crate) struct Kept<T>(Arc<(Mutex<KeptState<T>>, Condvar)>);
+
+struct KeptState<T> { last: Option<(Instant, T)>, reading: bool, done: u64 }
+
+impl<T> Clone for Kept<T> {
+    fn clone(&self) -> Self { Self(Arc::clone(&self.0)) }
+}
+
+impl<T> Default for Kept<T> {
+    fn default() -> Self { Self(Arc::new((Mutex::new(KeptState { last: None, reading: false, done: 0 }), Condvar::new()))) }
+}
+
+impl<T> std::fmt::Debug for Kept<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("Kept") }
+}
+
+/// The end of one reading, also of one that panicked.
+struct Ended<T>(Kept<T>);
+
+impl<T> Drop for Ended<T> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.reading = false;
+        state.done += 1;
+        self.0 .0 .1.notify_all();
+    }
+}
+
+impl<T> Kept<T> {
+    fn state(&self) -> std::sync::MutexGuard<'_, KeptState<T>> {
+        self.0 .0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<T: Clone + Send + 'static> Kept<T> {
+    /// Hold a value its caller read just now.
+    pub(crate) fn put(&self, value: T) { self.state().last = Some((Instant::now(), value)); }
+
+    /// The value, and how many seconds ago its reading began. One younger than `fresh_s` is given unread. `by` None:
+    /// nobody waits, so it is read here. None: no reading ended by `by` and there is none from before.
+    pub(crate) fn read(&self, fresh_s: f64, by: Option<Instant>, read: impl FnOnce() -> T + Send + 'static) -> Option<(T, u64)> {
+        let given = |state: &KeptState<T>| state.last.as_ref().map(|(at, v)| (v.clone(), at.elapsed().as_secs()));
+        let keep = |kept: &Self, began: Instant, value: T| {
+            let mut state = kept.state();
+            // A reading that began before the one held never takes its place.
+            if state.last.as_ref().is_none_or(|(at, _)| *at <= began) { state.last = Some((began, value)); }
+        };
+        let mut state = self.state();
+        if state.last.as_ref().is_some_and(|(at, _)| at.elapsed().as_secs_f64() < fresh_s) { return given(&state); }
+        let Some(by) = by else {
+            drop(state);
+            let began = Instant::now();
+            let value = read();
+            keep(self, began, value.clone());
+            return Some((value, 0));
+        };
+        let done = state.done;
+        if !state.reading {
+            state.reading = true;
+            drop(state);
+            let ended = Ended(self.clone());
+            // A thread that does not start drops `ended`, and the last value is given.
+            let _ = thread::Builder::new().name("console-home-tile".into()).spawn(move || {
+                let began = Instant::now();
+                keep(&ended.0, began, read());
+            });
+            state = self.state();
+        }
+        let wait = by.saturating_duration_since(Instant::now());
+        let (state, _) = self.0 .1.wait_timeout_while(state, wait, |s| s.done == done).unwrap_or_else(std::sync::PoisonError::into_inner);
+        given(&state)
     }
 }
 

@@ -2,7 +2,7 @@
 //! Only a successful read proving no matching review allows the meld or bare-tip fallback.
 
 mod dispatch;
-pub use dispatch::{ReadRows, Select};
+pub use dispatch::{Holds, ReadRows, Select};
 mod view;
 pub(crate) use view::view;
 
@@ -143,7 +143,8 @@ fn from_facts(facts: &state::Facts, verdict: &state::Verdict) -> Availability {
         || [state::RETIRED, state::ARCHIVED, state::PAUSED, state::UNATTENDED, state::FROZEN, state::CUT_OFF, state::NOT_LISTENING].contains(&verdict.state)
     {
         Some(answers_only(facts) && verdict.state == state::PAUSED && !word(&facts.program, state::NOT_RUNNING))
-    } else if verdict.state == state::LISTENING {
+    // Working returns before the classifier checks the listener: an armed waiter proves it can be reached, working alone proves nothing.
+    } else if verdict.state == state::LISTENING || verdict.state == state::WORKING && word(&facts.listener, state::LISTENER_ARMED) {
         Some(true)
     } else {
         None
@@ -203,13 +204,7 @@ pub fn land_bench(settings: &Settings, readings: &[fleetd_seats::duty::SeatReadi
         let Some(family) = fleetd_seats::seatwords::registered_family(&name, record) else { continue };
         if name == author || family == author_family || record.get("project").and_then(Value::as_str) != Some(team) { continue; }
         let mut available = from_facts(facts, verdict);
-        // Working returns before the classifier checks the listener. The same
-        // census may still prove an armed waiter; working alone proves nothing.
-        if verdict.state == state::WORKING && facts.listener.as_word() == Some(state::LISTENER_ARMED)
-            && available.reachable.is_none() {
-            available.reachable = Some(true);
-            available.busy = Some(true);
-        }
+        if verdict.state == state::WORKING { available.busy = Some(true); }
         if available.reachable != Some(true) || answers_only(facts) { continue; }
         if held.contains(&name) { available.busy = Some(true); }
         context.availability.insert(name.clone(), available);

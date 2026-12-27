@@ -97,7 +97,9 @@ impl Scans {
                 }
                 Said::Silent(at) => out.push(format!("UNKNOWN: {} has no answer for {who}, since {} min: it is asked again, and that commit is not clean", crate::kinds::SECRETS, min(*at))),
                 Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < YOUNG_MS => out.push(format!("{} is not answered yet for {who} {} min ago", crate::kinds::SECRETS, min(*at_ms))),
-                Said::Nothing if asks => old.push(&l.place.commit.as_str()[..12]),
+                // One older than a red stands leaves the count too: its own tree has no such command yet, so asking it
+                // would only answer silence; by then the line ends by itself.
+                Said::Nothing if asks && now_ms.saturating_sub(*at_ms) < RED_MS => old.push(&l.place.commit.as_str()[..12]),
                 _ => {}
             }
         }
@@ -159,7 +161,7 @@ mod tests {
     /// danger: false-green: a push past the door that nobody has looked at, or that gave no answer, reads as clean on the page
     #[test]
     fn a_push_past_the_door_stays_on_the_page_until_its_look_has_passed() {
-        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None });
+        let landed = |c: char, name: &str, undoes: Option<&str>| Event::Landed(Landed { change: ChangeId(name.into()), author: "ann".into(), place: place(c), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: undoes.map(|u| ChangeId(u.into())), unread: false, none_owed: None, reader_ms: 0, lines: None });
         let said = |c: char, answer: Answer| Event::Answered(Proof { check: Check::Secrets, place: place(c), answer, inputs: None, runner: "box".into(), job: "j".into(), started_ms: 0, ended_ms: 0, core_ms: 0 });
         let mut scans = Scans::default();
         let mut seq = 0;
@@ -190,6 +192,9 @@ mod tests {
         tell(&mut scans, landed('9', oid('9').as_str(), None));
         let late = 2 * YOUNG_MS;
         assert!(owed(&scans, late).is_empty() && scans.say(late, true).iter().any(|l| l.starts_with("1 commits came past the door before")), "{:?}", scans.say(late, true));
+        // At eight days, past a red's stand, the count line leaves out what it cannot answer and is gone.
+        let older = late + RED_MS;
+        assert!(scans.say(older, true).iter().all(|l| !l.contains("came past the door before")), "{:?}", scans.say(older, true));
     }
 
     /// danger: secret: a path that only looks like one the look named is told in its place, or the look's own words are

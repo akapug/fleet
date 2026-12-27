@@ -178,7 +178,12 @@ pub fn settle_score(state_root: &Path, effect: &ValidatedEffect, fold_wait: Dura
     let transcript = effect.args.get("transcript").and_then(Value::as_str).unwrap_or("");
     let bound = fold_scan_bound(settings);
     // A caller's zero stays zero (it does not wait); else the setting may only lengthen the wait.
-    let set = settings.get("carry.fold_wait_s").or_else(|| crate::facts::catalog_default("carry.fold_wait_s")).and_then(Value::as_u64).unwrap_or(0);
+    let set = fleetd_infra::settings_read::off_if_unread(
+        settings
+            .get("carry.fold_wait_s")
+            .or_else(|| crate::facts::catalog_default("carry.fold_wait_s"))
+            .and_then(Value::as_u64),
+    );
     let fold_wait = if fold_wait.is_zero() { fold_wait } else { fold_wait.max(Duration::from_secs(set)) };
     let marks = settled_marks(transcript, row.get("asked_at").and_then(Value::as_f64).filter(|at| *at > 0.0), fold_wait, bound);
     row.insert("fold_id".into(), Value::String(marks.fold.unwrap_or_default()));

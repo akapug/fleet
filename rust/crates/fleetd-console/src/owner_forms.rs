@@ -467,7 +467,7 @@ fn reboot(_: &str, now: &Value, query: &Map<String, Value>) -> String {
 }
 
 fn furlough(_: &str, now: &Value, _: &Map<String, Value>) -> String {
-    if let Some(why) = not_read(now, "Who is resting") { return why; }
+    if let Some(why) = not_read(now, "Who is at rest") { return why; }
     let seats = rows(now, "seats");
     let list: String = seats.iter().map(|s| {
         let until = match when(s.get("until")) { t if t.is_empty() => match s.get("until").map(val_str).unwrap_or_default() { u if u.is_empty() => "you call it back".to_owned(), u => esc(&u) }, t => t };

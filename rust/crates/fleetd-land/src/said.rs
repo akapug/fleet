@@ -2,6 +2,7 @@
 //! It says whom to look at first and finds nobody guilty.
 
 use crate::kinds::TestId;
+use fleetd_infra::text::failed_test;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,15 +178,80 @@ pub(crate) fn taken_away(lines: &str) -> String {
     with('-').difference(&with('+')).cloned().collect::<Vec<_>>().join(" ")
 }
 
+/// Fixed boilerplate words printed by Rust assertion panics: they name no change.
+fn assert_fixed(word: &str) -> bool {
+    matches!(word, "assertion" | "left" | "right" | "failed")
+}
+
+/// Whether `line` announces a Rust `left == right` equality panic (with or without backticks).
+fn is_assert_eq(line: &str) -> bool {
+    line.contains("assertion `left == right` failed")
+        || line.contains("assertion left == right failed")
+        || line.contains("assertion failed: `(left == right)`")
+}
+
+/// Whether `line` is a Rust assertion panic header whose fixed boilerplate words should not name suspects.
+fn is_assert_line(line: &str) -> bool {
+    is_assert_eq(line) || line.contains("assertion `") || line.contains("assertion left ") || line.contains("assertion failed")
+}
+
+/// The words of a failure line used to name suspects: `faults(line)`'s names without fixed assertion boilerplate.
+pub(crate) fn naming_words(line: &str) -> BTreeSet<String> {
+    let mut words = names(&faults(line));
+    if is_assert_line(line) {
+        words.retain(|w| !assert_fixed(w));
+    }
+    words
+}
+
 /// Up to so `few` of these whose changed lines hold the rarest of the names; of equals the last. `all`: also those with none.
 pub(crate) fn likeliest(said: &BTreeSet<String>, of: impl Iterator<Item = (usize, Option<String>)>, few: usize, all: bool) -> Vec<usize> {
-    let has: Vec<(usize, BTreeSet<String>)> = of.map(|(n, lines)| (n, lines.map_or_else(BTreeSet::new, |l| names(&l).intersection(said).cloned().collect()))).collect();
-    let mut held_by: BTreeMap<&String, usize> = BTreeMap::new();
-    has.iter().flat_map(|(_, names)| names).for_each(|name| *held_by.entry(name).or_default() += 1);
-    let mut scored: Vec<(f64, usize)> = has.iter().map(|(n, names)| (names.iter().map(|name| 1.0 / held_by[name] as f64).sum(), *n)).collect();
-    scored.retain(|(score, _)| all || *score > 0.0);
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
-    scored.into_iter().take(few).map(|(_, n)| n).collect()
+    likeliest_first(&BTreeSet::new(), said, of, few, all)
+}
+
+/// Like [`likeliest`], ranking matches against `first` (e.g. symmetric-difference words between `left` and `right` of a
+/// failed equality assert) strictly ahead of matches against `said`, breaking ties by `said` rarity then newest index.
+pub(crate) fn likeliest_first(
+    first: &BTreeSet<String>,
+    said: &BTreeSet<String>,
+    of: impl Iterator<Item = (usize, Option<String>)>,
+    few: usize,
+    all: bool,
+) -> Vec<usize> {
+    let has: Vec<(usize, BTreeSet<String>, BTreeSet<String>)> = of
+        .map(|(n, lines)| {
+            lines.map_or_else(
+                || (n, BTreeSet::new(), BTreeSet::new()),
+                |l| {
+                    let own = names(&l);
+                    let primary: BTreeSet<String> = own.intersection(first).cloned().collect();
+                    let secondary: BTreeSet<String> = own.intersection(said).filter(|w| !first.contains(*w)).cloned().collect();
+                    (n, primary, secondary)
+                },
+            )
+        })
+        .collect();
+    let mut held_first: BTreeMap<&String, usize> = BTreeMap::new();
+    let mut held_said: BTreeMap<&String, usize> = BTreeMap::new();
+    for (_, p, s) in &has {
+        for name in p {
+            *held_first.entry(name).or_default() += 1;
+        }
+        for name in s {
+            *held_said.entry(name).or_default() += 1;
+        }
+    }
+    let mut scored: Vec<(f64, f64, usize)> = has
+        .iter()
+        .map(|(n, p, s)| {
+            let sp = p.iter().map(|name| 1.0 / held_first[name] as f64).sum();
+            let ss = s.iter().map(|name| 1.0 / held_said[name] as f64).sum();
+            (sp, ss, *n)
+        })
+        .collect();
+    scored.retain(|(sp, ss, _)| all || *sp > 0.0 || *ss > 0.0);
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)).then(b.2.cmp(&a.2)));
+    scored.into_iter().take(few).map(|(_, _, n)| n).collect()
 }
 
 /// So many words in a row are a sentence that somebody wrote; fewer stand everywhere.
@@ -265,7 +331,7 @@ pub(crate) fn red(out: &str) -> Red {
     let plain = |l: &str| l.strip_prefix("| ").unwrap_or(l).chars().filter(|c| !c.is_control() || *c == '\t').collect::<String>().trim_end().to_owned();
     let lines: Vec<String> = out.lines().map(plain).filter(|l| !l.trim().is_empty()).collect();
     let mut tests: Vec<String> = Vec::new();
-    for name in lines.iter().filter_map(|l| failed(l.trim())) {
+    for name in lines.iter().filter_map(|l| failed_test(l.trim())) {
         if !tests.iter().any(|had| had.ends_with(name)) {
             tests.push(name.to_owned());
         }
@@ -291,27 +357,6 @@ pub fn spoken(out: &str) -> String {
     let (few, of) = if red.tests.is_empty() { (&red.last[red.last.len().saturating_sub(3)..], " / ") } else { (&red.tests[..red.tests.len().min(3)], ", ") };
     let said = few.iter().map(|l| truncate_chars(l.trim(), 160)).collect::<Vec<_>>().join(of);
     if red.tests.len() > few.len() { format!("{said} and {} more", red.tests.len() - few.len()) } else { said }
-}
-
-/// The test that a runner's line names as failed: cargo, go, unittest, pytest, TAP, node, jest and vitest.
-fn failed(line: &str) -> Option<&str> {
-    if let Some(name) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
-        return Some(name);
-    }
-    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
-        return rest.split_whitespace().next();
-    }
-    if let Some(rest) = line.strip_prefix("not ok ") {
-        return rest.split_once(" - ").map(|(_, name)| name);
-    }
-    let by_mark = |mark: &str| line.strip_prefix(mark).map(str::trim).filter(|name| !name.is_empty() && !name.ends_with(':'));
-    if let Some(name) = ["\u{2715} ", "\u{2716} ", "\u{d7} "].into_iter().find_map(by_mark) {
-        return Some(name);
-    }
-    let rest = ["FAIL: ", "ERROR: ", "FAILED ", "ERROR "].into_iter().find_map(|mark| line.strip_prefix(mark))?;
-    let pytest = || rest.split(" - ").next().filter(|name| name.contains("::"));
-    let unittest = || (line.contains(": ") && rest.contains(" (") && rest.ends_with(')')).then_some(rest);
-    unittest().or_else(pytest)
 }
 
 /// The runner's own tally of a part it ran: `<prefix>: <n> answers in <n> s`, with the `| ` a tell puts on it (`scripts/land-tests`
@@ -707,6 +752,8 @@ pub(crate) struct Reason {
     /// All the lines it is told by, numbers folded and uncut: where a sentence of them was written is looked up.
     pub text: String,
     pub words: BTreeSet<String>,
+    /// For a panicked `left == right`, the words that stand on one side only: they rank first when naming suspects.
+    pub diff: BTreeSet<String>,
 }
 
 impl Reason {
@@ -725,8 +772,25 @@ impl Reason {
             (true, Some(next)) => format!("{} {next}", first.trim()),
             _ => first.trim().to_owned(),
         };
+        let diff = if is_assert_eq(first) {
+            let left = lines[1..].iter().find_map(|l| l.trim_start().strip_prefix("left: "));
+            let right = lines[1..].iter().find_map(|l| l.trim_start().strip_prefix("right: "));
+            match (left, right) {
+                (Some(l), Some(r)) => {
+                    let side = |s: &str| {
+                        let mut w = names(&plain(&s));
+                        w.retain(|w| !is_id(w) && !assert_fixed(w));
+                        w
+                    };
+                    side(l).symmetric_difference(&side(r)).cloned().collect()
+                }
+                _ => BTreeSet::new(),
+            }
+        } else {
+            BTreeSet::new()
+        };
         let text = lines.iter().map(|l| fold_numbers(l.trim())).collect::<Vec<_>>().join("\n");
-        (!words.is_empty()).then(|| Self { line: truncate_chars(&fold_numbers(&said), MAX_LINE_CHARS), text, words })
+        (!words.is_empty()).then(|| Self { line: truncate_chars(&fold_numbers(&said), MAX_LINE_CHARS), text, words, diff })
     }
 }
 
@@ -822,7 +886,16 @@ pub(crate) fn reasons(log: &str, green: &Green, test: &TestId) -> Vec<Reason> {
 
 /// The words that all of these have, as one reason: what stands in one and not in another is no part of it.
 pub(crate) fn common(all: Vec<Reason>) -> Option<Reason> {
-    all.into_iter().reduce(|a, b| Reason { words: a.words.intersection(&b.words).cloned().collect(), ..a }).filter(|r| !r.words.is_empty())
+    all.into_iter()
+        .reduce(|a, b| {
+            let diff = match (a.diff.is_empty(), b.diff.is_empty()) {
+                (true, _) => b.diff,
+                (_, true) => a.diff,
+                (false, false) => a.diff.intersection(&b.diff).cloned().collect(),
+            };
+            Reason { words: a.words.intersection(&b.words).cloned().collect(), diff, ..a }
+        })
+        .filter(|r| !r.words.is_empty())
 }
 
 #[cfg(test)]
@@ -855,6 +928,69 @@ mod tests {
         assert_eq!(of(&[rewrote, wrote_it, "+let whole = make(task);"]), Some(1));
         assert_eq!(of(&[wrote_it, wrote_it]), None, "two carry it");
         assert_eq!(of(&[rewrote, "+nothing of it"]), None, "nobody carries it");
+
+        // Left == right panic diff words: symmetric difference ranks first, fixed assert words name nobody, human line stays unchanged.
+        let notary_test = TestId::try_from(["fleetd-front", "suite", "notary::status_and_digest_answer"].map(String::from)).unwrap();
+        let left_val = r#"["{\"seat\": \"seat-a\", \"witness_checked\": null, \"standing_gap\": null, \"cold_checks\": 0}"]"#;
+        let right_val = r#"["{\"seat\": \"seat-a\", \"witness_checked\": null, \"cold_checks\": 0}"]"#;
+        let cases: &[(&str, &str, &[&str], &[usize])] = &[
+            (
+                "assertion `left == right` failed: status_clean_json",
+                "backticked notary 2f380f608e81: standing_gap names notary alone; left/right/failed name nobody",
+                &[
+                    "+// right failed stop-by-hand",
+                    "+// owed-ask-closes unrelated",
+                    "+    pub standing_gap: Option<u64>,",
+                    "+// assertion left failed devin",
+                ],
+                &[2],
+            ),
+            (
+                "assertion left == right failed: status_clean_json",
+                "unbackticked format: standing_gap names notary alone",
+                &[
+                    "+// assertion left right failed",
+                    "+    standing_gap: None,",
+                ],
+                &[1],
+            ),
+            (
+                "assertion `left == right` failed: status_clean_json",
+                "diff words rank strictly ahead of header words",
+                &[
+                    "+fn status_clean_json() {}",
+                    "+let standing_gap = None;",
+                ],
+                &[1, 0],
+            ),
+        ];
+        for &(head, label, diffs, want) in cases {
+            let log = format!(
+                "thread 'notary::status_and_digest_answer' (281821) panicked at crates/fleetd-front/tests/notary.rs:657:9:\n{head}\n  left: {left_val}\n right: {right_val}\nnote: run with `RUST_BACKTRACE=1`\n"
+            );
+            let reason = common(reasons(&log, &Green::default(), &notary_test)).expect(label);
+            assert_eq!(reason.line, head, "human line must stay unchanged: {label}");
+            assert_eq!(reason.diff, BTreeSet::from(["standing_gap".to_owned()]), "{label}");
+            let got = likeliest_first(
+                &reason.diff,
+                &naming_words(&reason.line),
+                diffs.iter().enumerate().map(|(n, d)| (n, Some((*d).to_owned()))),
+                6,
+                false,
+            );
+            assert_eq!(got, want, "{label}");
+        }
+        // Interleaved stderr panic missing `right:` followed by clean failures block recovers diff via common().
+        let split_log = format!(
+            "thread 'notary::status_and_digest_answer' (1) panicked at crates/fleetd-front/tests/notary.rs:657:9:\nassertion `left == right` failed: status_clean_json\n  left: {left_val}\n\n---- notary::status_and_digest_answer stdout ----\nthread 'notary::status_and_digest_answer' (1) panicked at crates/fleetd-front/tests/notary.rs:657:9:\nassertion `left == right` failed: status_clean_json\n  left: {left_val}\n right: {right_val}\nnote: run with `RUST_BACKTRACE=1`\n"
+        );
+        let recovered = common(reasons(&split_log, &Green::default(), &notary_test)).expect("recovered diff");
+        assert_eq!(recovered.diff, BTreeSet::from(["standing_gap".to_owned()]));
+        // Two runs sharing one real diff word and differing in run noise keep only the common diff word.
+        let run1 = "thread 'notary::status_and_digest_answer' (1) panicked at crates/fleetd-front/tests/notary.rs:657:9:\nassertion `left == right` failed: status_clean_json\n  left: \"standing_gap run_alpha_noise\"\n right: \"\"\n";
+        let run2 = "thread 'notary::status_and_digest_answer' (2) panicked at crates/fleetd-front/tests/notary.rs:657:9:\nassertion `left == right` failed: status_clean_json\n  left: \"standing_gap run_beta_noise\"\n right: \"\"\n";
+        let both: Vec<Reason> = reasons(run1, &Green::default(), &notary_test).into_iter().chain(reasons(run2, &Green::default(), &notary_test)).collect();
+        assert_eq!(common(both).unwrap().diff, BTreeSet::from(["standing_gap".to_owned()]));
     }
 
     #[test]

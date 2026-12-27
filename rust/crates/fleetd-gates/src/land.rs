@@ -12,6 +12,7 @@ pub mod push_land;
 pub(crate) mod repogate;
 pub mod shared;
 mod alone;
+mod deadparts;
 mod shared_ff;
 pub mod boxes;
 pub mod handed_in;

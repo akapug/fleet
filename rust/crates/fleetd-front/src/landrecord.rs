@@ -1,67 +1,112 @@
 //! Duty 8's room pass and `fleet lanes blame` read what landed and what waits from duty 5's landing logs.
 
-use fleetd_land::lands::{self, Every};
+use fleetd_land::lands::{self, Every, SharedEvery};
 use fleetd_tasks::clock::iso;
 use fleetd_tasks::workgc::{LandDoc, LandReader};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-/// How often a followed folder's state is written back to its [`lands::snapshot_path`]: often enough
-/// that a restart loses seconds of log, rare enough that the write is not a pass's work.
-const SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
 
 /// The [`LandReader`] over duty 5's landing logs of one record folder: the log tailer and the doc it last answered are kept per folder and re-read only when the logs say more wrote — workgc's own `land_doc` cache, moved here with the dependency it needed.
-pub fn land_reader() -> LandReader {
-    let seen = Arc::new(Mutex::new(None::<(PathBuf, Every, Option<Arc<LandDoc>>, Option<Instant>)>));
+#[cfg(test)]
+fn land_reader() -> LandReader {
+    land_reader_shared(SharedEvery::open(Path::new("")))
+}
+
+pub(crate) fn land_reader_shared(shared: Arc<SharedEvery>) -> LandReader {
+    let cached = Arc::new(Mutex::new(None::<(PathBuf, u64, Arc<LandDoc>)>));
     Arc::new(move |folder: &Path| {
-        let mut seen = seen.lock().unwrap_or_else(|p| p.into_inner());
-        if seen.as_ref().is_none_or(|(of, ..)| *of != folder) {
-            let every = Every::load(&lands::snapshot_path(folder)).unwrap_or_default();
-            *seen = Some((folder.to_path_buf(), every, None, None));
-        }
-        let Some((_, logs, doc, saved)) = seen.as_mut() else { return Arc::new(LandDoc::unreadable()) };
-        match logs.read(folder) {
-            Ok(false) => {
-                if let Some(cached) = doc.as_ref() {
-                    return cached.clone();
+        let mut slot = cached.lock().unwrap_or_else(|p| p.into_inner());
+        match shared.read_with(folder, |logs, generation| {
+            if let Some((of, gen, doc)) = slot.as_ref() {
+                if of == folder && *gen == generation {
+                    return doc.clone();
                 }
             }
-            Ok(true) => {}
+            let built = Arc::new(build_land_doc(logs));
+            *slot = Some((folder.to_path_buf(), generation, built.clone()));
+            built
+        }) {
+            Ok(doc) => doc,
             // An unreadable or strange log cannot prove a change was not taken out (`out`) or
             // refused (`waits`): drop the cached doc and fail closed rather than serving stale state.
             Err(_) => {
-                *doc = None;
-                return Arc::new(LandDoc::unreadable());
+                *slot = None;
+                Arc::new(LandDoc::unreadable())
             }
         }
-        let mut new = LandDoc { waits: logs.open().chain(logs.held()).map(ToString::to_string).collect(), ..LandDoc::default() };
-        for (project, l) in logs.landed() {
-            new.seats.insert(l.branch.clone(), l.author.clone());
-            let Some((tip, _)) = &l.asked else { continue };
-            let tip = tip.to_string();
-            if let Some(out) = &l.out {
-                new.out.insert(tip.clone());
-                new.rows.insert(tip, json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0), "out": out}));
-                continue;
-            }
-            new.out.remove(&tip);
-            new.rows.insert(tip.clone(), json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0)}));
-            if l.branch.starts_with("lane/") {
-                new.lanes.entry(l.branch.clone()).or_default().insert(tip);
-            }
-        }
-        let built = Arc::new(new);
-        *doc = Some(built.clone());
-        if saved.is_none_or(|at| at.elapsed() >= SNAPSHOT_EVERY) {
-            // A failed write only means the next start reads cold, as before; it never fails the doc,
-            // and the mark still moves so a failing disk is not written at every call.
-            let _ = logs.save(&lands::snapshot_path(folder));
-            *saved = Some(Instant::now());
-        }
-        built
     })
+}
+
+fn build_land_doc(logs: &Every) -> LandDoc {
+    let mut new = LandDoc { waits: logs.open().chain(logs.held()).map(ToString::to_string).collect(), ..LandDoc::default() };
+    for (project, l) in logs.landed() {
+        new.seats.insert(l.branch.clone(), l.author.clone());
+        let Some((tip, _)) = &l.asked else { continue };
+        let tip = tip.to_string();
+        let dangers: Vec<&str> = l.dangers.iter().map(|d| d.name()).collect();
+        if let Some(out) = &l.out {
+            new.out.insert(tip.clone());
+            let mut row = json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0), "out": out});
+            if !dangers.is_empty() {
+                row["dangers"] = json!(dangers);
+            }
+            new.rows.insert(tip, row);
+            continue;
+        }
+        new.out.remove(&tip);
+        let mut row = json!({"project": project, "lane": l.branch, "seat": l.author, "commit": l.commit, "at": iso(l.at_ms as f64 / 1000.0)});
+        if !dangers.is_empty() {
+            row["dangers"] = json!(dangers);
+        }
+        new.rows.insert(tip.clone(), row);
+        if l.branch.starts_with("lane/") {
+            new.lanes.entry(l.branch.clone()).or_default().insert(tip);
+        }
+    }
+    new
+}
+
+/// The three landing-log readers composed by the front (`workgc::LandReader`, planner's `LandsReader`,
+/// and duty 2's `seat_lands`), backed by one shared [`SharedEvery`] over `<global>/land`.
+pub(crate) fn land_readers(
+    global: &Path,
+) -> (LandReader, fleetd_planner::board::LandsReader, fleetd_seats::bodies::Lands) {
+    let lands_folder = global.join(lands::FOLDER);
+    let shared = SharedEvery::open(&lands_folder);
+    let workgc_reader = land_reader_shared(Arc::clone(&shared));
+    let planner_shared = Arc::clone(&shared);
+    let planner_folder = lands_folder.clone();
+    let planner_lands: fleetd_planner::board::LandsReader = Arc::new(move || {
+        planner_shared
+            .read_with(&planner_folder, |every, _| land_outcomes(every))
+            .map_err(|fleetd_land::kinds::Fault(why)| why)
+    });
+    let seat_reader = fleetd_console::seat_lands(global, shared);
+    (workgc_reader, planner_lands, seat_reader)
+}
+
+fn land_outcomes(every: &Every) -> Vec<fleetd_tasks::brief::LandOutcome> {
+    let mut out = Vec::new();
+    for (_, lands) in every.logs() {
+        for l in &lands.landed {
+            out.push(fleetd_tasks::brief::LandOutcome {
+                branch: l.branch.clone(),
+                author: l.author.clone(),
+                at_ms: l.at_ms,
+                came_back: l.out.is_some(),
+            });
+        }
+        for b in &lands.back {
+            out.push(fleetd_tasks::brief::LandOutcome {
+                branch: b.branch.clone(),
+                author: b.author.clone(),
+                at_ms: b.at_ms,
+                came_back: true,
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -306,5 +351,101 @@ mod tests {
         assert!(doc3.out.is_empty(), "unreadable doc must not serve stale out: {doc3:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: lost-data: rows one reader consumed while a log faulted must reach the others, or workgc
+    /// keeps calling a taken-out change landed until some log grows again.
+    #[test]
+    fn rows_read_during_another_readers_fault_reach_the_workgc_doc() {
+        let (dir, log, tip) = dir_with_one_landing("fault-gen");
+        let global = dir.with_extension("global");
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let land_dir = global.join(lands::FOLDER);
+        std::fs::rename(&dir, &land_dir).unwrap();
+        let log = land_dir.join(log.file_name().unwrap());
+        let (workgc_read, planner_read, _) = land_readers(&global);
+        assert!(!workgc_read(&land_dir).out.contains(&tip));
+
+        let taken_out = json!({"taken_out": {"change": "lane/x", "commit": "f".repeat(40),
+            "because": {"word": {"by": "a", "why": "broken"}}}});
+        std::fs::write(&log, format!("{}{}\n",
+            std::fs::read_to_string(&log).unwrap(),
+            json!({"seq": 3, "at_ms": 3, "event": taken_out}))).unwrap();
+        // Another project's log is missing for one read, which the planner makes.
+        std::fs::write(land_dir.join("other.json"), "{}").unwrap();
+        assert!(planner_read().is_err());
+        std::fs::remove_file(land_dir.join("other.json")).unwrap();
+
+        let doc = workgc_read(&land_dir);
+        let _ = std::fs::remove_file(lands::snapshot_path(&land_dir));
+        let _ = std::fs::remove_dir_all(&global);
+        assert!(doc.out.contains(&tip), "the take-out the planner's read consumed: {doc:?}");
+    }
+
+    /// danger: stuck: three independent lands::Every readers in fleetd-front (landrecord::land_reader,
+    /// planner lands_reader, and fleetd_console::seat_lands) each re-read the entire ~165 MiB rotated
+    /// landing log (~500 MiB burst per rotation) and race on land.every-state.tmp.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_land_readers_read_rotated_log_once_across_all_three_consumers() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let global = std::env::temp_dir().join(format!("landrecord-shared-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        let land_dir = global.join(lands::FOLDER);
+        std::fs::create_dir_all(&land_dir).unwrap();
+
+        let make_log = |count: u64, base_seq: u64| -> String {
+            let pad = "p".repeat(180);
+            let mut buf = String::with_capacity((count as usize) * 600);
+            for i in 0..count {
+                let tip = format!("{:040x}", base_seq + i + 1);
+                let merge = format!("{:040x}", base_seq + i + 100_001);
+                let base = "c".repeat(40);
+                let id = format!("lane/x-{i}");
+                let asked = json!({"id": id, "project": "toy", "author": "seat-a", "author_family": "x",
+                    "tip": tip, "base": base, "asked_at_ms": i + 1});
+                let landed = json!({"change": id, "author": "seat-a",
+                    "place": {"commit": merge, "tree": "d".repeat(40), "parent": base},
+                    "touched": {"paths": [pad], "parts": [], "dangers": []}, "chosen": [], "asked_at_ms": i + 1, "waited": []});
+                buf.push_str(&json!({"seq": base_seq + i * 2 + 1, "at_ms": i + 1, "event": {"asked": asked}}).to_string());
+                buf.push('\n');
+                buf.push_str(&json!({"seq": base_seq + i * 2 + 2, "at_ms": i + 2, "event": {"landed": landed}}).to_string());
+                buf.push('\n');
+            }
+            buf
+        };
+
+        let log = land_dir.join("toy.jsonl");
+        std::fs::write(&log, make_log(1200, 0)).unwrap();
+
+        let (workgc_read, planner_read, seat_read) = land_readers(&global);
+        assert_eq!(workgc_read(&land_dir).rows.len(), 1200);
+        assert_eq!(planner_read().unwrap().len(), 1200);
+        assert_eq!(seat_read().0.len(), 1200);
+
+        let tmp = land_dir.join("toy.jsonl.rot");
+        let rotated = make_log(1400, 10_000);
+        let log_len = rotated.len() as u64;
+        std::fs::write(&tmp, &rotated).unwrap();
+        std::fs::rename(&tmp, &log).unwrap();
+
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let doc = workgc_read(&land_dir);
+        let outcomes = planner_read().unwrap();
+        let (seat_rows, why) = seat_read();
+        let read_bytes = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
+
+        let _ = std::fs::remove_file(lands::snapshot_path(&land_dir));
+        let _ = std::fs::remove_dir_all(&global);
+
+        assert_eq!(why, None);
+        assert_eq!(doc.rows.len(), 1400);
+        assert_eq!(outcomes.len(), 1400);
+        assert_eq!(seat_rows.len(), 1400);
+        assert!(
+            read_bytes < log_len + 256 * 1024,
+            "all 3 front land readers must read a rotated {log_len} B log ONCE, not 3x (read {read_bytes} B)",
+        );
     }
 }

@@ -29,12 +29,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 /// Maximum distinct settings-ledger paths held in `SETTERS_CACHE`.
 const SETTERS_CACHE_MAX: usize = 16;
+const SETTERS_PROBE_BYTES: usize = 64;
 
 type SetByMap = BTreeMap<(String, String), SetBy>;
 
+#[derive(Clone)]
 struct CachedSetters {
     path: PathBuf,
     stamp: FileStamp,
+    read_to: u64,
+    head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
     rows: Arc<SetByMap>,
 }
 
@@ -282,6 +287,13 @@ pub struct TimedWord {
     hour: String,
 }
 
+/// [`owner_hour`] on the zone `settings` name.
+pub(crate) fn hour_on_owners_clock(settings: &Map<String, Value>, at: f64) -> String {
+    let text = |key: &str, shipped: &str| settings.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(shipped).to_owned();
+    let zone = Zone::load(Path::new(&text(ZONEINFO_KEY, DEFAULT_ZONEINFO)), &text(ZONE_KEY, DEFAULT_ZONE)).unwrap_or_else(|_| Zone::utc());
+    owner_hour(&zone, at)
+}
+
 fn owner_hour(zone: &Zone, at: f64) -> String {
     let t = at.floor() as i64;
     let rem = (t + zone.offset_at(t)).rem_euclid(86_400);
@@ -408,6 +420,66 @@ fn words_of(v: &Value) -> BTreeSet<String> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+fn read_setters_probes(file: &std::fs::File, read_to: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let take = (read_to as usize).min(SETTERS_PROBE_BYTES);
+    if take == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut head = vec![0u8; take];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt as _;
+        file.read_exact_at(&mut head, 0)?;
+        if read_to <= SETTERS_PROBE_BYTES as u64 {
+            return Ok((head.clone(), head));
+        }
+        let mut tail = vec![0u8; take];
+        file.read_exact_at(&mut tail, read_to - take as u64)?;
+        Ok((head, tail))
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(0))?;
+        f.read_exact(&mut head)?;
+        if read_to <= SETTERS_PROBE_BYTES as u64 {
+            return Ok((head.clone(), head));
+        }
+        let mut tail = vec![0u8; take];
+        f.seek(SeekFrom::Start(read_to - take as u64))?;
+        f.read_exact(&mut tail)?;
+        Ok((head, tail))
+    }
+}
+
+fn fold_setter_line(all: &mut SetByMap, trimmed: &str) {
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(row) = serde_json::from_str::<Value>(trimmed) else { return };
+    let Some(key) = row.get("key").and_then(Value::as_str) else { return };
+    if row.get("phase").and_then(Value::as_str) == Some("refused") {
+        return;
+    }
+    let Some([old, new]) = row.get("change").and_then(Value::as_array).map(Vec::as_slice) else { return };
+    let (old, new) = (words_of(old), words_of(new));
+    let text = |a: &str, b: &str| row.get(a).or_else(|| row.get(b)).and_then(Value::as_str).unwrap_or("").to_owned();
+    let ts = text("ts", "ts");
+    let until = match row.get("until") {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => n.as_f64().and_then(format_until_iso),
+        _ => None,
+    };
+    let set = SetBy { at: parse_until_str(&ts), ts, who: text("who", "by"), why: text("why", "because"), until };
+    for gone in old.difference(&new) {
+        all.remove(&(key.to_owned(), gone.clone()));
+    }
+    for word in new.difference(&old) {
+        all.insert((key.to_owned(), word.clone()), set.clone());
+    }
+}
+
 /// The ledger row that introduced each (key, word) still standing, read a line at a time: a row's `change` [old, new] introduces every word of new not in old and retires every word of old not in new; a refused row changes nothing.
 fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, String), SetBy>, String> {
     let filter = |all: &SetByMap| -> SetByMap {
@@ -424,19 +496,21 @@ fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, S
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
         _ => (None, false),
     };
-    if let (Some(stamp), true) = (pre_stamp, pre_settled) {
-        if let Ok(mut held) = setters_cache().lock() {
-            if let Some(pos) = held.iter().position(|e| e.path == ledger && e.stamp == stamp) {
-                let rows = Arc::clone(&held[pos].rows);
-                fleetd_infra::filecache::touch(&mut held, pos);
-                return Ok(filter(&rows));
-            }
+    let existing = setters_cache().lock().ok().and_then(|mut held| {
+        let pos = held.iter().position(|e| e.path == ledger)?;
+        let entry = held[pos].clone();
+        fleetd_infra::filecache::touch(&mut held, pos);
+        Some(entry)
+    });
+    if let (Some(stamp), true, Some(cached)) = (pre_stamp, pre_settled, existing.as_ref()) {
+        if cached.stamp == stamp {
+            return Ok(filter(&cached.rows));
         }
     }
 
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    let file = match fleetd_infra::fs::open_no_follow(ledger, &mut opts, true) {
+    let mut file = match fleetd_infra::fs::open_no_follow(ledger, &mut opts, true) {
         Ok(f) => f,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("the settings ledger {} did not read ({e})", ledger.display())),
@@ -448,45 +522,69 @@ fn setters(ledger: &Path, keys: &BTreeSet<String>) -> Result<BTreeMap<(String, S
         return Err(format!("the settings ledger {} did not read (not a regular file)", ledger.display()));
     }
     let (post_stamp, _) = fleetd_infra::filecache::meta_stamp(&meta);
-    let mut all = BTreeMap::new();
-    for line in fleetd_infra::lines::Lines::new(&file, 0).text() {
-        let line = line.map_err(|e| format!("the settings ledger {} did not read to its end ({e})", ledger.display()))?;
-        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else { continue };
-        let Some(key) = row.get("key").and_then(Value::as_str) else { continue };
-        if row.get("phase").and_then(Value::as_str) == Some("refused") {
-            continue;
+
+    let (mut all, start_off) = match existing.as_ref() {
+        Some(c)
+            if c.read_to > 0
+                && c.stamp.dev == post_stamp.dev
+                && c.stamp.ino == post_stamp.ino
+                && post_stamp.len >= c.read_to
+                && (post_stamp.len > c.read_to || post_stamp == c.stamp)
+                && read_setters_probes(&file, c.read_to)
+                    .ok()
+                    .is_some_and(|(h, t)| h == c.head_probe && t == c.tail_probe) =>
+        {
+            if post_stamp.len == c.read_to {
+                return Ok(filter(&c.rows));
+            }
+            ((*c.rows).clone(), c.read_to)
         }
-        let Some([old, new]) = row.get("change").and_then(Value::as_array).map(Vec::as_slice) else { continue };
-        let (old, new) = (words_of(old), words_of(new));
-        let text = |a: &str, b: &str| row.get(a).or_else(|| row.get(b)).and_then(Value::as_str).unwrap_or("").to_owned();
-        let ts = text("ts", "ts");
-        let until = match row.get("until") {
-            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-            Some(Value::Number(n)) => n.as_f64().and_then(format_until_iso),
-            _ => None,
-        };
-        let set = SetBy { at: parse_until_str(&ts), ts, who: text("who", "by"), why: text("why", "because"), until };
-        for gone in old.difference(&new) {
-            all.remove(&(key.to_owned(), gone.clone()));
-        }
-        for word in new.difference(&old) {
-            all.insert((key.to_owned(), word.clone()), set.clone());
+        _ => (BTreeMap::new(), 0),
+    };
+
+    if start_off > 0 {
+        use std::io::{Seek as _, SeekFrom};
+        file.seek(SeekFrom::Start(start_off))
+            .map_err(|e| format!("the settings ledger {} did not seek ({e})", ledger.display()))?;
+    }
+    let mut read_to = start_off;
+    let mut tail_unterminated: Option<String> = None;
+    let mut lines = fleetd_infra::lines::Lines::new(&file, start_off);
+    loop {
+        match lines.next_line() {
+            Ok(Some(line)) => {
+                let text = String::from_utf8_lossy(line.bytes());
+                let trimmed = text.trim();
+                if line.terminated {
+                    read_to = line.at.saturating_add(line.len);
+                    fold_setter_line(&mut all, trimmed);
+                } else if !trimmed.is_empty() {
+                    tail_unterminated = Some(trimmed.to_owned());
+                }
+            }
+            Ok(None) => break,
+            Err(e) => return Err(format!("the settings ledger {} did not read to its end ({e})", ledger.display())),
         }
     }
-    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+    if meta.len() >= fleetd_infra::fs::COLD_FADVISE_BYTES && start_off == 0 {
         fleetd_infra::fs::fadvise_dontneed(&file);
     }
-    let out = filter(&all);
-    if pre_settled && pre_stamp == Some(post_stamp) {
+    if let Ok((head_probe, tail_probe)) = read_setters_probes(&file, read_to) {
         if let Ok(mut held) = setters_cache().lock() {
             fleetd_infra::filecache::hold_newest(&mut held, SETTERS_CACHE_MAX, CachedSetters {
                 path: ledger.to_path_buf(),
                 stamp: post_stamp,
-                rows: Arc::new(all),
+                read_to,
+                head_probe,
+                tail_probe,
+                rows: Arc::new(all.clone()),
             }, |a, b| a.path == b.path);
         }
     }
-    Ok(out)
+    if let Some(last) = tail_unterminated {
+        fold_setter_line(&mut all, &last);
+    }
+    Ok(filter(&all))
 }
 
 /// The tokens a reason names, lowercase: runs of name characters, end punctuation trimmed.
@@ -626,4 +724,74 @@ pub fn read_estate(
         timed: timed(ended, &set_by, &rules.zone, now),
         dated: timed(dated, &set_by, &rules.zone, now),
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod setters_incremental_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// danger: stuck: exemptions::setters re-reads the entire 10+ MB settings-changes.jsonl from byte 0 on every append, burning capacity-board read rate
+    #[test]
+    fn setters_appends_incrementally_without_rereading_whole_ledger() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-exemptions-inc-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ledger = dir.join(LEDGER);
+        let pad = "x".repeat(400);
+        {
+            let mut f = std::fs::File::create(&ledger).unwrap();
+            for i in 0..700 {
+                let row = json!({
+                    "ts": "2026-12-20T00:00:00Z", "op": "set", "key": "other.words",
+                    "change": [[], [format!("w{i}=off")]], "who": "tester", "why": pad,
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+            let row = json!({
+                "ts": "2026-12-21T00:00:00Z", "op": "set", "key": "stopguard.off",
+                "change": [[], ["seat-a=off"]], "who": "tester", "why": "initial reason",
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+        let file_len = std::fs::metadata(&ledger).unwrap().len();
+        assert!(file_len > 300_000, "fixture must exceed 300 KiB (got {file_len})");
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let keys = BTreeSet::from(["stopguard.off".to_owned()]);
+
+        let first = setters(&ledger, &keys).unwrap();
+        assert_eq!(first.get(&("stopguard.off".into(), "seat-a=off".into())).map(|s| s.why.as_str()), Some("initial reason"));
+
+        // Append one new row and verify incremental tail read (< 16 KiB vs > 300 KiB full reread).
+        {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true);
+            let mut f = fleetd_infra::fs::open_no_follow(&ledger, &mut opts, false).unwrap();
+            let row = json!({
+                "ts": "2026-12-22T00:00:00Z", "op": "set", "key": "stopguard.off",
+                "change": [["seat-a=off"], ["seat-a=off", "seat-b=off"]], "who": "tester", "why": "appended reason",
+            });
+            writeln!(f, "{row}").unwrap();
+        }
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let second = setters(&ledger, &keys).unwrap();
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(second.get(&("stopguard.off".into(), "seat-b=off".into())).map(|s| s.why.as_str()), Some("appended reason"));
+
+        // Truncate/rewrite must reset and reflect removed words.
+        std::fs::write(&ledger, format!("{}\n", json!({
+            "ts": "2026-12-23T00:00:00Z", "op": "set", "key": "stopguard.off",
+            "change": [[], ["seat-c=off"]], "who": "tester", "why": "rewritten",
+        }))).unwrap();
+        let third = setters(&ledger, &keys).unwrap();
+        assert!(!third.contains_key(&("stopguard.off".into(), "seat-a=off".into())));
+        assert_eq!(third.get(&("stopguard.off".into(), "seat-c=off".into())).map(|s| s.why.as_str()), Some("rewritten"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            delta < 16 * 1024,
+            "append to {file_len}-byte ledger read {delta} B (expected < 16 KiB incremental tail read)"
+        );
+    }
 }

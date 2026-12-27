@@ -204,10 +204,10 @@ fn search_html(found: &Value) -> String {
 /// `producer.sources`): STALE past `stale_after_s`, DEGRADED when an upstream source failed, the age always.
 fn freshness_html(src: &Value, age: Option<f64>) -> String {
     let stale = src["stale_after_s"].as_f64();
-    let failed: Vec<String> = src["producer"]["sources"].as_object().into_iter().flatten()
-        .filter(|(_, v)| v["ok"] != true)
-        .map(|(k, v)| if s(v, "error").is_empty() { k.clone() } else { format!("{k} ({})", s(v, "error")) })
-        .collect();
+    let failed: Vec<String> = src["failed"].as_array().into_iter().flatten().map(|f| {
+        let (name, error) = (s(f, "name"), s(&src["producer"]["sources"][s(f, "name")], "error"));
+        if error.is_empty() { name.to_owned() } else { format!("{name} ({error})") }
+    }).collect();
     let mut notes = Vec::new();
     match (age, stale) {
         (None, _) => notes.push("DEGRADED: the map is stamped ahead of this host's clock, so its age is UNKNOWN".to_owned()),
@@ -410,7 +410,7 @@ fn boxes_html(doc: &Value) -> String {
 fn source_words(name: &str) -> (&str, &str) {
     match name {
         "projects" => ("projects", "active projects"),
-        "lanes" => ("projects with lanes", "active projects with lanes"),
+        "lanes" => ("projects with branches", "active projects with branches"),
         "rooms" => ("rooms", "rooms and meetings"),
         "store" => ("store", "stored facts"),
         "tasks" => ("tasks", "tasks"),

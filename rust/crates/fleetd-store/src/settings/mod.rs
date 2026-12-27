@@ -47,7 +47,7 @@ fn keyless_argv(request: &serde_json::Map<String, SerdeValue>) -> bool {
         .map(|a| a.iter().filter_map(SerdeValue::as_str).collect())
         .unwrap_or_default();
     match argv.as_slice() {
-        ["get", key] | ["explain", key] => !key.is_empty() && !key.starts_with('-'),
+        ["get", key] | ["get", key, "--json"] | ["explain", key] => !key.is_empty() && !key.starts_with('-'),
         ["explain", key, "--seat", seat] | ["explain", "--seat", seat, key] =>
             !key.is_empty() && !key.starts_with('-') && !seat.is_empty(),
         _ => false,

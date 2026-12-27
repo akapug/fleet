@@ -312,6 +312,10 @@ const STOP_MIN_DEFAULT_S: f64 = 5400.0;
 /// offers it at once.
 pub const COVER_AFTER_KEY: &str = "seats.wall_cover_after_s";
 const COVER_AFTER_DEFAULT_S: f64 = 300.0;
+/// The shortest wall (its page to its rest's end) that moves everything unfinished; a shorter one the door opens for moves
+/// only what something waits on.
+pub const MOVE_ALL_KEY: &str = "seats.wall_move_all_min_s";
+const MOVE_ALL_DEFAULT_S: f64 = 3600.0;
 /// How long a pool seat rests before its pool is asked again, while another account has room or the pool does not read.
 pub const POOL_LOOK_KEY: &str = "seats.wall_pool_look_s";
 const POOL_LOOK_DEFAULT_S: f64 = 300.0;
@@ -395,7 +399,7 @@ pub(crate) struct Sight<'a> {
 }
 
 /// When a pool seat is looked at again ([`Door::pool_end`]).
-struct PoolEnd { until: f64, source: &'static str, because: String, active: bool }
+struct PoolEnd { until: f64, polling: bool, source: &'static str, because: String, active: bool }
 
 /// Whether an entry's home moved off the account it is walled on ([`Door::moved_off`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -469,7 +473,13 @@ pub struct Door {
     answered: Option<AnsweredFn>,
     pool: Option<PoolFn>,
     freezer: Option<FreezerSeam>,
+    meters: Option<(MetersFn, SetterFn)>,
 }
+
+/// `now` -> each seat the planner's mode picture puts on a meter: (percent left, when that reading was taken).
+pub type MetersFn = std::sync::Arc<dyn Fn(f64) -> std::collections::BTreeMap<String, (f64, f64)> + Send + Sync>;
+/// `(who set a rest, text, key)`: told when that rest ends before its date.
+pub type SetterFn = std::sync::Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
 /// How long a hand on the door's record waits for another: its tick may be typing a seat's first line under the lock.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -608,15 +618,35 @@ fn let_go(entry: &mut Map<String, Value>, why: &str, now: f64) {
     entry.insert("release_why".into(), json!(why));
 }
 
+fn unfinished(row: &Map<String, Value>) -> bool {
+    let word = |key: &str| row.get(key).and_then(Value::as_str);
+    !matches!(word("state"), Some("done" | "abandoned")) && matches!(word("status"), Some("open" | "in_progress"))
+}
+
+/// Whether `text` names `word` whole: `task/1` is not named by `task/12`, nor lane `a` by `a-b`.
+fn names(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
+    !word.is_empty() && text.match_indices(word).any(|(at, _)| !text[..at].ends_with(part) && !text[at + word.len()..].starts_with(part))
+}
+
+/// Whether another unfinished row waits on `name`: its `--after` (until freed) or its `--waits-for` words name it.
+/// `not_of` leaves that seat's own rows out (a lane it "asked" itself for is asked by nobody).
+fn waited_on(rows: &BTreeMap<String, std::sync::Arc<Map<String, Value>>>, name: &str, not_of: Option<&str>) -> bool {
+    rows.iter().any(|(id, row)| {
+        let text = |key: &str| row.get(key).and_then(Value::as_str);
+        let after = row.get("after_freed").is_none_or(Value::is_null)
+            && row.get("after").and_then(Value::as_array).into_iter().flatten().any(|item| item.as_str() == Some(name));
+        id != name && unfinished(row) && !not_of.is_some_and(|seat| text("owner").is_some_and(|o| o.trim().eq_ignore_ascii_case(seat)))
+            && (after || text("waits_for").is_some_and(|words| names(words, name)))
+    })
+}
+
 /// Only the current holder needs cover. As in IdleIndex, a claim can hold an ownerless row;
 /// unlike a workload count, a handoff to another claimant must not ask for cover again.
 fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
     // The union also projects goals as in_progress. Legacy tasks need not carry a kind.
     let word = |key: &str| row.get(key).and_then(Value::as_str);
-    if !matches!(word("kind"), None | Some("" | "task"))
-        || matches!(word("state"), Some("done" | "abandoned"))
-        || !matches!(word("status"), Some("open" | "in_progress"))
-    { return false; }
+    if !matches!(word("kind"), None | Some("" | "task")) || !unfinished(row) { return false; }
     let mut mine = row.get("owner").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case(seat));
     for mark in row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
         if let Some((kind, who)) = mark.split_once(':') {
@@ -631,7 +661,7 @@ fn needs_cover(row: &Map<String, Value>, seat: &str) -> bool {
 
 impl Door {
     pub fn new(global_dir: &Path) -> Door {
-        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None }
+        Door { global_dir: global_dir.to_owned(), path: global_dir.join(".state").join(RECORD), rows: None, stood_down: None, answered: None, pool: None, freezer: None, meters: None }
     }
 
     /// Bind optional cgroup freeze/thaw hooks so step 3 can hold a seat in its cgroup and step 4 / release thaws it.
@@ -697,6 +727,86 @@ impl Door {
     pub fn with_answered(mut self, read: AnsweredFn) -> Self {
         self.answered = Some(read);
         self
+    }
+
+    /// Bind the planner's mode picture (seat, its meter, percent left) and the line to whoever set a hand rest. Unbound,
+    /// wall rests wait for their date ([`Self::refilled`]).
+    pub fn with_meters(mut self, read: MetersFn, setter: SetterFn) -> Self {
+        self.meters = Some((read, setter));
+        self
+    }
+
+    pub fn refilled(&self, seams: &Seams<'_>, now: f64) -> Vec<String> {
+        self.refilled_for(seams, true, now)
+    }
+
+    pub(crate) fn refilled_for(&self, seams: &Seams<'_>, hands_on: bool, now: f64) -> Vec<String> {
+        let Some((read, setter)) = &self.meters else { return Vec::new() };
+        let owners = rest::owner_names(&self.global_dir);
+        let waits = |e: &Map<String, Value>| {
+            open(e)
+                && tries(e) == 0
+                && (hands_on || hand(e).is_none())
+                && !hand(e).is_some_and(|by| rest::is_owner_name(by, &owners))
+                && e.get("pooled").and_then(Value::as_bool) != Some(true)
+                && e.get("no_rest").and_then(Value::as_bool) != Some(true)
+                && num(e, "resume_at").is_some_and(|at| at > now)
+        };
+        if !self.held().is_some_and(|held| held.values().any(|e| e.as_object().is_some_and(waits))) {
+            return Vec::new();
+        }
+        // Read outside the lock: the picture is the whole fleet's.
+        let meters = read(now);
+        if meters.is_empty() {
+            return Vec::new();
+        }
+        let _held_lock = match self.locked() { Ok(guard) => guard, Err(why) => return vec![format!("wall door: {why}")] };
+        let Some(mut held) = self.held() else { return vec!["wall door: its record does not read".into()] };
+        let (mut requests, mut changed) = (Vec::new(), false);
+        for (seat, entry) in held.iter_mut() {
+            let Some(entry) = entry.as_object_mut().filter(|e| waits(e)) else { continue };
+            let Some(&(left, at)) = meters.get(seat).filter(|(left, at)| left.is_finite() && at.is_finite() && *at <= now) else { continue };
+            if left <= 0.0 {
+                changed |= entry.remove("meter_room_at").is_some() | (entry.insert("meter_spent_at".into(), json!(at)) != Some(json!(at)));
+                continue;
+            }
+            let since = num(entry, "since").unwrap_or(now);
+            if at <= since || !num(entry, "meter_spent_at").is_some_and(|spent| at > spent) {
+                continue;
+            }
+            match num(entry, "meter_room_at") {
+                None => {
+                    entry.insert("meter_room_at".into(), json!(at));
+                    changed = true;
+                }
+                Some(first) if at > first && matches!(read::rest_record(&self.global_dir, seat), Reader::Read(r) if r.ended.is_none() && r.by == holder(entry) && Some(r.at) == num(entry, "rest_at")) => {
+                    let was = rest::epoch_ts(wall_end(entry));
+                    let left = format!("{left:.0} percent");
+                    let said = format!("[fleet wall door] @{seat}: early resume requested before {was}; its meter reads {left} left.");
+                    let key = format!("bones/wall-door/{seat}@{}/refilled", since as i64);
+                    requests.push((seat.clone(), hand(entry).filter(|b| !b.is_empty()).map(str::to_owned), said, key));
+                    entry.insert("refilled".into(), json!(left));
+                    entry.insert("resume_at".into(), json!(now));
+                    changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        if changed {
+            if let Err(why) = self.save(&held) {
+                return vec![format!("wall door: its record did not write ({why})")];
+            }
+        }
+        drop(_held_lock);
+        let mut lines = Vec::new();
+        for (seat, by, said, key) in requests {
+            (seams.tell)(&seat, &said, &key);
+            if let Some(by) = by {
+                setter(&by, &said, &format!("{key}/setter"));
+            }
+            lines.push(said);
+        }
+        lines
     }
 
     /// One of the host's own overrides, a number at least 0, else the shipped default.
@@ -773,14 +883,38 @@ impl Door {
         lines
     }
 
-    /// Step 2's first half: one [ACT] row per in-flight lane that has not landed. -> the lanes named, and why none read.
-    fn reroute(&self, seams: &Seams<'_>, seat: &str, until: f64, source: &str, key: &str) -> (Vec<String>, Option<String>) {
+    /// Step 2, by how long the wall keeps the seat from `since`: nothing, only what something waits on, or everything
+    /// unfinished. -> the lanes named, why none read, and what was done with the rows.
+    #[allow(clippy::too_many_arguments)]
+    fn offer(&self, seams: &Seams<'_>, seat: &str, (since, stated, end): (f64, f64, f64), polling: bool, source: &str, key: &str, now: f64) -> (Vec<String>, Option<String>, String) {
+        let min = self.number(MIN_KEY, 1800.0);
+        // A poll schedules a look, not a reset. Only then does the refused account's date measure the wall.
+        let length = (if polling { stated } else { end }) - since;
+        if length < min {
+            return (Vec::new(), None, format!("{NOTHING_POSTED}: a wall under {MIN_KEY} moves nothing"));
+        }
+        let waited = length < self.number(MOVE_ALL_KEY, MOVE_ALL_DEFAULT_S);
+        let asked = waited.then(|| self.rows.as_ref().and_then(|(read, _)| read().ok()).unwrap_or_default());
+        let (moved, lanes_why, kept) = self.reroute(seams, seat, end, source, key, asked.as_deref());
+        let mut tasks = self.post_rows(seat, stated, end, now, waited);
+        if kept > 0 { tasks.push_str(&format!("; {kept} lane(s) nobody else asked for by name kept")); }
+        (moved, lanes_why, tasks)
+    }
+
+    /// Step 2's first half: one [ACT] row per in-flight lane that has not landed, under `asked` only the lanes another
+    /// holder's row names. -> the lanes named, why none read, and how many were kept.
+    fn reroute(&self, seams: &Seams<'_>, seat: &str, until: f64, source: &str, key: &str, asked: Option<&BTreeMap<String, std::sync::Arc<Map<String, Value>>>>) -> (Vec<String>, Option<String>, usize) {
         let (rows, lanes_why) = (seams.lanes)(seat);
-        let mut moved = Vec::new();
+        let (mut moved, mut kept) = (Vec::new(), 0);
         for row in &rows {
             let Some(branch) = row.get("branch").and_then(Value::as_str).filter(|b| !b.is_empty()) else { continue };
             let landed = |k: &str| row.get(k).is_some_and(|v| !v.is_null() && v != &json!(false) && v != &json!(""));
             if landed("landed_tip") || landed("on_main") { continue; }
+            let short = branch.strip_prefix("lane/").unwrap_or(branch);
+            if asked.is_some_and(|rows| !waited_on(rows, branch, Some(seat)) && !waited_on(rows, short, Some(seat))) {
+                kept += 1;
+                continue;
+            }
             let tip: String = row.get("tip").and_then(Value::as_str).unwrap_or("UNKNOWN").chars().take(12).collect();
             let line = format!("{branch} (tip {tip}, worktree {})", row.get("worktree").and_then(Value::as_str).unwrap_or("UNKNOWN"));
             (seams.tell)(seat, &format!(
@@ -789,7 +923,7 @@ impl Door {
             ), &format!("{key}/lane/{branch}"));
             moved.push(line);
         }
-        (moved, lanes_why)
+        (moved, lanes_why, kept)
     }
 
     /// Step 2 once a rest has held for `seats.wall_cover_after_s`: each open entry that still owes it, whose own rest stands
@@ -811,8 +945,12 @@ impl Door {
             let (stated, end) = (num(entry, "until").unwrap_or(now), wall_end(entry));
             let key = format!("bones/wall-door/{seat}@{}", num(entry, "since").unwrap_or(now) as i64);
             let source = entry.get("source").and_then(Value::as_str).unwrap_or("its error").to_owned();
-            let (moved, lanes_why) = self.reroute(seams, &seat, end, &source, &key);
-            let tasks = self.post_rows(&seat, stated, end, now);
+            let since = num(entry, "since").unwrap_or(now);
+            // Entries written before pool_poll kept no distinction. Preserve their short-rest rule until a fresh look.
+            let polling = entry.get("pool_poll").and_then(Value::as_bool).unwrap_or_else(|| {
+                entry.get("pooled").and_then(Value::as_bool) == Some(true) && end - since < self.number(MIN_KEY, 1800.0)
+            });
+            let (moved, lanes_why, tasks) = self.offer(seams, &seat, (since, stated, end), polling, &source, &key, now);
             let said = format!("{} in-flight lane(s) posted for reroute; {tasks}", moved.len());
             entry.insert("rerouted".into(), json!(moved));
             entry.insert("lanes_why".into(), json!(lanes_why));
@@ -828,8 +966,9 @@ impl Door {
     }
 
     /// Step 2's second half: the seat's undone tasks, posted to their project rooms for cover without changing who holds
-    /// them. A row a live stand-down holds is left out and counted, as every nudge and the placer leave it out.
-    fn post_rows(&self, seat: &str, stated: f64, until: f64, now: f64) -> String {
+    /// them; under `waited` only those another row waits on. A row a live stand-down holds is left out and counted, as
+    /// every nudge and the placer leave it out.
+    fn post_rows(&self, seat: &str, stated: f64, until: f64, now: f64, waited: bool) -> String {
         let Some((read, post)) = &self.rows else { return "no task reader is bound here".into() };
         let rows = match read() {
             Ok(rows) => rows,
@@ -838,10 +977,15 @@ impl Door {
         let held = self.stood_down.as_ref().map(|held| held(&rows, now)).unwrap_or_default();
         let mut posted = 0;
         let mut held_back = 0;
+        let mut kept = 0;
         let mut failed = Vec::new();
         for (id, row) in rows.iter().filter(|(_, row)| needs_cover(row, seat)) {
             if held.contains(id) {
                 held_back += 1;
+                continue;
+            }
+            if waited && !waited_on(&rows, id, None) {
+                kept += 1;
                 continue;
             }
             let field = |k: &str| row.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -865,6 +1009,7 @@ impl Door {
         if held_back > 0 {
             said.push_str(&format!("; {held_back} under a stand-down {} not (it is work for no seat while the hold stands)", if held_back == 1 { "was" } else { "were" }));
         }
+        if kept > 0 { said.push_str(&format!("; {kept} that nothing waits on kept")); }
         if !failed.is_empty() { said.push_str(&format!("; not posted: {}", failed.join(", "))); }
         said
     }
@@ -1055,8 +1200,9 @@ impl Door {
             }
             // Do not re-enter the exact same stated reset that was explicitly released early.
             let served = if existing.get("served") == Some(&Value::Bool(true)) { num(existing, "released") } else { num(existing, "served") };
+            let lifted = existing.get("moved_to").is_some_and(|v| !v.is_null()) || existing.get("refilled").is_some_and(|v| !v.is_null());
             let over = served.is_some_and(|at| since > at)
-                || existing.get("moved_to").is_some_and(|v| !v.is_null()) && ["released", "resumed"].iter().any(|k| num(existing, k).is_some_and(|at| since > at));
+                || lifted && ["released", "resumed"].iter().any(|k| num(existing, k).is_some_and(|at| since > at));
             if num(existing, "until").is_some_and(|u| (u - until).abs() <= 1.0) && !over {
                 return Ok((Self::episode_id_of(seat, existing), false));
             }
@@ -1274,8 +1420,9 @@ impl Door {
                 return "the wall door's record does not read, so nothing was rested, rerouted or stopped".into();
             };
             let served = |p: &Map<String, Value>| if p.get("served") == Some(&Value::Bool(true)) { num(p, "released") } else { num(p, "served") };
+            let lifted = |p: &Map<String, Value>| p.get("moved_to").is_some_and(|v| !v.is_null()) || p.get("refilled").is_some_and(|v| !v.is_null());
             let over = |p: &Map<String, Value>| served(p).is_some_and(|at| since > at)
-                || p.get("moved_to").is_some_and(|v| !v.is_null()) && ["released", "resumed"].iter().any(|k| num(p, k).is_some_and(|at| since > at));
+                || lifted(p) && ["released", "resumed"].iter().any(|k| num(p, k).is_some_and(|at| since > at));
             if let Some(entry) = held.get(seat).and_then(Value::as_object).filter(|p| num(p, "until") == Some(stated) && !over(p)) {
                 return if open(entry) {
                     format!("the wall door already holds {seat} for this wall")
@@ -1301,6 +1448,7 @@ impl Door {
             }
             let pooled = login.filter(|(home, _)| told.is_none() && self.on_pool_home(Path::new(home)));
             let by_pool = pooled.map(|(_, account)| self.pool_end(account, stated, since, now));
+            let polling = by_pool.as_ref().is_some_and(|end| end.polling);
             let (until, source, because) = if let Some(end) = by_pool { (end.until, end.source, end.because) } else { match meter().and_then(|at| if at.is_finite() && at > now { Ok(at) } else { Err("the reset it names has passed".into()) }) {
                 Ok(at) if at == stated => (at, "its pool's meter", format!("walled until {} by its pool's meter (its error states no date)", rest::epoch_ts(at))),
                 Ok(at) => (at, "its pool's meter", format!("walled until {} by its pool's meter (its error's stated wait said {})", rest::epoch_ts(at), rest::epoch_ts(stated))),
@@ -1318,10 +1466,7 @@ impl Door {
             let cover_after = self.number(COVER_AFTER_KEY, COVER_AFTER_DEFAULT_S);
             let cover_at = (cover_after > 0.0).then_some(now + cover_after);
             let (moved, lanes_why, tasks) = match cover_at {
-                None => {
-                    let (moved, lanes_why) = self.reroute(seams, seat, until, source, &key);
-                    (moved, lanes_why, self.post_rows(seat, stated, until, now))
-                }
+                None => self.offer(seams, seat, (since, stated, until), polling, source, &key, now),
                 Some(at) => (Vec::new(), None, format!("its work is offered to others from {} if no model has answered it by then", rest::epoch_ts(at))),
             };
             let (frozen, stopped, tickets, hold_kind, freeze_why, stop_said) = if told.is_some() {
@@ -1336,7 +1481,7 @@ impl Door {
                 "tickets": tickets, "stop": stop_said, "quiet": quiet, "resume_at": until, "resumed": null, "released": null,
                 "source": source, "pane_told": told,
                 "home": login.map(|(home, _)| home), "account": login.map(|(_, account)| account),
-                "cover_at": cover_at, "pooled": pooled.is_some(),
+                "cover_at": cover_at, "pooled": pooled.is_some(), "pool_poll": polling,
             });
             if let (Some(why), Some(obj)) = (freeze_why, doc.as_object_mut()) {
                 obj.insert("freeze_why".into(), json!(why));
@@ -1504,6 +1649,7 @@ impl Door {
                 let changed = entry.get("source").and_then(Value::as_str) != Some(end.source);
                 entry.insert("rest_at".into(), json!(record.at));
                 entry.insert("resume_at".into(), json!(end.until));
+                entry.insert("pool_poll".into(), json!(end.polling));
                 entry.insert("source".into(), json!(end.source));
                 changed.then(|| format!("{seat}: {}", end.because))
             }
@@ -1585,6 +1731,13 @@ impl Door {
             format!("While you rested fleet posted these lanes for reroute: {}.", moved.join("; "))
         };
         let end = wall_end(entry);
+        // The door's own stop ended them; a seat that kept its process still has them.
+        let ended = if ["stopped", "was_stopped"].iter().any(|k| entry.get(*k).and_then(Value::as_bool) == Some(true)) && hand(entry).is_none() {
+            " Your process was stopped for the wall, and its Monitors and background waiter ended with it: arm again what you still need."
+        } else { "" };
+        if let Some(left) = entry.get("refilled").and_then(Value::as_str) {
+            return format!("[fleet wall door] You are back before the date your wall rest gave: your meter reads {left} left. {what}{ended} Read your room before you continue: work may have moved, and do not resume a lane another seat now carries.");
+        }
         if let Some(onto) = entry.get("moved_to").and_then(Value::as_str) {
             let was = entry.get("account").and_then(Value::as_str).map_or_else(|| "an account's limit".to_owned(), |was| format!("{was}'s limit"));
             return format!(
@@ -1597,10 +1750,6 @@ impl Door {
             Some(by) => format!("the wall rest {by} wrote"),
             None => "your error's stated wait".to_owned(),
         };
-        // The door's own stop ended them; a seat that kept its process still has them.
-        let ended = if ["stopped", "was_stopped"].iter().any(|k| entry.get(*k).and_then(Value::as_bool) == Some(true)) && hand(entry).is_none() {
-            " Your process was stopped for the wall, and its Monitors and background waiter ended with it: arm again what you still need."
-        } else { "" };
         format!(
             "[fleet wall door] You were walled until {} by {source} and rested until then. {what}{ended} Read your room before you continue: work may have moved, and do not resume a lane another seat now carries.",
             rest::epoch_ts(end)
@@ -1630,17 +1779,18 @@ impl Door {
     fn pool_end(&self, account: &str, stated: f64, since: f64, now: f64) -> PoolEnd {
         let look = self.pool.as_ref().map_or_else(|| Err("no reader of it is bound here".to_owned()), |read| read(account, since, now));
         let again = stated.min(now + self.number(POOL_LOOK_KEY, POOL_LOOK_DEFAULT_S).max(1.0));
-        let (until, source, why, active) = match look {
+        let (reset, source, why, active) = match look {
             Ok(PoolLook::Walled(at)) if at > now => {
                 let until = stated.min(at + self.number(GRACE_KEY, 60.0));
-                (until, "its pool's meter", format!("every account of its pool is at its limit, and the soonest works again at {}", rest::epoch_ts(until)), false)
+                (Some(until), "its pool's meter", format!("every account of its pool is at its limit, and the soonest works again at {}", rest::epoch_ts(until)), false)
             }
-            Ok(PoolLook::Walled(_)) => (again, "its pool's meter", "the soonest account of its pool is due back now".to_owned(), false),
-            Ok(PoolLook::Room(other)) => (again, "its pool's meter", format!("{other} has room and its home is not on it yet"), false),
-            Ok(PoolLook::Active(label)) => (again, "its pool's meter", format!("{label} reads room again"), true),
-            Err(why) => (again, "its error", format!("its pool did not read ({why})"), false),
+            Ok(PoolLook::Walled(_)) => (None, "its pool's meter", "the soonest account of its pool is due back now".to_owned(), false),
+            Ok(PoolLook::Room(other)) => (None, "its pool's meter", format!("{other} has room and its home is not on it yet"), false),
+            Ok(PoolLook::Active(label)) => (None, "its pool's meter", format!("{label} reads room again"), true),
+            Err(why) => (None, "its error", format!("its pool did not read ({why})"), false),
         };
-        PoolEnd { until, source, active, because: format!("walled with its home on {account} (the refusal's own date: {}); {why}; fleet looks again at {}", rest::epoch_ts(stated), rest::epoch_ts(until)) }
+        let until = reset.unwrap_or(again);
+        PoolEnd { until, polling: reset.is_none(), source, active, because: format!("walled with its home on {account} (the refusal's own date: {}); {why}; fleet looks again at {}", rest::epoch_ts(stated), rest::epoch_ts(until)) }
     }
 
     /// When the tick looks at an entry again: its rest's end, and for a pool seat's a little before it, so a rest carried on
@@ -1877,7 +2027,7 @@ impl Door {
             }
             let why = match &moved {
                 Some((home, was, onto)) => format!("its home {home} moved off {was}, onto {onto}"),
-                None => "its wall passed".to_owned(),
+                None => entry.get("refilled").and_then(Value::as_str).map_or_else(|| "its wall passed".to_owned(), |left| format!("its meter reads {left} left again")),
             };
             let ended = ours.and_then(|standing| match standing {
                 Some(was_rest) => rest::end_over(&self.global_dir, seat, &was_rest, BY, ROLE, Some(&why), now)
@@ -2376,6 +2526,29 @@ mod row_tests {
         assert_eq!(sent.len(), 2);
         assert_ne!(sent[0].2, sent[1].2);
         drop(sent);
+        let waiting: crate::healthtick::RowsFn = Arc::new(|| {
+            let planted = [
+                ("task/1", json!({"status":"open", "owner":"builder", "project":"alpha"})),
+                ("task/11", json!({"status":"open", "owner":"builder", "project":"alpha"})),
+                ("task/8", json!({"status":"open", "owner":"next", "after":["task/1"]})),
+                ("task/9", json!({"status":"open", "owner":"next", "waits_for":"the asked lane, after it lands"})),
+            ];
+            Ok(Arc::new(planted.into_iter().map(|(id, row)| (id.into(), Arc::new(row.as_object().unwrap().clone()))).collect()))
+        });
+        let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
+        for (minutes, rows_moved, lanes_moved) in [(20.0, 0, 0), (45.0, 1, 1), (90.0, 2, 2)] {
+            let table = dir.join(format!("m{minutes}"));
+            offered_at_once(&table);
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&sent);
+            let room: crate::duty::RoomNotice = Arc::new(move |_, text, _| { sink.lock().unwrap().push(text.to_owned()); Ok(()) });
+            let reroutes = Mutex::new(0);
+            let tell = |_: &str, text: &str, _: &str| if text.starts_with("[ACT] reroute") { *reroutes.lock().unwrap() += 1 };
+            let seams = Seams { lanes: &lanes, tell: &tell, ..seams };
+            let wall = Wall { until: 100.0 + minutes * 60.0, ..wall };
+            let said = Door::new(&table).with_rows(Arc::clone(&waiting), room).enter(&seams, "builder", &wall, 101.0);
+            assert_eq!((sent.lock().unwrap().len(), *reroutes.lock().unwrap()), (rows_moved, lanes_moved), "{minutes} min: {said}");
+        }
         let unread: crate::healthtick::RowsFn = Arc::new(|| Err("bad ledger".into()));
         let broken = Door::new(&dir).with_rows(unread, room);
         let said = broken.enter(&seams, "builder", &Wall { until: 7000.0, ..wall }, 106.0);

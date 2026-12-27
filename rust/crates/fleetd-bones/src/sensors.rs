@@ -286,7 +286,7 @@ pub fn from_stack(
         let hub = Arc::clone(&ground);
         let state_dir = global_dir.join(".state");
         let live = live.clone();
-        let shell_seen_s = move || crate::settings::value(&live.now().values, "stack.fab.shell_seen_s").ok().and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(600.0);
+        let shell_seen_s = move || crate::settings::value(&live.now().values, "stack.fab.shell_seen_s").ok().and_then(|v| v.as_f64()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.fab.shell_seen_s"));
         checks.insert(
             "fab.fab_client_binds".to_string(),
             Check {
@@ -462,8 +462,8 @@ impl Sensors {
             *hold(&self.board) = board;
             return;
         };
-        let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or(20));
-        let streak = s.value("sensors.disagree_looks").as_u64().unwrap_or(3).max(1);
+        let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.stage_min_looks")));
+        let streak = s.value("sensors.disagree_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.disagree_looks")).max(1);
         let max_gap_s = 4.0 * look_s;
         let (mut readings, mut disagreeing, mut moved) = (BTreeMap::new(), BTreeSet::new(), false);
         for row in &rows {
@@ -596,7 +596,7 @@ fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::S
     if let Some(why) = &board.unread {
         return vec![format!("sensors: UNKNOWN ({why}); no sensor is read")];
     }
-    let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or(20));
+    let (stage_s, min_looks) = (s.num("sensors.stage_s"), s.value("sensors.stage_min_looks").as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("sensors.stage_min_looks")));
     let count = |w: &str| board.readings.values().filter(|r| r["trust"] == w).count();
     let mut out = vec![format!("sensors: {} trusted, {} staged, {} disagree, {} unchecked [read {} ago] · guidance fires from a trusted sensor only; a staged one logs what it would say (.state/{})",
         count(TRUSTED), count(STAGED), count(DISAGREE), count(UNCHECKED), fleetd_infra::time::ago_words(age), s.text("sensors.log_file"))];

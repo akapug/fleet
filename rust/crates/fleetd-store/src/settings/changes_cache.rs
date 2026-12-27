@@ -25,6 +25,8 @@ const CHANGES_CACHE_CAP: usize = 8;
 const CHANGES_CACHE_MAX_BYTES: usize = 16 << 20;
 const CHANGES_CACHE_MAX_FILE_BYTES: usize = 12 << 20;
 const PROBE_BYTES: usize = 64;
+const INLINE_REPR_MAX: usize = 512;
+const MAX_SPAN_READ_BYTES: u64 = 4 << 20;
 
 #[derive(Clone, Default)]
 struct FileCursor {
@@ -140,27 +142,30 @@ pub(super) struct HistoryItem {
     pub who: String,
     pub why: String,
     pub until: String,
-    pub change_from: String,
-    pub change_to: String,
+    pub has_change: bool,
+    pub short_change: String,
+    pub change_from: Option<String>,
+    pub change_to: Option<String>,
     /// The project a row names when it is one project's own change; none for the fleet and fab rows.
     pub project: Option<String>,
-    pub change: Option<(Value, Value)>,
+    /// Exact byte span in the source ledger for lazy `--json` and large-value swing hydration.
+    pub line_at: u64,
+    pub line_len: u32,
 }
 
 impl HistoryItem {
     pub(super) fn format_line(&self, default_prod: &str) -> String {
         let prod = self.product.as_deref().unwrap_or(default_prod);
         let project = self.project.as_deref().map(|p| format!(" project={p}")).unwrap_or_default();
-        if self.change_from.is_empty() {
+        if !self.has_change {
             format!("{}  {prod}  {} {}{}{} by {}: {}", self.ts, self.op, self.key, project, self.until, self.who, self.why)
         } else {
-            let change = short_change(self);
-            format!("{}  {prod}  {} {}: {}{}{} by {}: {}", self.ts, self.op, self.key, change, project, self.until, self.who, self.why)
+            format!("{}  {prod}  {} {}: {}{}{} by {}: {}", self.ts, self.op, self.key, self.short_change, project, self.until, self.who, self.why)
         }
     }
 
     /// Structured JSON object for `fleet settings history ... --json`, preserving whole change values.
-    pub(super) fn to_json(&self, default_prod: &str) -> Value {
+    pub(super) fn to_json(&self, default_prod: &str, inline_change: Option<&(Value, Value)>, file: Option<&File>) -> Value {
         let prod = self.product.as_deref().unwrap_or(default_prod);
         let until = self.until.strip_prefix(" until ").filter(|s| !s.is_empty());
         let mut fields = vec![
@@ -171,8 +176,13 @@ impl HistoryItem {
             ("who", Value::Str(self.who.clone())),
             ("why", Value::Str(self.why.clone())),
         ];
-        if let Some((from, to)) = &self.change {
-            fields.push(("change", Value::Array(vec![from.clone(), to.clone()])));
+        let hydrated = match inline_change {
+            Some(pair) => Some(pair.clone()),
+            None if self.has_change => file.and_then(|f| read_change_pair_from_file(f, self.line_at, self.line_len)),
+            None => None,
+        };
+        if let Some((from, to)) = hydrated {
+            fields.push(("change", Value::Array(vec![from, to])));
         }
         if let Some(u) = until {
             fields.push(("until", Value::Str(u.to_string())));
@@ -184,22 +194,62 @@ impl HistoryItem {
     }
 
     fn approx_bytes(&self) -> usize {
-        160 + self.key.len()
+        192 + self.key.len()
             + self.ts.len()
             + self.product.as_ref().map_or(0, String::len)
             + self.op.len()
             + self.who.len()
             + self.why.len()
             + self.until.len()
-            + self.change_from.len()
-            + self.change_to.len()
+            + self.short_change.len()
+            + self.change_from.as_ref().map_or(0, String::len)
+            + self.change_to.as_ref().map_or(0, String::len)
     }
 }
 
-fn short_change(item: &HistoryItem) -> String {
-    let Some((from, to)) = item.change.as_ref() else {
-        return format!("{} -> {}", item.change_from, item.change_to);
-    };
+/// Read one exact byte span from an already-opened regular ledger file.
+pub(super) fn read_line_span(file: &File, at: u64, len: u32) -> Option<Vec<u8>> {
+    if len == 0 || u64::from(len) > MAX_SPAN_READ_BYTES {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    #[cfg(unix)]
+    file.read_exact_at(&mut buf, at).ok()?;
+    #[cfg(not(unix))]
+    {
+        use std::io::Read as _;
+        let mut f = file;
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut buf).ok()?;
+    }
+    Some(buf)
+}
+
+/// Parse `[old, new]` from a single cached line span on demand (used by `--json` history and large swings).
+pub(super) fn read_change_pair_from_file(file: &File, at: u64, len: u32) -> Option<(Value, Value)> {
+    let raw = read_line_span(file, at, len)?;
+    let trimmed = std::str::from_utf8(&raw).ok()?.trim();
+    let obj = val::loads_strict(trimmed).ok()?;
+    match obj.get("change").and_then(val::as_list) {
+        Some([old_v, new_v]) => Some((old_v.clone(), new_v.clone())),
+        _ => None,
+    }
+}
+
+/// Hydrate `(repr_py(old), repr_py(new))` from a single line span on disk for oversized swing values.
+pub(super) fn read_repr_pair_at(path: &Path, at: u64, len: u32) -> Option<(String, String)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: swings display note is advisory; an unreadable ledger omits the repr pair without blocking writes
+    let file = open_no_follow(path, &mut opts, true).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let (old_v, new_v) = read_change_pair_from_file(&file, at, len)?;
+    Some((val::repr_py(&old_v), val::repr_py(&new_v)))
+}
+
+pub(super) fn short_change_of(from: &Value, to: &Value) -> String {
     match (from, to) {
         (Value::Array(xs), Value::Array(ys)) => {
             let (old_rows, new_rows) = (keyed_rows(xs), keyed_rows(ys));
@@ -380,6 +430,7 @@ pub(super) struct CachedSwingRow {
     pub new_fp: [u8; 32],
     pub words_added: Vec<String>,
     pub paused_end: bool,
+    pub changes_of_eligible: bool,
 }
 
 #[derive(Clone)]
@@ -402,7 +453,7 @@ pub(super) struct CachedChanges {
 }
 
 impl CachedChanges {
-    fn fold_trimmed_line(&mut self, trimmed: &str) {
+    fn fold_trimmed_line(&mut self, trimmed: &str, line_at: u64, line_len: u32) {
         if trimmed.is_empty() {
             return;
         }
@@ -429,9 +480,18 @@ impl CachedChanges {
         let why = str_of("why", "because").unwrap_or("");
         let until = format_until(obj.get("until"));
         let change_pair = obj.get("change").and_then(val::as_list);
-        let (change_from, change_to) = match change_pair {
-            Some([old_v, new_v]) => (val::repr_py(old_v), val::repr_py(new_v)),
-            _ => (String::new(), String::new()),
+        let (has_change, short_change, change_from, change_to) = match change_pair {
+            Some([old_v, new_v]) => {
+                let short = short_change_of(old_v, new_v);
+                let cf = val::repr_py(old_v);
+                let ct = val::repr_py(new_v);
+                if cf.len() + ct.len() <= INLINE_REPR_MAX {
+                    (true, short, Some(cf), Some(ct))
+                } else {
+                    (true, short, None, None)
+                }
+            }
+            _ => (false, String::new(), None, None),
         };
 
         let history_idx = self.history.len();
@@ -444,19 +504,19 @@ impl CachedChanges {
             who: who.to_string(),
             why: why.to_string(),
             until,
+            has_change,
+            short_change,
             change_from,
             change_to,
             project: obj.get("project").and_then(Value::as_str).filter(|p| !p.is_empty()).map(str::to_string),
-            change: change_pair.and_then(|pair| match pair {
-                [old_v, new_v] => Some((old_v.clone(), new_v.clone())),
-                _ => None,
-            }),
+            line_at,
+            line_len,
         };
         self.approx_bytes = self.approx_bytes.saturating_add(item.approx_bytes());
         self.history.push(item);
 
-        // `settings stale`: latest non-refused, non-readback row with a parseable timestamp.
         if !rkey.is_empty() && phase_raw != Some("refused") && obj.get("op").and_then(Value::as_str) != Some("readback")
+            && obj.get("op").and_then(Value::as_str) != Some("lapse")
         {
             if let Some(at) = UtcTimestamp::parse_rfc3339(ts)
                 .or_else(|| UtcTimestamp::parse_iso_utc(ts))
@@ -477,7 +537,7 @@ impl CachedChanges {
             }
         }
 
-        // `swings::read_rows`: compact per-key index referencing `history[history_idx]` with canonical `py_eq` hashes.
+        // `swings::read_rows` & `swings::changes_of`: compact per-key index referencing `history[history_idx]`.
         if !rkey.is_empty() {
             if let Some([was, new]) = change_pair {
                 let raw_op = op_raw.unwrap_or("");
@@ -485,6 +545,9 @@ impl CachedChanges {
                 let project = obj.get("project").and_then(Value::as_str).map(str::to_string);
                 let added = words_added(was, new);
                 let added_bytes: usize = added.iter().map(|w| 24 + w.len()).sum();
+                let changes_of_eligible = matches!(phase_raw, None | Some("") | Some("intent"))
+                    && obj.get("op").and_then(Value::as_str) != Some("readback")
+                    && obj.get("action").and_then(Value::as_str) != Some("readback");
                 self.approx_bytes = self.approx_bytes.saturating_add(
                     136 + raw_op.len()
                         + raw_who.as_ref().map_or(0, String::len)
@@ -503,6 +566,7 @@ impl CachedChanges {
                         new_fp: py_eq_fingerprint(new),
                         words_added: added,
                         paused_end: super::swings::paused_end(raw_op, obj.get("ended_until").is_some()),
+                        changes_of_eligible,
                     });
             }
         }
@@ -715,23 +779,24 @@ pub(super) fn load(path: &Path) -> Result<LedgerRead, LedgerErr> {
 
     file.seek(SeekFrom::Start(start_off)).map_err(LedgerErr::Io)?;
     let mut too_large = false;
-    let mut tail_unterminated: Option<String> = None;
+    let mut tail_unterminated: Option<(u64, u32, String)> = None;
     let mut lines = fleetd_infra::lines::Lines::new(&file, start_off);
     loop {
         match lines.next_line() {
             Ok(Some(line)) => {
                 let end_off = line.at.saturating_add(line.len);
+                let span_len = u32::try_from(line.bytes().len()).unwrap_or(0);
                 let text = String::from_utf8_lossy(line.bytes());
                 let trimmed = text.trim();
                 if line.terminated {
                     entry.cursor.read_to = end_off;
-                    entry.fold_trimmed_line(trimmed);
+                    entry.fold_trimmed_line(trimmed, line.at, span_len);
                     if entry.approx_bytes > CHANGES_CACHE_MAX_FILE_BYTES {
                         too_large = true;
                         break;
                     }
                 } else if !trimmed.is_empty() {
-                    tail_unterminated = Some(trimmed.to_string());
+                    tail_unterminated = Some((line.at, span_len, trimmed.to_string()));
                 }
             }
             Ok(None) => break,
@@ -754,9 +819,9 @@ pub(super) fn load(path: &Path) -> Result<LedgerRead, LedgerErr> {
     let cached = Arc::new(entry);
     store_entry(path.to_path_buf(), Arc::clone(&cached));
 
-    if let Some(last) = tail_unterminated {
+    if let Some((at, len, last)) = tail_unterminated {
         let mut with_tail = (*cached).clone();
-        with_tail.fold_trimmed_line(&last);
+        with_tail.fold_trimmed_line(&last, at, len);
         return Ok(LedgerRead::Cached(Arc::new(with_tail)));
     }
     Ok(LedgerRead::Cached(cached))
@@ -906,5 +971,68 @@ mod tests {
             "6 warm calls over {file_len}-byte ledger read {warm_rchar} B (expected < 128 KiB)"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: live 10+ MB settings-changes.jsonl overflows 12 MiB changes_cache and swings::changes_of streams the entire ledger from byte 0 on every settings write
+    #[test]
+    fn large_ten_mib_keyed_projects_ledger_stays_cached_with_lazy_json_and_swings() {
+        let dir = std::env::temp_dir().join(format!("g5-changes-cache-10mb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), serde_json::json!({"console.chat_rooms_shown": 17}).to_string()).unwrap();
+
+        let ledger = dir.join("settings-changes.jsonl");
+        let pad = "p".repeat(1600);
+        let base_items: Vec<String> = (0..40)
+            .map(|j| format!("proj-{j}={}", serde_json::json!({"pad": &pad, "n": j})))
+            .collect();
+        {
+            let mut f = std::fs::File::create(&ledger).unwrap();
+            for i in 0..105i64 {
+                let mut old_l = base_items.clone();
+                let mut new_l = base_items.clone();
+                old_l[0] = format!("proj-0={}", serde_json::json!({"pad": &pad, "n": i}));
+                new_l[0] = format!("proj-0={}", serde_json::json!({"pad": &pad, "n": i + 1}));
+                let ts = format!("2026-12-25T10:{:02}:{:02}Z", i / 60, i % 60);
+                let row = serde_json::json!({
+                    "ts": ts, "product": "fleet", "op": "set", "key": "land.next.projects",
+                    "change": [old_l, new_l], "who": "tester", "why": "project update",
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+            for (ts, old_v, new_v) in [
+                ("2026-12-25T12:00:00Z", 5, 6),
+                ("2026-12-25T12:01:00Z", 6, 5),
+            ] {
+                let row = serde_json::json!({
+                    "ts": ts, "product": "fleet", "op": "set", "key": "console.chat_rooms_shown",
+                    "change": [old_v, new_v], "who": "tester", "why": "toggle",
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+        let file_len = std::fs::metadata(&ledger).unwrap().len();
+        assert!(file_len > 13_500_000, "fixture must exceed 13.5 MB (got {file_len})");
+
+        let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
+        assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 1);
+        assert_eq!(swings::changes_of(&ledger, "fleet", "console.chat_rooms_shown", None).len(), 2);
+        let hist_text = product.history_lines(Some("land.next.projects"), Some(1));
+        assert!(hist_text.iter().any(|l| l.contains("proj-0:")), "{hist_text:?}");
+        let hist_json = product.history_lines_json(Some("console.chat_rooms_shown"), Some(1));
+        assert!(hist_json.join("\n").contains("\"change\":[6,5]"), "{hist_json:?}");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..4 {
+            assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 1);
+            assert_eq!(swings::changes_of(&ledger, "fleet", "console.chat_rooms_shown", None).len(), 2);
+            assert_eq!(product.history_lines(Some("land.next.projects"), Some(2)).len(), 3);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            warm_rchar < 128 * 1024,
+            "12 warm calls over {file_len}-byte keyed ledger read {warm_rchar} B (expected < 128 KiB)"
+        );
     }
 }

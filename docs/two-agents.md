@@ -63,13 +63,13 @@ fab test -- sh -c 'echo hello from fab; ls'
 Run one line at a time. `add` tells you what it chose, such as the program, the folder and the room, and the flag that changes it. `--first-turn` is a prompt for the agent. Each seat needs its own key to identify itself to Fleet. If `add` says the key **is owed** (not issued yet) instead of `ENROLLED`, run the command it prints before `spawn`. If it prints a `fleet team set` command and Fleet has more than this one project, run that too: it lets the agent land here. `fleet seat boot-brief` tells an agent who it is and how to hear messages.
 
 ```sh
-fleet seat add demo-claude
+fleet seat add demo-claude --approve-start
 fleet seat spawn demo-claude --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "author ready" and wait for the task.'
-fleet seat add demo-claude-2
+fleet seat add demo-claude-2 --approve-start
 fleet seat spawn demo-claude-2 --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "reviewer ready" and wait for a review request.'
 ```
 
-**Type `/login` in each window**: each agent has settings of its own, so each signs in. Say yes when it asks whether you trust the folder. (With `--approve-start` on the two `fleet seat add` lines it doesn't ask.) From terminal 2:
+**Type `/login` in each window**: each agent has settings of its own, so each signs in; then send it its first message again. (`--approve-start` lets the agent trust the folder and work without asking; without it `spawn` refuses.) From terminal 2:
 
 - **tmux:** run `tmux attach -t seat-demo-claude`. Detach with Ctrl-b then d. Repeat with `tmux attach -t seat-demo-claude-2` and detach again.
 - **Orca:** run `fleet seat where demo-claude`. The saved tab ID can appear even if the live status is `UNKNOWN`. Copy the value after `orca handle` and substitute it for `HANDLE` in `orca-ide terminal switch --terminal HANDLE` to focus the tab. Repeat with `fleet seat where demo-claude-2` and the second handle.

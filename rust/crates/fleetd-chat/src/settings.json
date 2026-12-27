@@ -355,11 +355,11 @@
       "default": [
         "owner",
         "act",
-        "service_act",
         "seat",
+        "service_act",
         "service"
       ],
-      "doc": "the order the inbox under `fleet chat read --dm` lists the rows sent to you in, by class, newest first within one: owner = the owner's rows (chat.owner_names); act = an [ACT], ask or meeting invite from a seat; service_act = an [ACT] from a service, or a VERIFY bot's signed row; seat = any other seat's row; service = any other row from a subsystem label or a sender no roster seat answers. A class left out lists after the named ones in this default order, and an unknown name is ignored, so no row loses its place.: the list ran unread first, then by age, and the integrator's first screen of 1,578 waiting was 3-day-old orca-release-watch and p0-autoroute rows; a project seat's 20 rows were old proxywatch alerts of 503"
+      "doc": "the order the inbox under `fleet chat read --dm` lists the rows sent to you in, by class, newest first within one: owner = the owner's rows (chat.owner_names); act = an [ACT], ask or meeting invite from a seat; seat = any other seat's row; service_act = an [ACT] from a service, or a VERIFY bot's signed row; service = any other row from a subsystem label or a sender no roster seat answers. Rows in the owner's name always list first and whole, under their own line. A class left out lists after the named ones in this default order, and an unknown name is ignored, so no row loses its place.: the list ran unread first, then by age, and the integrator's first screen of 1,578 waiting was 3-day-old orca-release-watch and p0-autoroute rows; a project seat's 20 rows were old proxywatch alerts of 503"
     },
     "chat.inbox_fold_after_s": {
       "type": "int",
@@ -474,7 +474,7 @@
       "default": [],
       "empty_ok": true,
       "not_a_switch": "empty asks about no seat's rows",
-      "doc": "<seat, family, tier or *>=<characters>/<seconds> words: the post door asks such a seat once before two kinds of row go out: one that says nearly what its own row in the same place said inside <seconds> (0.8 of the words of both in each, under the same parent), and one longer than <characters>; 0 turns that half off. What the seat said there under the same parent in the last 60 s counts with the row as one text, for both. The refusal keeps the words whole in .state under row-ask/ and the next send to that place goes, so no seat loops on it. A row to the owner and a service's row are never asked. fleet-demohc-qwen-2=600/600 asks that seat about a row over 600 characters or a near repeat inside 10 minutes."
+      "doc": "<seat, family, tier or *>=<characters>/<seconds> words: the post door asks such a seat before two kinds of row go out: one that says nearly what its own row in the same place said inside <seconds> (0.8 of the words of both in each, under the same parent), and one longer than <characters>; 0 turns that half off. What the seat said there under the same parent in the last 60 s counts with the row as one text, for both. The refusal keeps the words whole in .state under row-ask/. To answer it in the same place, retry unchanged or wait 3 seconds before sending different words; a different rewrite still over <characters> is asked once more (at most two asks). The ask stays open for at least 10 minutes unless answered. A row to the owner and a service's row are never asked. fleet-demojc-qwen-2=600/600 asks that seat about a row over 600 characters or a near repeat inside 10 minutes."
     },
     "chat.whose_area": {
       "type": "bool",
@@ -1613,7 +1613,7 @@
       "default": 600,
       "min": 0,
       "max": 86400,
-      "doc": "Seconds a seat's pane may show neither work nor a readable input box before the reach pass (chat.reach_s) tells the seat's lead it cannot be woken. A pane that shows its agent at work is waited for and never told. 0 tells at the first refusal."
+      "doc": "Seconds a seat's pane may show neither work nor a readable input box before the reach pass (chat.reach_s) tells the seat's lead it cannot be woken. A pane that shows its agent at work takes its line. 0 tells at the first refusal."
     },
     "chat.reach_max_age_s": {
       "type": "int",

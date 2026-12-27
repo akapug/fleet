@@ -67,15 +67,16 @@ pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
     match rest_record(store, &store.settings(), seat) {
         Reader::Absent => (false, None),
         Reader::Unknown(_) => (true, None),
-        Reader::Read(rec) if rest::over(&rec, now) => (false, None),
+        Reader::Read(rec) if rest::over(&rec, now) || rest::any_word(&rec) => (false, None),
         Reader::Read(rec) => (true, rec.until),
     }
 }
 
-/// Whether `seat` stands at a rest for pace, which leaves it open for asks ([`fleetd_seats::wake::rest::ANSWERS_ONLY`]).
+/// Whether `seat` stands at a rest for pace, which leaves it open for asks ([`fleetd_seats::wake::rest::ANSWERS_ONLY`]), and
+/// for them alone: one at rest because nothing is left to do is rung by any message, as if it did not rest.
 pub fn answers_only(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, now: f64) -> bool {
     use fleetd_seats::wake::{rest, Reader};
-    matches!(rest_record(store, settings, seat), Reader::Read(rec) if !rest::over(&rec, now) && rest::answers_only(&rec))
+    matches!(rest_record(store, settings, seat), Reader::Read(rec) if !rest::over(&rec, now) && rest::answers_only(&rec) && !rest::any_word(&rec))
 }
 
 pub fn rest_refusal(store: &ChatStore, seat: &str, now: f64) -> Option<String> {

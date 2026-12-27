@@ -1457,6 +1457,8 @@ impl Tick {
             if state == crate::state::CRASHED {
                 pass.crashed.insert(seat.to_owned(), why);
             }
+        } else {
+            self.duty.carry_on_after_esc(seat, record, now);
         }
         let mut api = self.api(seat, record, now, archive_absent);
         let mut pane = self.pane(seat, record, now, pass);
@@ -2181,7 +2183,7 @@ impl Pager {
     /// How long a held second proof counts toward "hung at the same time" (two proof windows, or confirm + proof).
     fn hang_window_s(&self) -> f64 {
         let proof = self.settings.hang_restart.proof_s.max(1.0);
-        (proof * 2.0).max(self.settings.hang.confirm_s + proof)
+        proof + proof.max(self.settings.hang.confirm_s)
     }
 
     /// Other seats whose second proof held within the last hang window (a seat whose own counters moved does not count).
@@ -2247,6 +2249,8 @@ impl Pager {
                 _ => {}
             }
         }
+        // One whose last look found it at work and whose process then ends was never hung: no row about it either.
+        let worked = self.proving.get(seat).is_some_and(|p| p.since == since && p.working);
         let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
         let census = self.bind.census.as_ref().map_or_else(|| self.duty.walk_census(), |read| read());
         let proc = self.bind.proc.clone().unwrap_or_else(|| self.duty.proc_root().to_path_buf());
@@ -2258,12 +2262,18 @@ impl Pager {
         });
         let Some((pid, born, session, transcript)) = found else {
             self.proving.remove(seat);
+            if worked {
+                return Answer::Done(format!("not restarted: {seat} was at work, and its process is gone"));
+            }
             return Answer::Done(self.tell_keeper(&key, seat, &not("its process and conversation file did not both read")));
         };
         let seen = match hangrestart::look(&proc, pid, born, &transcript, now) {
             Ok(seen) => seen,
             Err(why) => {
                 self.proving.remove(seat);
+                if worked {
+                    return Answer::Done(format!("not restarted: {seat} was at work, and {why}"));
+                }
                 return Answer::Done(self.tell_keeper(&key, seat, &not(&why)));
             }
         };
@@ -3218,6 +3228,16 @@ mod working_pane_tests {
         assert_eq!(hangrestart::last_restart(&root, "toy-seat").unwrap(), None, "aborted hang must never stamp .state/hang-restarts.json");
         let evidence = std::fs::read_dir(root.join("hang-evidence")).map_or(0, |d| d.count());
         assert_eq!(evidence, 0, "keep_evidence must not run when pre-evidence still() sees the process moved");
+
+        // 3) Found at work, then its process ends: still no row.
+        *hold(&now_cell) = 2200.0;
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+        *hold(&now_cell) = 2265.0;
+        write_proc(pid, 1_000, 19_600, 300);
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Retry { .. }));
+        std::fs::remove_dir_all(proc.join(pid.to_string())).unwrap();
+        assert!(matches!(pager.hung(&breach, "toy-seat", 1_990_000_000), Answer::Done(_)));
+        assert!(rx.try_recv().is_err(), "one that works and then ends was never hung");
 
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);

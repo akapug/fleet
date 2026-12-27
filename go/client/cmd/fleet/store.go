@@ -174,7 +174,7 @@ func storeNeedsStdin(args []string) bool {
 var storeWrites = map[string]bool{
 	"add": true, "revise": true, "confirm": true, "reject": true, "xrev-clear": true,
 	"practice": true, "warrant": true, "evidence": true, "supersede": true, "retire": true,
-	"demote": true, "pin": true, "rescope": true, "keywords": true, "gates": true,
+	"demote": true, "pin": true, "rescope": true, "share": true, "keywords": true, "gates": true,
 }
 
 // storeWriteID names the entry a store write verb addresses, for the check line:

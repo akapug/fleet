@@ -19,14 +19,17 @@ const SAFE: &[&str] = &[
 
 /// Safe names that hold somebody's words in the rows of one list: a helper's task and title are its brief, a chosen option's label is
 /// the owner's answer, a map region is named by the first line of what it holds, and one entry of a signed record is a command whole.
-const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("verdict", "label")];
+const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("also", "holder"), ("card_booking", "holder"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("task_health", "why"), ("verdict", "label")];
 
 /// State lines the console makes itself, under a name that holds somebody's words elsewhere.
-const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command"), ("signals", "signal")];
+const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command"), ("signals", "signal"), ("task_health", "line"), ("task_health", "lines"), ("task_health", "scope")];
+
+/// Byte counts and file paths in the rows a session was fed, which a visitor does not read.
+const COUNTS: &[(&str, &str)] = &[("chat", "bytes"), ("feed", "read_bytes"), ("feed", "tail_bytes"), ("hooks", "bytes"), ("items", "bytes"), ("items", "elided"), ("items", "parts"), ("notices", "bytes"), ("prompts", "bytes"), ("value", "read_bytes")];
 
 /// Names that hold somebody's words even where they hold only one: a one-word note is no state.
 const WORDS: &[&str] = &[
-    "answer", "ask", "because", "body", "comment", "comments", "content", "context", "description", "detail", "excerpt", "gist",
+    "answer", "ask", "asked_before", "because", "body", "comment", "comments", "content", "context", "description", "detail", "excerpt", "gist",
     // The account that holds a box or signed a rule: it can be named for a person, or for a project of another house.
     "attest_by", "holder_name", "message",
     "messages", "next", "next_text", "note", "notes", "options", "output", "prompt", "prompts", "quotes", "reason", "result", "said",
@@ -114,6 +117,8 @@ fn setting_of_a_place(o: &Map<String, Value>) -> bool {
 fn pass(o: &mut Map<String, Value>, parent: &str) -> bool {
     let before = o.len();
     if setting_of_a_place(o) { o.remove("value"); }
+    if o.contains_key("transcript") { for key in ["transcript", "session", "bytes"] { o.remove(key); } }
+    for (_, key) in COUNTS.iter().filter(|(of, _)| *of == parent) { o.remove(*key); }
     o.retain(|key, v| !hidden(parent, key, v));
     let mut hid = o.len() < before;
     for (key, v) in o.iter_mut() { hid |= inside(v, key); }
@@ -452,6 +457,15 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
     // Health's reasons keep their number: each is a line it counts, and Home counts them before the words are off.
     let reasons = data.facts.get("reasons").and_then(Value::as_array).map(Vec::len);
     let mut hid = unname(data);
+    if let Some(st) = data.facts.get_mut("said_twice").and_then(Value::as_object_mut) {
+        let mut took = false;
+        for key in ["week_corrects", "week_judged", "week_messages"] {
+            took |= st.remove(key).is_some();
+        }
+        if took {
+            hid = true;
+        }
+    }
     // The daily keyed-post audit carries missing row IDs and room names (including DM names) for
     // authenticated readers; a visitor without a session gets the counts alone.
     if let Some(audit) = data.facts.get_mut("chat_key_audit").and_then(Value::as_object_mut) {
@@ -498,7 +512,15 @@ pub(crate) fn hide_said(data: &mut PageData) {
     }
     for rec in data.facts.get_mut("records").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
         rec.remove("said");
-        if let Some(mood) = rec.get_mut("mood").and_then(Value::as_object_mut) { mood.remove("said"); }
+        if let Some(mood) = rec.get_mut("mood").and_then(Value::as_object_mut) {
+            mood.remove("said");
+            if mood.contains_key("unread") {
+                mood.insert("unread".into(), Value::String("did not read".into()));
+            }
+            for item in mood.get_mut("series_24h").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+                item.remove("said");
+            }
+        }
         forget(rec.get_mut("agents"));
         for swarm in rec.get_mut("swarms").and_then(Value::as_array_mut).into_iter().flatten() { forget(swarm.get_mut("agents")); }
     }
@@ -687,5 +709,58 @@ mod tests {
         assert_eq!(cut("owner: \"it never ends\nnext line"), "owner: \"\u{2026}\nnext line");
         assert_eq!(cut("the owner's key \"console.port\" isn't set"), "the owner's key \"console.port\" isn't set");
         assert_eq!(cut("pid 9 `run --as me 'now'` is `busy`"), "pid 9 `\u{2026}` is `busy`");
+    }
+
+    /// danger: false-green: unsigned /work and /burndown pass through `signed::hide` before drawing;
+    /// stripping `task_health` aggregate count/trend lines hid the health line on live unsigned pages,
+    /// while `task_health.why` error text (including single-token paths) must still stay redacted.
+    #[test]
+    fn task_health_counts_stay_for_visitors_and_error_why_goes() {
+        let now = 1_798_260_500.0;
+        let sample = json!({"id": "task/9", "kind": "task", "title": "Check latch", "owner": "seat-b", "state": "open", "created": now - 7_200.0, "touched": now - 7_200.0, "project": "fleet"});
+        let snap = fleetd_tasks::health::snapshot_rows(std::iter::once(sample.as_object().unwrap()), now, &[]);
+        let want_all = fleetd_tasks::health::line("all projects", &snap.all);
+        let want_proj = fleetd_tasks::health::line("fleet", &snap.for_project("fleet"));
+        let reader: crate::home_work::TaskHealth = std::sync::Arc::new(move || Ok(snap.clone()));
+
+        let mut data = PageData::ready(Vec::new(), {
+            let mut m = Map::new();
+            m.insert("document".into(), json!({"state": "ok", "tasks": []}));
+            m.insert("task_health".into(), crate::work_page::health_fact(&reader));
+            m
+        });
+        assert!(!hide(&mut data), "ok task_health carries only aggregate counts and should not mark hidden: {:?}", data.facts);
+        let work_html = crate::work_page::draw(&data, None, &Map::new(), "");
+        assert!(work_html.contains(r#"class="sub task-health""#), "unsigned /work must draw task-health: {work_html}");
+        assert!(work_html.contains(&crate::render::esc(&want_all)), "unsigned /work must keep aggregate line: {work_html}");
+        let burn_html = crate::work_page::burndown_health_html(&data.facts, "");
+        assert!(burn_html.contains(r#"class="sub task-health""#), "unsigned /burndown must draw task-health: {burn_html}");
+        assert!(burn_html.contains(&crate::render::esc(&want_proj)), "unsigned /burndown must keep per-project lines: {burn_html}");
+
+        // Every project's own line stays too, while sibling private fields still hide.
+        let mut scoped = PageData::ready(Vec::new(), {
+            let mut m = Map::new();
+            m.insert("document".into(), json!({"state": "ok", "tasks": [{"id": "task/9", "title": "Check latch", "note": "private memo"}]}));
+            m.insert("task_health".into(), crate::work_page::health_fact(&reader));
+            m
+        });
+        assert!(hide(&mut scoped), "private task note must still be hidden");
+        assert!(scoped.facts["document"]["tasks"][0].get("note").is_none());
+        assert_eq!(scoped.facts["task_health"]["lines"], json!([want_proj]));
+
+        // Error strings in `task_health.why` (multi-word or single-token path) must be redacted.
+        for secret in ["ledger unreadable at /home/op/private", "/home/op/private/tasks.jsonl"] {
+            let err_msg = secret.to_owned();
+            let failing: crate::home_work::TaskHealth = std::sync::Arc::new(move || Err(err_msg.clone()));
+            let mut err_data = PageData::ready(Vec::new(), {
+                let mut m = Map::new();
+                m.insert("task_health".into(), crate::work_page::health_fact(&failing));
+                m
+            });
+            assert!(hide(&mut err_data), "task_health.why must be hidden for {secret}");
+            assert!(err_data.facts["task_health"].get("why").is_none(), "why must be stripped: {:?}", err_data.facts);
+            let html = crate::work_page::health_line_html(&err_data.facts, "");
+            assert!(!html.contains(secret) && html.contains("Task health did not read:"), "{html}");
+        }
     }
 }

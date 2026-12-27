@@ -31,6 +31,7 @@ const PACKED_REFS_SPARSE_CAP: usize = 512;
 /// Maximum bytes read from `.git`, `HEAD`, loose refs, or `packed-refs` during zero-spawn lookup.
 const REF_FILE_MAX: u64 = 16 << 20;
 const SMALL_REF_MAX: u64 = 64 << 10;
+const CONFIG_MAX: u64 = 16 << 20;
 /// Maximum symbolic-ref hops (matches git's `SYMREF_MAXDEPTH`).
 const MAX_SYMREF_DEPTH: usize = 5;
 
@@ -303,6 +304,13 @@ pub fn commit_time<E>(repo: &Path, sha: &str, compute: impl FnOnce() -> Result<i
         .map(|(_, common)| common)
         .unwrap_or_else(|| cache_repo_key(repo));
     OidPairCache::get_or_compute(commit_time_cache(), ANCESTOR_CACHE_CAP, (repo_key, sha.clone(), sha), compute)
+}
+
+/// [`commit_time`] as the epoch-seconds `Option` the task doors compare row times against: `None` when git
+/// cannot read the commit or its `%ct` is not after the epoch (a non-positive time reads as no time, exactly
+/// as the bare `git show -s --format=%ct` parse the callers replace did).
+pub fn commit_time_opt<E>(repo: &Path, sha: &str, compute: impl FnOnce() -> Result<i64, E>) -> Option<f64> {
+    commit_time(repo, sha, compute).ok().filter(|t| *t > 0).map(|t| t as f64)
 }
 
 fn cache_repo_key(repo: &Path) -> PathBuf {
@@ -603,6 +611,10 @@ fn config_declines_toplevel_fastpath(common: &Path, is_linked_worktree: bool) ->
 /// fall back to `git rev-parse --show-toplevel`.
 pub fn show_toplevel_no_spawn(path: &Path) -> Option<PathBuf> {
     let start = if path.is_dir() { path } else { path.parent()? };
+    toplevel_walk(start, &config_declines_toplevel_fastpath)
+}
+
+fn toplevel_walk(start: &Path, declines: &dyn Fn(&Path, bool) -> bool) -> Option<PathBuf> {
     let canon = std::fs::canonicalize(start).ok()?;
     let mut cur = Some(canon.as_path());
     while let Some(dir) = cur {
@@ -612,7 +624,7 @@ pub fn show_toplevel_no_spawn(path: &Path) -> Option<PathBuf> {
                 return None;
             }
             if meta.file_type().is_dir() {
-                if config_declines_toplevel_fastpath(&dot, false) {
+                if declines(&dot, false) {
                     return None;
                 }
                 return Some(dir.to_path_buf());
@@ -631,7 +643,7 @@ pub fn show_toplevel_no_spawn(path: &Path) -> Option<PathBuf> {
                 };
                 let gitdir = std::fs::canonicalize(&raw_gitdir).ok()?;
                 let common = commondir_of(&gitdir);
-                if config_declines_toplevel_fastpath(&common, true) {
+                if declines(&common, true) {
                     return None;
                 }
                 return Some(dir.to_path_buf());
@@ -645,6 +657,89 @@ pub fn show_toplevel_no_spawn(path: &Path) -> Option<PathBuf> {
         cur = dir.parent();
     }
     None
+}
+
+/// The bytes of `path` as `git -C <dir> rev-parse --show-toplevel` names its answer, only where git cannot answer
+/// anything else: `dir` is a directory of an ordinary checkout or linked worktree that this user owns, on one filesystem,
+/// with a readable HEAD, objects and refs, and a config that moves no worktree and asks for no unknown format. None
+/// everywhere else (no repository, bare, submodule, another owner, anything unread): the caller starts git. The
+/// environment is the caller's to judge ([`crate::child`]).
+pub(crate) fn certain_toplevel(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    // `toplevel_walk` judges the config through the check below, which needs the git directory it does not pass.
+    let top = toplevel_walk(dir, &|_, _| false)?;
+    let device = std::fs::metadata(&top).ok()?.dev();
+    let mut below = std::fs::canonicalize(dir).ok()?;
+    while below != top {
+        // Git stops at a mount point, and an entry that cannot be looked at is not an entry that is absent.
+        if std::fs::metadata(&below).ok()?.dev() != device
+            || !matches!(std::fs::symlink_metadata(below.join(".git")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            return None;
+        }
+        below.pop();
+    }
+    let dot = top.join(".git");
+    let (gitdir, common) = gitdirs_no_spawn(&top)?;
+    // Git refuses a repository that another user owns (`safe.directory`).
+    let me = crate::peer::effective_uid();
+    if [&top, &dot, &gitdir].into_iter().any(|p| std::fs::symlink_metadata(p).map_or(true, |m| m.uid() != me)) {
+        return None;
+    }
+    let head = read_bounded_regular(&gitdir.join("HEAD"), SMALL_REF_MAX)?;
+    let head = std::str::from_utf8(&head).ok()?.trim_end();
+    if !(head.starts_with("ref: refs/") || normalize_oid(head).is_some()) {
+        return None;
+    }
+    if !common.join("objects").is_dir() || !common.join("refs").is_dir() {
+        return None;
+    }
+    let linked = gitdir != common;
+    if !config_keeps_toplevel(&common.join("config"), linked) {
+        return None;
+    }
+    let own = gitdir.join("config.worktree");
+    match std::fs::symlink_metadata(&own) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ if config_keeps_toplevel(&own, false) => {}
+        _ => return None,
+    }
+    Some(top)
+}
+
+/// Whether this config file, read whole, leaves the worktree where its `.git` stands and names nothing this git
+/// could refuse. `bare_ignored`: the common config of a linked worktree, whose `core.bare` git does not apply to it.
+fn config_keeps_toplevel(path: &Path, bare_ignored: bool) -> bool {
+    const EXTENSIONS: [&str; 5] = ["worktreeconfig", "objectformat", "refstorage", "partialclone", "relativeworktrees"];
+    let Some(raw) = read_bounded_regular(path, CONFIG_MAX) else { return false };
+    let Ok(text) = std::str::from_utf8(&raw) else { return false };
+    let mut extensions = false;
+    for line in text.lines() {
+        let mut line = line.trim();
+        if let Some(section) = line.strip_prefix('[') {
+            let Some(end) = section.rfind(']') else { return false };
+            let name = section[..end].to_ascii_lowercase();
+            if name.starts_with("include") {
+                return false;
+            }
+            extensions = name == "extensions";
+            line = section[end + 1..].trim();
+        }
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        let (key, value) = line.split_once('=').map_or((line, None), |(k, v)| (k.trim(), Some(v.trim())));
+        let refused = key.eq_ignore_ascii_case("worktree")
+            || (key.eq_ignore_ascii_case("bare") && !bare_ignored && value != Some("false"))
+            || (key.eq_ignore_ascii_case("repositoryformatversion") && !matches!(value, Some("0" | "1")))
+            || (extensions && !EXTENSIONS.iter().any(|known| key.eq_ignore_ascii_case(known)));
+        if refused {
+            return false;
+        }
+    }
+    true
 }
 
 /// Resolve `git symbolic-ref --short -q HEAD` without spawning `git`.

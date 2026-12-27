@@ -46,19 +46,15 @@ func ownFolder() string {
 	return filepath.Dir(exe)
 }
 
-// serverDown is a call that was never sent, for no server runs and nothing is about to start one.
-type serverDown struct{ start string }
-
-func (d *serverDown) Error() string {
-	return "fleet's server does not run, so nothing was handed in. Next: " + d.start + ", then the same words again"
-}
+func init() { sock.WhoStarts = serverIsDown }
 
 // serverIsDown tells a server that nobody runs from one between two versions, which is worth a wait. nil: a process of it is
 // there, or the login service is on it. Off Linux nothing starts a server by itself, so there none is waited for.
-func serverIsDown(socket string) *serverDown {
+func serverIsDown(socket string) *sock.ServerDown {
 	if sock.HasProcess(socket) {
 		return nil
 	}
+	down := &sock.ServerDown{Stopped: sock.StoppedAt(socket), Person: landShellIsNoPersons() == ""}
 	root := sock.StateRoot(socket)
 	// The service is that of the account's own home; a server of another home is none of its business.
 	me, err := user.Current()
@@ -81,10 +77,15 @@ func serverIsDown(socket string) *serverDown {
 			if !idle {
 				return nil
 			}
-			return &serverDown{"systemctl --user start " + unit}
+			if strings.Contains(string(said), "ActiveState=failed\n") {
+				down.Stopped = time.Time{} // a stop that was asked for leaves the unit inactive
+			}
+			down.Start = "systemctl --user start " + unit
+			return down
 		}
 	}
-	return &serverDown{serverCommand(root) + ", in a terminal of its own"}
+	down.Start = serverCommand(root) + ", in a terminal of its own"
+	return down
 }
 
 // serverCommand starts the server of this installation from a shell like this one.

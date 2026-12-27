@@ -116,6 +116,15 @@ pub fn key_stands(global: &Path, to: &str, key: &str) -> bool {
     standing > 0
 }
 
+/// Whether fleet sent exactly `text` into pane `to` between `from` and `until` by this record. An unread record names none.
+pub fn sent_between(global: &Path, to: &str, text: &str, from: f64, until: f64) -> bool {
+    let Ok(bytes) = crate::fs::read_regular(&path(global)) else { return false };
+    let want = digest(text);
+    String::from_utf8_lossy(&bytes).lines().filter(|line| line.contains(to) && line.contains(&want)).filter_map(pyjson::loads).any(|row| {
+        row.get("to").and_then(|v| v.as_str()) == Some(to) && matches!(row.get("at"), Some(PyJson::Float(at)) if (from..=until).contains(at))
+    })
+}
+
 /// The record's writer lock wait: `panetyped.jsonl.lock`, taken by every append so the trim's rewrite never races one.
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_STEP: Duration = Duration::from_millis(5);

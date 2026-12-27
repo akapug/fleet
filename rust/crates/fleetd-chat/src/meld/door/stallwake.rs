@@ -37,7 +37,7 @@ const FLEET_PROJECTS: &str = "follow.ledger_seat_projects";
 const FLEET_PROJECTS_DEFAULT: [&str; 3] = ["fleet", "arc", "fabric"];
 
 /// The row key a `say --until` leaves: the instants its sayer says the meeting goes on at.
-pub(super) const UNTIL: &str = "meld_until";
+pub(crate) const UNTIL: &str = "meld_until";
 /// An hour farther than this from the row that names it counts as this far, so no meeting is silenced for good.
 pub(super) const HELD_MOST_S: i64 = 24 * 3600;
 
@@ -453,9 +453,9 @@ fn stall_look_room(
     now: f64,
     seat_memo: &mut BTreeMap<String, String>,
 ) -> Result<(Option<crate::types::ChatRow>, Option<f64>), String> {
-    let (epoch, convener, seed) = room.seed(None, false);
-    let (Some(epoch), Some(convener), Some(seed)) = (epoch, convener, seed) else { return Ok((None, None)) };
     let now_i = now as i64;
+    let Some(epoch) = room.seeds().iter().map(|s| s.0).max().or_else(|| room.said().filter_map(|s| s.epoch).max()) else { return Ok((None, None)) };
+    let (Some(_), Some(convener), Some(seed)) = room.seed_at(epoch) else { return Ok((None, None)) };
     let convener = live_seat(store, &convener, now_i, seat_memo);
     let invited: Vec<String> = invited(&seed).into_iter().map(|s| live_seat(store, &s, now_i, seat_memo)).collect();
     let (life, n, last, yielded) = life_of(store, room, epoch, &seed, &convener, &invited, now_i, settings, seat_memo);
@@ -770,6 +770,30 @@ mod tests {
 
     fn room_rows(store: &ChatStore, room: &str) -> Vec<Row> {
         crate::rows::read_checked(store, room).rows.clone()
+    }
+
+    #[test]
+    fn a_seedless_higher_stamp_does_not_seize_the_meeting() {
+        let (_dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let e = (now as i64) - 3600;
+        let room = "meld-1-seize";
+        write_rows(
+            &store,
+            room,
+            now as i64,
+            &[
+                (3600, "alice", seed_text(e, "bob")),
+                (3590, "bob", ready_text("bob", e)),
+                (60, "carol", format!("@carol [MELD e:{}] drifting into other talk", e + 500)),
+            ],
+        );
+        beacon(&store, "bob");
+        let mut watch = Watch::new();
+        watch.pass_once(&store, &settings, &plane, None, now);
+        let (text, at) = the_wake(&store, room);
+        assert!(at.contains("bob"), "the owed seat keeps the wake: {text}");
+        assert!(text.contains(&format!("meld:{e}")), "the wake names the seeded meeting's epoch: {text}");
     }
 
     #[test]
@@ -1590,5 +1614,37 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn a_quoted_stamp_in_a_plain_row_is_no_seed_of_the_room() {
+        let (dir, store, settings, plane) = scratch();
+        let now = real_now();
+        let (n, e) = (now as i64, now as i64 - 3600);
+        let room = "meld-17-quoted-stamp";
+        let mut rows = vec![
+            (3600, "alice", seed_text(e, "bob")),
+            (3590, "bob", ready_text("bob", e)),
+            (1800, "alice", chunk(e, "MELD OUTCOME: AGREED | BAR: main green | FALSIFIERS: unit tests | FINDINGS: none | TIP: design | NEXT: go on", "DONE")),
+        ];
+        // A plain row quoting another meeting's stamp: no marker of its own, so before the anchor fix it read as
+        // epoch 200's row and became the seed the stall pass picked up.
+        rows.push((3500, "bob", "@alice see [MELD e:200] in the other room, same shape".to_string()));
+        write_rows(&store, room, n, &rows);
+        for s in ["alice", "bob"] {
+            beacon(&store, s);
+        }
+        std::fs::write(store.chat_dir.join(format!("{room}.meldread.{}.json", crate::store::seat_key("bob"))), serde_json::json!({"room": room}).to_string()).unwrap();
+        Watch::new().pass_once(&store, &settings, &plane, None, now);
+        let said: Vec<String> = room_rows(&store, room)
+            .iter()
+            .filter(|r| r.get("from").and_then(Value::as_str) == Some("meetings"))
+            .map(|r| r.get("text").and_then(Value::as_str).unwrap_or("").to_string())
+            .collect();
+        // The stall pass stayed at e: it closed the meeting (one record row, nobody called) instead of chasing the
+        // quoted stamp's epoch.
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("is=\"closed\"") && said[0].contains("closed by its convener alice, nobody objected"), "{said:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

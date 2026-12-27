@@ -101,8 +101,9 @@ row needs it open in the same story. What a verdict can cite: references/verdict
    exact tip in a composition commit that keeps both SHAs and authors. Never amend, rebase or cherry-pick away a submitted SHA.
    **MELD-DIFF**: the author commits your exact diff and sends that first direct child for confirmation, not a new round.
    Without a validated receipt it is an ordinary round.
-7. **A cure is closed by someone who did not write THAT CURE**, normally the original author, and it carries a regression
-   check that fails before it and passes after. On a REVERSIBLE lane, agreement on the composed mechanical cure is enough.
+7. **A cure is closed by someone who did not write THAT CURE**, normally the original author, and it carries red-before-green
+   proof by Fab job number (`fab test --patch FILE` runs a test that stays out of the tree; commit a test only for a danger
+   listed in `/tdd`). On a REVERSIBLE lane, agreement on the composed mechanical cure is enough.
    On a SAFETY DOOR, the reviewer that wrote the cure reads the WHOLE composed tip and records it, and the lane lands on
    the author's agreement. The door list, a non-mechanical cure and the delta read: references/re-read.md.
 

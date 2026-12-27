@@ -106,7 +106,7 @@ impl DesktopWakeSettings {
             echo_ready_s: num("bones.desktop_wake.echo_ready_s")?,
             orca_runtime_file: text("bones.desktop_wake.orca_runtime_file")?,
             orca_pane_folder: match text("bones.desktop_wake.pane_folder")? {
-                own if own.trim().is_empty() => values.get("seats.orca_pane_folder").and_then(Value::as_str).unwrap_or("~/.fleet/orca-panes").to_owned(),
+                own if own.trim().is_empty() => fleetd_infra::settings_read::ShippedView::fleet(values).text("seats.orca_pane_folder"),
                 own => own,
             },
             max_runs_kept: cnt("bones.desktop_wake.max_runs_kept")? as usize,

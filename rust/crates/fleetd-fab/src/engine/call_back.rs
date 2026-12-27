@@ -1,6 +1,6 @@
 //! What the land reserve's owner can have back on a node before the jobs there end.
 use super::JobEngine;
-use crate::reserves::{borrow_of, Kind, Policy, YIELD_KEY};
+use crate::reserves::{Kind, Policy, YIELD_KEY};
 use crate::store::{JobState, StoreSnapshot};
 use std::collections::BTreeMap;
 
@@ -16,7 +16,7 @@ impl JobEngine {
         let cap_s = policy.age_cap_s(Kind::Land, self.live_setting(snap, "placement.preempt_max_age_s").and_then(serde_json::Value::as_u64).unwrap_or(super::DEFAULT_PREEMPT_MAX_AGE_S));
         let live = self.live_job_ids(snap);
         live.iter(snap).filter(|j| j.state == JobState::Running && j.assigned_host.as_deref() == Some(host)).filter_map(|j| {
-            let (on, kinds, least) = borrow_of(&j.extra)?;
+            let (on, kinds, least) = self.loans_of(snap, j)?;
             let lent = *kinds.get(&Kind::Land).filter(|_| on == host)?;
             let age_ms = now.saturating_sub(snap.attempts.get(j.current_attempt_id.as_ref()?)?.started_ms);
             let own = self.own_floor_cores(snap, policy, host, j);

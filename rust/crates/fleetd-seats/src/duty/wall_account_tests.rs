@@ -302,6 +302,57 @@ fn a_pool_seat_rests_until_the_soonest_account_and_never_by_a_pool_that_did_not_
     }
 }
 
+/// A real pool reset measures the work to offer. A poll, even one as far off as a real reset, does not.
+#[test]
+fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
+    use walldoor::{PoolLook, Wall, COVER_AFTER_KEY, POOL_LOOK_KEY};
+    let now = t("00:45:00");
+    let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
+    let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
+        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+    let walled = |minutes: f64| Ok(PoolLook::Walled(now + minutes * 60.0));
+    let unknown = Err("stale pool".to_owned());
+    for (first, later, poll_minutes, effective_minutes, moved) in [
+        (walled(19.0), None, 5, 20, 0),
+        (walled(44.0), None, 5, 45, 1),
+        (unknown.clone(), None, 45, 45, 2),
+        (unknown.clone(), Some(walled(19.0)), 5, 20, 0),
+        (walled(4.0), Some(unknown), 5, 9, 2),
+    ] {
+        for delay in [0, 300] {
+            if delay == 0 && later.is_some() { continue; }
+            let e = Estate::new(yesterday(), false);
+            fs::write(e.global.join("settings.json"), json!({(COVER_AFTER_KEY): delay, (POOL_LOOK_KEY): poll_minutes * 60}).to_string()).unwrap();
+            let rows: crate::healthtick::RowsFn = Arc::new(|| {
+                let rows = [
+                    ("task/1", json!({"status":"open", "owner":SEAT, "project":"alpha"})),
+                    ("task/2", json!({"status":"open", "owner":SEAT, "project":"alpha"})),
+                    ("task/3", json!({"status":"open", "owner":"next", "after":["task/1"], "waits_for":"the asked lane"})),
+                ];
+                Ok(Arc::new(rows.into_iter().map(|(id, row)| (id.into(), Arc::new(row.as_object().unwrap().clone()))).collect()))
+            });
+            let sink = Arc::clone(&e.posts);
+            let (initial, next) = (first.clone(), later.clone());
+            let door = e.door.clone().with_rows(rows, Arc::new(move |_, text, _| { sink.lock().unwrap().push(text.into()); Ok(()) }))
+                .with_pool(Arc::new(move |_, _, at| if at == now { initial.clone() } else { next.clone().unwrap() }));
+            let home = e.root.join("fleet-claude-home");
+            let wall = Wall { since: now, until: now + 90.0 * 60.0, reading: PAGE, login: Some((home.to_str().unwrap(), OLD)),
+                meter: &|| panic!("pool seat") };
+            let said = door.enter(&seams, SEAT, &wall, now);
+            if delay > 0 {
+                if later.is_some() { door.tick(&seams, now + 240.0); }
+                assert_eq!(e.posted(), 0);
+                door.tick(&seams, now + 301.0);
+            }
+            let entry = door.held().unwrap()[SEAT].clone();
+            assert_eq!(e.rest().and_then(|r| r.until), Some(now + f64::from(effective_minutes) * 60.0), "{said}");
+            assert_eq!(entry["cover_at"], Value::Null, "{entry}");
+            assert_eq!((e.posted(), entry["rerouted"].as_array().unwrap().len()), (moved, moved), "{first:?} -> {later:?}, delay {delay}: {entry}");
+            if moved == 1 { assert!(e.posts.lock().unwrap()[0].contains("task/1 ")); }
+        }
+    }
+}
+
 /// Refused again after the home moved, by a process that may still hold the old login: the account the home names reads
 /// room, so the rest is short and one line asks. It never becomes the date of an account the seat may not be on.
 #[test]

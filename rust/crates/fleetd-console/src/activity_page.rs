@@ -1,7 +1,7 @@
 //! THE SECTIONS ANSWER ONLY WHILE THEIR SOURCES READ. A source that does not read is UNKNOWN with its why, never an
 //! empty chart and never a guess; a category a seat never worked in is 0, not "?".
 //!
-//! Colours live in one file, assets/console_look.css; the chart names a category's token (`--c-land`) and never a
+//! Colours live in one file, assets/console_charts.css; the chart names a category's token (`--c-land`) and never a
 //! colour.
 
 use crate::activity_view::{Ask, Key};
@@ -165,6 +165,9 @@ fn activity_html(act: &Value, draw: impl Fn(&Value) -> String) -> String {
     format!("<h2>Activity</h2><p class=\"notice warn\">UNKNOWN: {}</p>", esc(why))
 }
 
+/// A kind with less than this share of all the agent time is one of the small ones.
+const MINOR_SHARE: f64 = 0.06;
+
 /// The agents view: the chart, then the key with each category's share of all the agent time (or, with a bar on, its
 /// agents in that half hour), then the footnote.
 fn chart_sheet(doc: &Value, ask: &Ask) -> String {
@@ -189,16 +192,23 @@ fn chart_sheet(doc: &Value, ask: &Ask) -> String {
     let mut ask = ask.clone();
     ask.only.retain(|n| cats.iter().any(|(key, _)| word(key) == n));
     let on = ask.on(buckets, step_s);
-    let series: Vec<look::Series> = columns
+    let total: f64 = columns.iter().filter_map(|c| c.2.as_ref()).flatten().sum();
+    // A phone shows the small kinds as one grey group, stacked together, and names the three leading ones.
+    let sum = |values: &Option<Vec<f64>>| values.as_ref().map_or(0.0, |v| v.iter().sum::<f64>());
+    let minor = |key: &str, values: &Option<Vec<f64>>| key != "quiet" && sum(values) < total * MINOR_SHARE;
+    let mut shown: Vec<_> = columns.iter().filter(|c| ask.shows(word(c.0))).collect();
+    shown.sort_by_key(|c| if c.0 == "quiet" { 2 } else { u8::from(minor(c.0, &c.2)) });
+    let mut leading: Vec<_> = shown.iter().filter(|c| c.0 != "quiet" && !minor(c.0, &c.2)).collect();
+    leading.sort_by(|a, b| sum(&b.2).total_cmp(&sum(&a.2)));
+    let lead: Vec<String> = leading.iter().take(3).map(|c| c.1.clone()).collect();
+    let series: Vec<look::Series> = shown
         .iter()
-        .filter(|c| ask.shows(word(c.0)))
         .filter_map(|(key, label, values)| {
             Some(look::Series { color: color(key), label: (*label).clone(), values: values.clone()?, href: ask.alone(word(key)) })
         })
         .collect();
     let bar = ask.bar();
-    let chart = look::stacked_bars(&look::Bars { step_s, href: Some(&bar), on, ..look::Bars::of(buckets, &series, "Stacked bars: agents by kind of work, over time") });
-    let total: f64 = columns.iter().filter_map(|c| c.2.as_ref()).flatten().sum();
+    let mut chart = look::stacked_bars(&look::Bars { step_s, href: Some(&bar), on, lead: &lead, ..look::Bars::of(buckets, &series, "Stacked bars: agents by kind of work, over time") });
     let keys: Vec<Key> = columns
         .iter()
         .filter(|(_, _, values)| values.as_ref().is_none_or(|v| v.iter().any(|v| *v > 0.0)))
@@ -213,7 +223,13 @@ fn chart_sheet(doc: &Value, ask: &Ask) -> String {
         format!("<p class=\"moment\">{when} <b>{}</b> agents</p>", look::nice(up))
     });
     let (how, warns) = notes_of(doc);
-    format!("{head}{chart}{moment}{}{warns}<details><summary>How this is counted</summary>{}<p class=\"sub\">{how}</p></details>", ask.key(&keys, None), meanings(doc))
+    let mut key_html = ask.key(&keys, None);
+    for c in columns.iter().filter(|c| minor(c.0, &c.2)) {
+        let paint = color(c.0);
+        chart = chart.replace(&format!("<path style=\"stroke:{paint}\""), &format!("<path class=\"m\" style=\"stroke:{paint}\""));
+        key_html = key_html.replace(&format!("<i style=\"background:{paint}\">"), &format!("<i class=\"m\" style=\"background:{paint}\">"));
+    }
+    format!("{head}{chart}{moment}{key_html}{warns}<details><summary>How this is counted</summary>{}<p class=\"sub\">{how}</p></details>", meanings(doc))
 }
 
 /// What counts in each category: the hover's words, for a screen with no hover. A project's name (a `key` with
@@ -287,7 +303,7 @@ fn clean_label(label: &str) -> String {
     out
 }
 
-/// The category's colour token; assets/console_look.css holds the colours, light and dark.
+/// The category's colour token; assets/console_charts.css holds the colours, light and dark.
 fn color(key: &str) -> &'static str {
     if let Some(named) = crate::activity_lanes::color_of(key) {
         return named;
@@ -305,7 +321,7 @@ fn color(key: &str) -> &'static str {
     }
 }
 
-/// The section's footnote: what a bucket's category means, the service senders left out, when the document was
+/// The section's footnote: what a bucket's category means, when the document was
 /// generated — a stalled writer reads stale, never fresh — and the presence warnings it carries. These are the
 /// notes activity.py writes beside its numbers, which the old board prints under its chart.
 fn footnote(doc: &Value) -> String {
@@ -318,11 +334,6 @@ fn notes_of(doc: &Value) -> (String, String) {
     let mut inner = String::from(
         "Blue shades are fleet's own work by kind; every other colour is another project. An agent's half hour takes the kind its chat posts speak of most; an agent that is up and posted nothing reads quiet",
     );
-    let senders = doc.pointer("/services/senders").and_then(Value::as_i64).unwrap_or(0);
-    if senders > 0 {
-        let posts = doc.pointer("/services/posts").and_then(Value::as_i64).unwrap_or(0);
-        let _ = write!(inner, "; {senders} service senders and their {posts} posts are left out");
-    }
     let mut stale = false;
     if let Some(at) = doc.get("at_epoch").and_then(Value::as_f64) {
         let zone = fleetd_infra::time::Zone::local();
@@ -576,7 +587,7 @@ mod tests {
         doc["live_warning"] = json!("roster census not used: last written 45 min ago");
         let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table);
         assert!(html.contains("generated"), "{html}");
-        assert!(html.contains("4 service senders"), "{html}");
+        assert!(!html.contains("service senders"), "{html}");
         assert!(html.contains("roster census not used"), "{html}");
         assert!(!html.contains("pill warn\">stale"), "a 30 s old document is not stale: {html}");
     }
@@ -613,7 +624,7 @@ mod tests {
         assert!(!svg.contains("<text"), "text in a stretched SVG is squeezed at 390 px: {svg}");
         assert_eq!(svg.matches("<path style=").count(), 9, "one path per category: {svg}");
         assert_eq!(svg.matches("<title>").count(), 97, "every bar says what it holds: {svg}");
-        assert!(!svg.contains('#'), "a colour outside console_look.css: {svg}");
+        assert!(!svg.contains('#'), "a colour outside console_charts.css: {svg}");
         assert!(html.len() < 28_000, "97 buckets of 9 categories: {} B", html.len());
     }
 

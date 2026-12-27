@@ -463,10 +463,9 @@ pub(crate) fn find_checkout(start: &str) -> Option<(String, String)> {
         if let Ok(meta) = fs::symlink_metadata(&dot) {
             if meta.is_dir() { return Some((cur.to_str()?.to_string(), dot.to_str()?.to_string())); }
             if meta.is_file() {
-                if let Some(target) = fleetd_infra::fs::read_regular(&dot)
+                if let Some(target) = fleetd_infra::filecache::read_bounded(&dot, 64 << 10)
                     .ok()
-                    .and_then(|b| String::from_utf8(b).ok())
-                    .and_then(|t| t.trim().strip_prefix("gitdir:").map(|s| s.trim().to_string()))
+                    .and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().strip_prefix("gitdir:")).map(|s| s.trim().to_string()))
                 {
                     let resolved = if target.starts_with('/') { target } else { cur.join(target).to_string_lossy().into_owned() };
                     return Some((cur.to_str()?.to_string(), realpath(&resolved).unwrap_or(resolved)));
@@ -478,21 +477,19 @@ pub(crate) fn find_checkout(start: &str) -> Option<(String, String)> {
 }
 
 pub(crate) fn git_common_dir(gitdir: &str) -> String {
-    if let Some(text) = fleetd_infra::fs::read_regular(&Path::new(gitdir).join("commondir"))
+    if let Some(rel) = fleetd_infra::filecache::read_bounded(&Path::new(gitdir).join("commondir"), 64 << 10)
         .ok()
-        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|b| std::str::from_utf8(&b).ok().map(|t| t.trim().to_string()))
+        .filter(|rel| !rel.is_empty())
     {
-        let rel = text.trim();
-        if !rel.is_empty() {
-            let joined = if rel.starts_with('/') { rel.to_string() } else { Path::new(gitdir).join(rel).to_string_lossy().into_owned() };
-            return realpath(&joined).unwrap_or(joined);
-        }
+        let joined = if rel.starts_with('/') { rel } else { Path::new(gitdir).join(rel).to_string_lossy().into_owned() };
+        return realpath(&joined).unwrap_or(joined);
     }
     gitdir.to_string()
 }
 
 pub(crate) fn head_branch(gitdir: &str) -> Option<String> {
-    let head = fleetd_infra::fs::read_regular(&Path::new(gitdir).join("HEAD")).ok()?;
+    let head = fleetd_infra::filecache::read_bounded(&Path::new(gitdir).join("HEAD"), 64 << 10).ok()?;
     String::from_utf8_lossy(&head).trim().strip_prefix("ref:").map(str::trim).and_then(|r| r.strip_prefix("refs/heads/")).map(str::to_string)
 }
 
@@ -527,8 +524,11 @@ fn read_git_common_dir(args: &Value) -> Result<Value, String> {
 fn read_git_checked_out_ref(args: &Value) -> Result<Value, String> {
     let dir = args.as_str().ok_or("git.checked_out_ref wants a directory")?;
     let r = find_git_dir(dir)
-        .and_then(|gd| fleetd_infra::fs::read_regular(&Path::new(&gd).join("HEAD")).ok().and_then(|b| String::from_utf8(b).ok()))
-        .and_then(|t| t.trim().strip_prefix("ref:").map(|s| s.trim().to_string()));
+        .and_then(|gd| {
+            fleetd_infra::filecache::read_bounded(&Path::new(&gd).join("HEAD"), 64 << 10)
+                .ok()
+                .and_then(|b| std::str::from_utf8(&b).ok().and_then(|t| t.trim().strip_prefix("ref:")).map(|s| s.trim().to_string()))
+        });
     Ok(r.map_or(Value::Null, Value::String))
 }
 
@@ -538,11 +538,8 @@ const CLEAN_FF_STATUS_MAX: usize = 64 << 10;
 const CLEAN_FF_READ_MAX: u64 = 1 << 20;
 
 fn read_clean_ff_text(path: &Path) -> Option<String> {
-    let (bytes, truncated) = fleetd_infra::fs::read_no_follow(path, CLEAN_FF_READ_MAX, false).ok()?;
-    if truncated {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
+    let bytes = fleetd_infra::filecache::read_bounded(path, CLEAN_FF_READ_MAX).ok()?;
+    std::str::from_utf8(&bytes).ok().map(str::to_owned)
 }
 
 fn read_git_clean_ff(args: &Value) -> Result<Value, String> {
@@ -3626,5 +3623,49 @@ mod git_facts_security_tests {
             delta < 16 * 1024,
             "hot 250+ KiB repo config was evicted after 80 tiny configs: re-read {delta} B (expected < 16 KiB cache hit)"
         );
+    }
+
+    /// danger: stuck: file-write and shared-checkout re-read .git, commondir, and HEAD uncached on every hook call
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_metadata_facts_cache_settled_worktree_files_with_zero_rchar() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let top = std::env::temp_dir().join(format!("g5-git-meta-cache-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let common = top.join("main/.git");
+        let wt_git = common.join("worktrees/lane-a");
+        let wt = top.join("wt-a");
+        fs::create_dir_all(&wt_git).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).unwrap();
+        fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/lane/alpha\n").unwrap();
+        let wt_s = wt.to_str().unwrap();
+        let wt_git_s = wt_git.to_str().unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        // Warm all three metadata readers.
+        let (gd, br) = git_head_info(wt_s);
+        assert_eq!(gd.as_deref(), Some(wt_git_s));
+        assert_eq!(br.as_deref(), Some("lane/alpha"));
+        assert_eq!(git_common_dir(wt_git_s), realpath(common.to_str().unwrap()).unwrap());
+        assert_eq!(read_git_checked_out_ref(&json!(wt_s)).unwrap(), json!("refs/heads/lane/alpha"));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..80 {
+            let (gd, br) = git_head_info(wt_s);
+            assert_eq!(gd.as_deref(), Some(wt_git_s));
+            assert_eq!(br.as_deref(), Some("lane/alpha"));
+            assert_eq!(git_common_dir(wt_git_s), realpath(common.to_str().unwrap()).unwrap());
+            assert_eq!(read_git_checked_out_ref(&json!(wt_s)).unwrap(), json!("refs/heads/lane/alpha"));
+        }
+        let warm = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(warm < 4096, "80 warm git metadata rounds must hit filecache (< 4 KiB, got {warm} B)");
+
+        // Switching HEAD must invalidate immediately.
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/lane/beta-longer\n").unwrap();
+        assert_eq!(git_head_info(wt_s).1.as_deref(), Some("lane/beta-longer"));
+        assert_eq!(read_git_checked_out_ref(&json!(wt_s)).unwrap(), json!("refs/heads/lane/beta-longer"));
+        let _ = fs::remove_dir_all(&top);
     }
 }

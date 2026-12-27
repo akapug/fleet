@@ -5,7 +5,7 @@
 
 use crate::clocks::Mark;
 use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, NoneOwed, Oid, Place, Proof, Request, TestId, Touched};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 
 pub trait Time: Send + Sync {
@@ -67,6 +67,19 @@ pub trait Run: Send + Sync {
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, _off: &AtomicBool) -> Vec<Proof> {
         if not_on.is_empty() { self.run(asks) } else { self.run_but(asks, not_on) }
     }
+    /// Runs checks side by side (alone if `solo`), delivering each finished job's `(ask_index, Proof)` answers as soon as
+    /// they arrive rather than waiting for the slowest job. `said` returns `true` to keep waiting or `false` once the
+    /// answers in hand decide the question; on `false`, remaining jobs are called off and count as no answer and no red.
+    fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        let proofs = if solo {
+            self.run_solo(asks, not_on)
+        } else if not_on.is_empty() {
+            self.run(asks)
+        } else {
+            self.run_but(asks, not_on)
+        };
+        let _ = said(proofs.into_iter().enumerate().collect());
+    }
     /// There is one place only and never a second box: its red counts as it is.
     fn one_place(&self) -> bool {
         false
@@ -106,6 +119,21 @@ pub trait Run: Send + Sync {
     }
 }
 
+/// One commit that main took after a red was last seen, a take-out not counted.
+pub struct Since {
+    /// None: it came past the door.
+    pub change: Option<ChangeId>,
+    pub commit: Oid,
+    pub paths: BTreeSet<String>,
+}
+
+/// What a take-out for a test is held against at its push: the head its test was last seen red on, and whether what main has
+/// taken from there to the head it goes onto stops it.
+pub struct Cure<'a> {
+    pub red_on: &'a Oid,
+    pub stops: &'a (dyn Fn(&Oid, &[Since]) -> bool + Sync),
+}
+
 /// A. Puts a change on main, or says at once why not. Changes that touch different things do not wait for each other: the
 /// loser of a swap merges again onto the new head and keeps every proof whose inputs did not change.
 pub trait Enter: Send + Sync {
@@ -121,8 +149,16 @@ pub trait Enter: Send + Sync {
     fn still_unread(&self, _change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
         Ok(None)
     }
+    /// The no that still holds this change, if one does. An `Enter` around another one passes this on.
+    fn standing_no(&self, _change: &Change) -> Result<Option<crate::words::No>, Fault> {
+        Ok(None)
+    }
     /// Takes one landed change out of main as a new commit. A conflict with later changes is a `Refusal::Conflict` naming them.
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault>;
+    /// As [Self::undo], and when `read_first` is true holds the lane read-first until another family reads its next tip.
+    fn undo_read_first(&self, change: &ChangeId, because: &Because, _read_first: bool) -> Result<Entered, Fault> {
+        self.undo(change, because)
+    }
     /// The landing by which main has this commit. None: it is a commit of main's own line, which is nobody's change, or main
     /// has it not. An `Enter` around another one passes this on.
     fn brought(&self, _tip: &Oid) -> Result<Option<Landed>, Fault> {
@@ -141,6 +177,20 @@ pub trait Enter: Send + Sync {
     /// Takes this one landing of a change out of main. None: it is out already, and nothing was done.
     fn undo_at(&self, change: &ChangeId, _commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
         self.undo(change, because).map(Some)
+    }
+    /// As [Self::undo_at], and when `read_first` is true holds the lane read-first until another family reads its next tip.
+    fn undo_at_read_first(&self, change: &ChangeId, commit: &Oid, because: &Because, _read_first: bool) -> Result<Option<Entered>, Fault> {
+        self.undo_at(change, commit, because)
+    }
+    /// As [Self::undo_at_read_first], and right before the push, under the line lock, `cure` is asked about the head it would go
+    /// onto. It stops it: main does not move, and the answer is None. An `Enter` around another one passes this on.
+    fn undo_unless(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool, _cure: &Cure) -> Result<Option<Entered>, Fault> {
+        self.undo_at_read_first(change, commit, because, read_first)
+    }
+    /// Puts an innocent landing that went out only because it stood on another change back through the ordinary door, once.
+    /// None: it is not out, or a newer landing of it is already on main.
+    fn reenter(&self, _change: &ChangeId, _commit: &Oid) -> Result<Option<Entered>, Fault> {
+        Ok(None)
     }
     /// The change that all others wait for now, or the last one they waited for in vain.
     fn road(&self) -> Option<Road> {
@@ -382,6 +432,25 @@ pub struct Choice {
     pub none_owed: Option<NoneOwed>,
 }
 
+/// Passes from earlier rounds that still hold on the current clock and need not be re-run when a part lists the same digest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// Every test whose standing green pass still holds, mapped to the non-empty digest it passed on.
+    pub tests: BTreeMap<TestId, String>,
+    /// `(part, program)` pairs where EVERY test listed on the prior head is in `tests` (exact count).
+    /// Lets a runner (such as Cargo) skip building a test binary whose tests are all carried and unchanged.
+    pub complete_programs: BTreeMap<(String, String), usize>,
+    /// `part` (crate) names where EVERY test listed on the prior head across all programs is in `tests` (exact count).
+    /// Lets Cargo skip zero-test targets (such as an empty `--lib`) of an unchanged crate.
+    pub complete_crates: BTreeMap<String, usize>,
+}
+
+impl Carried {
+    pub fn is_empty(&self) -> bool {
+        self.tests.is_empty()
+    }
+}
+
 /// C. A place that can run the tests of one project, and lists them: one listing of a head serves all its tests, and the heads
 /// between two listings are never built.
 pub trait Shop: Run {
@@ -392,10 +461,14 @@ pub trait Shop: Run {
         said(self.run(asks));
     }
     /// Lists and runs every test of a new head in parts side by side when the project sets `tests_parts`.
+    /// `carried` names passes from earlier rounds that still hold; runners that understand it still list every test
+    /// (counting all of them in `{"listed": N}`) while running only tests absent from `carried` or whose digest moved.
+    /// Once every part has listed, at `round_ms` any still-running part is ended cleanly with a reason; every answer
+    /// printed before or as it stops is delivered to `said`, and any part that has not listed yet goes on to its listing first.
     /// None: the project has no parts list (caller uses `list`, then `each`).
     /// Some(Ok(listed)): every part printed its whole-listing line; `listed` is their union and `said` heard answers as they came.
     /// Some(Err(why)): a part ended before its whole-listing line; no listing stands and the caller goes the old way (`list`, then `each`).
-    fn round_parts(&self, _place: &Place, _wall_ms: u64, _said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+    fn round_parts(&self, _place: &Place, _wall_ms: u64, _round_ms: u64, _carried: &Carried, _said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
         None
     }
     /// Whether the time of this answer is that test's alone: the runner measured it for it, or its job asked nothing else.
@@ -453,6 +526,12 @@ impl<T: Run + ?Sized> Run for &T {
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
         (**self).run_until(asks, not_on, off)
     }
+    fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        (**self).run_each(asks, not_on, solo, said);
+    }
+    fn one_place(&self) -> bool {
+        (**self).one_place()
+    }
     fn words(&self, proof: &Proof) -> Option<String> {
         (**self).words(proof)
     }
@@ -492,8 +571,8 @@ impl<T: Shop + ?Sized> Shop for &T {
     fn each(&self, asks: &[Ask], said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) {
         (**self).each(asks, said);
     }
-    fn round_parts(&self, place: &Place, wall_ms: u64, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
-        (**self).round_parts(place, wall_ms, said)
+    fn round_parts(&self, place: &Place, wall_ms: u64, round_ms: u64, carried: &Carried, said: &(dyn Fn(Vec<Proof>) -> bool + Sync)) -> Option<Result<Vec<Listed>, Fault>> {
+        (**self).round_parts(place, wall_ms, round_ms, carried, said)
     }
     fn timed_alone(&self, proof: &Proof) -> bool {
         (**self).timed_alone(proof)

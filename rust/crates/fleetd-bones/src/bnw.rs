@@ -21,7 +21,7 @@ pub type Row = Map<String, Value>;
 pub type Rows = Arc<dyn Fn() -> Result<Arc<BTreeMap<String, Arc<Row>>>, String> + Send + Sync>;
 /// One keyed DM to a seat: (seat, text, key).
 pub type Tell = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
-pub const REUSED: &str = "operation key reused with different payload";
+pub use crate::say::REUSED;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {

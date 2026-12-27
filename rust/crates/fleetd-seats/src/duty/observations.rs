@@ -611,22 +611,36 @@ pub(super) fn named_seat_facts(duty: &SeatsDuty, seat: &str, bound: &str, record
     facts
 }
 
-/// Fills [`crate::state::Facts::restart`] for a seat with no process here, from the queued record or the intent of the
-/// restart that ended it; true where it did. Called for the surfaces a person reads alone ([`named_seat_facts`], the seat
-/// views): the waker, the starter and the watchers keep reading the process. A seat somebody meant down — stopped on
+/// Fills [`crate::state::Facts::restart`] for a seat with no process here, or whose program is unresolved while that restart
+/// is inside its time, from the queued record or the intent of the restart that ended it, or, once the start removed both,
+/// from what that start left on the record: until the new process answers it is still that restart. True where it did. Called for the surfaces a person reads alone ([`named_seat_facts`], the seat
+/// views) and for seat-health's look, which the Agents page reads: the waker and the starter keep reading the process. A seat somebody meant down — stopped on
 /// purpose or marked down — owes no restart: the stop is the newer word, and a queue or intent left standing is stale
 /// (the stop drops the queue; the waker's look drops one that outlives it).
 fn restart_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>, facts: &mut crate::state::Facts) -> bool {
     use crate::state::{NOT_RUNNING, RESTART_UNDER_WAY};
-    if facts.program != crate::Fact::word(NOT_RUNNING) { return false; }
+    let unresolved = facts.program == crate::Fact::Unknown;
+    if !unresolved && facts.program != crate::Fact::word(NOT_RUNNING) { return false; }
     if crate::wake::rest::stop_words(record).is_some() || crate::wake::rest::down_of(record).is_some() { return false; }
     let records_dir = pass.state_root.join("seats");
     let intents = pass.intents.get_or_insert_with(|| crate::wake::relaunch::intents(&records_dir));
     let intent = crate::wake::relaunch::intent_of(&records_dir, intents, seat);
-    if intent.is_none() && !crate::relaunchqueue::path(&records_dir, seat).exists() { return false; }
-    let bound_s = read_setting(pass.global_dir, crate::relaunchqueue::PROMISE_S).and_then(|v| v.as_f64()).unwrap_or(600.0);
+    let queued = crate::relaunchqueue::path(&records_dir, seat).exists();
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
+    // A start that is made: it explains a program nobody answered from yet, or one the process census had no time to find.
+    let made = crate::wake::relaunch::restarted_of(record).filter(|_| intent.is_none() && !queued).filter(|(_, _, started)| {
+        let number = |key: &str, or: f64| read_setting(pass.global_dir, key).and_then(|v| v.as_f64()).unwrap_or(or);
+        let settling = now - started <= number("seats.start_confirm_s", 20.0) + number("seats.census_ttl_s", crate::census_cache::CENSUS_CACHE_TTL.as_secs_f64());
+        settling || (unresolved && crate::served::answered_since(record, *started).is_none())
+    });
+    if intent.is_none() && !queued && made.is_none() { return false; }
+    let from_start = made.is_some();
+    let intent = intent.or_else(|| made.map(|(since, by, _)| (since, by)));
+    let bound_s = read_setting(pass.global_dir, crate::relaunchqueue::PROMISE_S).and_then(|v| v.as_f64()).unwrap_or(600.0);
     let Some((under_way, words)) = crate::relaunchqueue::owed_restart(&records_dir, seat, intent, bound_s, now) else { return false };
+    // Past the restart's time, an unresolved program is no proof that nothing came back, and a process that ended after
+    // the start was made is its own news.
+    if (unresolved || from_start) && !under_way { return false; }
     facts.restart = crate::Fact::word(if under_way { RESTART_UNDER_WAY } else { "not back" });
     facts.details.insert("restart".into(), words);
     true
@@ -649,7 +663,7 @@ fn unread_box(duty: &SeatsDuty, record: &Map<String, Value>, pane: &crate::host:
     if !crate::host::draft_counts(agent) { return None; }
     match resolve_host(duty, text("pane_host"), "state").ok()?.draft(&pane.handle) {
         None => Some("its input box cannot be read"),
-        Some(Ok((_, state))) if !state.is_string() && state != crate::host::DraftState::Busy => Some("its input box is unknown"),
+        Some(Ok((_, state))) if !state.is_string() => Some("its input box is unknown"),
         Some(_) => None,
     }
 }
@@ -844,6 +858,10 @@ impl Look<'_> {
             facts.details.insert("line".into(), "its program is not running, so its line is not read".into());
         }
         apply_interrupted_tail(global_dir, record, facts, fresh_tail.as_deref());
+        // A turn cut by Esc reads from the conversation, so it is said after the screen's banner is gone.
+        if let Some(words) = (running && !remote).then(|| crate::handstop::said(global_dir, record, now)).flatten() {
+            facts.details.insert("interrupted".into(), words);
+        }
         pane
     }
 }
@@ -1340,6 +1358,10 @@ impl SeatsDuty {
     /// Every registered seat's record and its state verdict over ONE register read, ONE census walk,
     /// and ONE `FactPass` (so callers like `timer:kernel:tick:idle-seat` never read all seat records twice).
     pub fn records_and_verdicts(&self) -> Result<BTreeMap<String, SeatRecordVerdict>, String> {
+        fleetd_bones::clock::note_spent("seat_verdicts", || self.records_and_verdicts_read())
+    }
+
+    fn records_and_verdicts_read(&self) -> Result<BTreeMap<String, SeatRecordVerdict>, String> {
         let register = self.register();
         let names = register.names().map_err(|e| format!("the register did not read: {e}"))?;
         if let Ok(mut cache) = self.seat_records.lock() {
@@ -1674,14 +1696,22 @@ impl SeatsDuty {
         self.verdict_with_panes(seat, census, proc_root, false)
     }
 
-    /// Pass-scoped scratch state for [`Self::verdict_lazy_with_pass`]: shares settings, pane list, live-set and
-    /// archive caches across every seat in a read-only sweep (e.g. `gc_loop::seat_archive`), dropped when the pass ends.
+    /// Pass-scoped scratch state for [`Self::verdict_lazy_with_pass`]: shares register, roster view, rename lineage,
+    /// settings, pane list (`LiveCache`), live-set and archive caches across every seat in a read-only sweep
+    /// (`gc_loop::seat_archive`, `fleet chat seats`), dropped when the pass ends.
     pub fn verdict_lazy_pass(&self) -> VerdictPass<'_> {
-        VerdictPass(FactPass::new(&self.global_dir, &self.state_root))
+        VerdictPass {
+            pass: FactPass::new(&self.global_dir, &self.state_root),
+            live: crate::gather::LiveCache::default(),
+            register: self.register(),
+            roster: std::cell::OnceCell::new(),
+            lineage: std::cell::OnceCell::new(),
+        }
     }
 
     /// Pass-shared lazy verdict classifier matching [`Self::verdict_lazy_with`], reusing `pass` across seats in one
-    /// sweep so settings, panes, live sets and archive books are read once per pass instead of once per seat.
+    /// sweep so register, roster, lineage, settings, panes, live sets and archive books are read once per pass instead
+    /// of once per seat.
     pub fn verdict_lazy_with_pass(
         &self,
         seat: &str,
@@ -1689,8 +1719,19 @@ impl SeatsDuty {
         proc_root: &Path,
         pass: &mut VerdictPass<'_>,
     ) -> Result<(crate::state::Verdict, crate::state::Facts), String> {
-        let (bound, record) = self.resolve_record(&self.register(), seat).map_err(|e| format!("the register did not read: {e}"))?.ok_or_else(|| "no seat record".to_owned())?;
-        Ok(verdict_facts_with_proc(seat, &bound, &record, census, Sources { proc_root, ..self.sources() }, &mut pass.0, false))
+        let (bound, record) = self
+            .resolve_record_with_lineage(&pass.register, seat, &pass.roster, &pass.lineage)
+            .map_err(|e| format!("the register did not read: {e}"))?
+            .ok_or_else(|| "no seat record".to_owned())?;
+        Ok(verdict_facts_with_proc(
+            seat,
+            &bound,
+            &record,
+            census,
+            Sources { proc_root, live: Some(&pass.live), ..self.sources() },
+            &mut pass.pass,
+            false,
+        ))
     }
 
     /// Lazy verdict classifier matching [`Self::verdict_with`]'s `(Verdict, Facts)` on every fact consulted by
@@ -1736,6 +1777,10 @@ impl SeatsDuty {
             }
             None => (v.state.to_owned(), why),
         };
+        if state == crate::state::CRASHED && restart_fact(seat, record, pass, &mut f) {
+            let v = f.classify();
+            return (v.state.to_owned(), v.reason);
+        }
         let why = match f.details.get("expected") {
             Some(stale) if state != crate::state::CRASHED && stale.starts_with(crate::wake::live_set::CARRIED_PAST) => stale.clone(),
             _ => why,
@@ -1769,7 +1814,7 @@ impl SeatsDuty {
         }
     }
 
-    /// The three facts the beacon census and mid-turn check actually read (`program`, `turn`, and their details),
+    /// The three facts the beacon census and the queued relaunch actually read (`program`, `turn`, and their details),
     /// through the exact same `program_fact`, `hookless_pane_program`, `fact_pane` and `LiveReads::turn` readers as
     /// [`Self::verdict_with`], without computing `saved`/`settings`, `live_sets`, `archive_live`, `at_dialog` or
     /// `reads.line` that neither caller reads.
@@ -1840,17 +1885,16 @@ impl SeatsDuty {
         })
     }
 
-    /// Whether `seat` is between turns on a live agent, reusing an already-walked `census` instead of walking `/proc`
-    /// again (`BeaconPaneSeams::mid_turn` on the beacon pass, right after `census.walk`).
-    pub fn mid_turn_with(&self, seat: &str, census: &crate::census::Census) -> Option<String> {
+    /// Why no agent of `seat` runs, or None, reusing an already-walked `census` instead of walking `/proc` again
+    /// (`BeaconPaneSeams::no_agent` on the beacon pass, right after `census.walk`).
+    pub fn no_agent_with(&self, seat: &str, census: &crate::census::Census) -> Option<String> {
         let mut pass = self.beacon_facts_pass();
         match self.beacon_facts_with(seat, census, &self.proc_root, &mut pass) {
-            Err(e) => Some(format!("its turn did not read ({e})")),
+            Err(e) => Some(format!("its program did not read ({e})")),
             Ok(facts) if facts.program.as_word() != Some(crate::state::RUNNING) => {
                 Some(facts.program_detail.filter(|w| !w.is_empty()).unwrap_or_else(|| "no live agent of this seat".to_owned()))
             }
-            Ok(facts) if facts.turn.as_word() == Some(crate::state::TURN_BETWEEN) => None,
-            Ok(facts) => Some(facts.turn_detail.filter(|w| !w.is_empty()).unwrap_or_else(|| "its turn is not between turns".to_owned())),
+            Ok(_) => None,
         }
     }
 
@@ -1928,10 +1972,12 @@ impl SeatsDuty {
     }
 
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
-        let idle_owing_s = read_setting(&self.global_dir, "seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.idle_owing_s"));
-        let hook_recent_s = read_setting(&self.global_dir, "seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.hook_recent_s"));
-        let tail_bytes = read_setting(&self.global_dir, "seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
-        let working_write_s = read_setting(&self.global_dir, crate::working::WORKING_WRITE_S).and_then(|v| v.as_f64()).filter(|s| s.is_finite())
+        let settings = read_settings_cached(&self.global_dir).ok();
+        let setting = |key: &str| settings.as_ref().and_then(|map| map.get(key).cloned());
+        let idle_owing_s = setting("seats.idle_owing_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.idle_owing_s"));
+        let hook_recent_s = setting("seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.hook_recent_s"));
+        let tail_bytes = setting("seats.transcript_tail_bytes").and_then(|v| v.as_u64()).unwrap_or_else(|| super::settings::shipped_num("seats.transcript_tail_bytes") as u64);
+        let working_write_s = setting(crate::working::WORKING_WRITE_S).and_then(|v| v.as_f64()).filter(|s| s.is_finite())
             .unwrap_or(crate::working::WORKING_WRITE_DEFAULT_S);
         crate::gather::session_hook_turn(&self.global_dir, session, now, record, idle_owing_s, hook_recent_s, tail_bytes, working_write_s)
     }
@@ -2068,8 +2114,14 @@ pub struct BeaconFacts {
     pub turn_detail: Option<String>,
 }
 
-/// Pass-scoped scratch state shared across every seat of one lazy verdict sweep (`gc_loop::seat_archive`).
-pub struct VerdictPass<'a>(FactPass<'a>);
+/// Pass-scoped scratch state shared across every seat of one lazy verdict sweep (`gc_loop::seat_archive`, `chat seats`).
+pub struct VerdictPass<'a> {
+    pass: FactPass<'a>,
+    live: crate::gather::LiveCache,
+    register: record::Register,
+    roster: std::cell::OnceCell<record::RosterView>,
+    lineage: std::cell::OnceCell<Option<Map<String, Value>>>,
+}
 
 /// Pass-scoped scratch state shared across every seat of one beacon census pass (dropped when the pass ends).
 pub struct BeaconFactsPass {
@@ -2220,5 +2272,42 @@ mod acting_reads_walk_now_tests {
         let bound = duty.refresh_processes_at(&census2, &held, settled_now);
         assert!(bound.contains("1 bound, 0 cleared"), "{bound}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: verdict_lazy_with_pass re-reads .roster.json and lineage once per unrecorded seat instead of sharing them in VerdictPass
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn verdict_lazy_with_pass_shares_roster_view_and_lineage_across_seats() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-verdict-pass-rchar-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (chat, proc_root) = (root.join("chat"), root.join("proc"));
+        for d in [root.join("seats"), chat.clone(), proc_root.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        let pad = "r".repeat(5_000);
+        let mut roster = Map::new();
+        for i in 0..45u32 {
+            roster.insert(format!("ghost-seat-{i:02}"), json!({"session": format!("s-{i:02}"), "note": pad}));
+        }
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&Value::Object(roster)).unwrap()).unwrap();
+
+        let mut duty = SeatsDuty::new(&root, &root, Some(chat));
+        duty.proc_root = proc_root.clone();
+        duty.panes_fn = Some(std::sync::Arc::new(|| Ok(Vec::new())));
+        let census = duty.walk_census();
+
+        let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let mut pass = duty.verdict_lazy_pass();
+        for i in 0..45u32 {
+            let res = duty.verdict_lazy_with_pass(&format!("ghost-seat-{i:02}"), &census, &proc_root, &mut pass);
+            assert!(res.is_err());
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            delta < 1024 * 1024,
+            "verdict_lazy_with_pass over 45 unrecorded roster seats (~230 KiB .roster.json) must read .roster.json once (< 1 MiB, got {delta} B)"
+        );
     }
 }

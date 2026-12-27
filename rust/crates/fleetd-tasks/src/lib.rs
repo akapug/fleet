@@ -17,11 +17,13 @@ pub mod board;
 mod boardgate;
 pub mod books;
 pub mod brief;
+pub mod burn;
 pub mod burndown;
 // Keep the ledger verifier's existing import path for Duty 13.
 pub use fleetd_infra::fs::chain;
 pub mod clock;
 pub mod close_proposal;
+pub mod comment_ask;
 pub mod commitproof;
 pub mod custody;
 pub mod custodyserve;
@@ -35,6 +37,7 @@ pub mod goalcriteria;
 pub mod goalround;
 pub mod goals;
 pub mod handoff;
+pub mod health;
 pub mod kept;
 pub mod lane_census;
 
@@ -93,14 +96,16 @@ use std::sync::{Arc, Mutex};
 pub const DUTY: &str = "tasks, custody, lanes, owner asks";
 
 /// The ops this crate answers. The front's route ledger marks exactly these `duty` (fleetd-front routes tests).
-pub const SERVED_OPS: [&str; 24] = [
+pub const SERVED_OPS: [&str; 26] = [
     "owner.run",
     "pause.cmd",
     "task.add",
+    "task.burn",
     "task.claim",
     "task.close",
     "task.comment",
     "task.handoff",
+    "task.health",
     "task.history",
     "task.list",
     "task.observed",
@@ -366,6 +371,10 @@ pub struct Tasks {
     /// The mounted bones kernel's projection inventory (`fab projections`), bound by the front's composition.
     projections_reader: Mutex<Option<ProjectionsReader>>,
     /// The goal rounds running now, and those held back after a round that did not record (crate::goalround).
+    /// The resident's last count of what is left ([`health::read_left`]); none until the first one of this start.
+    left_reading: Mutex<Option<Arc<health::Reading>>>,
+    /// When this resident opened.
+    opened: f64,
     rounds: Mutex<goalround::Rounds>,
     /// The pre-read engine is fixed at construction, so dispatch and computation always see the same binding.
     preread_compute: Option<Arc<PrereadCompute>>,
@@ -447,6 +456,8 @@ impl Tasks {
             pid_namer: Mutex::new(None),
             asks_reader: Mutex::new(None),
             projections_reader: Mutex::new(None),
+            left_reading: Mutex::new(None),
+            opened: clock::now(),
             rounds: Mutex::default(),
             preread_compute,
             gc_mountinfo: None,
@@ -718,14 +729,14 @@ impl Tasks {
     pub fn open_rows(&self) -> Result<Vec<Value>, String> {
         let mut rows = self.rows_where(|row| !record::closed(row))?;
         self.with_record(|r| {
-            rows.iter_mut().filter_map(Value::as_object_mut).for_each(|row| r.time_words(row));
+            rows.iter_mut().filter_map(Value::as_object_mut).for_each(|row| r.time_card(row));
             Ok(())
         })?;
         Ok(rows)
     }
 
     /// Visit every open row across both records (same merge as [`Self::open_rows`]) directly under the fold lock
-    /// without cloning `Value::Object` maps or annotating `time_words`.
+    /// without cloning `Value::Object` maps or annotating `time_card`.
     pub fn visit_open_rows(&self, mut visit: impl FnMut(&Map<String, Value>)) -> Result<(), String> {
         let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
         self.with_record(|r| {
@@ -756,6 +767,35 @@ impl Tasks {
     /// whose rows are all routed read as holding none. Err is UNKNOWN, never "none".
     pub fn open_rows_of(&self, seat: &str) -> Result<Vec<Value>, String> {
         Ok(open_in(&*self.task_rows(&settings::Settings::load(&self.root)?)?, |row| owned_by(row, seat)))
+    }
+
+    pub fn open_work_of(
+        &self,
+        seats: &std::collections::BTreeSet<String>,
+        now: f64,
+    ) -> Result<std::collections::BTreeMap<String, usize>, String> {
+        let mut out: std::collections::BTreeMap<String, usize> = seats.iter().map(|seat| (seat.clone(), 0)).collect();
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let view = self.task_rows(&settings::Settings::load(&self.root)?)?;
+        let rules = resident::offer::Rules::of_root(&self.root);
+        // `owned_by` matches the owner case-insensitively; the wanted set is keyed the same way.
+        let wanted: std::collections::BTreeMap<String, String> =
+            seats.iter().map(|seat| (seat.to_ascii_lowercase(), seat.clone())).collect();
+        for row in view.values() {
+            if record::closed(row) {
+                continue;
+            }
+            let owner = record::owner_of(row).to_ascii_lowercase();
+            let Some(seat) = wanted.get(owner.as_str()) else { continue };
+            if matches!(rules.standing(row, now), resident::offer::Standing::Ready | resident::offer::Standing::InWork) {
+                if let Some(n) = out.get_mut(seat) {
+                    *n += 1;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The open rows `keep` passes in the merged view ([`Self::task_rows`]), oldest first, for a hook, which never waits on
@@ -864,6 +904,29 @@ impl Tasks {
                 let routed = routed.values().copied().filter(|row| keep(row));
                 native.into_iter().chain(routed).map(|row| Value::Object(row.clone())).collect()
             }))
+        })
+    }
+
+    /// What is left of each project's work for the pass that lays agents to rest (`fleetd_seats::nothingleft`): the one count
+    /// ([`health::read_left`]), which is kept for `fab task health` too. `global` holds what the judge reads.
+    pub fn left(&self, now: f64, global: &Path) -> Result<fleetd_seats::nothingleft::Left, String> {
+        let reading = health::read_left(self, global, now)?;
+        let got = reading.remains()?;
+        let newest = |project: &str| got.newest.get(project).map(|row| (record::s(row, "id").to_owned(), record::s(row, "title").to_owned(), record::owner_of(row).to_owned()));
+        let projects = got.projects.iter().map(|(name, l)| {
+            let kinds = fleetd_seats::nothingleft::Kinds {
+                substance: l.substance(), person: l.person > 0, event: l.event > 0, upkeep: l.upkeep > 0, paused: l.paused > 0, newest: newest(name),
+            };
+            (name.clone(), kinds)
+        }).collect();
+        Ok(fleetd_seats::nothingleft::Left { projects, busy: got.busy.clone() })
+    }
+
+    pub fn health_snapshot(&self) -> Result<health::Snapshot, String> {
+        let union = self.union_rows(&settings::Settings::load(&self.root)?)?;
+        self.with_record(|r| {
+            r.refresh()?;
+            Ok(health::snapshot_record(r, &union, clock::now()))
         })
     }
 
@@ -1072,6 +1135,35 @@ impl Tasks {
 
     pub fn task_rows(&self, st: &settings::Settings) -> Result<std::sync::Arc<union::View>, String> {
         self.task_union(st).map(|(view, _)| view)
+    }
+
+    pub fn same_shape_line(&self, row: &Map<String, Value>, limit: usize) -> Option<String> {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("task");
+        if (!kind.is_empty() && kind != "task") || brief::inspect(row).has_same_shape {
+            return None;
+        }
+        let st = settings::Settings::load(&self.root).ok()?;
+        let view = self.task_rows(&st).ok()?;
+        brief::same_shape_line(
+            row,
+            view.values().filter(|r| !record::closed(r)).map(std::sync::Arc::as_ref),
+            limit,
+        )
+    }
+
+    /// Hook-safe non-blocking variant of [`Self::same_shape_line`]: never waits on a held fold lock
+    /// or cold native ledger; reads the merged view (native + routed) when available, else silent.
+    pub fn same_shape_line_nonblocking(self: &Arc<Self>, row: &Map<String, Value>, limit: usize) -> Option<String> {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("task");
+        if (!kind.is_empty() && kind != "task") || brief::inspect(row).has_same_shape {
+            return None;
+        }
+        let (view, _) = self.view_nonblocking().ok()?;
+        brief::same_shape_line(
+            row,
+            view.values().filter(|r| !record::closed(r)).map(std::sync::Arc::as_ref),
+            limit,
+        )
     }
 }
 
@@ -1325,7 +1417,11 @@ impl Duty for Tasks {
     }
 
     fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
-        if request.get("op").and_then(Value::as_str) == Some("work.peek") { &[fleetd_seats::host::METAHARNESS_ENV] } else { &[] }
+        match request.get("op").and_then(Value::as_str) {
+            Some("work.peek") => &[fleetd_seats::host::METAHARNESS_ENV],
+            Some("task.comment") => &[fleetd_chat::delivery::HELPER_AGENT_ENV],
+            _ => &[],
+        }
     }
 
     fn stop(&self) {
@@ -1430,7 +1526,17 @@ impl Duty for Tasks {
                 .map(answer)
                 .map_err(|why| Refusal::with("task_unavailable", format!("the native task record could not be read safely ({})", text::cut(&why, 300))));
         }
-        match verbs::task_call(self, verb, &args, caller, call.caller, roster, cwd) {
+        let helper = (verb == "comment")
+            .then(|| {
+                fields
+                    .get("env")
+                    .and_then(|e| e.get(fleetd_chat::delivery::HELPER_AGENT_ENV))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| fleetd_chat::delivery::valid_helper_id(s))
+            })
+            .flatten();
+        match verbs::task_call(self, verb, &args, caller, call.caller, roster, cwd, helper) {
             Ok(say) => Ok(answer(say)),
             Err(verbs::TaskError::Refused(refusal)) => Err(refusal),
             Err(verbs::TaskError::Unavailable(why)) => Err(Refusal::with(

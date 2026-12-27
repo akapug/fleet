@@ -7,9 +7,12 @@
 use crate::kinds::{Because, Change, ChangeId, Entered, Fault, Landed, Oid, Project, ReadFirst, Refusal, Request, Through};
 use crate::log::{Entry, Event, Log, Rows};
 use crate::readers::{self, is_unknown, ReadSince, Reader};
+use crate::right;
 use crate::seams::{Enter, Time};
 use crate::words;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use fleetd_infra::child::{self, QUIET_GIT};
+use fleetd_infra::fabhome;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -27,6 +30,9 @@ const UNHEARD_MS: u64 = 3_600_000;
 
 /// Copying a whole repository in, the first time.
 const FETCH_WALL: Duration = Duration::from_secs(600);
+
+/// One `git config --get` of a folder's own setting: it answers at once or it does not answer.
+const SETTING_WALL: Duration = Duration::from_secs(30);
 
 /// Makes the part that merges and publishes, for one project over its store and log.
 pub type Parts = dyn Fn(&Project, &Path, Arc<Rows>) -> Result<Arc<dyn Enter>, Fault> + Send + Sync;
@@ -80,6 +86,8 @@ pub struct Desk {
 }
 
 struct Room {
+    /// The fleet home, whose `_global` holds the registry the project's registered checkout is read from.
+    dir: PathBuf,
     log: Arc<Rows>,
     store: PathBuf,
     enter: Mutex<Option<(Project, Arc<dyn Enter>)>>,
@@ -90,12 +98,19 @@ struct Room {
 }
 
 impl Room {
-    fn stand_ready(&self, url: &str) -> Result<(), Fault> {
+    fn stand_ready(&self, project: &str, url: &str) -> Result<(), Fault> {
         let mut ready = held(&self.ready);
         if !*ready {
             unlock(&self.store);
             stand_ready(&self.store, url)?;
             *ready = true;
+        }
+        // The one key the landing copy takes from the project's registered checkout, at the start and whenever it changes.
+        // fail-open-allow: a registry that names no checkout, and one whose config does not read, admit nothing, as they do
+        // when nobody has set the key at all, so nothing here ever widens what is admitted.
+        // The landing goes on whatever follows the key; the fault is surfaced, never dropped.
+        if let Err(fault) = follow_registered_setting(&self.dir, &self.store, project) {
+            eprintln!("land: {}", fault.0);
         }
         Ok(())
     }
@@ -132,6 +147,12 @@ struct Book {
     landed_at_ms: HashMap<ChangeId, u64>,
     /// Earliest `Event::Landed` timestamp (including undo landings) by landed commit `Oid`.
     landed_commit_at_ms: HashMap<Oid, u64>,
+    /// Active cure hand per commit `Oid` (from `words::Hand` and `words::No`).
+    hand: HashMap<Oid, String>,
+    /// Maps `words::No::refusal()` to its holder so a blocking `--no` on an earlier `same_change` commit still names its hand.
+    no_refusal_hand: HashMap<String, String>,
+    /// Commits and tips that have landed (non-undo), so a post-land clean read never clears a finding hand.
+    landed_tips: HashSet<Oid>,
 }
 
 #[derive(Clone)]
@@ -213,7 +234,7 @@ impl Desk {
         std::fs::create_dir_all(self.dir.join(DIR)).map_err(|e| Fault(format!("{}: {e}", path.display())))?;
         let log = Arc::new(Rows::open_keeping(&path, keep_days)?);
         let book = Book { before: Some(held(&self.owed).remove(project).unwrap_or((u64::MAX, BTreeMap::new()))), ..Book::default() };
-        let room = Arc::new(Room { log, store: store_of(&self.dir, project), enter: Mutex::default(), book: Mutex::new(book), left: Condvar::new(), ready: Mutex::default() });
+        let room = Arc::new(Room { dir: self.dir.clone(), log, store: store_of(&self.dir, project), enter: Mutex::default(), book: Mutex::new(book), left: Condvar::new(), ready: Mutex::default() });
         rooms.insert(project.to_owned(), Arc::clone(&room));
         Ok(room)
     }
@@ -229,7 +250,7 @@ impl Desk {
     /// The project's log, its store and the part that enters, for a process that runs the other parts over them too.
     pub fn hold(&self, project: &Project, parts: &Parts) -> Result<Held, Fault> {
         let room = self.room_keeping(&project.name, Some(project.log_keep_days))?;
-        room.stand_ready(&project.url)?;
+        room.stand_ready(&project.name, &project.url)?;
         let enter = room.part(project, parts)?;
         Ok((Arc::clone(&room.log), room.store.clone(), enter))
     }
@@ -270,7 +291,19 @@ impl Desk {
         let read_as = book.read_as.get(&change.tip).filter(|_| landed).cloned();
         let could_not_tell = book.could_not_tell.get(&change.tip).filter(|_| landed).cloned();
         let past = book.past.get(&change.tip).into_iter().flatten().cloned();
-        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(past).collect())
+        let no_hand = if !landed {
+            book.last.get(branch_of(&change.id)).and_then(|(c, st)| match st {
+                State::Refused(why @ Refusal::NotAllowed(said)) if c.tip == change.tip && words::is_no(why) => book
+                    .hand
+                    .get(&change.tip)
+                    .or_else(|| book.no_refusal_hand.get(said))
+                    .map(|holder| words::say_finding_hand(holder, !holder.eq_ignore_ascii_case(seat_of(&change.author)))),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        Ok(book.back.get(&change.tip).cloned().into_iter().chain(judged).chain(read_as).chain(could_not_tell).chain(past).chain(no_hand).collect())
     }
 
     /// The change of this commit, if it was refused only for want of a reader and has been read since.
@@ -280,6 +313,13 @@ impl Desk {
         book.read(&room.log)?;
         let found = book.reads.all().map(|(_, c)| c).find(|c| c.tip.as_str().starts_with(tip)).cloned();
         Ok(found)
+    }
+
+    /// The no that still holds `change`, asked of the part that enters, as the way in asks it.
+    pub fn standing_no(&self, project: &Project, change: &Change, parts: &Parts) -> Result<Option<words::No>, Fault> {
+        let room = self.room(&project.name)?;
+        let part = room.part(project, parts)?;
+        part.standing_no(change)
     }
 
     /// Where no record names the family of a change's author: who has read it, who may, and how long it waits; once it is in,
@@ -313,7 +353,7 @@ impl Desk {
         // One that was handed in and is on main already gets its answer again, or hears that it was taken out.
         let room = self.room_keeping(&project.name, Some(project.log_keep_days))?;
         if asked.tip == asked.base && !self.knows(project, &asked.tip)? {
-            room.stand_ready(&project.url)?;
+            room.stand_ready(&project.name, &project.url)?;
             let part = room.part(project, parts)?;
             if part.brought(&asked.tip)?.is_none() {
                 // Fast forwarded onto the commit that took its own landing out, it has that way back to hear of.
@@ -324,7 +364,7 @@ impl Desk {
             }
         }
         let mut came = room.come_in(&asked, false, by_itself, time.now_ms())?;
-        room.stand_ready(&project.url)?;
+        room.stand_ready(&project.name, &project.url)?;
         if matches!(came, Came::Answered(_, Entered::Landed(_))) {
             // It landed, and an older part of it can have gone out since. One that went only with another change comes in again.
             let lacks = room.part(project, parts)?.lacks(&asked.branch, &asked.tip)?;
@@ -454,8 +494,23 @@ impl Desk {
         if tips.len() > 1 {
             return Err(two_fit(tip, &tips));
         }
-        let Some(change) = found else {
+        let Some(change) = found.cloned() else {
             if let Some(tip) = Oid::try_from(tip.to_owned()).ok().filter(|_| sha) {
+                drop(book);
+                let landed = room.log.after(0, usize::MAX).ok().and_then(|rows| {
+                    rows.iter().rev().find_map(|e| match &e.event {
+                        Event::Landed(l) if l.undoes.is_none() && l.place.commit == tip => Some(l.change.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(change) = landed {
+                    let lane = held(&room.book).last.get(&change.0).map(|(c, _)| c.tip.clone());
+                    let stamp = lane.as_ref().map_or_else(String::new, |t| format!(" type that: fleet land read {t} WORDS"));
+                    return Err(Fault(format!(
+                        "{tip} is the merge commit on {} that landed {}: this is the merge, the lane tip is {}.{stamp}",
+                        project.trunk, change.0, lane.as_ref().map_or("unknown", |t| t.as_str())
+                    )));
+                }
                 let own = family(by)?;
                 let said = format!("{by} ({own}) has read {tip}, which is not handed in yet: the door finds this when it comes from another family");
                 room.log.append(time.now_ms(), Event::Read { tip: tip.clone(), by: by.to_owned(), family: own })?;
@@ -463,7 +518,7 @@ impl Desk {
             }
             return Err(Fault(format!("{tip} is not the newest commit of one change handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
         };
-        let (theirs, own) = (family_of_author(project, change, family_of), family(by)?);
+        let (theirs, own) = (family_of_author(project, &change, family_of), family(by)?);
         if !readers::counts(by, &own, &change.author, &theirs) {
             return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}. Next: a seat of another family reads it", change.id.0, change.author)));
         }
@@ -479,29 +534,22 @@ impl Desk {
     /// Writes down that `by` says no to a commit, and answers what that means. The second says that it holds
     /// (or, on an already-landed flagged change, was recorded as a finding): an ordinary landing already on main
     /// is not held, writes no row, and points the reader to a child commit or `fleet land unread fix`.
-    pub fn no(&self, project: &Project, tip: &str, by: &str, why: &str, family_of: &dyn Fn(&str) -> Option<String>, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+    /// Every recorded finding names its cure hand: the reader by default (or `requested_hand` when given), unless
+    /// another seat — such as the author — already holds the hand on this change.
+    #[allow(clippy::too_many_arguments)]
+    pub fn no(
+        &self,
+        project: &Project,
+        tip: &str,
+        by: &str,
+        why: &str,
+        requested_hand: Option<&str>,
+        family_of: &dyn Fn(&str) -> Option<String>,
+        time: &dyn Time,
+    ) -> Result<(Vec<String>, bool), Fault> {
         let room = self.room(&project.name)?;
-        let sha = is_sha(tip);
         let rows = room.log.after(0, usize::MAX)?;
-        let tips = fits(tip, rows.iter().filter_map(|e| if let Event::Asked(c) = &e.event { Some(&c.tip) } else { None }));
-        if tips.len() > 1 {
-            return Err(two_fit(tip, &tips));
-        }
-        let asked = rows.iter().rev().find_map(|e| match &e.event {
-            Event::Asked(c) if sha && c.tip.as_str().starts_with(tip) => Some(c),
-            _ => None,
-        });
-        let landed_by_commit = rows.iter().rev().find_map(|e| match &e.event {
-            Event::Landed(l) if sha && l.undoes.is_none() && l.place.commit.as_str().starts_with(tip) => Some(l),
-            _ => None,
-        });
-        let Some(tip) = asked
-            .map(|c| c.tip.clone())
-            .or_else(|| landed_by_commit.map(|l| l.place.commit.clone()))
-            .or_else(|| Oid::try_from(tip.to_owned()).ok().filter(|_| sha))
-        else {
-            return Err(Fault(format!("{tip} is no commit handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
-        };
+        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip)?;
         let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
         let on_main = || -> Result<Option<Landed>, Fault> {
             // fail-open-allow: a commit that is not here yet is on no main
@@ -511,18 +559,19 @@ impl Desk {
             Ok(brought.or(logged))
         };
         let is_flagged = |l: &Landed| l.unread && !l.touched.dangers.is_empty();
-        let unflagged_on = |l: &Landed| {
-            (
-                vec![format!(
-                    "it is on {} as {}; a finding about it goes as a child commit (or fleet land unread fix {} COMMIT WHY)",
-                    project.trunk,
-                    l.place.commit,
-                    &l.place.commit.as_str()[..12]
-                )],
-                false,
-            )
+        let unflagged_on = |l: &Landed, existing: Option<&str>| {
+            let mut lines = vec![format!(
+                "it is on {} as {}; a finding about it goes as a child commit (or fleet land unread fix {} COMMIT WHY)",
+                project.trunk,
+                l.place.commit,
+                &l.place.commit.as_str()[..12]
+            )];
+            if let Some(holder) = existing.filter(|h| !h.eq_ignore_ascii_case(seat_of(by))) {
+                lines.push(words::say_finding_hand(holder, true));
+            }
+            (lines, false)
         };
-        let flagged_on = |l: &Landed, no: &words::No| {
+        let flagged_on = |l: &Landed, no: &words::No, hand_line: String| {
             (
                 vec![
                     format!("{}: {tip}", no.refusal()),
@@ -533,6 +582,7 @@ impl Desk {
                         l.change.0,
                         &l.place.commit.as_str()[..12]
                     ),
+                    hand_line,
                 ],
                 true,
             )
@@ -542,9 +592,22 @@ impl Desk {
                 .filter(|f| !is_unknown(f) && f != readers::PERSON)
                 .ok_or_else(|| Fault(format!("no record names the model family of {seat}, so this no does not count. Next: fleet seat set {seat} --family NAME")))
         };
-        if let Some(l) = on_main()? {
+        let pick_hand = |existing: Option<&str>| -> (String, String) {
+            let caller = seat_of(by);
+            if let Some(holder) = existing {
+                let already = !holder.eq_ignore_ascii_case(caller);
+                (holder.to_owned(), words::say_finding_hand(holder, already))
+            } else {
+                let holder = requested_hand.map(seat_of).filter(|s| !s.is_empty()).unwrap_or(caller);
+                (holder.to_owned(), words::say_finding_hand(holder, false))
+            }
+        };
+        let landed_now = on_main()?;
+        let oids = change_oids(&rows, &tip, asked, landed_now.as_ref().or(landed_by_commit));
+        let existing_hand = hand_of_change(&rows, &oids);
+        if let Some(l) = landed_now {
             if !is_flagged(&l) {
-                return Ok(unflagged_on(&l));
+                return Ok(unflagged_on(&l, existing_hand.as_deref()));
             }
             let own = family(by)?;
             let landed_asked = asked.or_else(|| {
@@ -560,9 +623,10 @@ impl Desk {
             if !readers::counts(by, &own, &l.author, &theirs) {
                 return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}, so this no does not count. Next: a seat of another family says it", l.change.0, l.author)));
             }
-            let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned() };
+            let (holder, hand_line) = pick_hand(existing_hand.as_deref());
+            let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned(), hand: Some(holder) };
             room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
-            return Ok(flagged_on(&l, &no));
+            return Ok(flagged_on(&l, &no, hand_line));
         }
         let own = family(by)?;
         if let Some(c) = asked {
@@ -571,18 +635,45 @@ impl Desk {
                 return Err(Fault(format!("{} is {}'s ({theirs}) and {by} is {own}, so this no does not count. Next: a seat of another family says it", c.id.0, c.author)));
             }
         }
-        let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned() };
+        let (holder, hand_line) = pick_hand(existing_hand.as_deref());
+        let no = words::No { tip: tip.clone(), by: by.to_owned(), family: own, why: why.to_owned(), hand: Some(holder) };
         room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_no(&no), ended: None })?;
         // It can have gone to main while this was asked.
         if let Some(l) = on_main()? {
-            return Ok(if is_flagged(&l) { flagged_on(&l, &no) } else { unflagged_on(&l) });
+            return Ok(if is_flagged(&l) { flagged_on(&l, &no, hand_line) } else { unflagged_on(&l, existing_hand.as_deref()) });
         }
         let held = format!("{}: {tip}", no.refusal());
         let next = match asked {
             Some(c) => format!("{} of {} is held, unless main takes it this moment", c.id.0, c.author),
             None => "it is not handed in yet: the door holds it when it comes, unless its author is of this family".into(),
         };
-        Ok((vec![held, next], true))
+        Ok((vec![held, next, hand_line], true))
+    }
+
+    /// Claims the cure hand on `tip` (or its change/landing) for `by`. Returns `(lines, true)` when `by` holds the hand
+    /// (first claim or idempotent re-claim), or `(vec![one line naming who has it], false)` when another seat already has it.
+    pub fn hand(&self, project: &Project, tip: &str, by: &str, time: &dyn Time) -> Result<(Vec<String>, bool), Fault> {
+        let room = self.room(&project.name)?;
+        let part = held(&room.enter).as_ref().map(|(_, part)| Arc::clone(part));
+        let _guard = held(&room.book);
+        let rows = room.log.after(0, usize::MAX)?;
+        let (tip, asked, landed_by_commit) = resolve_commit(&rows, project, tip)?;
+        let brought = part.as_ref().and_then(|p| p.brought(&tip).ok().flatten());
+        let landed = brought.or_else(|| landed_by_commit.cloned()).or_else(|| answered_at(&rows, &tip)).or_else(|| landed_at(&rows, &tip));
+        let oids = change_oids(&rows, &tip, asked, landed.as_ref());
+        let short = &tip.as_str()[..12];
+        let change_name = asked.map(|c| c.id.0.as_str()).or_else(|| landed.as_ref().map(|l| l.change.0.as_str()));
+        let label = change_name.map_or_else(|| short.to_owned(), |name| format!("{short} ({name})"));
+        let caller = seat_of(by);
+        if let Some(holder) = hand_of_change(&rows, &oids) {
+            if !holder.eq_ignore_ascii_case(caller) {
+                return Ok((vec![format!("hand: {holder} already has {label}")], false));
+            }
+            return Ok((vec![format!("hand: {holder} cures findings on {label}")], true));
+        }
+        let claim = words::Hand { tip: tip.clone(), by: by.to_owned() };
+        room.log.append(time.now_ms(), Event::Beat { part: "enter".into(), round: 0, did: words::say_hand(&claim), ended: None })?;
+        Ok((vec![format!("hand: {caller} cures findings on {label}")], true))
     }
 
     /// [withdraw], where no process stands for this project.
@@ -603,6 +694,11 @@ impl Desk {
     /// Takes one landed change out of main on a word. `name` is its id, or the start of its commit on main. The last of the
     /// answer are the changes that went with it.
     pub fn undo(&self, project: &Project, name: &str, because: &Because, parts: &Parts, time: &dyn Time) -> Result<(ChangeId, Entered, Vec<ChangeId>), Fault> {
+        self.undo_read_first(project, name, because, false, parts, time)
+    }
+
+    /// As [Self::undo], and when `read_first` is true holds the lane read-first until another family reads its next tip.
+    pub fn undo_read_first(&self, project: &Project, name: &str, because: &Because, read_first: bool, parts: &Parts, time: &dyn Time) -> Result<(ChangeId, Entered, Vec<ChangeId>), Fault> {
         let room = self.room(&project.name)?;
         let rows = room.log.after(0, usize::MAX)?;
         let name = &full_name(&rows, name)?;
@@ -612,7 +708,7 @@ impl Desk {
             None => {}
         }
         let (inside, id) = room.go_out(name, time)?;
-        let undone = room.part(project, parts)?.undo(&id, because)?;
+        let undone = room.part(project, parts)?.undo_read_first(&id, because, read_first)?;
         let Entered::Landed(by) = &undone else { return Ok((id, undone, Vec::new())) };
         let mut book = held(&room.book);
         let from = book.read_to;
@@ -628,11 +724,133 @@ impl Desk {
         let with = went_with(&rows, &id, &by.place.commit);
         Ok((id, undone, with))
     }
+
+    /// Whether the take-out `out_commit` held its lane read-first.
+    pub fn undo_held_read_first(&self, project: &Project, out_commit: &Oid) -> Result<bool, Fault> {
+        let rows = self.room(&project.name)?.log.after(0, usize::MAX)?;
+        Ok(undo_held_read_first(&rows, out_commit))
+    }
 }
 
 /// The family of a change's author now: by its record, else as it was handed in, else by the project's row.
 fn family_of_author(project: &Project, change: &Change, family_of: &dyn Fn(&str) -> Option<String>) -> String {
     project.family_of(&change.author, &family_of(&change.author).filter(|f| !is_unknown(f)).unwrap_or_else(|| change.author_family.clone()))
+}
+
+/// Resolves a commit SHA or prefix against asked tips, landed commits, and finding/hand beats in `rows`.
+fn resolve_commit<'a>(rows: &'a [Entry], project: &Project, tip: &str) -> Result<(Oid, Option<&'a Change>, Option<&'a Landed>), Fault> {
+    let sha = is_sha(tip);
+    let mut known: Vec<Oid> = Vec::new();
+    for e in rows {
+        match &e.event {
+            Event::Asked(c) => known.push(c.tip.clone()),
+            Event::Landed(l) if l.undoes.is_none() => known.push(l.place.commit.clone()),
+            Event::Beat { did, .. } => {
+                if let Some(h) = words::hand(did) {
+                    known.push(h.tip);
+                } else if let Some(n) = words::no(did) {
+                    known.push(n.tip);
+                }
+            }
+            _ => {}
+        }
+    }
+    let tips = fits(tip, known.iter());
+    if tips.len() > 1 {
+        return Err(two_fit(tip, &tips));
+    }
+    let asked = rows.iter().rev().find_map(|e| match &e.event {
+        Event::Asked(c) if sha && c.tip.as_str().starts_with(tip) => Some(c),
+        _ => None,
+    });
+    let landed_by_commit = rows.iter().rev().find_map(|e| match &e.event {
+        Event::Landed(l) if sha && l.undoes.is_none() && l.place.commit.as_str().starts_with(tip) => Some(l),
+        _ => None,
+    });
+    let beat_tip = if sha && asked.is_none() && landed_by_commit.is_none() {
+        known.into_iter().rev().find(|o| o.as_str().starts_with(tip))
+    } else {
+        None
+    };
+    let Some(resolved) = asked
+        .map(|c| c.tip.clone())
+        .or_else(|| landed_by_commit.map(|l| l.place.commit.clone()))
+        .or(beat_tip)
+        .or_else(|| Oid::try_from(tip.to_owned()).ok().filter(|_| sha))
+    else {
+        return Err(Fault(format!("{tip} is no commit handed in to {}. Next: name the whole commit, all 40 signs", project.name)));
+    };
+    Ok((resolved, asked, landed_by_commit))
+}
+
+/// Every commit OID belonging to the same change/landing as `tip` (both lane tip and landed merge commit).
+fn change_oids(rows: &[Entry], tip: &Oid, asked: Option<&Change>, landed: Option<&Landed>) -> HashSet<Oid> {
+    let mut oids = HashSet::from([tip.clone()]);
+    let mut change_id: Option<&ChangeId> = None;
+    if let Some(c) = asked {
+        oids.insert(c.tip.clone());
+        change_id = Some(&c.id);
+    }
+    if let Some(l) = landed {
+        oids.insert(l.place.commit.clone());
+        change_id = change_id.or(Some(&l.change));
+    }
+    if change_id.is_none() {
+        change_id = rows.iter().rev().find_map(|e| match &e.event {
+            Event::Landed(l) if l.undoes.is_none() && l.place.commit == *tip => Some(&l.change),
+            Event::Asked(c) if c.tip == *tip => Some(&c.id),
+            _ => None,
+        });
+    }
+    if let Some(id) = change_id {
+        for e in rows {
+            match &e.event {
+                Event::Asked(c) if c.id == *id => {
+                    oids.insert(c.tip.clone());
+                }
+                Event::Landed(l) if l.undoes.is_none() && l.change == *id => {
+                    oids.insert(l.place.commit.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    oids
+}
+
+/// Active cure holder for `oids` in log order: first `words::Hand` or `words::No` wins; a pre-land clean `Event::Read`
+/// clears a pre-land hold, and a post-land `Event::ReadAfter` with `fix: Some(_)` closes the finding hand.
+fn hand_of_change(rows: &[Entry], oids: &HashSet<Oid>) -> Option<String> {
+    let mut holder: Option<String> = None;
+    let mut landed_seen = false;
+    for e in rows {
+        match &e.event {
+            Event::Landed(l) if l.undoes.is_none() && oids.contains(&l.place.commit) => {
+                landed_seen = true;
+            }
+            Event::Beat { did, .. } => {
+                if let Some(h) = words::hand(did) {
+                    if oids.contains(&h.tip) && holder.is_none() {
+                        holder = Some(seat_of(&h.by).to_owned());
+                    }
+                } else if let Some(no) = words::no(did) {
+                    if oids.contains(&no.tip) && holder.is_none() {
+                        holder = Some(no.holder().to_owned());
+                    }
+                }
+            }
+            Event::Read { tip, .. } if oids.contains(tip) && !landed_seen => {
+                holder = None;
+            }
+            Event::ReadAfter { change, commits, fix: Some(_), .. }
+                if oids.contains(change) || commits.iter().any(|c| oids.contains(c)) =>
+            {
+                holder = None;
+            }
+            _ => {}
+        }
+    }
+    holder
 }
 
 enum Came<'a> {
@@ -672,7 +890,7 @@ impl Room {
             None => ChangeId(asked.branch.clone()),
             Some((change, _)) if by_itself && change.tip != asked.tip => return Ok(Came::Replaced),
             Some((change, State::Landed(landed))) if change.tip == asked.tip && !again => return Ok(Came::Answered(Box::new(change.clone()), Entered::Landed(landed.clone()))),
-            Some((change, State::Refused(why))) if change.tip == asked.tip && !again && (waited || !by_itself && book.owes(change, asked, now_ms)) => {
+            Some((change, State::Refused(why))) if change.tip == asked.tip && !again && (!asked.read_first || change.read_first) && (waited || !by_itself && book.owes(change, asked, now_ms)) => {
                 let (change, why) = (change.clone(), why.clone());
                 // Taken under the same lock that found it, so no second ask finds it too. One that waited may be gone
                 // itself by now: for it the time it took decides, in `enter`.
@@ -786,7 +1004,7 @@ pub fn withdraw(log: &dyn Log, name: &str, by: &str, now_ms: u64) -> Result<Stri
     let Some((asker, ..)) = bad.named().get(&change) else {
         return Err(Fault(format!("{} is not named to go out, so there is no undo of it to withdraw", change.0)));
     };
-    log.append(now_ms, Event::Stays { change: change.clone(), by: crate::engine::FALL_WORD.into(), since_ms: now_ms, why: format!("{}{by}", crate::bad::WITHDRAWN) })?;
+    log.append(now_ms, Event::Stays { change: change.clone(), by: crate::engine::FALL_WORD.into(), since_ms: now_ms, why: format!("{}{by}", crate::bad::WITHDRAWN), read_first: false })?;
     Ok(format!("withdrawn: the undo of {} that {asker} asked is not asked again, and it stays on main. A try that runs now may still finish", change.0))
 }
 
@@ -835,7 +1053,7 @@ pub fn to_undo<'a>(rows: &'a [Entry], name: &str, now_ms: u64) -> Result<Option<
         format!("{} by {}, {} min ago, {} files: {}", l.change.0, &l.place.commit.as_str()[..12], now_ms.saturating_sub(rows[*at].at_ms) / 60_000, l.touched.paths.len(), paths.join(" "))
     };
     let all: Vec<String> = on_main.iter().map(line).collect();
-    Err(Fault(format!("{name} is on main by {} landings, newest first: {}. Nothing goes out. Next, for the newest: fleet land undo {} WHY; for another one: its commit in that place", all.len(), all.join("; "), &newest.place.commit.as_str()[..12])))
+    Err(Fault(format!("{name} is on main by {} landings, newest first: {}. Nothing goes out. Next, for the newest: fleet land undo {} WHY; for another one: its commit in that place, and the later ones of its lane go out with it where they are few", all.len(), all.join("; "), &newest.place.commit.as_str()[..12])))
 }
 
 /// No branch name holds a "~", so branch~2 is the second change of that branch and nothing else.
@@ -879,12 +1097,29 @@ impl Book {
                 Event::Landed(l) => {
                     self.landed_commit_at_ms.entry(l.place.commit.clone()).or_insert(at_ms);
                     if l.undoes.is_none() {
+                        self.landed_tips.insert(l.place.commit.clone());
+                        if let Some((c, _)) = self.last.get(branch_of(&l.change)) {
+                            self.landed_tips.insert(c.tip.clone());
+                        }
                         self.landed_at_ms.insert(l.change.clone(), at_ms);
                         self.landed.insert(l.change.clone(), (l.clone(), None));
                         (l.change.clone(), State::Landed(Box::new(l.clone())))
                     } else {
                         continue;
                     }
+                }
+                Event::Read { tip, .. } => {
+                    if !self.landed_tips.contains(tip) {
+                        self.hand.remove(tip);
+                    }
+                    continue;
+                }
+                Event::ReadAfter { change, commits, fix: Some(_), .. } => {
+                    self.hand.remove(change);
+                    for c in commits {
+                        self.hand.remove(c);
+                    }
+                    continue;
                 }
                 Event::Refused { change, why, .. } => {
                     // One for want of a reader is judged anew at every ask (hand_in), which costs no check.
@@ -923,6 +1158,15 @@ impl Book {
                     if let Some((tip, words)) = words::could_not_tell(did) {
                         self.could_not_tell.insert(tip, words.to_owned());
                     }
+                    if let Some(h) = words::hand(did) {
+                        self.hand.entry(h.tip).or_insert_with(|| seat_of(&h.by).to_owned());
+                    }
+                    if let Some(no) = words::no(did) {
+                        let holder = no.holder().to_owned();
+                        self.no_refusal_hand.insert(no.refusal(), holder.clone());
+                        self.no_refusal_hand.insert(no.refusal_before(), holder.clone());
+                        self.hand.entry(no.tip).or_insert(holder);
+                    }
                     continue;
                 }
                 _ => continue,
@@ -950,6 +1194,14 @@ pub struct Undo {
     /// ONLY when the order carries the front's verified signature (`proved`). Hand orders and seats never carry this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owner: bool,
+}
+
+/// Whether the take-out commit `out_commit` held its lane read-first (via `--read-first` or a standing `--no`).
+pub fn undo_held_read_first(rows: &[Entry], out_commit: &Oid) -> bool {
+    rows.iter().any(|e| match &e.event {
+        Event::Beat { did, .. } => words::read_first_asked(did).is_some_and(|rf| rf.undo.as_ref() == Some(out_commit)),
+        _ => false,
+    })
 }
 
 /// What each change on its way waits for, by its id, in words and since when: a file beside the orders, written anew by the
@@ -1141,6 +1393,66 @@ fn stand_ready(store: &Path, url: &str) -> Result<(), Fault> {
     Ok(())
 }
 
+/// The ONE git setting the landing copy takes from the project's registered checkout: the repository's own allow file, which
+/// the commit's rung reads (`fleetd_gates commitguard rail_private_name HOST_ALLOW_KEY`) and the push's scan reads by the same
+/// key and the same rules (`checks/pushed.go hostAllowKey`). Both read only the repository's own config, so a name a project's
+/// checkout admits is lost where the landing runs unless its copy holds the key too. No other key is taken.
+const REGISTERED_SETTING: &str = "fab.privateNamesAllow";
+
+/// The setting [REGISTERED_SETTING] of a folder's own git config: None when it says nothing (exit 1), Err when it cannot be read.
+fn own_setting(at: &Path) -> Result<Option<String>, String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(QUIET_GIT).arg("-C").arg(at).args(["config", "--local", "--get", REGISTERED_SETTING]);
+    // Only --local is read, so neither GIT_CONFIG nor a user-wide setting speaks for the repository.
+    cmd.env_remove("GIT_CONFIG");
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"] {
+        cmd.env_remove(name);
+    }
+    let ran = child::bounded(&mut cmd, None, SETTING_WALL).map_err(|e| format!("git: {e}"))?;
+    match ran.code() {
+        Some(0) => Ok(Some(ran.out_text().trim().to_owned())),
+        Some(1) => Ok(None),
+        _ => Err("the folder's git config cannot be read".to_owned()),
+    }
+}
+
+/// Puts [REGISTERED_SETTING] of the project's registered checkout (`fleet projects`' record of it) into the landing copy's own
+/// config, and takes it out of the copy again when the checkout says it no more. Asked whenever the store is stood ready: at the
+/// engine's start, and again with every change handed in, so a value that changed there is followed here.
+///
+/// fail-open-allow: the copy is left as it stands when the registry names no checkout of the project, when that checkout does
+/// not read, or when its config says nothing at all. Every one of those admits nothing, which is what the landing already does
+/// with no key of its own, so nothing here ever widens what is admitted. The value is never written down and never said.
+fn follow_registered_setting(dir: &Path, store: &Path, project: &str) -> Result<(), Fault> {
+    let global = dir.join("_global");
+    let asked = right::checkout_at(&global, &fabhome::beside(dir), project);
+    let asked = asked.map_err(|why| Fault(format!("the landing copy keeps {} of the project's registered checkout: {why}", REGISTERED_SETTING)))?;
+    let value = match own_setting(&asked) {
+        Ok(value) => value,
+        // A checkout whose own config does not read keeps what the copy already has, so a lost setting is never the loss of it.
+        Err(_) => return Ok(()),
+    };
+    let now = own_setting(store).map_err(|why| Fault(format!("the landing copy's own git config: {why}")))?;
+    if value == now {
+        return Ok(());
+    }
+    match &value {
+        Some(value) => git(store, &["config".as_ref(), REGISTERED_SETTING.as_ref(), value.as_ref()])?,
+        None => {
+            let _ = git(store, &["config".as_ref(), "--unset-all".as_ref(), REGISTERED_SETTING.as_ref()]);
+            // Read the key back: an unset that did not take would leave the checkout's removal unheeded here, so it must be said.
+            // Only whether the key is still present is reported; its value never is.
+            if let Ok(Some(_)) = own_setting(store) {
+                eprintln!("land: the landing copy's {REGISTERED_SETTING} is STILL PRESENT after unset; the checkout removed it but the copy keeps it");
+                return Err(Fault(format!("the landing copy's {REGISTERED_SETTING} is still present after unset")));
+            }
+        }
+    }
+    // One line that it changed, never what changed: not the value, and never a row of the list.
+    eprintln!("land: the landing copy's {REGISTERED_SETTING} now stands as the project's registered checkout has it");
+    Ok(())
+}
+
 fn git(store: &Path, args: &[&std::ffi::OsStr]) -> Result<(), Fault> {
     let mut tries = 0;
     loop {
@@ -1224,6 +1536,8 @@ mod tests {
             undoes: undoes.map(|u| ChangeId(u.into())),
             unread: false,
             none_owed: None,
+            reader_ms: 0,
+            lines: None,
         }
     }
 
@@ -1246,6 +1560,7 @@ mod tests {
             guard: None,
             joins: BTreeMap::new(),
             publish_after: Default::default(),
+            reader_wait_ms: Default::default(),
             joined: Default::default(),
             readers: Default::default(),
             families: BTreeMap::new(),
@@ -1382,6 +1697,11 @@ mod tests {
         assert!(lines[1].contains("since 5 min"), "expected 5 min from first landed at 60_000, got: {}", lines[1]);
         // Desk::read appends Event::Read at last_seq + 1 and then refreshes room.book for at_ms.
         assert_eq!(held(&room.book).read_to, last_seq + 1, "Desk::read must refresh room.book incrementally instead of scanning log from 0");
+        room.log.append(200_000, Event::Landed(sample_landed("lane/a", '3', 1_000, None))).unwrap();
+        let before = room.log.after(0, usize::MAX).unwrap().len();
+        let why = desk.read(&project, oid('3').as_str(), "bob", &family, &FixedTime(360_000)).unwrap_err().0;
+        assert!(why.contains("this is the merge") && why.contains("lane/a") && why.contains(&format!("fleet land read {} WORDS", oid('a').as_str())), "{why}");
+        assert_eq!(room.log.after(0, usize::MAX).unwrap().len(), before, "a merge commit's read writes nothing");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1406,7 +1726,7 @@ mod tests {
         let other = Oid::try_from("ab".repeat(19) + "cd").unwrap();
         ask("lane/two", &other, 3_000);
         let rows = room.log.after(0, usize::MAX).unwrap().len();
-        let no = desk.no(&project, "abababa", "bob", "wrong", &family, &FixedTime(9_000));
+        let no = desk.no(&project, "abababa", "bob", "wrong", None, &family, &FixedTime(9_000));
         for why in [read("abababa").unwrap_err().0, no.unwrap_err().0] {
             assert!(why.contains(tip.as_str()) && why.contains(other.as_str()), "{why}");
         }
@@ -1516,17 +1836,20 @@ mod tests {
         room.log.append(2_000, Event::Landed(l1)).unwrap();
 
         // Same-family --no on a flagged landed change is refused.
-        let err = desk.no(&project, oid('a').as_str(), "ann2", "same fam", &family, &FixedTime(3_000)).unwrap_err();
+        let err = desk.no(&project, oid('a').as_str(), "ann2", "same fam", None, &family, &FixedTime(3_000)).unwrap_err();
         assert!(err.0.contains("this no does not count"), "{err:?}");
 
         // Cross-family --no by lane tip records a words::No finding and returns done = true.
-        let (lines, done) = desk.no(&project, oid('a').as_str(), "bob", "breaks guard", &family, &FixedTime(4_000)).unwrap();
+        let (lines, done) = desk.no(&project, oid('a').as_str(), "bob", "breaks guard", None, &family, &FixedTime(4_000)).unwrap();
         assert!(done, "flagged landed --no by tip must succeed: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("fleet land unread fix")), "must name unread fix: {lines:?}");
+        assert!(lines.iter().any(|l| l == "hand: bob cures this finding"), "first finding must name reader as hand: {lines:?}");
 
-        // Cross-family --no by landed merge commit prefix (12 hex chars) ALSO records a finding.
-        let (lines2, done2) = desk.no(&project, &oid('2').as_str()[..12], "carl", "merge breaks X", &family, &FixedTime(5_000)).unwrap();
+        // Cross-family --no by landed merge commit prefix (12 hex chars) ALSO records a finding,
+        // and tells the second reader in one line that bob already holds the hand.
+        let (lines2, done2) = desk.no(&project, &oid('2').as_str()[..12], "carl", "merge breaks X", None, &family, &FixedTime(5_000)).unwrap();
         assert!(done2, "flagged landed --no by landed commit prefix must succeed: {lines2:?}");
+        assert!(lines2.iter().any(|l| l == "hand: bob already has this finding"), "second reader must be told bob has it: {lines2:?}");
 
         let nos: Vec<words::No> = room
             .log
@@ -1541,8 +1864,10 @@ mod tests {
         assert_eq!(nos.len(), 2, "expected 2 recorded findings: {nos:?}");
         assert_eq!(nos[0].by, "bob");
         assert_eq!(nos[0].tip, oid('a'));
+        assert_eq!(nos[0].hand.as_deref(), Some("bob"));
         assert_eq!(nos[1].by, "carl");
         assert_eq!(nos[1].tip, oid('2'));
+        assert_eq!(nos[1].hand.as_deref(), Some("bob"));
 
         // 2. Ordinary unflagged landing on main: tip = 'b', merge commit = '3'.
         let c2 = sample_change("lane/plain", 'b', 6_000, None);
@@ -1550,13 +1875,70 @@ mod tests {
         room.log.append(6_000, Event::Asked(c2)).unwrap();
         room.log.append(7_000, Event::Landed(l2)).unwrap();
         for target in [oid('b').as_str(), &oid('3').as_str()[..12]] {
-            let (lines, done) = desk.no(&project, target, "bob", "late", &family, &FixedTime(8_000)).unwrap();
+            let (lines, done) = desk.no(&project, target, "bob", "late", None, &family, &FixedTime(8_000)).unwrap();
             assert!(!done, "unflagged landed --no ({target}) stays done=false: {lines:?}");
             let joined = lines.join(" ");
             assert!(joined.contains("a finding about it goes as a child commit"), "{joined}");
             assert!(joined.contains("fleet land unread fix"), "must also name unread fix: {joined}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: lost-data: a finding posted through `fleet land read` must name one cure hand
+    /// (reader by default, unless the author claimed it first), a second seat starting on it must
+    /// be told in one line who has it, and a blocking refusal must tell the author who has the hand.
+    #[test]
+    fn finding_has_one_hand_author_first_reader_first_second_seat_told_and_release() {
+        let dir = temp_home("finding-hand");
+        let (desk, project) = (Desk::new(&dir), sample_project());
+        let room = desk.room("p").unwrap();
+        let family = |s: &str| match s { "ann" => Some("claude".into()), "bob" => Some("gemini".into()), "carl" => Some("gpt".into()), _ => None };
+
+        // 1. Reader-first: bob posts --no -> bob holds hand; carl/ann refused in 1 line; blocking refusal names bob; pre-land clean read releases.
+        let c1 = sample_change("lane/r1", 'a', 1_000, None);
+        room.log.append(1_000, Event::Asked(c1.clone())).unwrap();
+        let (l, ok) = desk.no(&project, oid('a').as_str(), "bob", "breaks", None, &family, &FixedTime(1_100)).unwrap();
+        assert!(ok && l.iter().any(|x| x == "hand: bob cures this finding"), "{l:?}");
+        for who in ["carl", "ann"] {
+            let (l, ok) = desk.hand(&project, oid('a').as_str(), who, &FixedTime(1_200)).unwrap();
+            assert!(!ok && l.len() == 1 && l[0].contains("bob already has"), "{who}: {l:?}");
+        }
+        let r1 = words::No { tip: oid('a'), by: "bob".into(), family: "gemini".into(), why: "breaks".into(), hand: Some("bob".into()) }.refusal();
+        room.log.append(1_300, Event::Refused { change: c1.id.clone(), author: "ann".into(), why: Refusal::NotAllowed(r1) }).unwrap();
+        assert!(desk.beside(&c1, false).unwrap().iter().any(|x| x == "hand: bob already has this finding"));
+        room.log.append(1_400, Event::Read { tip: oid('a'), by: "bob".into(), family: "gemini".into() }).unwrap();
+        assert!(desk.hand(&project, oid('a').as_str(), "carl", &FixedTime(1_500)).unwrap().1);
+
+        // 2. Author-first: ann claims --hand before bob posts --no -> ann keeps hand; blocking refusal names ann.
+        let c2 = sample_change("lane/a1", 'b', 2_000, None);
+        room.log.append(2_000, Event::Asked(c2.clone())).unwrap();
+        assert!(desk.hand(&project, oid('b').as_str(), "ann", &FixedTime(2_100)).unwrap().1);
+        let (l, ok) = desk.no(&project, oid('b').as_str(), "bob", "misses", None, &family, &FixedTime(2_200)).unwrap();
+        assert!(ok && l.iter().any(|x| x == "hand: ann already has this finding"), "{l:?}");
+        let r2 = words::No { tip: oid('b'), by: "bob".into(), family: "gemini".into(), why: "misses".into(), hand: Some("ann".into()) }.refusal();
+        room.log.append(2_300, Event::Refused { change: c2.id.clone(), author: "ann".into(), why: Refusal::NotAllowed(r2) }).unwrap();
+        assert!(desk.beside(&c2, false).unwrap().iter().any(|x| x == "hand: ann cures this finding"));
+
+        // 3. Post-land tip + merge commit share one hand; ReadAfter fix releases; weekly doubles count collisions.
+        let (c3, l3) = (sample_change("lane/p1", 'c', 3_000, None), sample_landed("lane/p1", '4', 3_000, None));
+        room.log.append(3_000, Event::Asked(c3)).unwrap();
+        room.log.append(3_100, Event::Landed(l3)).unwrap();
+        assert!(desk.hand(&project, oid('c').as_str(), "bob", &FixedTime(3_200)).unwrap().1);
+        let (l, ok) = desk.hand(&project, &oid('4').as_str()[..12], "carl", &FixedTime(3_300)).unwrap();
+        assert!(!ok && l.len() == 1 && l[0].contains("bob already has"), "{l:?}");
+        room.log.append(3_400, Event::ReadAfter { change: oid('4'), commits: vec![oid('c')], by: "bob".into(), family: "gemini".into(), fix: Some(oid('9')), why: "cured".into() }).unwrap();
+        assert!(desk.hand(&project, &oid('4').as_str()[..12], "carl", &FixedTime(3_500)).unwrap().1);
+
+        let (mut l4, mut l5) = (sample_landed("lane/ca", '5', 4_000, None), sample_landed("lane/cb", '6', 5_000, None));
+        (l4.author, l5.author) = ("bob".into(), "carl".into());
+        l4.touched.paths.insert("src/a.rs".into());
+        l5.touched.paths.insert("src/a.rs".into());
+        room.log.append(4_000, Event::Landed(l4)).unwrap();
+        room.log.append(4_500, Event::Landed(l5)).unwrap();
+        assert!(desk.no(&project, oid('b').as_str(), "carl", "dup", None, &family, &FixedTime(4_600)).unwrap().1);
+        let d = words::finding_doubles_in_week(&room.log.after(0, usize::MAX).unwrap(), 5_000);
+        assert_eq!((d.findings, d.double_findings, d.double_cures), (4, 1, 1), "{d:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

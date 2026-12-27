@@ -75,6 +75,21 @@ pub type DotsFn = Arc<dyn Fn() -> Result<Vec<SeatDots>, String> + Send + Sync>;
 /// fleetd-chat depends on this crate, so the front binds it ([`SeatsDuty::bind_keeper`]).
 pub type KeeperFn = Arc<dyn Fn(&str) -> (bool, String) + Send + Sync>;
 
+pub const PAGE_WORDS: &str = "sign(s) on the Agents page are still there after";
+
+/// Whether `after` — the words after `[ACT] @<seat> ` — open this pass's stuck-sign page: the sign count leads,
+/// then [`PAGE_WORDS`]. The close door finds its asks by this alone, so no other pass's or sender's row is touched.
+pub fn stuck_page(after: &str) -> bool {
+    after
+        .trim_start()
+        .split_once(' ')
+        .is_some_and(|(count, rest)| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) && rest.starts_with(PAGE_WORDS))
+}
+/// Why the ask with these words is over, or `None` while it stands: the row's text and its chat stamp.
+pub type Over<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
+/// Ack, in `to`'s DM, each open ask of this pass that `over` says is over, with its why.
+pub type CloseAsks = Arc<dyn Fn(&str, &Over<'_>) -> Result<(), String> + Send + Sync>;
+
 /// The seat a stuck dot or a stuck stale binary is paged to: its own setting, else the estate's lead, else the trunk keeper's
 /// escalation seat.
 fn page_seat(s: &crate::bodies::Setting) -> Option<String> {
@@ -139,6 +154,12 @@ struct Recovered {
     paged: f64,
 }
 
+struct Paged {
+    to: String,
+    key: String,
+    text: String,
+}
+
 fn signs(rows: &[SeatDots], unread_tell: bool) -> BTreeMap<String, Bad> {
     let mut out = BTreeMap::new();
     for row in rows {
@@ -184,9 +205,12 @@ impl Watch {
         let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, num(&s, LOOK_KEY, LOOK_S));
         let unread_tell = on(&s, UNREAD_TELL_KEY);
         let path = self.duty.fleet_global().join(".state").join(RECORD);
-        let mut book: Map<String, Value> = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
-            None => Map::new(),
-            Some(doc) => doc.get("dots").and_then(Value::as_object).cloned().ok_or_else(|| format!("{RECORD} is not a seat-dots record"))?,
+        let (mut book, mut asks): (Map<String, Value>, Map<String, Value>) = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
+            None => (Map::new(), Map::new()),
+            Some(doc) => (
+                doc.get("dots").and_then(Value::as_object).cloned().ok_or_else(|| format!("{RECORD} is not a seat-dots record"))?,
+                doc.get("asks").and_then(Value::as_object).cloned().unwrap_or_default(),
+            ),
         };
         let mut out = Vec::new();
         match self.duty.keep_face_names() {
@@ -238,6 +262,8 @@ impl Watch {
                 book[&dot.key]["cured"] = json!(true);
             }
         }
+        // The gone marks of this look, kept for the ask close below even where `retain` drops the entry.
+        let gone: BTreeMap<String, f64> = book.iter().filter_map(|(key, e)| Some((key.clone(), e["gone"].as_f64()?))).collect();
         book.retain(|key, e| {
             bad.contains_key(key)
                 || match e["paged"].as_f64() {
@@ -249,6 +275,8 @@ impl Watch {
         let mut acted = false;
         // The keeper is asked once a look for a seat, whether one of its two signs is out or both.
         let mut keeper: BTreeMap<String, (bool, String)> = BTreeMap::new();
+        // Share one loaded GuideRender (settings, culture, constitution, pinned rules) across all `rules` remedies in this pass.
+        let mut guide_render: Option<crate::duty::GuideRender> = None;
         for (key, dot) in &bad {
             if !dot.red() && self.at_rest(&dot.seat, now) {
                 continue;
@@ -268,7 +296,7 @@ impl Watch {
                 let (counts, said) = keeper.entry(dot.seat.clone()).or_insert_with(|| self.ask_keeper(&dot.seat)).clone();
                 (counts, false, said)
             } else {
-                let (wrote, said) = self.remedy(&dot.seat, &dot.dot, tried == 0);
+                let (wrote, said) = self.remedy(dot, tried == 0, &mut guide_render);
                 (true, wrote, said)
             };
             acted |= wrote;
@@ -310,7 +338,11 @@ impl Watch {
         }
         if !stuck.is_empty() {
             match self.page(&stuck, &book, tries) {
-                Ok(to) => told.extend(stuck.iter().map(|dot| (*dot, "page", None, to.clone()))),
+                Ok(paged) => {
+                    told.extend(stuck.iter().map(|dot| (*dot, "page", None, paged.to.clone())));
+                    asks.insert(paged.key, json!({"to": paged.to, "text": paged.text, "since": now,
+                        "signs": stuck.iter().map(|dot| format!("{}/{}", dot.seat, dot.dot)).collect::<Vec<_>>()}));
+                }
                 Err(why) => self.why = Some(why),
             }
         }
@@ -326,7 +358,9 @@ impl Watch {
             if let Some(reason) = reason { book[&key]["held"] = json!(reason); }
             out.push((EVENT.to_owned(), key, json!({"seat": dot.seat, "dot": dot.dot, "action": action, "color": dot.color, "detail": dot.detail, "to": to})));
         }
-        keep_record(&path, &json!({"v": 1, "looked": now, "every": look_s, "dots": book})).map_err(|e| format!("{RECORD} not written ({e})"))?;
+        self.close_asks(&asks, &book, &gone);
+        asks.retain(|_, a| now - a["since"].as_f64().unwrap_or(now) < DAY_S);
+        keep_record(&path, &json!({"v": 1, "looked": now, "every": look_s, "dots": book, "asks": asks})).map_err(|e| format!("{RECORD} not written ({e})"))?;
         Ok(out)
     }
 
@@ -391,8 +425,8 @@ impl Watch {
             && !self.at_rest(seat, now)
     }
 
-    /// A guest's sign goes to its keeper: whoever let it in, else its project's lead. Never the page seat first: who
-    /// added it knows the person and the computer.
+    /// A guest's sign goes to the keeper of members ([`crate::told::members_holder`]), else whoever let it in, else its
+    /// project's lead. Never the page seat first.
     fn tell_keeper(&self, dot: &Bad, now: f64) -> Result<String, String> {
         let global = self.duty.fleet_global();
         let tell = self.seams.tell.as_ref().ok_or("no delivery is bound, so no keeper heard of its guest")?;
@@ -400,10 +434,10 @@ impl Watch {
         let record = register.get_map(&dot.seat).map_err(|e| format!("{}'s record did not read: {e}", dot.seat))?.unwrap_or_default();
         let other = |name: &String| !name.eq_ignore_ascii_case(&dot.seat);
         let setting = |key: &str| Some((self.seams.setting)(key)).filter(|v| !v.is_null());
-        let to = crate::told::added_by(global, &dot.seat)
+        let to = [crate::told::members_holder(global, now), crate::told::added_by(global, &dot.seat)].into_iter().flatten()
             .filter(|by| register.get_map(by).ok().flatten().is_some())
-            .and_then(|by| crate::lead::reached(global, self.duty.chat_dir(), &by, now))
-            .filter(other)
+            .filter_map(|by| crate::lead::reached(global, self.duty.chat_dir(), &by, now))
+            .find(other)
             .or_else(|| self.duty.lead_candidates(&record, &setting).into_iter().find(other))
             .or_else(|| page_seat(&self.seams.setting))
             .ok_or_else(|| format!("{} has a sign and no keeper: nobody who let it in, no lead", dot.seat))?;
@@ -413,7 +447,7 @@ impl Watch {
         } else {
             ("is not heard from", "look whether its computer and its session are up")
         };
-        let body = format!("[ACT] @{to} your guest {seat} {what}: {}. Please {then} (`fleet seat check {seat}`); this ends by itself.", dot.detail);
+        let body = format!("[ACT] @{to} the guest {seat} {what}: {}. Please {then} (`fleet seat check {seat}`); this ends by itself.", dot.detail);
         tell(&to, &body, &format!("bones/seat-dots/{}/{seat}", dot.dot)).map_err(|e| format!("{to} not reached about {seat} ({e})"))?;
         Ok(to)
     }
@@ -429,8 +463,13 @@ impl Watch {
 
     /// One dot's remedy, and what it said. False: nothing here can write it, so the look only reads it again.
     /// `first`: this dot's first try.
-    fn remedy(&self, seat: &str, dot: &str, first: bool) -> (bool, String) {
+    fn remedy(&self, bad: &Bad, first: bool, guide_render: &mut Option<crate::duty::GuideRender>) -> (bool, String) {
+        let (seat, dot) = (bad.seat.as_str(), bad.dot.as_str());
         match dot {
+            "rules" if bad.detail.contains(crate::guide::CUT_GUIDE_WORDS) => {
+                return (false, "its guide is over what its program reads: written again it is the same file, so the culture's guide text has to be denser".into())
+            }
+            "rules" if bad.detail.contains(crate::guide::NEXT_START_WORDS) => return (false, "its file is already written: the agent reads it at its next start".into()),
             "hooks" | "mcps" | "rules" | "skills" => {}
             SILENT_SIGN => return (false, "it ends by itself when the agent speaks".into()),
             CULTURE_SIGN => return (false, "the guest fetches today's bundle itself (its call \"culture\")".into()),
@@ -439,7 +478,7 @@ impl Watch {
             _ => return (false, "no command of fleet's mends this dot".into()),
         }
         match self.duty.seat_register().get_map(seat) {
-            Ok(Some(record)) => (true, self.mend(seat, dot, &record).unwrap_or_else(|why| format!("the remedy failed: {why}"))),
+            Ok(Some(record)) => (true, self.mend(seat, dot, &record, guide_render).unwrap_or_else(|why| format!("the remedy failed: {why}"))),
             Ok(None) => (false, "it has no record".into()),
             Err(e) => (false, format!("its record did not read: {e}")),
         }
@@ -471,10 +510,10 @@ impl Watch {
     }
 
     /// Write one dot's file again as a start of this seat writes it.
-    fn mend(&self, seat: &str, dot: &str, record: &Map<String, Value>) -> Result<String, String> {
+    fn mend(&self, seat: &str, dot: &str, record: &Map<String, Value>, guide_render: &mut Option<crate::duty::GuideRender>) -> Result<String, String> {
         let global = self.duty.fleet_global();
         match dot {
-            "rules" => Ok(match crate::duty::render_guide(&self.duty, seat, record, true)? {
+            "rules" => Ok(match crate::duty::render_guide_with(&self.duty, guide_render, seat, record, true)? {
                 Some(path) => format!("its guide was rendered again into {}", path.display()),
                 None => "its program gets no guide from fleet".into(),
             }),
@@ -512,7 +551,7 @@ impl Watch {
     }
 
     /// ONE row for every dot this look gave up on, so a break that takes a dot off every seat is one page.
-    fn page(&self, stuck: &[&Bad], book: &Map<String, Value>, tries: u64) -> Result<String, String> {
+    fn page(&self, stuck: &[&Bad], book: &Map<String, Value>, tries: u64) -> Result<Paged, String> {
         let entry = |dot: &Bad| &book[&format!("{}/{}", dot.seat, dot.dot)];
         let lines: Vec<String> = stuck.iter().map(|dot| {
             format!("{} {} is {}: {} (tried: {})", dot.seat, dot.dot, dot.color, dot.detail, entry(dot)["said"].as_str().unwrap_or("nothing"))
@@ -521,7 +560,26 @@ impl Watch {
                            stuck.len(), lines.join(" | "));
         let first = stuck[0];
         let key = format!("bones/seat-dots/stuck/{}/{}/{}/{}", first.seat, first.dot, entry(first)["since"].as_f64().unwrap_or(0.0) as i64, stuck.len());
-        page(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))
+        let to = page(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) stay bad, and {why}", stuck.len()))?;
+        Ok(Paged { text: format!("[ACT] @{to} {body}"), to, key })
+    }
+
+    fn close_asks(&mut self, asks: &Map<String, Value>, book: &Map<String, Value>, gone: &BTreeMap<String, f64>) {
+        let Some(close) = self.duty.ask_close().cloned() else { return };
+        let mut tos: BTreeSet<String> = asks.values().filter_map(|a| a["to"].as_str().map(str::to_owned)).collect();
+        if let Some(to) = page_seat(&self.seams.setting) {
+            tos.insert(to);
+        }
+        let mut failed = Vec::new();
+        for to in tos {
+            let over = |text: &str, _stamp: &str| ask_over(asks, book, gone, text);
+            if let Err(why) = close(&to, &over) {
+                failed.push(format!("{to}: {why}"));
+            }
+        }
+        if !failed.is_empty() {
+            self.why = Some(format!("a sign ask that is over did not close ({})", failed.join("; ")));
+        }
     }
     /// ONE row for the signs a setting holds back for one reason.
     fn tell_held(&self, reason: &str, dots: &[&Bad], book: &Map<String, Value>) -> Result<String, String> {
@@ -541,6 +599,49 @@ impl Watch {
         let key = format!("bones/seat-dots/green/{}/{}/{}/{}", first.seat, first.dot, first.paged as i64, recovered.len());
         tell_recovered(&self.seams, &body, &key).map_err(|why| format!("{} seat dot(s) returned to green, and {why}", recovered.len()))
     }
+}
+
+fn ask_over(asks: &Map<String, Value>, book: &Map<String, Value>, gone: &BTreeMap<String, f64>, text: &str) -> Option<String> {
+    let recorded = asks
+        .values()
+        .find(|a| a["text"].as_str() == Some(text))
+        .and_then(|a| a["signs"].as_array())
+        .map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>())
+        .filter(|signs| !signs.is_empty());
+    let signs = match recorded {
+        Some(signs) => signs,
+        None => named_in(text).into_iter().filter(|key| book.contains_key(key)).collect(),
+    };
+    if signs.is_empty() {
+        return None;
+    }
+    let mut said = Vec::with_capacity(signs.len());
+    for key in &signs {
+        said.push(format!("{key} since {}", hm(*gone.get(key)?)));
+    }
+    Some(format!("bones: every sign this ask names is gone ({})", said.join(", ")))
+}
+
+/// The `seat/dot` keys an ask's own lines name: each ` | ` part leads with `<seat> <dot> is <color>:`, the rest of
+/// its words being the sign's detail and what was tried.
+fn named_in(text: &str) -> Vec<String> {
+    let Some((_, lines)) = text.split_once("until they have been gone: ") else { return Vec::new() };
+    lines
+        .split(" | ")
+        .filter_map(|line| {
+            let mut words = line.split(" is ").next().unwrap_or("").split_whitespace();
+            match (words.next(), words.next(), words.next()) {
+                (Some(seat), Some(dot), None) => Some(format!("{seat}/{dot}")),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// `HH:MMZ` UTC of an epoch second, as the ack's why says since when a sign went.
+fn hm(epoch: f64) -> String {
+    fleetd_infra::time::UtcTimestamp::from_unix_parts(epoch.floor() as i64, 0)
+        .map_or_else(|| "?".into(), |t| format!("{}Z", &t.format_utc_seconds()[11..16]))
 }
 
 impl Pass for Watch {

@@ -1,8 +1,8 @@
 //! - nine green/yellow/red trait badges per seat (hooks, rules, skills, MCPs, carry, project, face, name, cred
-//! home), each read from the seat's own files, opened without following a symlink and bounded; the waiter badge;
-//! and the harness badge, the seat-harness pass's last reading against the board's lag bound ([`eval_harness`]); -
-//! a TEST seat's end date: a stopped test seat past it is archived into the archive book
-//! ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
+//!   home), each read from the seat's own files, opened without following a symlink and bounded; the waiter badge;
+//!   and the harness badge, the seat-harness pass's last reading against the board's lag bound ([`eval_harness`]);
+//! - a TEST seat's end date: a stopped test seat past it is archived into the archive book
+//!   ([fleetd_seats::record::archive_mark]), where the gatherer reads Archived, never a field on the seat record.
 
 pub use crate::backing::{read_face_book as faces, Faces};
 use crate::backing::{read_cached_bounded_bytes, ReadError};
@@ -265,6 +265,8 @@ fn eval_rules(
     match (err_seen, guide) {
         (Some(why), _) => badge("red", format!("rules file unreadable: {why}")),
         (None, Some(guide)) => badge("green", guide),
+        // Red only while a start would bring one: else the advice to relaunch cures nothing.
+        (None, None) if culture.writes_no_guide(seat, rec) => badge_standing("no rules file in its folders, and fleet's culture here writes no guide"),
         (None, None) => badge("red", "no rules file found in config_home/worktree"),
     }
 }
@@ -485,6 +487,25 @@ mod tests {
         json!({"seat": "fleet-alpha", "harness": harness, "cli": cli}).as_object().cloned().unwrap()
     }
 
+    /// A culture that writes no guide leaves no red that a relaunch would not cure; a guide really missing stays red.
+    #[test]
+    fn rules_are_red_only_where_a_start_would_write_them() {
+        let dir = tmp("rules-15434");
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let culture = Culture { guides: Some(fleetd_seats::guide::Reads {
+            culture: Some(dir.clone()), seats_dir: dir.join("seats"), user_home: dir.clone(),
+            vendor_files: vec!["opencode={seatdir}/opencode/config/fleet-seat-guide.md".into()], ..Default::default()
+        }), ..Default::default() };
+        let rec = rec("vendor-cli", "opencode");
+        let read = || eval_rules(("a", &rec), None, dir.join("work").to_str(), 1 << 20, &culture, None);
+        let none = read();
+        assert_eq!(none["standing"], json!(true), "{none}");
+        put(&dir.join("seat-guides/default.md"), "Work well.\n");
+        let missing = read();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missing["color"] == "red" && missing["detail"].as_str().unwrap().starts_with("no guide at"), "{missing}");
+    }
+
     #[test]
     fn rules_read_the_harness_file_first() {
         let dir = tmp("rules-order");
@@ -632,23 +653,23 @@ mod tests {
         let (base_ts, session) = (1_798_152_900.0, "sess-agy-1");
         let (counters, autoswitch) = (fleetd_seats::gather::counters_path(&root, session), root.join(".state/autoswitch.json"));
         let read = |started_at: f64, cfg: &Path, sess: Option<&str>| {
-            let mut m = json!({"seat": "fleet-demodc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
+            let mut m = json!({"seat": "fleet-demofc", "harness": "vendor-cli", "family": "gemini-agy", "agent_cmd": "/opt/bin/agy", "config_home": cfg, "started_at": started_at});
             if let Some(s) = sess { m["session"] = json!(s); }
-            traits("fleet-demodc", "fleet-demodc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
+            traits("fleet-demofc", "fleet-demofc", m.as_object().unwrap(), &root, &root, &Faces::Absent, &live)["cred_home"].clone()
         };
         let ended = base_ts + 200.0;
         let waiting = badge_standing("no turn yet on this login");
         put(&counters, &json!({"turn-ended-at": ended}).to_string());
-        put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": base_ts + 50.0}}}).to_string());
         // Finished turn newer than both started_at and autoswitch.json agy.<seat>.at -> green "worked at <time>".
         assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), json!({"color": "green", "detail": format!("worked at {}", fleetd_infra::time::epoch_ts_f64(ended))}));
         // Account switched at or after last turn -> badge_standing (not green).
         for at in [ended, ended + 10.0] {
-            put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": at}}}).to_string());
+            put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": at}}}).to_string());
             assert_eq!(read(base_ts + 100.0, &cred_dir, Some(session)), waiting);
         }
         // Restarted since last turn or no session known -> badge_standing.
-        put(&autoswitch, &json!({"agy": {"fleet-demodc": {"at": base_ts + 50.0}}}).to_string());
+        put(&autoswitch, &json!({"agy": {"fleet-demofc": {"at": base_ts + 50.0}}}).to_string());
         assert_eq!(read(ended + 5.0, &cred_dir, Some(session)), waiting);
         assert_eq!(read(base_ts + 100.0, &cred_dir, None), waiting);
         // Missing cred_home stays red even when a turn finished.
@@ -656,8 +677,8 @@ mod tests {
         // Non-agy harness stays unchanged.
         let claude_dir = root.join("claude-home");
         put(&claude_dir.join("settings.json"), "{}");
-        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demorb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
-        assert_eq!(traits("fleet-demorb-claude", "fleet-demorb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
+        let claude_rec: Map<String, Value> = json!({"seat": "fleet-demosb-claude", "harness": "claude-native", "config_home": claude_dir}).as_object().cloned().unwrap();
+        assert_eq!(traits("fleet-demosb-claude", "fleet-demosb-claude", &claude_rec, &root, &root, &Faces::Absent, &live)["cred_home"], json!({"color": "green", "detail": "cred_home verified (settings.json)"}));
         let _ = fs::remove_dir_all(&root);
     }
 }

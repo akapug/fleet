@@ -129,7 +129,7 @@ pub fn serve(call: &Call<'_>, args: &[String]) -> CliAnswer {
         let whose = match counted_agent(call) {
             Some(agent) => format!("for agent {agent} this session"),
             None if counted_checkout(call).is_some() => "in this checkout".to_owned(),
-            None => "this session, its helpers included".to_owned(),
+            None => "this session, its helpers included (how many of them were yours is not recorded)".to_owned(),
         };
         lines.push(format!("[fleet {}] RETRY STOP: this exact refusal already fired {} times {whose} \u{2014} retrying it \
                             unchanged cannot pass; the door is the one the refusal names.", args.guard, repeat.unwrap_or(0)));

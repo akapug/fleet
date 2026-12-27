@@ -130,7 +130,7 @@ fn lines(doc: &Value, extra: &[(&str, &Value)]) -> Vec<Line> {
             guard: "idle agents and unanswered messages are chased",
             fires: fact_count(wait),
             why: why(wait),
-            note: "counted: the jobs waiting now".to_owned(),
+            note: "counted now, not this week: the jobs waiting now".to_owned(),
         },
         Line {
             rule: "Don't ship it dead.",

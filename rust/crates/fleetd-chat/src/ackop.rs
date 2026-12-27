@@ -220,6 +220,14 @@ fn shape_ok(field: &str, v: &str) -> bool {
     }
 }
 
+/// Does row `m`'s text name row `aid` (8 signs, printed in full as 8 to 12 signs)?
+fn names_row(m: &Row, aid: &str) -> bool {
+    let want = aid.to_lowercase();
+    rstr_or(m, "text", "")
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .any(|t| t.len() >= want.len() && t.len() <= 12 && t.to_lowercase().starts_with(&want))
+}
+
 type EvidencePairs = Vec<(String, String)>;
 
 fn ev_get<'a>(ev: &'a [(String, String)], key: &str) -> Option<&'a str> {
@@ -262,6 +270,23 @@ pub fn evidence_words(ev: &[(String, String)]) -> String {
         let v = ev_get(ev, field).filter(|v| !v.is_empty())?;
         Some(if *field == "task" { task_named(v) } else { format!("{field} {v}") })
     }).collect::<Vec<_>>().join(", ")
+}
+
+/// The row's own words for an ack answer: its text past the address lead (the leading `@names` and the `[ACT]`/`[FYI]`
+/// mark, `tags::lead_end`), laundered and clipped to 80 exactly as the note beside it is (`clip` + `launder`).
+fn row_words(m: &Row) -> String {
+    let cs: Vec<char> = rstr_or(m, "text", "").chars().collect();
+    clip(&launder(cs[crate::tags::lead_end(&cs)..].iter().collect::<String>().trim()), 80)
+}
+
+/// `{sender}: "{the row's words}"` for an ack answer; the sender alone when the row carries no words of its own.
+fn ack_row_label(m: &Row) -> String {
+    let words = row_words(m);
+    if words.is_empty() {
+        launder(rstr_or(m, "from", "?"))
+    } else {
+        format!("{}: \"{}\"", launder(rstr_or(m, "from", "?")), words)
+    }
 }
 
 /// `unchanged.said`.
@@ -631,8 +656,17 @@ impl Acker<'_> {
             .flatten()
     }
 
-    /// `ack.py _checked_evidence`.
-    fn checked_evidence(&self, ev: &[(String, String)], mine: &[String]) -> Result<(), String> {
+    /// The id a row replies to, when it names one.
+    fn reply_parent(m: &Row) -> Option<String> {
+        m.get("reply_to")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+
+    /// `ack.py _checked_evidence`. `asks` are the rows this evidence closes: a `--reply` that is itself a
+    /// reply must answer one of them (that ask's id standing in the replied-to row), never a third row's ask.
+    fn checked_evidence(&self, ev: &[(String, String)], mine: &[String], asks: &[(String, Row)]) -> Result<(), String> {
         for (flag, field) in EVIDENCE {
             if let Some(v) = ev_get(ev, field).filter(|v| !shape_ok(field, v)) {
                 let what = match field {
@@ -647,12 +681,24 @@ impl Acker<'_> {
             let seat_hint = mine.first().map(String::as_str).unwrap_or("");
             match crate::locate::locate_rows_for_seat(self.store, &[reply.to_string()], "ack", seat_hint).into_iter().next() {
                 Some(Ok((rid, room))) => {
-                    let from = self.row_of(&rid, &room).and_then(|m| rstr(&m, "from").map(str::to_string)).unwrap_or_default();
+                    let row = self.row_of(&rid, &room);
+                    let from = row.as_ref().and_then(|m| rstr(m, "from").map(str::to_string)).unwrap_or_default();
                     if !mine.iter().any(|n| recipient_matches(n, &from)) {
                         return Err(format!(
                             "--reply {reply} is a row by {}; the evidence a done carries is a row you wrote",
                             seat_label(if from.is_empty() { "?" } else { &from })
                         ));
+                    }
+                    // A row that is no reply at all answers nothing, so it owes no id.
+                    if let (Some(m), Some(parent)) = (row.as_ref(), row.as_ref().and_then(Self::reply_parent)) {
+                        for (_, ask) in asks {
+                            let aid = short_id(&row_id(ask));
+                            if parent != row_id(ask) && !names_row(m, &aid) {
+                                return Err(format!(
+                                    "--reply {reply} answers {parent}, not {aid}: reply to {parent}, or ack {aid} with a row naming {aid}"
+                                ));
+                            }
+                        }
                     }
                 }
                 Some(Err(e)) => return Err(format!("--reply {reply}: {e}")),
@@ -793,7 +839,7 @@ impl Acker<'_> {
         }
         let mut words = String::new();
         let evidence = if !evidence.is_empty() && state == "done" {
-            self.checked_evidence(&evidence, &mine)?;
+            self.checked_evidence(&evidence, &mine, &asks)?;
             words = evidence_words(&evidence);
             note = Some(format!("evidence: {words}{}", note.as_deref().map(|n| format!("; {n}")).unwrap_or_default()));
             evidence
@@ -865,7 +911,7 @@ impl Acker<'_> {
     /// Validate evidence pairs (`reply`, `sha`, `task`) against the same shape and authorship checks as `chat.ack`.
     pub(crate) fn validate_evidence(&self, ev: &[(String, String)], seat: &str) -> Result<(), String> {
         let mine = mine_names(self.store, seat);
-        self.checked_evidence(ev, &mine)
+        self.checked_evidence(ev, &mine, &[])
     }
 
     /// Settle an addressed row as `done` on an additive reaction (`chat.react`), reusing `chat.ack`'s
@@ -939,7 +985,7 @@ impl Acker<'_> {
             });
         }
         let (words, note_text) = if !evidence.is_empty() {
-            self.checked_evidence(evidence, &mine)?;
+            self.checked_evidence(evidence, &mine, std::slice::from_ref(&(room.to_string(), target.clone())))?;
             let w = evidence_words(evidence);
             let n = format!("evidence: {w}; react {emoji}");
             (w, n)
@@ -1021,11 +1067,24 @@ impl Acker<'_> {
         let quoted = note.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!(": \"{}\"", clip(&launder(n), 80))).unwrap_or_default();
         let in_acks = if targets.len() > 1 { format!(" in {rows} ack{}", if rows == 1 { "" } else { "s" }) } else { String::new() };
         let already = if targets.len() > written.len() { format!(" ({} already acked)", targets.len() - written.len()) } else { String::new() };
-        lines.push(format!(
-            "fleet chat: acked {what} {lbl}{quoted}{in_acks}{already} — {} watch{} it leave \u{60}fleet chat pending\u{60}",
+        let tail = format!(
+            " — {} watch{} it leave \u{60}fleet chat pending\u{60}",
             senders.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(", "),
             if senders.len() == 1 { "es" } else { "" }
-        ));
+        );
+        let head = format!("fleet chat: acked {what} {lbl}{quoted}{in_acks}{already}");
+        // The answer carries the row it closed, so a seat that acked the wrong id sees what it settled and not only
+        // who sent it. ONE row names it on the answer itself; several get one short line each, at most 5.
+        if targets.len() == 1 {
+            lines.push(format!("{head}, {}{tail}", ack_row_label(targets[0])));
+            return (lines, told, 0);
+        }
+        lines.push(format!("{head}{tail}"));
+        for (i, m) in targets.iter().enumerate().take(5) {
+            let more =
+                if targets.len() > 5 && i == 4 { format!(" — and {} more", targets.len() - 5) } else { String::new() };
+            lines.push(format!("fleet chat: acked {} {lbl}, {}{more}", short_id(&row_id(m)), ack_row_label(m)));
+        }
         (lines, told, 0)
     }
 }

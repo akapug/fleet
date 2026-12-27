@@ -497,6 +497,15 @@ impl<'a> SpecReader<'a> {
         if let Some(map) = self.map {
             for name in std::iter::once(spec.key).chain(spec.was.iter().copied()) {
                 if let Some(v) = crate::settings_until::over(map, name, self.now) {
+                    if let SpecKind::Words { default, .. } = spec.kind {
+                        let base: Vec<String> = default.iter().map(|s| (*s).to_owned()).collect();
+                        if let Some(merged) = crate::settings_keyed::resolve_delta(&base, v) {
+                            let resolved = Value::Array(merged.into_iter().map(Value::String).collect());
+                            if spec.kind.admissible(&resolved) {
+                                return resolved;
+                            }
+                        }
+                    }
                     if spec.kind.admissible(v) {
                         return v.clone();
                     }

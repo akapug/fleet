@@ -103,6 +103,19 @@ fn authored_doc(global: &Path) -> Result<Option<Map<String, Value>>, String> {
     read_obj(&authored_path(global))
 }
 
+/// The projects whose light the owner set red, by name: every authored entry of the name says so (`fleet projects state`).
+/// Err when the authored file does not read. Who asks whether a project is paused asks `fleetd_tasks::health::paused`.
+pub fn red_lights(global: &Path) -> Result<BTreeSet<String>, String> {
+    let doc = authored_doc(global)?.unwrap_or_default();
+    let mut lights: std::collections::BTreeMap<&str, bool> = Default::default();
+    for (key, entry) in doc.get("projects").and_then(Value::as_object).into_iter().flatten() {
+        // A name that stands at a second place carries that place's stamp ([`stamped`]).
+        let name = key.split_once('/').map_or(key.as_str(), |(name, _)| name);
+        *lights.entry(name).or_insert(true) &= entry.pointer("/state/colour").and_then(Value::as_str) == Some("red");
+    }
+    Ok(lights.into_iter().filter(|(_, red)| *red).map(|(name, _)| name.to_owned()).collect())
+}
+
 /// A directory's (real path, dev, inode), or None when it is not an absolute directory.
 pub(crate) fn dir_location(path: &str) -> Option<(String, u64, u64)> {
     use std::os::unix::fs::MetadataExt;

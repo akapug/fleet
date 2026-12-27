@@ -651,13 +651,14 @@ pub(crate) fn old_red_sentence(main: &Value, now: f64, zone: &fleetd_infra::time
 /// " of fleet": whose main a reading is of; nothing where the answer named no project.
 fn of_project(r: &Value) -> String { match s(r, "project") { "" => String::new(), name => format!(" of {name}") } }
 
-/// Whether main is red, since when and why, and what the day's red minutes count, said before the readings.
+/// Whether main is red, since when and why, and what the day's red minutes count, said before the readings: the
+/// sentence that always stands in sight, and the rest.
 /// The way in keeps a change out only for a test that does not already fail on main (fleetd-land enter/returns.rs), and the
 /// suites run behind it, so a red main turns nobody away.
-pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: &fleetd_infra::time::Zone) -> String {
+pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: &fleetd_infra::time::Zone) -> (String, String) {
     let row = |key: &str| readings.iter().find(|r| r["bar_key"] == json!(key));
     let main = readings.iter().find_map(|r| r.get("main")).unwrap_or(&Value::Null);
-    let mut out = main_sentence(main, now, zone);
+    let mut out = String::new();
     if main["tests"].as_u64().is_some_and(|n| n > 0) {
         let names: String = main["detail"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|t| format!("<li><code>{}</code></li>", esc(t))).collect();
         if !names.is_empty() { let _ = write!(out, "<details><summary>Which tests</summary><ul class=\"lines\">{names}</ul></details>"); }
@@ -667,10 +668,10 @@ pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: 
     }
     if let Some((red, r)) = row("goal.main.red_minutes_24h_max").and_then(|r| Some((r["value"].as_u64()?, r))) {
         let of = r["of_minutes"].as_u64().map_or_else(String::new, |n| format!(" of the {n} that were watched"));
-        let goal = r["bar_value"].as_f64().map_or_else(String::new, |n| format!(" The goal is at most {n}."));
+        let goal = r["bar_value"].as_f64().map_or_else(String::new, |n| format!(" The goal is at most {n} minutes."));
         let _ = write!(out, "<p>In the last 24 hours at least one test{} was failing on main for {red} minutes{of}.{goal}</p>", esc(&of_project(r)));
     }
-    out
+    (main_sentence(main, now, zone), out)
 }
 
 /// A reading's name in words a stranger knows; its own name is the cell's title.
@@ -1493,8 +1494,21 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
 
 // ------------------------------------------------------------------ Shared HTML table renderer
 
+fn goal_with_unit(key: Option<&str>, n: f64) -> String {
+    let num = if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") };
+    match key {
+        Some("goal.bar.app_psi_max_pct" | "goal.bar.main_cover_min_pct") => format!("{num}%"),
+        Some("goal.main.red_minutes_24h_max" | "stack.land.p50_max_min") => format!("{num} min"),
+        Some("goal.main.lands_per_day_min") => format!("{num} / 24h"),
+        Some("goal.main.release_proof_max_age_h" | "goal.bar.vm_boot_max_age_h") => format!("{num} h"),
+        Some("stack.hub.resident_growth_mb_h") => format!("{num} MB/h"),
+        Some("stack.hub.births_per_s_bar") => format!("{num} / s"),
+        _ => num,
+    }
+}
+
 /// Render a list of operational readings as one phone-friendly HTML table:
-/// Reading, Status pill (`PASS`/`FAIL`/`UNKNOWN`/`OWNER'S CALL`), Value, Goal (with setting key). `withheld` is whether
+/// Reading, Status pill (`PASS`/`not right`/`UNKNOWN`/`OWNER'S CALL`), Value, Goal (with setting key). `withheld` is whether
 /// the page took texts off for a reader without a session (crate::signed).
 pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String {
     /// The one word for the last column, on every table of readings.
@@ -1521,8 +1535,10 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
             // No value and no reason is no verdict.
             _ if value.is_none() => ("warn", "UNKNOWN"),
             None if r.get("unset") == Some(&Value::Bool(true)) => ("", "NOT SET UP"),
+            // A row whose words a visitor cannot read bears no green PASS: the verdict is theirs to sign in for.
+            Some(true) if value.as_deref() == Some(SIGN_IN) => ("warn", "UNKNOWN"),
             Some(true) => ("ok", "PASS"),
-            Some(false) => ("bad", "FAIL"),
+            Some(false) => ("bad", "not right"),
             None if owners_act => ("", "OWNER'S CALL"),
             None => ("warn", "UNKNOWN"),
         };
@@ -1533,7 +1549,7 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
         };
         let bar_text = match (r.get("bar_key"), bar(r)) {
             // A goal printed elsewhere on the page is read here too, and a key's name says nothing beside hidden words.
-            (_, Some(b)) if b == SIGN_IN => r.get("bar_value").and_then(Value::as_f64).map_or_else(|| SIGN_IN.to_owned(), |n| n.to_string()),
+            (k, Some(b)) if b == SIGN_IN => r.get("bar_value").and_then(Value::as_f64).map_or_else(|| SIGN_IN.to_owned(), |n| goal_with_unit(k.and_then(Value::as_str), n)),
             (Some(Value::String(k)), Some(b)) => format!("{b} ({k})"),
             (Some(Value::String(k)), None) => k.clone(),
             (_, b) => b.unwrap_or("none").to_owned(),
@@ -1560,6 +1576,7 @@ mod tests {
     #[test]
     fn a_withheld_value_never_reads_as_a_verdict() {
         let rows = json!([{"label": "kept", "value": 3, "ok": true, "bar": "under 5"}, {"label": "hidden", "value": "main is red, says a seat", "ok": false, "bar": "a green main"},
+            {"label": "secret", "value": "all is well, says a seat", "ok": true, "bar": "a green main"},
             {"label": "dark", "value": null, "ok": null, "why": "the log did not read", "bar": "a log"}, {"label": "bare", "value": null, "ok": true, "why": null, "bar": null}]);
         let draw = |rows: &Value, signed_in: bool| {
             let mut data = crate::backing::PageData::ready(Vec::new(), Map::from_iter([("release_readings".to_owned(), rows.clone())]));
@@ -1568,7 +1585,7 @@ mod tests {
         };
         let row = |html: &str, label: &str| html.split("<tr>").find(|r| r.contains(&format!("<b>{label}</b>"))).unwrap().to_owned();
         let (stranger, owner) = (draw(&rows, false), draw(&rows, true));
-        for (label, says) in [("kept", ["PASS", ">3<"]), ("hidden", ["FAIL", "sign in to read it"]), ("dark", ["UNKNOWN", "sign in to read it"]), ("bare", ["UNKNOWN", "not read, and no reason was given"])] {
+        for (label, says) in [("kept", ["PASS", ">3<"]), ("hidden", ["not right", "sign in to read it"]), ("secret", ["UNKNOWN", "sign in to read it"]), ("dark", ["UNKNOWN", "sign in to read it"]), ("bare", ["UNKNOWN", "not read, and no reason was given"])] {
             assert!(says.iter().all(|w| row(&stranger, label).contains(w)), "{label}: {stranger}");
         }
         assert!(row(&owner, "dark").contains("not read: the log did not read") && row(&owner, "bare").contains("UNKNOWN"), "{owner}");
@@ -1831,7 +1848,7 @@ mod tests {
             });
             read_land_readings(&src, Some(&op), 1_800_000_000.0, &[json!({"land_project": "mine", "project": "fleet"})]).0
         };
-        let words = |rows: &[Value]| main_in_words(rows, false, 1_800_000_000.0, &fleetd_infra::time::Zone::utc());
+        let words = |rows: &[Value]| <[String; 2]>::from(main_in_words(rows, false, 1_800_000_000.0, &fleetd_infra::time::Zone::utc())).concat();
         let count = |rows: &[Value]| rows.iter().find(|r| r["bar_key"] == "goal.main.lands_per_day_min").cloned().unwrap();
         let main = |project: &str, tests: u64, check: bool, red_min: u64| {
             let state = if tests > 0 || check { "red" } else { "green" };

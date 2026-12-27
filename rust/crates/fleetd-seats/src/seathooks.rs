@@ -367,7 +367,7 @@ pub(crate) fn holds_guard(record: &Map<String, Value>, settings: &Map<String, Va
 }
 
 pub const ARTIFACT_ROOT_KEY: &str = "seats.artifact_root";
-pub const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+pub use fleetd_infra::release_estate::ESTATE_ROOT_KEY;
 pub const HOOK_SOCK_KEY: &str = "release.follow.hook_sock";
 pub(crate) const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 pub(crate) const HOOK_SOCK_LEGACY_KEY: &str = "release.follow.hook_sock";

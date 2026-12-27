@@ -6,7 +6,7 @@ use fleetd_chat::store::{dm_room, ChatStore, DM_PREFIX};
 use fleetd_chat::{cursor, delivery};
 use fleetd_infra::wait::{Signal, Waiter};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -27,6 +27,10 @@ pub const SEAT_TTL_S: f64 = 120.0;
 pub const QUIET_TTL_S: f64 = fleetd_chat::boundary::QUIET_TTL_S;
 /// `chat_delivery.SETTLES_KEPT`: latest boundary passes retained in the entry's `settles` ring.
 pub const SETTLES_KEPT: usize = 8;
+pub const HELPER_COMMENT_MAX_CHARS: usize = 1500;
+/// Effect op advancing a headless helper's delivered task-row comment cursor once its answer settles.
+pub const HELPER_ROW_SEEN_OP: &str = "helper_row_comments_seen";
+const HELPER_ROW_CACHE_MAX: usize = 256;
 
 /// One boundary as the pass reads it.
 pub struct BoundaryAsk<'a> {
@@ -104,6 +108,8 @@ pub struct Boundary<'a> {
     pub now: f64,
     /// The hook call's payload (`tool_name`, `tool_input`, `tool_response`) for `boundary.discharge`.
     pub payload: Option<&'a Map<String, Value>>,
+    pub helper_agent: Option<&'a str>,
+    pub tasks: Option<&'a Arc<fleetd_tasks::Tasks>>,
 }
 
 /// `publish.entry_path`: `<global>/.state/rulehost/chat-delivery/<sha256(harness)[:32]>.json`.
@@ -174,6 +180,330 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
             answer.effects.push(effect);
         }
     }
+    if !matches!(answer.verdict, RuleVerdict::CannotDecide { .. } | RuleVerdict::Refuse { .. }) {
+        if let Some((note, effect)) = helper_row_comments(call) {
+            if let Some(text) = note {
+                match &mut answer.verdict {
+                    RuleVerdict::Note { text: existing } => {
+                        existing.push_str("\n\n");
+                        existing.push_str(&text);
+                    }
+                    _ => answer.verdict = RuleVerdict::Note { text },
+                }
+            }
+            answer.effects.push(effect);
+        }
+    }
+}
+
+
+#[derive(Clone, Debug)]
+struct HelperRowCursor {
+    watermark: f64,
+    seen: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct HelperRowCache {
+    entries: HashMap<PathBuf, HelperRowCursor>,
+    order: VecDeque<PathBuf>,
+}
+
+impl HelperRowCache {
+    fn get(&self, path: &Path) -> Option<HelperRowCursor> {
+        self.entries.get(path).cloned()
+    }
+
+    fn put(&mut self, path: PathBuf, cursor: HelperRowCursor) {
+        if !self.entries.contains_key(&path) {
+            while self.order.len() >= HELPER_ROW_CACHE_MAX {
+                if let Some(old) = self.order.pop_front() {
+                    self.entries.remove(&old);
+                }
+            }
+            self.order.push_back(path.clone());
+        }
+        self.entries.insert(path, cursor);
+    }
+}
+
+fn helper_row_cache() -> &'static Mutex<HelperRowCache> {
+    static CACHE: OnceLock<Mutex<HelperRowCache>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Cursor file for one headless helper session's delivered task-row comments.
+pub fn helper_row_seen_path(global_dir: &Path, session: &str, helper_agent: &str, row_id: &str) -> PathBuf {
+    let key = fleetd_infra::crypto::sha256_hex(format!("{session}\0{helper_agent}\0{row_id}").as_bytes());
+    global_dir
+        .join(".state")
+        .join("rulehost")
+        .join("helper-row-comments")
+        .join(format!("{}.json", &key[..32]))
+}
+
+fn load_helper_cursor(path: &Path) -> Option<HelperRowCursor> {
+    if let Some(held) = helper_row_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+        return Some(held);
+    }
+    let raw = fleetd_infra::fs::read_regular(path).ok()?;
+    let doc: Value = serde_json::from_slice(&raw).ok()?;
+    let watermark = doc.get("watermark").and_then(Value::as_f64).filter(|t| t.is_finite())?;
+    let seen: BTreeSet<String> = doc
+        .get("seen")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    let cur = HelperRowCursor { watermark, seen };
+    helper_row_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), cur.clone());
+    Some(cur)
+}
+
+/// Identifies one headless helper session's task-row comment cursor under `<global>/.state/rulehost/helper-row-comments`.
+pub(crate) struct HelperRowKey<'a> {
+    pub(crate) session: &'a str,
+    pub(crate) helper_agent: &'a str,
+    pub(crate) row_id: &'a str,
+}
+
+fn helper_row_seen_effect(
+    key: HelperRowKey<'_>,
+    watermark: f64,
+    seen: &BTreeSet<String>,
+    only_if_absent: bool,
+) -> Effect {
+    Effect {
+        op: HELPER_ROW_SEEN_OP.into(),
+        args: json!({
+            "session": key.session,
+            "helper_agent": key.helper_agent,
+            "row_id": key.row_id,
+            "watermark": watermark,
+            "seen": seen.iter().collect::<Vec<_>>(),
+            "only_if_absent": only_if_absent,
+        }),
+    }
+}
+
+/// Persist and cache a headless helper's delivered task-row comment cursor once its answer settles.
+pub(crate) fn commit_helper_row_seen(
+    global_dir: &Path,
+    key: HelperRowKey<'_>,
+    watermark: f64,
+    seen: Vec<String>,
+    only_if_absent: bool,
+    file_mode: u32,
+) -> Result<(), String> {
+    if !watermark.is_finite() {
+        return Err("helper_row_comments_seen: non-finite watermark".into());
+    }
+    if key.session.is_empty() || key.helper_agent.is_empty() || key.row_id.is_empty() {
+        return Err("helper_row_comments_seen: session, helper_agent, and row_id must be non-empty".into());
+    }
+    let path = helper_row_seen_path(global_dir, key.session, key.helper_agent, key.row_id);
+    let next = {
+        let mut cache = helper_row_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let existing = cache.get(&path).or_else(|| {
+            let raw = fleetd_infra::fs::read_regular(&path).ok()?;
+            let doc: Value = serde_json::from_slice(&raw).ok()?;
+            let wm = doc.get("watermark").and_then(Value::as_f64).filter(|t| t.is_finite())?;
+            let s: BTreeSet<String> = doc
+                .get("seen")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                .unwrap_or_default();
+            Some(HelperRowCursor { watermark: wm, seen: s })
+        });
+        if only_if_absent && existing.is_some() {
+            if let Some(cur) = existing {
+                cache.put(path, cur);
+            }
+            return Ok(());
+        }
+        let merged = match existing {
+            Some(cur) if cur.watermark > watermark => cur,
+            Some(mut cur) if cur.watermark == watermark => {
+                cur.seen.extend(seen);
+                cur
+            }
+            _ => HelperRowCursor { watermark, seen: seen.into_iter().collect() },
+        };
+        cache.put(path.clone(), merged.clone());
+        merged
+    };
+    let doc = json!({
+        "v": 1,
+        "watermark": next.watermark,
+        "seen": next.seen.iter().collect::<Vec<_>>(),
+    });
+    let bytes = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
+    crate::settle::atomic_write_no_sync(&path, &bytes, file_mode).map_err(|e| e.to_string())
+}
+
+fn is_private_row(row: &Map<String, Value>) -> bool {
+    row.get("private").is_some_and(|v| render::truthy(Some(v)))
+        || row.get("visibility").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("private"))
+        || row.get("scope").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("private"))
+}
+
+fn comment_at(c: &Map<String, Value>) -> Option<f64> {
+    let parse = |v: &Value| {
+        v.as_f64()
+            .filter(|t| t.is_finite())
+            .or_else(|| v.as_str().and_then(fleetd_tasks::clock::parse_stamp))
+    };
+    c.get("at").and_then(parse).or_else(|| c.get("ts").and_then(parse))
+}
+
+fn comment_by_self(c: &Map<String, Value>, helper_agent: &str) -> bool {
+    let eq = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case(helper_agent))
+    };
+    eq(c.get("helper")) || eq(c.get("by"))
+}
+
+fn comment_fingerprint(by: &str, text: &str) -> String {
+    fleetd_infra::crypto::sha256_hex(format!("{by}\0{text}").as_bytes())[..16].to_owned()
+}
+
+fn comments_at_or_after(row: &Map<String, Value>, helper_agent: &str, at: f64) -> BTreeSet<String> {
+    if is_private_row(row) {
+        return BTreeSet::new();
+    }
+    row.get("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .filter(|c| !is_private_row(c) && !comment_by_self(c, helper_agent))
+        .filter_map(|c| {
+            let ts = comment_at(c)?;
+            if ts < at {
+                return None;
+            }
+            let text = c.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+            let by = c.get("by").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("unknown");
+            Some(comment_fingerprint(by, text))
+        })
+        .collect()
+}
+
+fn format_helper_comments(row_id: &str, body: &str) -> String {
+    if body.chars().count() <= HELPER_COMMENT_MAX_CHARS {
+        return body.to_owned();
+    }
+    let suffix = format!("... [truncated; full row: fab task show {row_id}]");
+    let keep = HELPER_COMMENT_MAX_CHARS.saturating_sub(suffix.chars().count());
+    let head: String = body.chars().take(keep).collect();
+    format!("{head}{suffix}")
+}
+
+pub fn seed_helper_row_start(
+    global_dir: &Path,
+    session: &str,
+    seat: &str,
+    helper_agent: &str,
+    tasks: Option<&Arc<fleetd_tasks::Tasks>>,
+    now: f64,
+) -> Option<Effect> {
+    if session.is_empty() || seat.is_empty() || helper_agent.is_empty() || !now.is_finite() {
+        return None;
+    }
+    let row_id = fleetd_seats::duty::helper_row(helper_agent, seat)?;
+    let path = helper_row_seen_path(global_dir, session, helper_agent, &row_id);
+    let seen = tasks
+        .and_then(|t| t.row_nonblocking(&row_id).ok().flatten())
+        .map(|row| comments_at_or_after(&row, helper_agent, now))
+        .unwrap_or_default();
+    let cur = HelperRowCursor { watermark: now, seen: seen.clone() };
+    let mut cache = helper_row_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.get(&path).is_none() {
+        cache.put(path, cur);
+    }
+    drop(cache);
+    Some(helper_row_seen_effect(HelperRowKey { session, helper_agent, row_id: &row_id }, now, &seen, true))
+}
+
+pub fn helper_row_comments(call: &Boundary<'_>) -> Option<(Option<String>, Effect)> {
+    let helper_agent = call.helper_agent.map(str::trim).filter(|s| !s.is_empty())?;
+    if call
+        .payload
+        .and_then(|p| p.get("agent_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|a| !a.eq_ignore_ascii_case(helper_agent))
+    {
+        return None;
+    }
+    let seat = call.seat.filter(|s| !s.is_empty())?;
+    let session = call
+        .harness
+        .filter(|s| !s.is_empty())
+        .or_else(|| call.session.filter(|s| !s.is_empty()))?;
+    let row_id = fleetd_seats::duty::helper_row(helper_agent, seat)?;
+    let tasks = call.tasks?;
+    let row = tasks.row_nonblocking(&row_id).ok().flatten()?;
+    if is_private_row(&row) {
+        return None;
+    }
+    let path = helper_row_seen_path(call.global_dir, session, helper_agent, &row_id);
+    let Some(cursor) = load_helper_cursor(&path) else {
+        if !call.now.is_finite() {
+            return None;
+        }
+        let seed_seen = comments_at_or_after(&row, helper_agent, call.now);
+        return Some((None, helper_row_seen_effect(HelperRowKey { session, helper_agent, row_id: &row_id }, call.now, &seed_seen, true)));
+    };
+    let mut picked: Vec<(f64, String, String, String)> = Vec::new();
+    for c in row
+        .get("comments")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+    {
+        if is_private_row(c) || comment_by_self(c, helper_agent) {
+            continue;
+        }
+        let Some(text) = c.get("text").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(at) = comment_at(c) else { continue };
+        let by = c
+            .get("by")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let fp = comment_fingerprint(by, text);
+        if at > cursor.watermark || (at == cursor.watermark && !cursor.seen.contains(&fp)) {
+            picked.push((at, by.to_owned(), text.to_owned(), fp));
+        }
+    }
+    if picked.is_empty() {
+        return None;
+    }
+    let mut new_watermark = cursor.watermark;
+    let mut new_seen = cursor.seen;
+    for (at, _, _, fp) in &picked {
+        if *at > new_watermark {
+            new_watermark = *at;
+            new_seen.clear();
+            new_seen.insert(fp.clone());
+        } else if *at == new_watermark {
+            new_seen.insert(fp.clone());
+        }
+    }
+    let body = picked
+        .iter()
+        .map(|(_, by, text, _)| format!("[fleet row {row_id}] new comment by {by}: {text}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rendered = format_helper_comments(&row_id, &body);
+    Some((Some(rendered), helper_row_seen_effect(HelperRowKey { session, helper_agent, row_id: &row_id }, new_watermark, &new_seen, false)))
 }
 
 /// `chat_delivery.publish`: the conversation's entry, as an after effect. None where Python publishes nothing: no
@@ -1080,6 +1410,8 @@ mod tests {
             now: 1000.0,
             payload: Some(&payload),
             tool_use_id: None,
+            helper_agent: None,
+            tasks: None,
         };
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");

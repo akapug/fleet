@@ -208,7 +208,7 @@ func chatWaitRefusal(seen map[string]bool, seat, waiter string) string {
 const chatBeaconLeaseMS = 1_800_000
 
 // chatWarmArm is the WARM beacon's arm, in the words fleetd's own texts use (fleetd-seats wake::waiters::beacon_arm): a
-// follower held by a Monitor, whose rows arrive as its events, re-armed only when the Monitor reports its timeout.
+// follower held by a Monitor, whose rows arrive as its events, re-armed at its timeout or when a hook line asks.
 func chatWarmArm(seat string) string {
 	return "Monitor(command: \"fleet chat wait --seat " + seat + " --replace --follow\", description: \"inbox beacon\", timeout_ms: " +
 		strconv.Itoa(chatBeaconLeaseMS) + ")"

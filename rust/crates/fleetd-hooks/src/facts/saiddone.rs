@@ -42,18 +42,24 @@ impl Acts {
 
 /// Try answering `saiddone.turn` from a suffix window. Returns `None` only when the window was
 /// truncated AND no turn boundary was found inside it, signalling the caller to widen the window.
-fn eval_turn_window(raw: &[u8], truncated: bool, acts: Option<&Acts>, final_window: bool) -> Option<Value> {
+fn eval_turn_window(
+    raw: &[u8],
+    truncated: bool,
+    acts: Option<&Acts>,
+    final_window: bool,
+    owner_ctx: Option<(&Path, &BTreeMap<String, Value>, Option<&str>)>,
+) -> Option<Value> {
     let lines = tail_slices(raw, truncated);
     if is_agy(&lines) {
         if !truncated || final_window {
-            return Some(agy_turn(&lines, acts));
+            return Some(agy_turn_with_owner(&lines, acts, owner_ctx));
         }
         let has_opener = lines.iter().rev().any(|line| {
             contains(line, b"\"USER_INPUT\"") && load(line).is_some_and(|d| type_is(&d, "USER_INPUT"))
         });
-        return has_opener.then(|| agy_turn(&lines, acts));
+        return has_opener.then(|| agy_turn_with_owner(&lines, acts, owner_ctx));
     }
-    let val = claude_turn(&lines, acts);
+    let val = claude_turn_with_owner(&lines, acts, owner_ctx);
     if !val.is_null() || !truncated || final_window {
         Some(val)
     } else {
@@ -68,6 +74,8 @@ pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
         return Err(want.into());
     };
     let acts = (args.get("whole") != Some(&Value::Bool(true))).then(|| Acts::of(&ctx.settings));
+    let session = ctx.payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let owner_ctx = Some((ctx.global_dir.as_path(), ctx.settings.as_ref(), session));
     let path = Path::new(path_str);
     let scan_u64 = scan.max(0) as u64;
     if scan_u64 == 0 {
@@ -81,7 +89,7 @@ pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
         let raw = &full[skip..];
         let truncated = warm.file_start.saturating_add(skip as u64) > 0;
         let final_window = !truncated || take as u64 >= scan_u64;
-        if let Some(val) = eval_turn_window(raw, truncated, acts.as_ref(), final_window) {
+        if let Some(val) = eval_turn_window(raw, truncated, acts.as_ref(), final_window, owner_ctx) {
             return Ok(val);
         }
         tried = take as u64;
@@ -95,7 +103,7 @@ pub(super) fn read_turn(ctx: &LiveFactContext, args: &Value) -> Result<Value, St
             return Ok(Value::Null);
         };
         let final_window = !tail.truncated || want_bytes >= scan_u64;
-        if let Some(val) = eval_turn_window(tail.as_slice(), tail.truncated, acts.as_ref(), final_window) {
+        if let Some(val) = eval_turn_window(tail.as_slice(), tail.truncated, acts.as_ref(), final_window, owner_ctx) {
             return Ok(val);
         }
         tried = want_bytes;
@@ -123,17 +131,32 @@ const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
 pub fn read_clock_sentence_due_at(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let text = args.as_str().ok_or("saiddone.clock_due_at wants the promise's sentence")?;
     let dir = zone_setting(ctx, "clock.zoneinfo_dir", ZONEINFO_DIR);
-    let name = zone_setting(ctx, "clock.zone", "UTC");
+    let name = super::seat::live_setting(ctx, "clock.zone")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text("clock.zone"));
     let zone = Zone::load(Path::new(&dir), &name).unwrap_or_else(|_| Zone::utc());
     let now = UtcTimestamp::now().map(|t| t.unix_parts().0).unwrap_or(ctx.now_epoch as i64);
+    Ok(clock_due_at_in(&zone, text, now).map_or(Value::Null, |at| Value::from(at as f64)))
+}
+
+/// The instant `text` names, read at `now` in `zone`: the next time its clock face comes round. A stated time has one
+/// face a day; a bare hour has two ("by 3:30" said at noon is this afternoon). A time that has gone by and is said of
+/// `today` ("the count began at 10:59 AM today") reports the past and names no instant.
+fn clock_due_at_in(zone: &Zone, text: &str, now: i64) -> Option<i64> {
+    let (utc_marked, hours, stated) = named_hour(text)?;
+    // A time carrying `Z`/`UTC` names UTC, so the owner's zone is not read for it: the wall is UTC's own. Built only
+    // for a marked time, so the everyday path allocates nothing.
+    let utc = utc_marked.then(Zone::utc);
+    let zone = utc.as_ref().unwrap_or(zone);
     let (y, m, d) = zone.date_at(now);
     let midnight = days_from_civil(y, m, d) * 86_400;
-    let Some(hours) = named_hour(text) else { return Ok(Value::Null) };
-    let mut want = zone.wall_to_utc(midnight + hours);
-    if want < now {
-        want = zone.wall_to_utc(midnight + 86_400 + hours);
-    }
-    Ok(Value::from(want as f64))
+    let at = |seconds: i64| zone.wall_to_utc(midnight + seconds);
+    let other_half = (!stated).then(|| hours + 12 * 3600);
+    [Some(hours), other_half].into_iter().flatten().map(at).find(|&t| t >= now).or_else(|| {
+        let low = text.to_ascii_lowercase();
+        let today = low.split(|c: char| !c.is_ascii_alphanumeric() && c != '\'' && c != '’').any(|w| w == "today");
+        (!today).then(|| at(86_400 + hours))
+    })
 }
 
 /// A `clock.*` setting read as owned text: `live_setting` hands back the settings document's own `Value`, so its
@@ -145,21 +168,22 @@ fn zone_setting(ctx: &LiveFactContext, key: &str, fallback: &str) -> String {
         .unwrap_or_else(|| fallback.to_owned())
 }
 
-/// The seconds past the zone's midnight `text` names, or none when it names no clock time.
+/// The seconds past the midnight of the zone the sentence's own marker names, whether that is one moment a day (an
+/// am/pm, a 24-hour hour, a `Z`/`UTC`, noon, midnight) or a bare hour of either half ("by 3:30", "6 o'clock"), or none
+/// when it names no clock time.
 ///
 /// A digit run is an hour only when it carries a clock marker — an am/pm, `o'clock`, `:MM`, or a trailing `Z`/`UTC`
 /// (`saiddone.time_pattern`'s own spellings) — so a task number ("task/77", "at 11 files"), a version ("1.2") and a
 /// span ("in 3 days") read as no time, and the promise is reminded as today rather than at a guess. `noon` and
-/// `midnight` are the words themselves. The hour rolls to the next one at or after now (`outbound_due_at`'s and
-/// `reset_said`'s roll), read in the zone in force at the candidate, as Python's
+/// `midnight` are the words themselves. The instant is read in the zone in force at the candidate, as Python's
 /// `datetime(..., tzinfo=ZoneInfo(zone)).timestamp()` reads it (`Zone::wall_to_utc`, fold=0).
-fn named_hour(text: &str) -> Option<i64> {
+fn named_hour(text: &str) -> Option<(bool, i64, bool)> {
     let low = text.to_ascii_lowercase();
     if low.contains("noon") {
-        return Some(12 * 3600);
+        return Some((false, 12 * 3600, true));
     }
     if low.contains("midnight") {
-        return Some(0);
+        return Some((false, 0, true));
     }
     let bytes = low.as_bytes();
     let mut at = 0;
@@ -187,24 +211,31 @@ fn named_hour(text: &str) -> Option<i64> {
             }
         }
         let rest = &low[tail..];
+        let utc = rest.starts_with('z') || rest.starts_with("utc");
+        // Under 12 with no leading zero, the digits alone do not say which half of the day. A `Z`/`UTC` marker says
+        // it does: that spelling is a 24-hour clock, one moment a day, never "either half" rolled twelve hours on.
+        let stated = utc || value >= 12 || low[at..end].starts_with('0');
         if let Some(minutes) = minutes {
-            let hour = if rest.starts_with("pm") || rest.starts_with("p.m") {
-                (value % 12) + 12
+            let (hour, stated) = if rest.starts_with("pm") || rest.starts_with("p.m") {
+                ((value % 12) + 12, true)
             } else if rest.starts_with("am") || rest.starts_with("a.m") {
-                value % 12
+                (value % 12, true)
             } else {
-                value
+                (value, stated)
             };
-            return Some(hour * 3600 + minutes * 60);
+            return Some((utc, hour * 3600 + minutes * 60, stated));
         }
         if rest.starts_with("pm") || rest.starts_with("p.m") {
-            return Some(((value % 12) + 12) * 3600);
+            return Some((false, ((value % 12) + 12) * 3600, true));
         }
-        if rest.starts_with("am") || rest.starts_with("a.m") || rest.starts_with("o'clock") {
-            return Some((value % 12) * 3600);
+        if rest.starts_with("am") || rest.starts_with("a.m") {
+            return Some((false, (value % 12) * 3600, true));
         }
-        if value < 24 && (rest.starts_with('z') || rest.starts_with("utc")) {
-            return Some(value * 3600);
+        if rest.starts_with("o'clock") {
+            return Some((false, (value % 12) * 3600, value > 12));
+        }
+        if value < 24 && utc {
+            return Some((true, value * 3600, true));
         }
         at = end;
     }
@@ -415,16 +446,74 @@ fn agy_row(d: &PyJson, acts: Option<&Acts>, opens: bool) -> Value {
     ]))
 }
 
+fn agy_user_words(content: &str) -> &str {
+    const OPEN: &str = "<USER_REQUEST>";
+    const CLOSE: &str = "</USER_REQUEST>";
+    match content.find(OPEN) {
+        Some(i) => {
+            let rest = &content[i + OPEN.len()..];
+            match rest.find(CLOSE) {
+                Some(j) => rest[..j].trim(),
+                None => rest.trim(),
+            }
+        }
+        None => content.trim(),
+    }
+}
+
+fn agy_opener_is_owner(
+    opener: &PyJson,
+    global: &Path,
+    settings: &BTreeMap<String, Value>,
+    session: Option<&str>,
+) -> bool {
+    if !type_is(opener, "USER_INPUT") {
+        return false;
+    }
+    let raw = py_str_or_empty(opener.get("content"));
+    let words = agy_user_words(&raw);
+    if words.is_empty()
+        || crate::settle::owner_provenance::opens_a_machine_envelope(words)
+        || crate::settle::owner_provenance::poster_mark(words)
+        || crate::settle::owner_provenance::upkeep_prompt(words, settings)
+        || words.starts_with("You are a headless helper")
+    {
+        return false;
+    }
+    let at = opener.get("created_at").and_then(PyJson::as_str);
+    // Fail closed: `fleet_typed_words` returns `None` when a send ledger did not read or a blind send
+    // fell in the window; unproven words are never promoted to owner promises.
+    crate::settle::owner_provenance::Ledgers::new(global, settings).fleet_typed_words(words, at, session) == Some(false)
+}
+
 /// The agy records the rule reads its turn from: from the newest USER_INPUT on, or all of them when none is there. Under
 /// `acts`, from the newest record that opens a turn on, and none when none opens.
+#[cfg(test)]
 fn agy_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
+    agy_turn_with_owner(lines, acts, None)
+}
+
+fn agy_turn_with_owner(
+    lines: &[&[u8]],
+    acts: Option<&Acts>,
+    owner_ctx: Option<(&Path, &BTreeMap<String, Value>, Option<&str>)>,
+) -> Value {
     let start = lines.iter().enumerate().rev().find_map(|(i, raw)| {
         contains(raw, b"\"USER_INPUT\"").then(|| load(raw)).flatten().filter(|d| type_is(d, "USER_INPUT")).map(|d| (i, d))
     });
     let (mut out, mut prev, mut opened) = (Vec::new(), None, false);
+    let mut opener_is_owner = false;
     let mut take = |d: PyJson| {
-        let opens = acts.is_some() && agy_opens(&d, prev.as_ref());
-        if opens { out.clear(); opened = true; }
+        let opens_turn = agy_opens(&d, prev.as_ref());
+        let opens = acts.is_some() && opens_turn;
+        if opens {
+            out.clear();
+            opened = true;
+        }
+        if opens_turn {
+            opener_is_owner = owner_ctx
+                .is_some_and(|(global, settings, session)| agy_opener_is_owner(&d, global, settings, session));
+        }
         if opened || acts.is_none() { out.push(agy_row(&d, acts, opens)); }
         prev = Some(d);
     };
@@ -434,12 +523,25 @@ fn agy_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
             if let Some(d) = load(raw).filter(|d| AGY_TYPES.iter().any(|t| type_is(d, t))) { take(d); }
         }
     }
-    Value::Object(Map::from_iter([("agy".into(), Value::Array(out))]))
+    let mut obj = Map::from_iter([("agy".into(), Value::Array(out))]);
+    if opener_is_owner {
+        obj.insert("to_owner".into(), Value::Bool(true));
+    }
+    Value::Object(obj)
 }
 
 /// The newest main-chain Claude Code turn in `lines` (`promises.turn` without its `final`, which the rule reads from
 /// the parts).
+#[cfg(test)]
 fn claude_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
+    claude_turn_with_owner(lines, acts, None)
+}
+
+fn claude_turn_with_owner(
+    lines: &[&[u8]],
+    acts: Option<&Acts>,
+    owner_ctx: Option<(&Path, &BTreeMap<String, Value>, Option<&str>)>,
+) -> Value {
     // Non-opener lines parsed during the backward opener scan (e.g. huge `tool_result` records carrying `"type":"user"`),
     // kept in descending index order so the forward turn walk reuses them instead of double-parsing.
     let (mut parsed_suffix, mut start) = (Vec::<(usize, Option<PyJson>)>::new(), None);
@@ -493,10 +595,30 @@ fn claude_turn(lines: &[&[u8]], acts: Option<&Acts>) -> Value {
     }
     let prompt_id = if truthy(opener.get("promptId")) { opener.get("promptId") } else { opener.get("uuid") };
     let prompt = content_text(opener.get("message").and_then(|m| m.get("content")));
-    Value::Object(Map::from_iter([
+    let to_owner = owner_ctx.is_some_and(|(global, settings, _)| {
+        let ledgers = crate::settle::owner_provenance::Ledgers::new(global, settings);
+        if matches!(to_json(&opener), Value::Object(obj) if ledgers.is_proven_owner(&obj)) {
+            return true;
+        }
+        let opener_session = opener.get("sessionId").and_then(PyJson::as_str);
+        lines.iter().skip(i + 1).any(|raw| {
+            contains(raw, b"\"queued_command\"")
+                && matches!(
+                    load(raw).map(|d| to_json(&d)),
+                    Some(Value::Object(obj))
+                        if opener_session.is_none_or(|s| obj.get("sessionId").and_then(Value::as_str) == Some(s))
+                            && ledgers.delivered_owner(&obj).is_some()
+                )
+        })
+    });
+    let mut obj = Map::from_iter([
         ("prompt_id".into(), json(prompt_id)), ("prompt".into(), Value::String(prompt)),
         ("parts".into(), Value::Array(parts)), ("results".into(), Value::Object(results)),
-    ]))
+    ]);
+    if to_owner {
+        obj.insert("to_owner".into(), Value::Bool(true));
+    }
+    Value::Object(obj)
 }
 
 #[cfg(test)]
@@ -766,25 +888,61 @@ mod tests {
     #[test]
     fn a_clock_time_with_minutes_keeps_its_meridian() {
         let h = 3600;
-        for (text, want) in [
-            ("first at 4:30 PM", 16 * h + 30 * 60),
-            ("at 12:30 AM", 30 * 60),
-            ("at 12:30 PM", 12 * h + 30 * 60),
-            ("readings at 11:15 pm", 23 * h + 15 * 60),
-            ("at 4:30", 4 * h + 30 * 60),
-            // No meridian: the clock of 24 hours, as it stands.
-            ("at 14:30", 14 * h + 30 * 60),
-            ("at 12:30", 12 * h + 30 * 60),
-            ("at 6 PM", 18 * h),
-            ("at 9 am", 9 * h),
-            ("tonight's 6 o'clock", 6 * h),
-            ("by noon", 12 * h),
+        let read = |t: &str| named_hour(t);
+        for (text, want, stated) in [
+            ("first at 4:30 PM", 16 * h + 30 * 60, true),
+            ("at 12:30 AM", 30 * 60, true),
+            ("at 12:30 PM", 12 * h + 30 * 60, true),
+            ("readings at 11:15 pm", 23 * h + 15 * 60, true),
+            // No meridian: a bare hour under 12 is either half of the day; 12 and past, or a leading zero, is one.
+            ("at 4:30", 4 * h + 30 * 60, false),
+            ("at 04:30", 4 * h + 30 * 60, true),
+            ("at 14:30", 14 * h + 30 * 60, true),
+            ("at 12:30", 12 * h + 30 * 60, true),
+            ("at 6 PM", 18 * h, true),
+            ("at 9 am", 9 * h, true),
+            ("tonight's 6 o'clock", 6 * h, false),
+            ("by noon", 12 * h, true),
         ] {
-            assert_eq!(named_hour(text), Some(want), "{text:?} read as {:?}", named_hour(text));
+            assert_eq!(read(text), Some((false, want, stated)), "{text:?} read as {:?}", named_hour(text));
+        }
+        for (text, marked, secs) in [
+            ("Flash builds it, GLM reviews it, I land it, and I look for it at 19:30Z.", true, 19 * h + 30 * 60),
+            ("clockdag is live since 17:37 UTC", true, 17 * h + 37 * 60),
+            ("at 4:30Z", true, 4 * h + 30 * 60),
+            ("the last land since 06:36Z", true, 6 * h + 36 * 60),
+            ("I look for it at 19:30Z.", true, 19 * h + 30 * 60),
+            ("I'll fix it at 15:00 UTC.", true, 15 * h),
+        ] {
+            assert_eq!(read(text), Some((marked, secs, true)), "{text:?} read as {:?}", named_hour(text));
         }
         // A digit run carrying no clock marker is no time at all, so the promise is reminded as today.
         for text in ["task/77", "at 11 files", "in 3 days", "version 1.2"] {
             assert_eq!(named_hour(text), None, "{text:?} must read as no time");
+        }
+    }
+
+    #[test]
+    fn a_time_read_out_of_a_sentence_is_the_next_one_its_clock_shows() {
+        let zone = Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap();
+        let wall = |day: i64, h: i64, m: i64| zone.wall_to_utc((days_from_civil(2026, 12, 25) + day) * 86_400 + h * 3600 + m * 60);
+        let utc = Zone::utc();
+        let uwall = |day: i64, h: i64, m: i64| utc.wall_to_utc((days_from_civil(2026, 12, 25) + day) * 86_400 + h * 3600 + m * 60);
+        let noon = wall(0, 12, 6);
+        for (now, text, want) in [
+            (noon, "I'll have two concrete ideas by 3:30.", Some(wall(0, 15, 30))),
+            (wall(0, 13, 28), "I've asked for it to be running by 2:00", Some(wall(0, 14, 0))),
+            (wall(0, 9, 0), "ideas by 3:30", Some(wall(0, 15, 30))),
+            (wall(0, 2, 0), "ideas by 3:30", Some(wall(0, 3, 30))),
+            (wall(0, 16, 0), "ideas by 3:30", Some(wall(1, 3, 30))),
+            (wall(0, 22, 0), "I will check it at 9 AM.", Some(wall(1, 9, 0))),
+            // Read in Pacific this answered wall(1, 15, 0): eight hours late.
+            (wall(0, 16, 0), "I'll fix it at 15:00Z.", Some(uwall(1, 15, 0))),
+            (wall(0, 9, 0), "I look for it at 8:00Z.", Some(uwall(1, 8, 0))),
+            (wall(0, 17, 53), "The page count only began at 10:59 AM today, so I'll decide on 12-31.", None),
+            (wall(0, 8, 0), "I'll post today's count at 9 AM.", Some(wall(0, 9, 0))),
+        ] {
+            assert_eq!(clock_due_at_in(&zone, text, now), want, "{text:?} said at {now}");
         }
     }
 

@@ -181,7 +181,7 @@ impl Default for FactCaps {
             ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10),
             ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10), ("shared.tracked", 4 << 10),
             ("git.ignored", 1 << 10), ("git.tracked", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
-            ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("chat.inbox", 64 << 10),
+            ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("stop.turn_owner", 64), ("chat.inbox", 64 << 10),
             ("chat.beacon", 16 << 10),
             ("stop.reply_data", 256 << 10), ("seat.of", 1 << 10),
             ("seat.chat_name", 1 << 10), ("seat.chat_session", 1 << 10), ("sessionstart.answer", 8 << 10), ("compaction.carry", 64 << 10),
@@ -192,7 +192,7 @@ impl Default for FactCaps {
             ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
             ("subagents.resumes", 1 << 10), ("subagents.full", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
-            ("familylanes.share", 4 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
+            ("familylanes.share", 4 << 10), ("capacity.sendable", 16 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
             ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64), ("planpace.pace", 16 << 10), ("proxy.qualified_width_bound", 64),
             ("planpace.reading", 256 << 10), ("planpace.line", 8 << 10), ("planpace.summary", 16 << 10), ("planpace.tokens", 8 << 10),
             ("planpace.error_pressure", 1 << 10), ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
@@ -416,7 +416,7 @@ impl LiveFactContext {
     /// The call's command read anew; `dirs_on_disk` as in [`ShellReadConfig`].
     pub(crate) fn read_shell(&self, dirs_on_disk: bool) -> Result<ShellRead, String> {
         let text = self.scalars.command.as_deref().unwrap_or("");
-        let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "CDPATH"]
+        let known: BTreeMap<String, String> = ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "CDPATH", "TMPDIR"]
             .into_iter()
             .filter_map(|key| {
                 self.environ

@@ -437,12 +437,16 @@ impl LaneView {
     }
 }
 
-fn get_f64(settings: &Product, key: &str, now: f64, default: f64) -> f64 {
-    setting_val(settings, key, now).and_then(|v| v.as_f64()).unwrap_or(default)
+fn get_f64(settings: &Product, key: &str, now: f64) -> f64 {
+    setting_val(settings, key, now)
+        .and_then(|v| v.as_f64())
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
 }
 
-fn get_usize(settings: &Product, key: &str, now: f64, default: usize) -> usize {
-    setting_val(settings, key, now).and_then(|v| v.as_u64()).map_or(default, |n| n as usize)
+fn get_usize(settings: &Product, key: &str, now: f64) -> usize {
+    setting_val(settings, key, now)
+        .and_then(|v| v.as_u64())
+        .map_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key), |n| n as usize)
 }
 
 struct FileReport {
@@ -474,8 +478,8 @@ fn coverage(
     } else {
         (paths.iter().map(|p| Path::new(cwd).join(p).to_string_lossy().into_owned()).collect(), Vec::new())
     };
-    let width = get_usize(settings, "store.coverage_clip_chars", now, 60);
-    let hit = get_f64(settings, "store.coverage_hit_score", now, 1.0);
+    let width = get_usize(settings, "store.coverage_clip_chars", now);
+    let hit = get_f64(settings, "store.coverage_hit_score", now);
     let pats = compile_marks(settings, now)?;
     let files: Vec<(String, String)> = paths.iter().map(|p| read_text(p)).collect::<Result<_, _>>()?;
     let mut report_files = Vec::new();

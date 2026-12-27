@@ -47,6 +47,8 @@ const COUNT_EVENTS: [&str; 5] = ["SessionStart", "SubagentStart", "SubagentStop"
 const SPAWN_TOOLS: [&str; 3] = ["Agent", "Task", "invoke_subagent"];
 /// The calls after whose answer a count moves with no event of its own (a spawn, a SendMessage resume, and agy's stop of a helper).
 const SETTLE_TOOLS: [&str; 5] = ["Agent", "Task", "invoke_subagent", "SendMessage", "manage_subagents"];
+/// The mark the front leaves on a Devin call that wakes a finished helper: its input is not handed over, and it starts none.
+pub const WAKES: &str = "_fleet_wakes";
 const OFFERS_WHY: &str = "fleetd's producer names no offer rows (offer fold is not carried in fleet 0.1)";
 const GATE_EVENTS: [&str; 2] = ["PreToolUse", "Stop"];
 const MEASURED: &str = ".measured";
@@ -135,6 +137,9 @@ pub trait Readers: Send + Sync {
     /// The seat's project and provider word, as its memo says them.
     fn project(&self, seat: &str) -> Value;
     fn provider(&self, seat: &str) -> Value;
+    fn strength(&self, _seat: &str) -> Option<crate::board::Strength> {
+        None
+    }
     /// The session's live subagents (the spawn door's count), how many of them only wait for a machine and which have
     /// reported, or None when it did not read.
     fn count(&self, payload: &Map<String, Value>, now: f64) -> Option<LiveSplit>;
@@ -142,6 +147,8 @@ pub trait Readers: Send + Sync {
     fn helpers(&self, _seat: &str) -> Option<i64> {
         Some(0)
     }
+    /// `seat`'s agent asked to start a helper and its answer has left: Door B's line of it is written (doorb.rs).
+    fn agent_start(&self, _seat: &str, _n: &Note, _now: f64) {}
     /// The published count said another number than the living helpers: one line, once until they agree again.
     fn tell(&self, _seat: &str, _line: &str, _now: f64) {}
     /// Same as [`Self::tell`], carrying whether the writer actually replaced the stale memo so both sides now agree.
@@ -498,6 +505,7 @@ impl<R: Readers> SeatLive<R> {
         // The harness process's own agy record is read once per process, at a session start, and while unread.
         let read_own = recount && rec.harness.is_some()
             && (rec.own.as_ref().is_none_or(|(h, _)| *h != rec.harness) || n.event == "SessionStart" || rec.own_unread());
+        self.readers.agent_start(&seat, n, now);
         if spawn && n.refused.is_none() {
             rec.recounts.push_back(now + self.readers.number("stopguard.spawn_recount_s"));
         }
@@ -773,6 +781,10 @@ impl<R: Readers> SeatLive<R> {
         if rec.helpers > 0 {
             doc["helpers"] = json!(rec.helpers);
         }
+        if let Some(strength) = self.readers.strength(seat) {
+            doc["used_as"] = json!(strength.used_as.word());
+            doc["used_as_why"] = json!(strength.why);
+        }
         // `since`: when this running count and cap began, carried from the memo on disk across a resident restart.
         let path = memo_path(&self.readers.state_dir(), seat);
         let prior = rec.doc.clone().or_else(|| {
@@ -1014,6 +1026,80 @@ fn project_of(record: Option<&Value>, roster: Option<&Value>) -> Value {
     roster.and_then(|r| r.get("project")).cloned().unwrap_or(Value::Null)
 }
 
+/// Whether `seat` of `family` is in an advisory mode under `bones.idleseat.advisory_modes`: its family (or pool family
+/// word) is named by a `<family>=<MODE>[+<MODE>]` rule AND the seat's actual measured pool mode matches one of those
+/// modes. A family merely mentioned in the setting while running in another mode (e.g. `codex=SIP` while in `NORMAL` or
+/// `BURN`) is NOT advisory.
+fn advisory_mode_for(
+    advisory_words: &[String],
+    family: &str,
+    pool_family: &str,
+    seat_mode: Option<&str>,
+) -> bool {
+    let Some(mode) = seat_mode.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    advisory_words.iter().filter_map(|w| w.split_once('=')).any(|(f, modes)| {
+        let f = f.trim();
+        (f.eq_ignore_ascii_case(family) || f.eq_ignore_ascii_case(pool_family))
+            && modes.split('+').map(str::trim).any(|m| !m.is_empty() && m.eq_ignore_ascii_case(mode))
+    })
+}
+
+/// Whether `seat` (or its `family`) has a configured prepaid API-credit account that is NOT currently draining.
+/// Resolves the same key `Credit::gate` uses (seat first, else family), so a family-keyed draining account (such as
+/// `openai-api-astra` for `fleet-astra-demorb`) is never mistaken for non-draining prepaid credit.
+fn prepaid_non_draining(credit: &crate::apicredit::Credit, seat: &str, family: Option<&str>) -> bool {
+    let key = [Some(seat), family]
+        .into_iter()
+        .flatten()
+        .find(|k| credit.accounts.contains_key(*k) || credit.broken.contains_key(*k));
+    key.and_then(|k| credit.accounts.get(k))
+        .is_some_and(|a| a.as_ref().is_ok_and(|a| !a.is_draining()))
+}
+
+fn strength_for(held: &crate::resident::Held, root: &Path, seat: &str, now: f64) -> crate::board::Strength {
+    let s = held.inputs.settings.clone().unwrap_or_else(|_| crate::settings::Settings::empty());
+    let family = held.inputs.family_of(seat).ok();
+    let rested = match fleetd_seats::wake::read::rest_record(root, seat) {
+        fleetd_seats::wake::Reader::Read(rec) if !fleetd_seats::wake::rest::over(&rec, now) => Some(rec),
+        _ => None,
+    };
+    let rest = |f: &dyn Fn(&fleetd_seats::wake::rest::RestRecord) -> bool| rested.as_ref().filter(|r| f(r)).is_some();
+    let advisory_words = s.words("bones.idleseat.advisory_modes");
+    let advisory_mode = family.as_deref().is_some_and(|fam| {
+        let pool_fam = crate::modes::family_word(fam, &s);
+        let has_rule = advisory_words.iter().filter_map(|w| w.split_once('=')).any(|(f, _)| {
+            let f = f.trim();
+            f.eq_ignore_ascii_case(fam) || f.eq_ignore_ascii_case(&pool_fam)
+        });
+        if !has_rule {
+            return false;
+        }
+        let project = held
+            .inputs
+            .register
+            .as_ref()
+            .ok()
+            .and_then(|r| r.get(seat))
+            .and_then(|r| r.project.as_deref());
+        let mode = crate::reading::modes_sample_from_held(&held.inputs, &held.room, held.publication_fresh_until, now)
+            .ok()
+            .and_then(|(modes, _)| crate::modes::seat_mode(&modes, fam, project, seat, &s))
+            .map(|(m, _)| m);
+        advisory_mode_for(&advisory_words, fam, &pool_fam, mode.as_deref())
+    });
+    let facts = crate::board::StrengthFacts {
+        credit_shut: held.inputs.credit_gate(seat).is_some(),
+        prepaid: prepaid_non_draining(&held.inputs.credit, seat, family.as_deref()),
+        answers_only: rest(&|r| fleetd_seats::wake::rest::answers_only(r)),
+        advisory_mode,
+        rested: rest(&|r| !fleetd_seats::wake::rest::answers_only(r)),
+        tier_briefs: s.words("tasks.tier_briefs"),
+    };
+    crate::board::used_as_of(family.as_deref(), &facts)
+}
+
 impl Readers for Wired {
     fn now(&self) -> f64 {
         fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64())
@@ -1078,6 +1164,30 @@ impl Readers for Wired {
     }
     fn helpers(&self, seat: &str) -> Option<i64> {
         self.resident.helpers(seat).ok()
+    }
+    fn strength(&self, seat: &str) -> Option<crate::board::Strength> {
+        let held = self.resident.held();
+        let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
+        Some(strength_for(&held, &self.root, seat, now))
+    }
+    fn agent_start(&self, seat: &str, n: &Note, now: f64) {
+        let tool = n.payload.get("tool_name").and_then(Value::as_str).unwrap_or_default();
+        let starts = SPAWN_TOOLS.contains(&tool) || (tool == fleetd_seats::seathooks::DEVIN_SPAWN && !n.payload.contains_key(WAKES));
+        // Another rule's refusal is no answer of the door: that call asked for no place.
+        let the_doors = n.refused.as_deref().is_none_or(|why| why.contains("subagent cap ("));
+        if n.event != "PreToolUse" || !starts || !the_doors {
+            return;
+        }
+        let held = self.resident.held();
+        if held.inputs.door_mode(seat) == crate::doorb::Mode::Off {
+            return;
+        }
+        let taken = self.resident.taken_before(&held, seat, &Value::Object(n.payload.clone()), now);
+        crate::doorb::StartSample {
+            root: self.root.clone(), seat: seat.to_owned(), now, held, row: None, taken: Some(taken),
+            started: n.refused.clone().map_or(Ok(()), Err), admitted: n.refused.is_none(),
+        }
+        .record();
     }
     fn tell(&self, seat: &str, line: &str, now: f64) {
         self.tell_result(seat, line, true, now);
@@ -1946,6 +2056,39 @@ mod tests {
 
         resident.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strength_prepaid_checks_family_key_draining_and_advisory_checks_live_mode() {
+        let mut credit = crate::apicredit::Credit::default();
+        let cycle = crate::apicredit::Cycle { start: 0.0, end: 86_400.0, usd: 200.0, stage: "cycle" };
+        let acct = |drain_usd: f64| crate::apicredit::Account {
+            key: "openai-api-astra".into(),
+            cycle: cycle.clone(),
+            spent: 10.0,
+            remaining: 190.0,
+            banked: 50.0,
+            daily: 10.0,
+            reserve: 8.0,
+            days_left: 5,
+            drain_usd,
+            orchestration_usd: 0.0,
+            drain_campaign_usd: drain_usd,
+            requests: 1,
+            unread: 0,
+            gated: None,
+        };
+        credit.accounts.insert("openai-api-astra".into(), Ok(acct(0.0)));
+        assert!(prepaid_non_draining(&credit, "fleet-astra-demorb", Some("openai-api-astra")));
+        // Family-keyed account actively draining must NOT count as non-draining prepaid credit.
+        credit.accounts.insert("openai-api-astra".into(), Ok(acct(40.0)));
+        assert!(!prepaid_non_draining(&credit, "fleet-astra-demorb", Some("openai-api-astra")));
+        // Advisory order must match the seat's actual mode, not merely name the family.
+        let rules = vec!["codex=SIP".to_owned()];
+        assert!(advisory_mode_for(&rules, "codex", "codex", Some("SIP")));
+        assert!(!advisory_mode_for(&rules, "codex", "codex", Some("NORMAL")));
+        assert!(!advisory_mode_for(&rules, "codex", "codex", Some("BURN")));
+        assert!(!advisory_mode_for(&rules, "codex", "codex", None));
     }
 }
 

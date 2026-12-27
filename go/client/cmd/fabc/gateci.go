@@ -13,7 +13,7 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
-const gateUsage = "usage: fab gate [run] [--repo DIR] [--plan] [--json] | list [--limit N] [--json] | show RECEIPT [--json]\nlist and show read the shared receipt ledger here (gateread.go); a gate run is the release's fab front (fleetd-gates gate_run.rs; the node's bin/fab-gate-mint mints the receipt), which writes that ledger. Native observed TEST runs/history are fab ci run and fab ci.\n"
+const gateUsage = "usage: fab gate [run] [--repo DIR] [--plan] [--json] | list [--limit N] [--json] | show RECEIPT [--json]\n--booking ID   run this job on a booking's CPUs; FAB_BOOKING is the same for every job of the shell, and --booking over it. Only the booking's holder may name it.\nlist and show read the shared receipt ledger here (gateread.go); a gate run is the release's fab front (fleetd-gates gate_run.rs; the node's bin/fab-gate-mint mints the receipt), which writes that ledger. Native observed TEST runs/history are fab ci run and fab ci.\n"
 const ciUsage = "usage: fab ci [--limit N] [--before ROW] [--json] | show JOB | run [native fab test options]\nReads native job history, not a keeper verdict; an empty or incomplete page never means green. fleet q main says how main stands. Old ledger imports are not implemented.\n"
 const deriveUsage = "usage: fab derive [--limit N] [--before ROW] [--json] | status OP [--json]\nReads native LAND jobs/operations without upgrading job success, old receipts or absent review evidence into LANDED.\n"
 const cellUsage = "usage: fab cell status | join|send --profile NAME [transport arguments]\nOptional explicit FAB_CELL_BIN (legacy MELD_CELL_BIN) transport; never discovers a signer or reads credentials. No transport means OFF, not an attestation.\n"

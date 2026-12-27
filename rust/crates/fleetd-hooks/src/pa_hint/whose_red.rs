@@ -92,9 +92,15 @@ pub(super) fn line(
     }
     let git = Git { at: String::new(), until: Instant::now() + BUDGET };
     let tree = Tree::of_call(config, caller, payload, &records, git, no_job, job, tip)?;
-    let facts = read(&records, &tree, &known, local_failures, now);
+    let me = caller.get("FLEET_CHAT_NAME").map(String::as_str).filter(|n| !n.is_empty());
+    let facts = read(&records, &tree, &known, local_failures, me, now);
     let cured = facts.iter().any(|(fact, names)| matches!(fact, Fact::CuredOnMain(_)) && names.iter().any(|n| n == leaf(told)));
-    Some(Whose { line: render(&facts, tests.len())?, cured })
+    let mut line = render(&facts, tests.len())?;
+    // Which tree all of this was judged on, where it is not the one the caller stands in.
+    if let (true, [ran]) = (tree.of_job, &tree.holds[..]) {
+        line.push_str(&format!(" [job ran on {}]", short(ran)));
+    }
+    Some(Whose { line, cured })
 }
 
 fn is_test_name(name: &str) -> bool {
@@ -291,6 +297,15 @@ impl Records {
         at.dedup();
         at
     }
+
+    /// What landed: the commit, the author, the task.
+    fn lands(&self) -> Vec<(String, String, u32)> {
+        let mut lands = Vec::new();
+        for log in &self.engine {
+            heard::with(log, |index| lands.extend(index.lands().map(|(sha, who, task)| (sha.to_owned(), who.to_owned(), task))));
+        }
+        lands
+    }
 }
 
 // ---- the tree the red was seen on ------------------------------------------------------------------------------------
@@ -344,11 +359,13 @@ struct Tree {
     holds: Vec<String>,
     /// Where it left main.
     base: Option<String>,
+    /// The commits are a job's own, not a checkout's.
+    of_job: bool,
 }
 
 impl Tree {
-    /// The tree the call tested: `fab test`'s own --repo and --ref, else the checkout it ran in; for a job's log, the commits the
-    /// engine asked in that job, else the one fab recorded. `caller` is the seat's environment: a `~` it wrote is its own HOME. None for
+    /// The tree the call tested. Where a job is named, it is that job's own: the commits the engine asked in it, else the one fab
+    /// recorded, and never the caller's checkout. Else `fab test`'s own --repo and --ref, else the checkout the command ran in. `caller` is the seat's environment: a `~` it wrote is its own HOME. None for
     /// another project than the one at `release.follow.repo`.
     #[allow(clippy::too_many_arguments)]
     fn of_call(config: &crate::chains::ChainConfig, caller: &BTreeMap<String, String>, payload: &Map<String, Value>, records: &Records, mut git: Git, no_job: bool, job: Option<&str>, tip: Option<&str>) -> Option<Self> {
@@ -358,6 +375,7 @@ impl Tree {
         let cwd = payload.get("cwd").and_then(Value::as_str);
         let read = shell::read(command, cwd, caller, MAX_SHELL_DEPTH);
         let tests = |c: &&shell::Command| c.program() == "fab" && c.args().first().is_some_and(|w| w.text == "test");
+        let last_cwd = || read.commands.iter().rev().find_map(|c| c.cwd.as_deref()).or(cwd);
         let (at, rev) = match read.commands.iter().find(tests) {
             Some(call) => {
                 let options = call.args().split(|w| w.text == "--").next()?;
@@ -365,38 +383,52 @@ impl Tree {
                 let cwd = call.cwd.as_deref().or(cwd).unwrap_or("/");
                 (Path::new(cwd).join(repo.unwrap_or(".")), option(options, "--ref")?.unwrap_or("HEAD"))
             }
-            None => match no_job {
-                false => return Self::of_job(config, records, job, tip, git),
-                true => (PathBuf::from(read.commands.iter().rev().find_map(|c| c.cwd.as_deref()).or(cwd)?), "HEAD"),
-            },
+            None if no_job => (PathBuf::from(last_cwd()?), "HEAD"),
+            None => return Self::of_job(config, records, job, tip, last_cwd().map(Path::new), git),
         };
         git.at = at.to_str()?.to_owned();
         let top = PathBuf::from(git.run(&["rev-parse", "--show-toplevel"])?.trim());
         if !same_project(&top, &records.repo) {
             return None;
         }
+        if !no_job {
+            return Self::of_job(config, records, job, tip, Some(&top), git);
+        }
         git.at = top.to_str()?.to_owned();
         let head = git.commit(rev)?;
         let base = git.run(&["merge-base", &head, MAIN]).map(|b| b.trim().to_owned());
-        Some(Self { git, holds: vec![head], base })
+        Some(Self { git, holds: vec![head], base, of_job: false })
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn of_job(config: &crate::chains::ChainConfig, records: &Records, job: Option<&str>, tip: Option<&str>, mut git: Git) -> Option<Self> {
+    fn of_job(config: &crate::chains::ChainConfig, records: &Records, job: Option<&str>, tip: Option<&str>, fallback: Option<&Path>, mut git: Git) -> Option<Self> {
         git.at = records.repo.to_str()?.to_owned();
-        let Some(job) = job else { return Some(Self { git, holds: Vec::new(), base: None }) };
+        let Some(job) = job else { return Some(Self { git, holds: Vec::new(), base: None, of_job: true }) };
         let mut holds = records.asked_in(job);
         if holds.is_empty() {
             holds.extend(tip.map(str::to_owned).or_else(|| tip_of(&job_record(config, &records.repo, job, git.until)?)));
         }
-        // A tip this checkout never fetched leaves the tree unknown, and then nothing is said of what it lacks.
+        // A tip `records.repo` lacks may still live in the caller's own clone of the same project (e.g. an unpushed
+        // lane commit or dirty fab snapshot); otherwise leave the tree unknown so nothing is said of what it lacks.
         if holds.iter().any(|h| git.commit(h).as_ref() != Some(h)) {
-            holds.clear();
+            let in_fallback = fallback.and_then(|dir| {
+                git.at = dir.to_str()?.to_owned();
+                let top = PathBuf::from(git.run(&["rev-parse", "--show-toplevel"])?.trim());
+                if !same_project(&top, &records.repo) {
+                    return None;
+                }
+                git.at = top.to_str()?.to_owned();
+                holds.iter().all(|h| git.commit(h).as_ref() == Some(h)).then_some(())
+            });
+            if in_fallback.is_none() {
+                git.at = records.repo.to_str()?.to_owned();
+                holds.clear();
+            }
         }
         let mut args = vec!["merge-base", MAIN];
         args.extend(holds.iter().map(String::as_str));
         let base = if holds.is_empty() { None } else { git.run(&args).map(|b| b.trim().to_owned()) };
-        Some(Self { git, holds, base })
+        Some(Self { git, holds, base, of_job: true })
     }
 }
 
@@ -475,7 +507,7 @@ enum Fact {
     NotKnown(String),
 }
 
-fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap<String, String>, now: f64) -> BTreeMap<Fact, Vec<String>> {
+fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap<String, String>, me: Option<&str>, now: f64) -> BTreeMap<Fact, Vec<String>> {
     let git = &tree.git;
     let base = tree.base.as_deref();
     // A smaller place is a newer commit. What the tree has of main is what its base holds.
@@ -516,9 +548,24 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
                     .and_then(|j| records.main_failure_line(j, test, git.until))
                     .map(|l| fleetd_land::blank_failure_line(&l))
                     .filter(|l| !l.is_empty());
+                // Who landed since its last green: heads.rs Reds::open's suspects, from the last green up to the first red.
+                let green = said(true).filter_map(|(s, _)| mainline.get(&s).copied()).filter(|p| *p > at).min();
+                let since: Vec<(usize, String, String, u32)> = green.map_or_else(Vec::new, |green| {
+                    let reds = heard.iter().filter(|h| h.green == Some(false)).filter_map(|h| mainline.get(&h.sha).copied());
+                    let first_red = reds.filter(|p| *p < green).max().unwrap_or(at);
+                    let lands = records.lands().into_iter();
+                    lands.filter_map(|(s, who, task)| Some((*mainline.get(&s)?, s, who, task))).filter(|l| l.0 >= first_red && l.0 < green).collect()
+                });
+                let mine = since.iter().filter(|(_, _, who, _)| me.is_some_and(|me| fleetd_land::desk::seat_of(who).split('@').next() == Some(me))).min_by_key(|l| l.0);
+                if let Some((_, landed, _, task)) = mine {
+                    let task = if *task == 0 { String::new() } else { format!(" (task/{task})") };
+                    return Some(Fact::RedOnMain(format!("red on main since after YOUR landing {}{task}: prove or rule it out", short(landed))));
+                }
                 let line = match (local, main) {
                     (Some(local), Some(main)) if local == main => {
-                        format!("red on main too: not yours (at {}, {})", short(&sha), ago(when))
+                        // "not yours" only where it is known who landed, and the caller is not among them.
+                        let whose = if me.is_some() && !since.is_empty() { ": not yours" } else { "" };
+                        format!("red on main too{whose} (at {}, {})", short(&sha), ago(when))
                     }
                     (Some(_), Some(_)) => "red on main too, but it says something else there: look".to_owned(),
                     _ => "red on main too, its words are not known: look".to_owned(),
@@ -556,15 +603,30 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
         let green_there = green.as_ref().and_then(|(_, sha, when)| {
             let place = places.entry(sha.clone()).or_insert_with(|| where_(sha)).as_ref()?;
             if base == Some(sha) {
+                if lacks.as_ref().is_some_and(|l| l.contains(&leaf(test))) {
+                    return Some(format!("this test is new in your lane: main has no answer about it at {} (your base)", short(sha)));
+                }
                 return Some(format!("not red on main: green at {} (your base), judged {}", short(sha), ago(*when)));
             }
             Some(format!("not known at your base: main was last seen green at {} ({place}), judged {}", short(sha), ago(*when)))
         });
         let at_base = green_there.is_some() && green.as_ref().map(|g| g.1.as_str()) == base;
+        // A test the lane adds is not in base, so a green at base is no word on it: never say it stood beside the lane's red.
+        let new_in_lane = lacks.as_ref().is_some_and(|l| l.contains(&leaf(test)));
         // A commit can name this test for another tree's red: that main was green where this tree left it stands beside it.
-        let beside = |s: String| if at_base { format!("{s}; main was green at your base") } else { s };
+        let beside = |s: String| if at_base && !new_in_lane { format!("{s}; main was green at your base") } else { s };
         let new_here = || {
-            lacks.as_ref()?.contains(&leaf(test)).then(|| Fact::New(format!("new in this lane: main has no such test at {} (your base)", short(base.unwrap_or("")))))
+            lacks.as_ref()?.contains(&leaf(test)).then(|| {
+                // Main gave a green of this test only on a commit the lane's tip has, not one main holds at your base:
+                // main has no answer about it, so the test is new in the lane. A green at base, or none at all, is a word
+                // on the tree you left it from: say main has no such test.
+                let has_green = said(true).next().is_some();
+                if has_green && green_there.is_none() {
+                    Fact::New(format!("this test is new in your lane: main has no answer about it at {} (your base)", short(base.unwrap_or(""))))
+                } else {
+                    Fact::New(format!("new in this lane: main has no such test at {} (your base)", short(base.unwrap_or(""))))
+                }
+            })
         };
         // A commit that only changed the test or its file (a list every lane extends) may be no cure: main's green comes first.
         let changed = || match (green_there.clone(), in_file()) {

@@ -46,13 +46,17 @@ brings. That is where you rest it, not where you declare the top.
 ## The step
 
 ```
-largest part of the gap -> levers -> forecast -> cheapest probe -> measure -> keep or drop -> camp -> again
+largest part of the gap -> levers -> best whole bundle + forecast -> cheapest probe -> measure sum (ablate only on shortfall) -> keep or drop -> camp -> again
 ```
 
 - **Levers, wide first.** If the parts already name the lever, take it. Otherwise find three of different kinds. How
   could the largest part cost nothing: not done, done once, already known, done elsewhere, done behind? Look for a factor of
   ten before three percent: at what others published, what you own that stands idle, what worked on a neighbouring hill, a
   tool you write or fork yourself.
+- **Combine the best whole bundle first, then tease apart.** When several levers look good, run the best whole bundle
+  first with what each part should bring, and compare the sum with what came. Ablate (take parts back out, the most
+  suspect first) only where the sum falls short. Run one change at a time only where harm cannot be undone or the sum
+  cannot be read.
 - **Tries of one kind count as one lever.** A guide, a hint and a better worded hint are all "telling them". If telling failed
   twice, change the kind: do it for them, or remove the choice.
 - **Forecast before the run.** The expected number, its range, how long the thing needs to answer a change, and what would
@@ -64,7 +68,7 @@ largest part of the gap -> levers -> forecast -> cheapest probe -> measure -> ke
   itself first: that spread is the noise). Check that the result is right and that every guard still holds: a gain that comes
   from a weaker check is a loss, and a surprisingly good number is usually broken.
 - **Let it settle.** Turn nothing again before it has had time to answer: a step taken back sooner is a swing, not a climb.
-- **Keep or drop by the rule you wrote before.** Kept levers are stacked; check that they still help together.
+- **Keep or drop by the rule you wrote before.** Keep what clears the bar; ablate only what drags the bundle down.
 - **Camp.** Before climbing on, make the gain permanent: in real use, with a way back, in the record. Read the gain back where
   it acts, not where you wrote it.
 - **Record it with the Hillclimb tool,** whatever you climb. In the tool's folder `python3 -m hillclimb init NAME` starts, and says each

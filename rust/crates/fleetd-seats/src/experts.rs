@@ -649,7 +649,7 @@ pub fn match_files(table: &Table, paths: &[String]) -> Vec<FileMatch> {
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn git(repo: &str, args: &[&str]) -> Option<fleetd_infra::child::Bounded> {
+pub(crate) fn git(repo: &str, args: &[&str]) -> Option<fleetd_infra::child::Bounded> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(args)
         .env("LC_ALL", "C")
@@ -1167,6 +1167,29 @@ pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Val
 // `fleet expert`
 // ---------------------------------------------------------------------------------------------------------------------
 
+pub const UNNAMED_CALLER: &str = "say who asks: run it as your agent";
+
+pub(crate) fn caller_name(raw: Option<&str>) -> Result<&str, &'static str> {
+    raw.map(str::trim).filter(|s| !s.is_empty()).ok_or(UNNAMED_CALLER)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertPosted { pub row_id: String, pub room: String }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpertReply { pub row_id: String, pub from: String, pub ts: String, pub text: String }
+
+#[derive(Debug, Clone)]
+pub struct ExpertReplyQuery<'a> {
+    pub room: &'a str, pub row_id: &'a str, pub ask_id: &'a str,
+    pub target: &'a str, pub asker: &'a str, pub caller: &'a str, pub read_any_lane: bool,
+}
+
+/// Post ONE addressed `[ACT]` row to `target` for `ask_id` (bound by the front via `ChatDuty::bind_expert_chat`).
+pub type ExpertAskPoster = Arc<dyn Fn(&str, &str, &str, &str) -> Result<ExpertPosted, String> + Send + Sync>;
+/// Read the reply to one addressed expert-ask row, enforcing private-lane boundaries for `caller`.
+pub type ExpertReplyReader = Arc<dyn Fn(&ExpertReplyQuery<'_>) -> Result<Option<ExpertReply>, String> + Send + Sync>;
+
 /// What one call hands the verbs: the fleet global dir, its settings (or why they did not read), the caller's cwd and now.
 pub struct Ctx<'a> {
     pub global: &'a Path,
@@ -1179,6 +1202,11 @@ pub struct Ctx<'a> {
     pub seed_rows: Option<&'a SeedRowReader>,
     /// `expert build --tasks`: the task reader, bound by the front, same rule.
     pub seed_tasks: Option<&'a SeedTaskReader>,
+    /// `expert ask` / `expert open --goal` for a non-Claude fleet agent: posts ONE addressed `[ACT]` row through the
+    /// existing chat post door. Bound by the front via `ChatDuty::bind_expert_chat`.
+    pub expert_post: Option<&'a ExpertAskPoster>,
+    /// `expert ask --status` for a non-Claude fleet agent: reads the reply to that row through the existing chat store.
+    pub expert_reply: Option<&'a ExpertReplyReader>,
     /// The live Claude processes holding a session and the config home each runs in, read from the process census (each
     /// one's own `CLAUDE_CONFIG_DIR`, else its HOME's `.claude`). Every config home may share one `projects/` folder, so
     /// where a transcript lies does not by itself say whose login the session uses. Unbound, no census was read.
@@ -1198,6 +1226,8 @@ pub type WhoseReader<'a> = dyn Fn(&[String], bool) -> Vec<Value> + 'a;
 pub struct Asker {
     pub home: Option<String>,
     pub project: Option<String>,
+    pub name: Option<String>,
+    pub read_any_lane: bool,
 }
 
 /// [`Ctx::session_home`]: a session id to every live process holding it, in census order (empty when none does), or why
@@ -1660,7 +1690,7 @@ fn spawn_build(global: PathBuf, run: Run, answer_tx: std::sync::mpsc::SyncSender
     let started = std::thread::Builder::new().name(duty_name).spawn(move || {
         let _worker = worker;
         let ctx = Ctx { global: &global, knobs: Ok(knobs.clone()), cwd: None, now, state_root: None, seed_rows: None,
-            seed_tasks: None, session_home: None, whose: None, asker: Asker::default() };
+            seed_tasks: None, expert_post: None, expert_reply: None, session_home: None, whose: None, asker: Asker::default() };
         let (topic, repo, harness, source) = (plan.topic.clone(), plan.pack.repo.clone(), plan.pack.harness.clone(), plan.pack.source.clone());
         let packed = build_topic_session(&knobs, &topic, repo.as_deref(), &out_dir, plan.limit, &harness, source.as_deref());
         let packed_sid = packed.as_ref().ok().map(|(sid, _, _)| sid.clone());
@@ -1922,6 +1952,9 @@ fn load_ask(ctx: &Ctx<'_>, ask_id: &str) -> Result<Value, CliAnswer> {
     if rec["asks"].is_array() {
         return joined_ask(ctx, rec);
     }
+    if rec["mode"] == "chat-row" {
+        return load_chat_row_ask(ctx, ask_id, rec);
+    }
     // The worker holds the running inode through terminal replacement. If it released that inode, re-read
     // the path: the answer may have replaced our first read while we were checking the lock. Older records
     // have only the resident identity, as in crate::foldjob.
@@ -2023,6 +2056,24 @@ fn ask_lines(rec: &Value) -> Vec<String> {
     let elapsed = rec.get("elapsed_s").and_then(Value::as_f64).map_or_else(|| "-".to_owned(), |e| format!("{e:.1}s"));
     let topic = rec.get("topic").and_then(Value::as_str).map_or_else(|| "None".to_owned(), py_repr);
     let field = |k: &str| crate::pytext::py_str(rec.get(k));
+    if rec["mode"] == "chat-row" {
+        let (seat, row_id, room) = (s_of(rec, "seat"), s_of(rec, "row_id"), s_of(rec, "room"));
+        let mut lines = vec![format!("fleet expert ask {}: {} (topic={topic}, seat={seat}, row={row_id}, elapsed={elapsed})", field("ask_id"), field("status"))];
+        match s_of(rec, "status").as_str() {
+            "done" if !s_of(rec, "answer").is_empty() => {
+                lines.extend(s_of(rec, "answer").lines().map(str::to_owned));
+                let (from, rid) = (s_of(rec, "reply_from"), s_of(rec, "reply_row_id"));
+                if !from.is_empty() || !rid.is_empty() { lines.push(format!("  replied by {from} (row {rid})")); }
+            }
+            "running" => lines.push(match rec.get("held").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(held) => format!("  row waits in {room}: {held}"),
+                None => format!("  waiting for @{seat} to reply to row {row_id} in {room}; `fleet expert ask --status {} --wait` reads its answer", field("ask_id")),
+            }),
+            "error" if !s_of(rec, "error").is_empty() => lines.push(format!("  error: {}", s_of(rec, "error"))),
+            _ => {}
+        }
+        return lines;
+    }
     let mut lines = vec![format!("fleet expert ask {}: {} (topic={topic}, sid={}, elapsed={elapsed})", field("ask_id"), field("status"), sid12(&s_of(rec, "sid")))];
     if rec["status"] != "running" {
         let tokens = |key: &str| rec["tokens"][key].as_i64().unwrap_or(0);
@@ -2227,6 +2278,171 @@ fn ask(ctx: &Ctx<'_>, k: &Knobs, a: &Args) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
+/// Whether an expert registry row names a non-Claude harness.
+pub(crate) fn row_is_non_claude(row: &Map<String, Value>) -> bool {
+    text(row, "harness").map(|h| h.trim().to_lowercase()).is_some_and(|h| !h.is_empty() && h != "unknown" && !h.starts_with("claude"))
+}
+
+/// Whether a seat record runs a non-Claude model, family, provider, or harness (so a Claude Code fork cannot ask it).
+pub(crate) fn seat_is_non_claude(rec: &Map<String, Value>) -> bool {
+    let other = |k, ok: fn(&str) -> bool| text(rec, k).map(|s| s.trim().to_lowercase()).is_some_and(|s| !s.is_empty() && !ok(&s));
+    other("harness", |h| matches!(h, "claude" | "claude-native" | "claude-proxy" | "unknown"))
+        || text(rec, "model").is_some_and(|m| !crate::expert_fork::is_claude_model(m))
+        || other("family", |f| f.starts_with("claude"))
+        || other("provider", |p| matches!(p, "anthropic" | "claude"))
+}
+
+/// If `target` directly names a non-Claude fleet seat record in `state_root`, return `(seat, record)`.
+pub(crate) fn direct_non_claude_seat(state_root: Option<&Path>, target: &str) -> Option<(String, Map<String, Value>)> {
+    let rec = crate::record::valid_name(target).then(|| crate::record::record_read(state_root?, target).ok().flatten()).flatten()?;
+    seat_is_non_claude(&rec).then(|| (target.to_owned(), rec))
+}
+
+/// Resolve the fleet seat record for an expert topic row or session id (named `seat`, else matching `session`).
+pub(crate) fn resolve_agent_record(state_root: Option<&Path>, table: &Table, sid: &str, row: Option<&Map<String, Value>>) -> Option<(String, Map<String, Value>)> {
+    let root = state_root?;
+    if let Some(seat) = row.and_then(|r| text(r, "seat")).or_else(|| table.get(sid).and_then(Value::as_object).and_then(|r| text(r, "seat"))) {
+        if let Ok(Some(rec)) = crate::record::record_read(root, seat) { return Some((seat.to_owned(), rec)); }
+    }
+    let reg = crate::record::Register::new(root.join("seats"), root.join("seats"));
+    reg.names().ok()?.into_iter().find_map(|name| {
+        let rec = reg.get_map(&name).ok().flatten()?;
+        (text(&rec, "session") == Some(sid)).then_some((name, rec))
+    })
+}
+
+/// Whether `seat` is currently resting, walled, frozen, or held down at `now`: `(reason, optional_until_iso)`.
+pub(crate) fn seat_hold_notice(global: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Option<(String, Option<String>)> {
+    if record.get("frozen").is_some_and(|v| !v.is_null() && v != &json!(false)) {
+        return Some((format!("{seat} is frozen"), None));
+    }
+    if let Some(down) = crate::wake::rest::down_of(record) {
+        return Some((format!("{seat} is held ({})", crate::wake::rest::describe_down(&down)), None));
+    }
+    if let Some(end) = crate::walldoor::Door::new(global).wall_end_of(seat).filter(|&u| u.is_finite() && now < u) {
+        let ts = epoch_ts(end);
+        return Some((format!("{seat} is walled until {ts}"), Some(ts)));
+    }
+    let settings = crate::duty::read_settings_map(global).unwrap_or_default();
+    let freeze_dir = settings.get(crate::gather::keys::FREEZE_DIR).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(crate::lifecycle::FREEZE_RECORD_DIR);
+    let passes = |r: &crate::wake::rest::RestRecord| crate::wake::rest::answers_only(r);
+    let records = crate::walldoor::Records { freeze_dir: Some(freeze_dir), passes: Some(&passes), ..crate::walldoor::Records::global(global) };
+    match crate::walldoor::wall_state(&records, seat, now) {
+        Err(why) => Some((format!("{seat} is held ({why})"), None)),
+        Ok(crate::walldoor::WallState::Open { resume_at, hold: crate::walldoor::Hold::Rest(r) }) => {
+            Some((format!("{seat} is resting ({})", crate::wake::rest::phrase_named(&r, &crate::wake::rest::owner_names(global))), resume_at.map(epoch_ts)))
+        }
+        Ok(crate::walldoor::WallState::Open { resume_at, hold: crate::walldoor::Hold::Freeze(f) }) => {
+            let (why, until) = (f.reason.as_deref().filter(|s| !s.is_empty()).unwrap_or("frozen"), resume_at.map(epoch_ts));
+            Some((match &until { Some(ts) => format!("{seat} is frozen ({why}) until {ts}"), None => format!("{seat} is frozen ({why})") }, until))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// Post ONE addressed `[ACT]` row to `seat` and persist its ask record so `fleet expert ask --status ID [--wait]` reads the reply.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_agent_ask(
+    global: &Path, post: &ExpertAskPoster, now: f64, timeout_s: f64,
+    topic: Option<&str>, sid: &str, seat: &str, seat_rec: &Map<String, Value>, asker: &str, body: &str, is_goal: bool,
+) -> Result<Value, String> {
+    let ask_id = crate::fold::uuid4();
+    let kind = match (is_goal, topic) {
+        (true, Some(t)) => format!(" (goal for {t})"), (true, None) => " (goal)".into(),
+        (false, Some(t)) => format!(" (topic {t})"), (false, None) => String::new(),
+    };
+    let text = format!("[ACT] @{seat} [expert-ask {ask_id}] from {asker}{kind}: {body}\nAnswer with `fleet chat dm {asker} -- \"[expert-ask {ask_id}] <your answer>\"` (or reply/ack this row).");
+    let posted = post(seat, asker, &ask_id, &text)?;
+    let mut payload = json!({
+        "ask_id": ask_id, "asked_at": epoch_ts(now), "mode": "chat-row", "topic": topic, "sid": sid,
+        "seat": seat, "asker": asker, "row_id": posted.row_id, "room": posted.room, "status": "running", "timeout_s": timeout_s,
+    });
+    if let Some((why, until)) = seat_hold_notice(global, seat, seat_rec, now) {
+        payload["held"] = json!(why);
+        if let Some(u) = until { payload["held_until"] = json!(u); }
+    }
+    write_ask_record(global, &ask_id, &payload)?;
+    Ok(payload)
+}
+
+/// Enforce private-message boundaries on a `chat-row` ask record: only its asker, target agent, signed-in owner, or a
+/// named caller with `chat.read_any_lane` may read it. Unnamed callers are always refused.
+fn chat_row_party_allowed(global: &Path, rec: &Value, caller: &str, read_any_lane: bool) -> bool {
+    if read_any_lane || crate::wake::rest::is_owner_name(caller, &crate::wake::rest::owner_names(global)) {
+        return true;
+    }
+    ["asker", "seat"].iter().any(|k| rec.get(*k).and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case(caller)))
+}
+
+/// Read the status of a `chat-row` ask record, polling the bound reply reader while running and persisting the reply once found.
+fn load_chat_row_ask(ctx: &Ctx<'_>, ask_id: &str, mut rec: Value) -> Result<Value, CliAnswer> {
+    let Ok(caller) = caller_name(ctx.asker.name.as_deref()) else { return Err(refused(1, UNNAMED_CALLER)); };
+    if !chat_row_party_allowed(ctx.global, &rec, caller, ctx.asker.read_any_lane) {
+        return Err(refused(1, format!("fleet expert ask --status: ask {ask_id} is a private ask between other agents; nothing read")));
+    }
+    if rec["status"] == "running" {
+        let Some(reader) = ctx.expert_reply else {
+            return Err(refused(1, "fleet expert ask --status: no chat reply reader is bound to this front; nothing read"));
+        };
+        let (room, row_id, target, asker_name) = (s_of(&rec, "room"), s_of(&rec, "row_id"), s_of(&rec, "seat"), s_of(&rec, "asker"));
+        let query = ExpertReplyQuery { room: &room, row_id: &row_id, ask_id, target: &target, asker: &asker_name, caller, read_any_lane: ctx.asker.read_any_lane };
+        match reader(&query) {
+            Ok(Some(reply)) => {
+                rec["status"] = json!("done");
+                rec["answer"] = json!(reply.text);
+                rec["reply_row_id"] = json!(reply.row_id);
+                rec["reply_from"] = json!(reply.from);
+                rec["reply_ts"] = json!(reply.ts);
+                if let Some(asked_at) = parse_iso(rec.get("asked_at")) {
+                    let elapsed = (UtcTimestamp::parse_iso_utc(&reply.ts).map(UtcTimestamp::as_unix_f64).unwrap_or(ctx.now) - asked_at).max(0.0);
+                    rec["elapsed_s"] = json!(elapsed);
+                    rec["seconds"] = json!(elapsed);
+                }
+                let _ = write_ask_record(ctx.global, ask_id, &rec);
+            }
+            Ok(None) => {}
+            Err(why) => return Err(refused(1, if why == UNNAMED_CALLER { why } else { format!("fleet expert ask --status: {why}") })),
+        }
+    } else if let Some(seconds) = rec.get("elapsed_s").cloned() {
+        rec["seconds"] = seconds;
+    }
+    Ok(rec)
+}
+
+/// Ask a non-Claude fleet agent by posting ONE addressed `[ACT]` row through the existing chat post door.
+#[allow(clippy::too_many_arguments)]
+fn ask_agent_row(
+    ctx: &Ctx<'_>, k: &Knobs, a: &Args, label: &str, topic: Option<&str>,
+    sid: &str, seat: &str, seat_rec: &Map<String, Value>, question: &str, started: &mut Option<String>,
+) -> CliAnswer {
+    let Ok(asker) = caller_name(ctx.asker.name.as_deref()) else { return refused(1, UNNAMED_CALLER); };
+    if a.flag("--dry-run") {
+        let held = seat_hold_notice(ctx.global, seat, seat_rec, ctx.now);
+        let mut payload = json!({"topic": topic, "sid": sid, "seat": seat, "mode": "chat-row",
+            "reason": "non-Claude fleet agent: addressed [ACT] chat row, no fork", "prompt_chars": question.chars().count(), "timeout_s": k.ask_timeout_s});
+        if let Some((why, until)) = &held {
+            payload["held"] = json!(why);
+            if let Some(u) = until { payload["held_until"] = json!(u); }
+        }
+        if a.flag("--json") { return json_answer(&payload); }
+        let mut lines = vec![format!("fleet expert ask (dry-run) {label} -> @{seat} [chat-row, no fork] prompt={} chars", question.chars().count())];
+        if let Some((why, _)) = held { lines.push(format!("  row would wait: {why}")); }
+        return CliAnswer::out(0, lines);
+    }
+    let Some(post) = ctx.expert_post else { return refused(1, "fleet expert ask: no chat post door is bound to this front; nothing ran"); };
+    let payload = match post_agent_ask(ctx.global, post, ctx.now, k.ask_timeout_s, topic, sid, seat, seat_rec, asker, question, false) {
+        Ok(p) => p,
+        Err(why) => return refused(1, format!("fleet expert ask: {why}; nothing ran")),
+    };
+    let (ask_id, row_id, room) = (s_of(&payload, "ask_id"), s_of(&payload, "row_id"), s_of(&payload, "room"));
+    *started = Some(ask_id.clone());
+    if a.flag("--json") { return json_answer(&payload); }
+    let mut lines = vec![format!("fleet expert ask {label} -> @{seat} [chat-row {row_id} in {room}]: asked as {ask_id}")];
+    if let Some(held) = payload.get("held").and_then(Value::as_str) { lines.push(format!("  row waits: {held}")); }
+    lines.push(format!("  `fleet expert ask --status {ask_id}` reads its reply (`--wait` waits for it)"));
+    CliAnswer::out(0, lines)
+}
+
 /// One topic's (or session id's) ask: the question asked on a fork of its session ([`crate::expert_fork`]), while that
 /// session may still be working. Warm or cold, a context over `experts.ask_max_tokens` is refused by name and price
 /// unless --cold is given; --dry-run shows the plan and runs nothing. `started` takes the id of an ask that runs.
@@ -2237,12 +2453,21 @@ fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, sta
         Err(why) => return refused(1, format!("fleet expert ask: {why}")),
     };
     let mut homes = crate::home::config_homes(&k.hook_homes, ctx.global.parent().unwrap_or(ctx.global));
-    // A registered topic names its expert's session; any other word is read as a session id.
-    let (sid, row) = match find_expert(&table, &target) {
-        Some((sid, row)) => (sid, Some(row)),
-        None if crate::expert_fork::valid_session(&target) => (target.clone(), None),
-        None => return refused(1, format!("fleet expert ask: no expert registered for topic {} and it is no session id (run `fleet expert list`)", py_repr(&target))),
+    // A registered topic names its expert's session; a non-Claude seat name names that seat; any other word is read as a session id.
+    let (sid, row, seat_direct) = match find_expert(&table, &target) {
+        Some((sid, row)) => (sid, Some(row), None),
+        None => {
+            if let Some((seat_name, seat_rec)) = direct_non_claude_seat(ctx.state_root, &target) {
+                let s = text(&seat_rec, "session").unwrap_or(&seat_name).to_owned();
+                (s, None, Some((seat_name, seat_rec)))
+            } else if crate::expert_fork::valid_session(&target) {
+                (target.clone(), None, None)
+            } else {
+                return refused(1, format!("fleet expert ask: no expert registered for topic {} and it is no session id (run `fleet expert list`)", py_repr(&target)));
+            }
+        }
     };
+    let agent = seat_direct.or_else(|| resolve_agent_record(ctx.state_root, &table, &sid, row.as_ref()));
     // A conversation begun by `fleet expert open` is filed under its own login home, whatever door.hook_homes names.
     if let Some(ch) = row.as_ref().and_then(|r| text(r, "config_home")).or_else(|| table.get(&sid).and_then(Value::as_object).and_then(|r| text(r, "config_home"))) {
         let p = PathBuf::from(ch);
@@ -2253,7 +2478,7 @@ fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, sta
     let transcript = crate::expert_fork::locate(&homes, &sid).or_else(|why| {
         row.as_ref().and_then(|r| text(r, "transcript")).map(PathBuf::from).filter(|p| p.is_file()).ok_or(why)
     });
-    if let (None, Err(why)) = (&row, &transcript) {
+    if let (None, None, Err(why)) = (&row, &agent, &transcript) {
         return refused(1, format!("fleet expert ask: no expert registered for topic {} and {why}", py_repr(&target)));
     }
     let (mode, reason, plan) = match &row {
@@ -2284,12 +2509,21 @@ fn ask_one(ctx: &Ctx<'_>, k: &Knobs, a: &Args, target: &str, question: &str, sta
     } else {
         transcript.as_ref().ok().and_then(|t| crate::expert_fork::read_warmth(t, ctx.now, k.ask_warm_ttl_s, launched.is_none()).ok())
     };
-    let model = launched
-        .or_else(|| warmth.as_ref().and_then(|w| w.model.clone()))
-        .unwrap_or_else(|| k.ask_model.clone());
+    let observed_model = launched.or_else(|| warmth.as_ref().and_then(|w| w.model.clone()));
+    let non_claude = match &observed_model {
+        Some(m) => !crate::expert_fork::is_claude_model(m),
+        None => row.as_ref().is_some_and(row_is_non_claude) || agent.as_ref().is_some_and(|(_, rec)| seat_is_non_claude(rec)),
+    };
+    let model = observed_model.unwrap_or_else(|| k.ask_model.clone());
     let label = if row.is_some() { py_repr(&target) } else { sid.clone() };
-    if !crate::expert_fork::is_claude_model(&model) {
+    if non_claude {
+        if let Some((seat_name, seat_rec)) = &agent {
+            return ask_agent_row(ctx, k, a, &label, row.as_ref().map(|_| target.as_str()), &sid, seat_name, seat_rec, &question, started);
+        }
         return refused(2, format!("fleet expert ask: {label} is a conversation of another vendor (model {}); only Claude conversations can be asked this way; nothing ran", py_repr(&model)));
+    }
+    if let (None, Err(why)) = (&row, &transcript) {
+        return refused(1, format!("fleet expert ask: no expert registered for topic {} and {why}", py_repr(&target)));
     }
     // The home the registry filed for this session: what names the owner of a sleeping one in a shared projects folder.
     let filed_home = table.get(&sid).and_then(Value::as_object).and_then(|r| text(r, "config_home"));
@@ -2949,7 +3183,7 @@ mod tests {
         if let (Ok(k), Some(cv)) = (knobs.as_mut(), cv) {
             k.cv_exe = cv.display().to_string();
         }
-        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks, session_home: None, whose: None, asker: Asker::default() }
+        Ctx { global, knobs, cwd: None, now, state_root: Some(state_root), seed_rows: rows, seed_tasks: tasks, expert_post: None, expert_reply: None, session_home: None, whose: None, asker: Asker::default() }
     }
 
     fn rows_reader(rows: Vec<(&'static str, &'static str, &'static str, &'static str, &'static str)>) -> SeedRowReader {
@@ -3873,11 +4107,11 @@ cat <<'STREAM'
         let mut c = ctx_with_claude(&global, &claude, last + 60.0);
         let plan = |c: &Ctx<'_>| -> Value { serde_json::from_str(&serve(c, &words(&["ask", sid, "what word?", "--dry-run", "--json"])).lines.join("\n")).unwrap() };
 
-        c.asker = Asker { home: Some(mine.clone()), project: None };
+        c.asker = Asker { home: Some(mine.clone()), project: None, ..Asker::default() };
         let doc = plan(&c);
         assert_eq!((doc["config_home"].as_str(), doc["config_home_via"].as_str()), (Some(mine.as_str()), Some("yours")), "{doc}");
         for asker in [None, Some(held.clone())] {
-            c.asker = Asker { home: asker, project: None };
+            c.asker = Asker { home: asker, project: None, ..Asker::default() };
             let doc = plan(&c);
             assert_eq!(doc["config_home"], Value::Null, "an excluded account is never chosen: {doc}");
             assert!(doc["config_home_refused"].as_str().is_some_and(|w| w.contains("team@example.org")), "{doc}");
@@ -3885,9 +4119,9 @@ cat <<'STREAM'
         // A live holder's fork on that home is refused too, unless the asker is of that same home.
         let live = held.clone();
         c.session_home = Some(Box::new(move |_: &str| Ok(vec![Holder { pid: 101, home: Ok(live.clone()), argv: Ok(Vec::new()) }])));
-        c.asker = Asker { home: Some(mine), project: None };
+        c.asker = Asker { home: Some(mine), project: None, ..Asker::default() };
         assert_eq!(plan(&c)["config_home"], Value::Null);
-        c.asker = Asker { home: Some(held.clone()), project: None };
+        c.asker = Asker { home: Some(held.clone()), project: None, ..Asker::default() };
         assert_eq!(plan(&c)["config_home"].as_str(), Some(held.as_str()));
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
@@ -4175,12 +4409,59 @@ cat <<'STREAM'
         let mut c = ctx(&global, None, last + 60.0);
         c.knobs.as_mut().unwrap().hook_homes = Vec::new();
         c.session_home = Some(Box::new(|_| Ok(Vec::new())));
-        c.asker = Asker { home: Some(home.display().to_string()), project: None };
+        c.asker = Asker { home: Some(home.display().to_string()), project: None, ..Asker::default() };
         let ans = serve(&c, &words(&["ask", "land", "what stops the queue?", "--dry-run", "--json"]));
         assert_eq!(ans.rc, 0, "{ans:?}");
         let doc: Value = serde_json::from_str(&ans.lines.join("\n")).unwrap();
         assert_eq!(doc["transcript"].as_str(), Some(transcript.to_str().unwrap()), "ask must find born expert via row config_home: {doc}");
         assert_eq!(doc["warm"], json!(true), "{doc}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn codex_family_target_gets_one_row_and_status_reads_its_reply() {
+        let global = scratch("codex-ask");
+        let state_root = global.join("fleetd-front");
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        let sid = "c0de0000-0000-4000-8000-000000000001";
+        let (_, _, last) = author_session_with_model(&global, sid, "gpt-6.3-astra");
+        std::fs::write(state_root.join("seats/fleet-demovb-codex.json"), json!({"seat": "fleet-demovb-codex", "harness": "claude-proxy", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
+        std::fs::write(registry_path(&global), json!({(sid): {"domain": "codex-land", "topic": "codex-land", "state": "warm", "harness": "codex", "seat": "fleet-demovb-codex"}}).to_string()).unwrap();
+
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let reply_slot: Arc<Mutex<Option<ExpertReply>>> = Arc::default();
+        let (sent_ref, reply_ref) = (Arc::clone(&sent), Arc::clone(&reply_slot));
+        let poster: ExpertAskPoster = Arc::new(move |target, _, _, text| {
+            sent_ref.lock().unwrap().push(text.to_owned());
+            Ok(ExpertPosted { row_id: "aa11bb22cc33".into(), room: format!("dm-{target}") })
+        });
+        let reader: ExpertReplyReader = Arc::new(move |q| {
+            if !q.read_any_lane && q.caller != q.asker && q.caller != q.target { return Err(format!("ask {} is private", q.ask_id)); }
+            Ok(reply_ref.lock().unwrap().clone())
+        });
+        let mut c = ctx_over(&global, &state_root, None, last + 60.0, None, None);
+        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demofc".into()));
+
+        let asked = serve(&c, &words(&["ask", "codex-land", "what holds the queue?", "--json"]));
+        assert_eq!(asked.rc, 0, "{asked:?}");
+        let doc: Value = serde_json::from_str(&asked.lines.join("\n")).unwrap();
+        let ask_id = doc["ask_id"].as_str().unwrap().to_owned();
+        assert_eq!((&doc["mode"], &doc["seat"], &doc["row_id"], &doc["room"], &doc["status"]), (&json!("chat-row"), &json!("fleet-demovb-codex"), &json!("aa11bb22cc33"), &json!("dm-fleet-demovb-codex"), &json!("running")));
+        assert!(sent.lock().unwrap().len() == 1 && sent.lock().unwrap()[0].starts_with("[ACT] @fleet-demovb-codex ") && sent.lock().unwrap()[0].contains(&ask_id));
+        assert_eq!(status_of(&c, &ask_id)["status"], json!("running"));
+
+        let mut third = ctx_over(&global, &state_root, None, last + 70.0, None, None);
+        (third.expert_reply, third.asker.name) = (Some(&reader), Some("other-agent".into()));
+        assert_eq!(serve(&third, &words(&["ask", "--status", &ask_id])).rc, 1);
+
+        *reply_slot.lock().unwrap() = Some(ExpertReply { row_id: "dd44ee55ff66".into(), from: "fleet-demovb-codex".into(), ts: epoch_ts(last + 90.0), text: format!("[expert-ask {ask_id}] lock on lane-7 holds it") });
+        let done = serve(&c, &words(&["ask", "--status", &ask_id]));
+        assert!(done.rc == 0 && done.lines.iter().any(|l| l.contains("lock on lane-7 holds it")) && status_of(&c, &ask_id)["status"] == json!("done"), "{done:?}");
+
+        let rest_until = last + 3600.0;
+        crate::wake::rest::mark(&global, "fleet-demovb-codex", "quiet window", "owner", "owner", Some(rest_until), last + 60.0).unwrap();
+        let rested = serve(&c, &words(&["ask", "codex-land", "still there?"]));
+        assert!(rested.rc == 0 && rested.lines.iter().any(|l| l.contains("row waits") && l.contains(&epoch_ts(rest_until))), "{rested:?}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 }
@@ -4329,7 +4610,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         let reg = registry_path(&dry_global);
         std::fs::create_dir_all(reg.parent().unwrap()).unwrap();
         std::fs::write(&reg, r#"{"s1":{"domain":"land","topic":"land","state":"archived"}}"#).unwrap();
-        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None, session_home: None, whose: None, asker: Asker::default() };
+        let dry_ctx = Ctx { global: &dry_global, cwd: None, now: 1_800_000_000.0, knobs: Ok(custom), state_root: None, seed_rows: None, seed_tasks: None, expert_post: None, expert_reply: None, session_home: None, whose: None, asker: Asker::default() };
         let dry_args: Vec<String> = ["ask", "land", "why?", "--dry-run", "--json"].into_iter().map(str::to_owned).collect();
         let dry_json = serve(&dry_ctx, &dry_args);
         assert_eq!(dry_json.rc, 0, "{dry_json:?}");
@@ -4365,6 +4646,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
         let c = Ctx {
             global: &global, cwd: None, now: 1_800_000_000.0, knobs: Err("unused".into()),
             state_root: Some(&global), seed_rows: Some(&rows_r), seed_tasks: Some(&tasks_r),
+            expert_post: None, expert_reply: None,
             session_home: None, whose: None, asker: Asker::default(),
         };
         let rids: Vec<String> = (0..20u32).map(|i| format!("{i:010x}")).collect();

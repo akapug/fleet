@@ -53,7 +53,8 @@ pub(crate) struct Event {
 }
 
 /// `show` of the newest events, newest first, taken in turn from each source so that a busy one leaves room for the rest.
-pub(crate) fn feed(mut sources: Vec<Vec<Event>>, show: usize, now: f64, zone: &Zone) -> String {
+/// `links` false for a reader who cannot open the records: the line stays, the press does not.
+pub(crate) fn feed(mut sources: Vec<Vec<Event>>, show: usize, now: f64, zone: &Zone, links: bool) -> String {
     for s in &mut sources { s.sort_by(|a, b| a.at.total_cmp(&b.at)); }
     let mut events = Vec::with_capacity(show);
     while events.len() < show {
@@ -71,7 +72,8 @@ pub(crate) fn feed(mut sources: Vec<Vec<Event>>, show: usize, now: f64, zone: &Z
         let note = if e.note.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&e.note)) };
         let line = format!("{who}{}{what}{note}", esc(&e.said));
         let line = if e.detail.is_empty() { format!("<span>{line}</span>") } else { format!("<details><summary>{line}</summary><code>{}</code></details>", esc(&e.detail)) };
-        let _ = write!(out, "<li>{}{line}<a href=\"{}\">open the record</a></li>", stamp(e.at, now, zone), esc(&e.href));
+        let open = if links { format!("<a href=\"{}\">open the record</a>", esc(&e.href)) } else { String::new() };
+        let _ = write!(out, "<li>{}{line}{open}</li>", stamp(e.at, now, zone));
     }
     out.push_str("</ol>");
     out
@@ -119,9 +121,12 @@ mod tests {
     #[test]
     fn the_feed_is_the_newest_first_and_escapes_what_it_was_given() {
         let event = |at: f64| Event { at, who: "<seat>".into(), said: format!("said {at}"), what: "<i>".into(), note: String::new(), detail: "a <b>".into(), href: "/x?a=\"b".into() };
-        let html = feed(vec![(1..=12).map(|n| event(f64::from(n) * 100.0)).collect()], 8, 5000.0, &Zone::utc());
+        let html = feed(vec![(1..=12).map(|n| event(f64::from(n) * 100.0)).collect()], 8, 5000.0, &Zone::utc(), true);
         assert_eq!(html.matches("<li>").count(), 8);
         assert!(html.find("said 1200") < html.find("said 500") && !html.contains("said 400"), "{html}");
         assert!(html.contains("&lt;seat&gt;") && html.contains("<code>&lt;i&gt;</code>") && html.contains("a &lt;b&gt;") && !html.contains("a=\"b"), "{html}");
+        // A reader who cannot open the records gets the line without its press.
+        let shut = feed(vec![(1..=3).map(|n| event(f64::from(n) * 100.0)).collect()], 8, 5000.0, &Zone::utc(), false);
+        assert!(shut.contains("said 300") && !shut.contains("open the record"), "{shut}");
     }
 }

@@ -611,6 +611,7 @@ pub struct PulseInput {
     pub routes_clause: Option<String>,
     pub open_obligations: usize,
     pub seat_obligations: usize,
+    pub seat_oldest: Option<(String, f64)>,
     /// The BNW watch's clause (bnw.rs `Watch::phrase`): the marked rows past their window or missed unread, else None.
     pub bnw_clause: Option<String>,
     pub mood_clause: Option<String>,
@@ -626,8 +627,18 @@ pub struct PulseInput {
 pub fn pulse_line(input: &PulseInput, seat: Option<&str>) -> String {
     let clauses = [&input.main_clause, &input.live_clause, &input.land_clause, &input.routes_clause];
     let mut parts: Vec<String> = clauses.into_iter().flatten().cloned().collect();
-    let yours = seat.map(|_| format!(", {} yours", input.seat_obligations)).unwrap_or_default();
-    parts.push(format!("obligations: {} open{yours}", input.open_obligations));
+    match seat {
+        Some(_) if input.seat_obligations == 0 => {}
+        Some(_) => match &input.seat_oldest {
+            Some((id, since)) => parts.push(format!(
+                "you owe {}: {id} (since {})",
+                input.seat_obligations,
+                clock_hm(Some(*since))
+            )),
+            None => parts.push(format!("you owe {}", input.seat_obligations)),
+        },
+        None => parts.push(format!("obligations: {} open", input.open_obligations)),
+    }
     parts.extend(input.bnw_clause.clone());
     parts.extend(input.mood_clause.clone());
     if input.unearned_checks > 0 {
@@ -657,6 +668,7 @@ struct Pulse {
     mood: Arc<Mutex<Option<SeatClause>>>,
     pulse_path: PathBuf,
     last_line: Option<String>,
+    last_owners: String,
 }
 
 impl Pulse {
@@ -667,11 +679,18 @@ impl Pulse {
         let mood_cb = hold(&self.mood).clone();
         let mood_clause = mood_cb.and_then(|said| said(seat, now));
         let held = hold(&self.kernel.held);
-        let open: Vec<_> = held.values().filter(|h| h.state == State::Open).collect();
-        let seat_obligations = seat.map_or(0, |s| open.iter().filter(|h| h.owner == s).count());
+        let open: Vec<_> = held.iter().filter(|(_, h)| h.state == State::Open).collect();
+        let seat_obligations = seat.map_or(0, |s| open.iter().filter(|(_, h)| h.owner == s).count());
+        let seat_oldest = seat.and_then(|s| {
+            open.iter()
+                .filter(|(_, h)| h.owner == s)
+                .min_by(|(ia, ha), (ib, hb)| ha.opened_at.cmp(&hb.opened_at).then_with(|| ia.cmp(ib)))
+                .map(|(id, h)| (id.to_string(), secs(h.opened_at)))
+        });
         let input = PulseInput {
             open_obligations: open.len(),
             seat_obligations,
+            seat_oldest,
             bnw_clause,
             mood_clause,
             ..PulseInput::default()
@@ -684,7 +703,27 @@ impl Body for Pulse {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         ctx.wake_in(PULSE_PUBLISH_INTERVAL);
         let line = self.render(None);
-        if self.last_line.as_deref() == Some(line.as_str()) && self.pulse_path.is_file() {
+        let owners = {
+            let held = hold(&self.kernel.held);
+            let mut per_owner: BTreeMap<String, (usize, String, f64)> = BTreeMap::new();
+            for (id, h) in held.iter().filter(|(_, h)| h.state == State::Open) {
+                let since = secs(h.opened_at);
+                let entry = per_owner.entry(h.owner.clone()).or_insert((0, String::new(), f64::MAX));
+                entry.0 += 1;
+                if since < entry.2 {
+                    entry.1 = id.clone();
+                    entry.2 = since;
+                }
+            }
+            per_owner
+                .into_iter()
+                .map(|(owner, (count, oldest, since))| {
+                    (owner, json!({"count": count, "oldest": oldest, "since": since}))
+                })
+                .collect::<BTreeMap<String, Value>>()
+        };
+        let owners_sig = serde_json::to_string(&owners).unwrap_or_default();
+        if self.last_line.as_deref() == Some(line.as_str()) && self.last_owners == owners_sig && self.pulse_path.is_file() {
             return Outcome::Unchanged;
         }
         if let Some(parent) = self.pulse_path.parent() {
@@ -695,10 +734,12 @@ impl Body for Pulse {
         let doc = json!({
             "line": &line,
             "updated_at": secs(ctx.now),
+            "owners": owners,
         });
         match crate::health_passes::atomic_write_json(&self.pulse_path, &doc, 0o644) {
             Ok(()) => {
                 self.last_line = Some(line);
+                self.last_owners = owners_sig;
                 Outcome::Changed
             }
             Err(err) => Outcome::Failed(format!("pulse write: {err}")),
@@ -720,6 +761,7 @@ pub fn mount_pulse(bones: &Bones, bnw: Option<Clause>) -> Result<(), String> {
         mood: bones.pulse_mood_cell(),
         pulse_path,
         last_line: None,
+        last_owners: String::new(),
     });
     let doc = "one state line for the prompt inject [--seat S]".to_string();
     bones.project(

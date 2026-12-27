@@ -303,6 +303,8 @@ const SPECS: &[Spec] = &[
     // A clock job or an obligation family is judged on cost per call from this many calls in the window.
     Spec { key: "bones.cost.family_calls", kind: Kind::Count { default: 5, min: 1, max: 1000 } },
     Spec { key: "bones.cost.share_pct", kind: Kind::Number { default: 5.0, min: 0.1, max: 100.0 } },
+    // A window wholly inside this grace after the front starts is the start's cost, read on its own and never broken.
+    Spec { key: "stack.hub.front_start_grace_s", kind: Kind::Count { default: 600, min: 0, max: 3600 } },
     Spec { key: "stack.hub.load_per_core", kind: Kind::Number { default: 1.5, min: 0.1, max: 100.0 } },
     Spec { key: "stack.hub.psi_cpu_pct", kind: Kind::Number { default: 40.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.psi_memory_pct", kind: Kind::Number { default: 20.0, min: 0.0, max: 100.0 } },
@@ -406,7 +408,7 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.tokens.wall_route_grace_s", kind: Kind::Number { default: 600.0, min: 0.0, max: 86_400.0 } },
     Spec { key: "stack.tokens.wall_short_s", kind: Kind::Number { default: 3600.0, min: 0.0, max: 86_400.0 } },
     Spec { key: "stack.tokens.owner", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.comms.unanswered_max_s", kind: Kind::Number { default: 1800.0, min: 0.0, max: 604_800.0 } },
+    Spec { key: "stack.comms.unanswered_max_s", kind: Kind::Number { default: 5400.0, min: 0.0, max: 604_800.0 } },
     Spec { key: "stack.comms.owner", kind: Kind::Text { default: "" } },
     Spec { key: "stack.memory.window_s", kind: Kind::Number { default: 86_400.0, min: 60.0, max: 2_592_000.0 } },
     Spec { key: "stack.memory.carry_grace_s", kind: Kind::Number { default: 600.0, min: 0.0, max: 86_400.0 } },
@@ -546,7 +548,7 @@ pub(crate) fn file_values(state_root: &Path) -> Map<String, Value> {
     }
     let parsed: Option<Map<String, Value>> = match std::fs::read(&path).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
         Ok(Ok(Value::Object(mut map))) => {
-            fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")));
+            fleetd_infra::settings_keyed::merge_shipped(&mut map, fleetd_infra::settings_read::shipped_fleet_json());
             Some(map)
         }
         _ => None,

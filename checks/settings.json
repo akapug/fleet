@@ -1,8 +1,23 @@
 {
+  "doc": {
+    "what": "What this copy's checks read. The commit hooks and the push scan (bin/checks --pushed) read leak, unscanned_dirs and base_ref; each pattern says under why what it looks for and why.",
+    "binary_roots": "The crates with a daemon of their own, for the server's wiring check.",
+    "base_ref": "The main branch: the rows that admit a private name are read where the pushed work left it.",
+    "unscanned_dirs": "Folders whose files are not read: Git's own, build output, and other people's code kept as it came.",
+    "push_passes": "Classes that are said at a commit and stop no push.",
+    "quiet": "Classes whose finding is never printed with the text it found.",
+    "synthetic": "Texts that match a pattern and are nobody's: example addresses. A star stands for any beginning.",
+    "names_file_env": "The environment variable that names another file of private names than _global/local-names.json in the Fleet home.",
+    "names_keys": "The lists in that file. A private name is yours to list; none is written here.",
+    "allow_file": "The project's own file of findings that may go, each row with code, path, token or id, and why.",
+    "id_len": "How many digits of a name's SHA-256 a row carries, so that the row does not say the name.",
+    "left out": "Home folders are judged by the push hook itself, which lets them through to a private repository. Private network addresses and .local host names are not looked for: they open nothing, and code is full of names like self.local."
+  },
   "binary_roots": [
     "fleetd-front",
     "fleetd-fab"
   ],
+  "base_ref": "origin/main",
   "unscanned_dirs": [
     ".git",
     "target",
@@ -13,10 +28,83 @@
   "leak": {
     "patterns": [
       {
+        "class": "SECRET",
+        "name": "anthropic key",
+        "regex": "sk-ant-[A-Za-z0-9_-]{8,}",
+        "why": "An Anthropic API key or sign-in token: whoever reads it can spend on the account."
+      },
+      {
+        "class": "SECRET",
+        "name": "api key",
+        "regex": "\\bsk-(?:[A-Za-z0-9]{20,}|(?:proj|svcacct|admin|or-v1)-[A-Za-z0-9_-]{20,})",
+        "why": "An OpenAI or OpenRouter key: whoever reads it can spend on the account."
+      },
+      {
+        "class": "SECRET",
+        "name": "github token",
+        "regex": "\\bgh[pousr]_[A-Za-z0-9]{20,}",
+        "why": "A GitHub token (personal, OAuth, app or refresh): it opens the repositories its owner can open."
+      },
+      {
+        "class": "SECRET",
+        "name": "github pat",
+        "regex": "github_pat_[A-Za-z0-9_]{20,}",
+        "why": "A fine-grained GitHub token: it opens the repositories it was made for."
+      },
+      {
+        "class": "SECRET",
+        "name": "aws access key",
+        "regex": "\\bAKIA[0-9A-Z]{16}\\b",
+        "why": "The id of an AWS access key, which seldom stands without its secret beside it."
+      },
+      {
+        "class": "SECRET",
+        "name": "slack token",
+        "regex": "\\bxox[abprs]-[A-Za-z0-9-]{10,}",
+        "why": "A Slack token: it reads and writes as its owner."
+      },
+      {
+        "class": "SECRET",
+        "name": "private key",
+        "regex": "-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        "why": "The first line of a private key file."
+      },
+      {
+        "class": "SECRET",
+        "name": "jwt",
+        "regex": "\\beyJ[A-Za-z0-9_-]{20,}\\.eyJ[A-Za-z0-9_-]{20,}",
+        "why": "A signed web token: it is a login until it runs out."
+      },
+      {
+        "class": "SECRET",
+        "name": "bearer header",
+        "regex": "[Aa]uthorization['\"]?\\s*[:=]\\s*['\"]?Bearer\\s+[A-Za-z0-9_.~+/=-]{16,}",
+        "why": "A request header copied with its login in it."
+      },
+      {
+        "class": "SECRET",
+        "name": "seat token env",
+        "regex": "ANTHROPIC_AUTH_TOKEN\\s*=\\s*\\S{16,}",
+        "why": "The environment line that hands an agent its token."
+      },
+      {
+        "class": "SECRET",
+        "name": "a token of 64 hex digits",
+        "regex": "(?i)(?:token|secret|key)[\\s\"':=]{1,8}[0-9a-f]{64}(?:[^0-9a-z]|$)",
+        "why": "The form of the tokens Fleet writes to files, with the word token, secret or key before it. Without such a word 64 hex digits are most often a checksum, and pass."
+      },
+      {
         "class": "EMAIL",
         "name": "an email address",
-        "regex": "(?:^|[^A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})"
+        "regex": "(?:^|[^A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,})",
+        "why": "Somebody's address: the commit hook says where one is added. No push is refused for one (push_passes): a project's authors, licence and package files hold them."
       }
+    ],
+    "push_passes": [
+      "EMAIL"
+    ],
+    "quiet": [
+      "SECRET"
     ],
     "synthetic": {
       "EMAIL": [
@@ -26,6 +114,7 @@
         "*@example.invalid"
       ]
     },
+    "names_file_env": "FAB_PRIVATE_NAMES_FILE",
     "names_keys": [
       "private-names",
       "export-private-names"

@@ -31,6 +31,8 @@ const RESTS_NOTE: &str = "\n(For this answer drop the challenging tone: plain an
 /// Stands after a wish of his: the program hands it on and says so, the model has only the question.
 const WISH_NOTE: &str = "\n(The lead has these words already. Write ONE short question, ten words at most and asking one thing, that makes the owner say it better, and nothing else: no other sentence, no @ line, no number that he did not say.)";
 
+const PUT_OFF_NOTE: &str = "\n(The owner puts this off. Write ONE short dry question, ten words at most, that asks what stops him today, and nothing else: no @ line, no number that he did not say. You may name what he puts off if the talk or the sheet names it.)";
+
 const MUSING_NOTE: &str = "\n(Only a thought: nothing to do and nothing to look up. One dry line at most, then ONE short question back to the owner, no @ line, no number that he did not say.)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -112,12 +114,14 @@ impl Tone {
         if rests { Self::Plain } else { self }
     }
 
-    /// What stands after his words in the prompt.
-    pub(crate) fn note(self, his_words: &str, receivers: &[String]) -> &'static str {
+    /// What stands after his words in the prompt. `before`: what he said last; a put-off right after one is not asked again.
+    pub(crate) fn note(self, his_words: &str, receivers: &[String], before: Option<&str>) -> &'static str {
         if self.for_turn(his_words, receivers) != self {
             RESTS_NOTE
         } else if self == Self::Challenging && is_wish(his_words) {
             WISH_NOTE
+        } else if self == Self::Challenging && is_put_off(his_words) && !before.is_some_and(is_put_off) {
+            PUT_OFF_NOTE
         } else if self == Self::Challenging && is_musing(his_words) {
             MUSING_NOTE
         } else {
@@ -195,6 +199,19 @@ pub(crate) fn is_musing(utterance: &str) -> bool {
     };
     let mut said = utterance.split(['.', '?', '!', ';']).map(normalize_sentence).filter(|s| !s.is_empty()).peekable();
     said.peek().is_some() && said.all(|s| muses(&s))
+}
+
+/// He says of himself that he does something later: "I'll do it tomorrow". Nobody else is asked to do anything with it
+/// (an order or a request rests the challenge before this is read).
+fn is_put_off(utterance: &str) -> bool {
+    const HIMSELF: &[&str] = &[" i will ", " ill ", " let me ", " i am going to ", " im going to "];
+    const LATER: &[&str] = &[" tomorrow ", " later ", " next week ", " some other day ", " not today ", " at some point "];
+    !utterance.trim_end().ends_with('?')
+        && !looks_like_action_request(utterance)
+        && utterance.split(['.', '!', '?', ';']).any(|sentence| {
+            let said = format!(" {} ", normalize_sentence(sentence));
+            HIMSELF.iter().any(|w| said.contains(w)) && LATER.iter().any(|w| said.contains(w)) && !said.contains(" let me know ")
+        })
 }
 
 fn is_angry(utterance: &str) -> bool {

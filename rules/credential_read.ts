@@ -878,16 +878,93 @@ function secretName(text: string, names: readonly string[]): boolean {
   return false;
 }
 
-/** `_names_a_secret(command, names)`: the first file input or `<` redirect naming a secrets file. */
+// ---- the brace list arm ---------------------------------------------------------------------------------------------
+// A literal brace list is the words the shell makes of it, and each of those words is an operand of its own: `cat
+// ~/.aws/{credentials,config}` reads `~/.aws/credentials` exactly as `cat ~/.aws/credentials` does. Nothing here looks
+// at a folder: only the names the word itself spells. A word this cannot expand stays the word it is and is judged as
+// before, so an unsupported brace is never read as a safe one.
+//
+// The spelling lives in hub_cost.ts (braceWords) and file_write.ts (braceWords) beside it; host.d.ts names no brace
+// fact a rule can ask (only shell.parse, shell.read and shell.python), so a rule cannot reach either one. This is the
+// third spelling of the same grammar and the shared helper that retires it is owed, not invented here.
+
+/** The names one brace list may spell (file_write.ts's budget, named here): past it the word stays as typed. */
+const BRACE_BUDGET = 256;
+
+/** The alternatives of a brace body, split at its own commas only (a comma inside a nested brace or after a backslash
+ *  belongs to that word). */
+function braceAlternatives(inner: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let k = 0; k < inner.length; k++) {
+    const ch = inner[k];
+    if (ch === "\\") { k += 1; continue; }
+    if (ch === "{") depth += 1;
+    else if (ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) { out.push(inner.slice(start, k)); start = k + 1; }
+  }
+  out.push(inner.slice(start));
+  return out;
+}
+
+/** The expansion of the first brace list in `text` and, recursively, of the ones after it, stopping as soon as the
+ *  count passes `budget`; null when a brace is not a comma list (a range such as `{1..9}`, an unbalanced or comma-free
+ *  brace) or would expand past `budget`. */
+function braceNames(text: string, budget: number): string[] | null {
+  const open = text.indexOf("{");
+  if (open < 0) return [text];
+  let depth = 0;
+  let close = -1;
+  let commas = false;
+  for (let k = open; k < text.length; k++) {
+    const ch = text[k];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) { close = k; break; }
+    } else if (ch === "," && depth === 1) commas = true;
+  }
+  if (close < 0 || !commas) return null;
+  const head = text.slice(0, open);
+  const tail = text.slice(close + 1);
+  const out: string[] = [];
+  for (const alt of braceAlternatives(text.slice(open + 1, close))) {
+    const left = budget - out.length;
+    if (left <= 0) return null;
+    const more = braceNames(head + alt + tail, left);
+    if (more === null) return null;
+    out.push(...more);
+    if (out.length > budget) return null;
+  }
+  return out;
+}
+
+/** The words the shell makes of `w` when it is a literal brace list, or `w` itself when it holds none this can expand:
+ *  a word with a variable, a substitution or a backslash, a range (`{1..9}`), an unbalanced or comma-free brace, or
+ *  more than BRACE_BUDGET names. Each name keeps its own glob flag, so it is judged exactly as the typed word is. */
+function braceSpelled(w: ShellReadWord): readonly ShellReadWord[] {
+  if (!w.glob || w.dynamic || w.split || !w.text.includes("{") || w.text.includes("\\")) return [w];
+  const texts = braceNames(w.text, BRACE_BUDGET);
+  if (texts === null || texts.length < 2 || texts.length > BRACE_BUDGET) return [w];
+  return texts.map((text) => ({ text, dynamic: false, glob: /[*?[]/.test(text), literal_prefix: null, split: false }));
+}
+
+/** `_names_a_secret(command, names)`: the first file input or `<` redirect naming a secrets file. A brace list is the
+ *  names it spells; what the refusal names is the word as typed, not one of them. */
 function namesASecret(command: ShellCommand, names: readonly string[]): string | null {
   for (const w of secretFileWords(command)) {
-    if (!w.dynamic && !w.text.startsWith("-") && secretName(w.text, names)) return w.text;
-    if (!w.dynamic && w.text.startsWith("--") && w.text.includes("=") && secretName(split1(w.text, "="), names)) {
-      return w.text;
+    for (const said of braceSpelled(w)) {
+      if (!said.dynamic && !said.text.startsWith("-") && secretName(said.text, names)) return w.text;
+      if (!said.dynamic && said.text.startsWith("--") && said.text.includes("=") &&
+          secretName(split1(said.text, "="), names)) {
+        return w.text;
+      }
     }
   }
   for (const [op, target] of command.redirects) {
-    if ((op === "<" || op === "<>") && !target.dynamic && secretName(target.text, names)) return target.text;
+    if ((op === "<" || op === "<>") && !target.dynamic &&
+        braceSpelled(target).some((said) => secretName(said.text, names))) return target.text;
   }
   return null;
 }
@@ -2501,10 +2578,13 @@ export function judge(facts: Facts, host: Host): Verdict {
     const readsSecret = command.program === "printenv" && (args.length === 0 || secretArg !== undefined);
     if ((dumpsEnvironment && !namesItsVariables(host, facts.command ?? "", shell, at)) || readsSecret) {
       const word = secretArg !== undefined ? safeWord(secretArg) : (command.program || "env");
+      const nested = command.origin !== "top";
       return {
         kind: "refuse",
-        reason: "This command prints environment credentials. The word that matched is `" + word +
-          "`. Name a non-secret variable instead (for example `printenv HOME`, or `env | grep '^PREFIX_'` matching only non-secret names).",
+        reason: "This command prints environment credentials. The word that matched is `" + word + "`." +
+          (nested
+            ? " Inside a child shell (bash -c) this cannot be checked: type it as a line of its own, or printenv NAME."
+            : " Name a non-secret variable instead (for example `printenv HOME`, or `env | grep '^PREFIX_'` matching only non-secret names)."),
       };
     }
   }
@@ -2548,34 +2628,43 @@ export function judge(facts: Facts, host: Host): Verdict {
       }
       return null;
     }
-    const path = text.startsWith("/") ? text : cwd ? join(cwd, text) : null;
-    if (path === null) {
-      if ((isPossible() || facts.cwd !== null) && rows.some((row) => !row.deny && fnmatch(text, "*" + rsplit1(row.pattern, "/")))) {
-        unsure = true;
-        if (activeUnknownCd && !unknownCd) unknownCd = activeUnknownCd;
+    // A literal brace list is the names it spells: each expanded name goes through the same provider-config,
+    // unknown-cwd, glob and credentialRule (including `!` deny rows) checks as a typed operand.
+    for (const said of braceSpelled(value)) {
+      const saidText = said === value ? text : expandHome(said.text, homeDir);
+      if (said !== value && holdsProviderConfig(join(cwd ?? "", saidText), said.glob, false)) {
+        return { path: "config.json", word: typedWord(text), rule: "provider config.json" };
       }
-      return null;
-    }
-    const norm = normpath(path);
-    if (value.glob) {
-      const matchedRow = rows.find((row) => !row.deny && (fnmatch(row.pattern, norm) || fnmatch(norm, row.pattern)));
-      if (matchedRow) {
+      const path = saidText.startsWith("/") ? saidText : cwd ? join(cwd, saidText) : null;
+      if (path === null) {
+        if ((isPossible() || facts.cwd !== null) && rows.some((row) => !row.deny && fnmatch(saidText, "*" + rsplit1(row.pattern, "/")))) {
+          unsure = true;
+          if (activeUnknownCd && !unknownCd) unknownCd = activeUnknownCd;
+        }
+        continue;
+      }
+      const norm = normpath(path);
+      if (said.glob) {
+        const matchedRow = rows.find((row) => !row.deny && (fnmatch(row.pattern, norm) || fnmatch(norm, row.pattern)));
+        if (matchedRow) {
+          return {
+            path: norm,
+            word: typedWord(text),
+            rule: "credential glob `" + safeWord(matchedRow.spelled) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
+          };
+        }
+        continue;
+      }
+      const rule = credentialRule(norm, cat);
+      if (rule !== null) {
         return {
           path: norm,
           word: typedWord(text),
-          rule: "credential glob `" + safeWord(matchedRow.spelled) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
+          rule: "credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
         };
       }
-      return null;
     }
-    const rule = credentialRule(norm, cat);
-    return rule !== null
-      ? {
-          path: norm,
-          word: typedWord(text),
-          rule: "credential path `" + safeWord(rule) + "`, path `" + safeWord(displayPath(norm, homeDir)) + "`",
-        }
-      : null;
+    return null;
   };
 
   const hitIn = (value: ShellReadWord, dirs: readonly (string | null)[]): { readonly path: string; readonly word: string; readonly rule: string } | null => {

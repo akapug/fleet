@@ -345,7 +345,6 @@ mod tests {
         attach_chat_key_audit(&mut page, fresh);
         assert_eq!(page.state, "ok");
 
-        // Saved audit reading with 0 new missing (1 historical) -> status ok, tile renders "0".
         let audit_path = dir.join(fleetd_chat::keyaudit::STATE_REL);
         std::fs::create_dir_all(audit_path.parent().unwrap()).unwrap();
         let ok_doc = fleetd_chat::keyaudit::KeyAuditReport {
@@ -375,8 +374,7 @@ mod tests {
         attach_chat_key_audit(&mut page_ok, clean);
         assert_eq!(page_ok.state, "ok");
         let html_ok = crate::health_page::draw(&page_ok, &Map::new());
-        assert!(html_ok.contains("Keyed posts missing"), "{html_ok}");
-        assert!(html_ok.contains("<span class=\"big\">0</span>"), "{html_ok}");
+        assert!(!html_ok.contains("Chat posts missing"), "a clean audit draws no tile: {html_ok}");
 
         // Saved audit reading with 1 new missing -> degrades Health and surfaces reason.
         let mut bad_doc = ok_doc;

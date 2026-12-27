@@ -493,8 +493,8 @@ fn inject_fill_share_gates_state_line_context_clause() {
     let mut s = BTreeMap::from([("inject.fill_share".into(), json!(0.4))]);
     let clause = fill_clause(&dir, &s, Some("seat-x"), Some(&transcript.to_string_lossy()));
     assert_eq!(clause.as_deref(), Some("context 500k of 1M, fold at 550k"));
-    let line = state_lane_with_fill(&dir, 400, false, 0, clause.as_deref());
-    assert_eq!(line.as_deref(), Some("[fleet state] context 500k of 1M, fold at 550k"));
+    let lane = state_lane_with_fill(&dir, 400, false, 0, clause.as_deref(), None, None);
+    assert_eq!(lane.line.as_deref(), Some("[fleet state] context 500k of 1M, fold at 550k"));
 
     // Raising inject.fill_share to 0.6 suppresses the 50% fill clause; 0 also disables it.
     s.insert("inject.fill_share".into(), json!(0.6));

@@ -1,17 +1,29 @@
 //! Whose is it?
-//!
-//! No git and no process: each record is read through the stat-keyed file cache, so an unchanged one costs one stat.
 
 use crate::lead;
-use fleetd_infra::filecache::read_bounded;
-use fleetd_infra::revlist_cache::gitdirs_no_spawn;
+use fleetd_infra::child::QUIET_GIT;
+use fleetd_infra::filecache::{hold_newest, read_bounded};
+use fleetd_infra::heap::{register, Reading};
+use fleetd_infra::revlist_cache::{gitdirs_no_spawn, resolve_ref_sha_no_spawn};
+use fleetd_infra::seat_name::valid_name;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 const RECORD_MAX_BYTES: u64 = 1 << 20;
 /// Where a crate named without its folder is looked for; the spawn door's own setting.
 const CRATE_DIRS: &str = "spawn_door.lastgood.crate_dirs";
+/// The last builders read out of a repository's history: the newest `HOLDER_WINDOW` commits, bounded so a
+/// pathological repository never swells the read.
+const HOLDER_WINDOW: usize = 5000;
+/// The whole holder read, past which the lookup answers no holder (the path still names its lead).
+const HOLDER_TIMEOUT: Duration = Duration::from_secs(3);
+/// The trailer output cap: one line per commit of one word, so `HOLDER_WINDOW` never reaches it.
+const HOLDER_OUT_CAP: usize = 1 << 20;
+/// How many repositories' holder readings are kept, evicting the least read.
+const HOLDER_CACHE_CAP: usize = 64;
 /// Words that name no realm: a job description is full of them, and so is a question.
 const FILLER: [&str; 26] = ["the", "and", "what", "which", "who", "whose", "how", "many", "when", "where", "wherever", "its", "their", "this",
     "that", "for", "with", "from", "into", "out", "over", "are", "has", "does", "every", "nobody"];
@@ -37,8 +49,7 @@ pub enum Keeper {
     Nobody,
 }
 
-/// The words of `text` that name something, in the order the question says them.
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     text.to_lowercase().split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))).map(|w| w.trim_matches(['.', '-']))
         .filter(|w| w.chars().count() > 2 && !FILLER.contains(w)).map(str::to_owned).collect()
 }
@@ -67,6 +78,102 @@ fn top_of(path: &Path) -> Option<PathBuf> {
 /// None where the folder is no checkout, which a record's `worktree` may be once its folder has gone.
 fn repo_of(path: &Path) -> Option<PathBuf> {
     gitdirs_no_spawn(path)?.1.parent().map(Path::to_path_buf)
+}
+
+/// One repository's holder reading: `(repo, HEAD, who the last builders were)`, kept per HEAD so a lookup that changes
+/// nothing reads no git again.
+#[derive(Clone, Debug)]
+struct HolderRead {
+    repo: PathBuf,
+    head: String,
+    keeper: Keeper,
+}
+impl fleetd_infra::heap::HeapSize for HolderRead {
+    /// The keeper's own heap (a few seat names in a `Two`) is not counted: it is small beside the repo and head.
+    fn heap_bytes(&self) -> usize {
+        self.repo.heap_bytes() + self.head.heap_bytes()
+    }
+}
+
+static HOLDER_CACHE: OnceLock<Mutex<Vec<HolderRead>>> = OnceLock::new();
+
+fn holder_cache() -> &'static Mutex<Vec<HolderRead>> {
+    HOLDER_CACHE.get_or_init(|| {
+        register(|| {
+            let r = Reading::new("seats.realms.holders", "realms.rs:HOLDER_CACHE", "settled per-HEAD holder cache")
+                .bound(HOLDER_CACHE_CAP);
+            let Some(held) = HOLDER_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, v| {
+                let bytes: u64 = v.iter().map(|e| u64::try_from(fleetd_infra::heap::HeapSize::heap_bytes(e)).unwrap_or(0)).sum();
+                r.entries(v.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+/// The seat the last builders of `top`'s history name: the `Fleet-Seat` trailer of the newest `HOLDER_WINDOW` commits, counted among the seats whose record names them expert or lead ([`expert_or_lead`]), the most-built of those answering (a tie says TWO, never settled here).
+fn holder_of(top: &Path, state_root: &Path) -> Option<Keeper> {
+    let head = resolve_ref_sha_no_spawn(top, "HEAD")?;
+    let repo = repo_of(top)?;
+    let mut cache = holder_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = cache.iter().position(|r| r.repo == repo && r.head == head) {
+        let hit = cache.remove(pos);
+        cache.push(hit.clone());
+        return Some(hit.keeper);
+    }
+    drop(cache);
+    let keeper = read_holders(top, &head, state_root)?;
+    let mut cache = holder_cache().lock().unwrap_or_else(|e| e.into_inner());
+    hold_newest(&mut cache, HOLDER_CACHE_CAP, HolderRead { repo, head, keeper: keeper.clone() }, |old, new| old.repo == new.repo && old.head == new.head);
+    Some(keeper)
+}
+
+/// Whether `seat`'s record names it expert or lead: the one holder a repository's history may answer.
+fn expert_or_lead(state_root: &Path, seat: &str) -> bool {
+    let record: Map<String, Value> = match read_bounded(&state_root.join(format!("seats/{seat}.json")), RECORD_MAX_BYTES) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => return true,
+    };
+    match record.get("role").and_then(Value::as_str) {
+        Some(role) => role.trim().eq_ignore_ascii_case("expert") || role.trim().eq_ignore_ascii_case("lead"),
+        None => true,
+    }
+}
+
+/// The trailer reading itself: `git log` over the newest `HOLDER_WINDOW` commits of `head`, one word per commit, counted
+/// per seat name. A seat that is not a seat name is no builder, never a sentence; a builder whose record names it
+/// neither expert nor lead counts for no holder ([`expert_or_lead`]).
+fn read_holders(top: &Path, head: &str, state_root: &Path) -> Option<Keeper> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(QUIET_GIT)
+        .arg("-C").arg(top)
+        .arg("log").arg("--no-merges").arg(format!("-n{HOLDER_WINDOW}"))
+        .arg("--format=%(trailers:key=Fleet-Seat,valueonly,separator=,)").arg(head)
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let done = fleetd_infra::child::capped(&mut cmd, None, HOLDER_TIMEOUT, HOLDER_OUT_CAP).ok()?;
+    if !done.finished() || !done.ok() { return None; }
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for seat in done.out_text().lines().flat_map(|line| line.split(',')).map(str::trim).filter(|s| valid_name(s) && expert_or_lead(state_root, s)) {
+        match counts.iter().position(|(name, _)| name == seat) {
+            Some(i) => counts[i].1 += 1,
+            None => counts.push((seat.to_owned(), 1)),
+        }
+    }
+    if counts.is_empty() { return Some(Keeper::Nobody); }
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let most = counts[0].1;
+    let top_seats: Vec<&str> = counts.iter().filter(|(_, n)| *n == most).map(|(s, _)| s.as_str()).collect();
+    if top_seats.len() > 1 {
+        return Some(Keeper::Two { seats: top_seats.iter().map(|s| (*s).to_owned()).collect() });
+    }
+    Some(Keeper::One { seat: top_seats[0].to_owned(), why: format!("built most of the last {most}") })
 }
 
 impl Claim {
@@ -109,14 +216,16 @@ impl Claim {
             _ => false,
         };
         let asked = if same {
-            top.map_or_else(|| rel.to_owned(), |t| t.join(rel).to_string_lossy().into_owned())
+            mine.map_or_else(|| rel.to_owned(), |m| m.join(rel).to_string_lossy().into_owned())
         } else {
             rel.to_owned()
         };
+        let absolute = top.map(|t| repo_of(t).unwrap_or_else(|| t.to_path_buf()).join(rel).to_string_lossy().into_owned());
         let holds = |p: &str| asked == p.trim_end_matches('/') || asked.strip_prefix(p).is_some_and(|rest| p.contains('/') || rest.starts_with('/'));
         self.paths.iter().map(String::as_str)
             .map(|p| match (same, mine) { (true, Some(mine)) if !p.starts_with('/') => mine.join(p).to_string_lossy().into_owned(), _ => p.to_owned() })
-            .filter(|p| holds(p)).max_by_key(|p| p.len())
+            .filter(|p| holds(p) || absolute.as_deref().is_some_and(|a| a == p.trim_end_matches('/') || a.strip_prefix(p).is_some_and(|rest| p.contains('/') || rest.starts_with('/'))))
+            .max_by_key(|p| p.len())
     }
 
     /// The longest claimed beginning of `path`. A bare folder name (`go`) is that folder, never `gone.txt`.
@@ -137,7 +246,11 @@ impl Claim {
     /// every one.
     fn is_about(&self, top: &Path) -> bool {
         if let Some(mine) = &self.repo {
-            return repo_of(top).is_some_and(|theirs| theirs == *mine);
+            // A record that stands in one checkout but claims an absolute folder of another is about that folder's repository
+            // too.
+            if repo_of(top).is_some_and(|theirs| theirs == *mine) { return true; }
+            let theirs = repo_of(top);
+            return self.paths.iter().any(|p| p.starts_with('/') && theirs.as_ref().is_some_and(|t| repo_of(Path::new(p)).is_some_and(|r| r == *t)));
         }
         let stands = |p: &&String| {
             let at = top.join(p.as_str());
@@ -280,9 +393,15 @@ impl Realms<'_> {
         }
         if let Some((top, path)) = self.path_of(ask, cwd) {
             // Outside a known repository only a claim deeper than a top folder says whose: every project has a `docs`.
-            return best(claims.iter().filter(|c| top.as_ref().is_none_or(|t| c.is_about(t)))
+            let found = best(claims.iter().filter(|c| top.as_ref().is_none_or(|t| c.is_about(t)))
                 .filter_map(|c| c.reach_in(top.as_deref(), &path).filter(|p| top.is_some() || p.contains('/')).map(|p| (p.len(), c, p))),
                 None, |p| format!("claims {p}"));
+            if found == Keeper::Nobody {
+                if let Some(top) = &top {
+                    if let Some(held) = holder_of(top, self.state_root) { return held; }
+                }
+            }
+            return found;
         }
         let program = program_name(ask);
         let named = best(claims.iter().map(|c| (usize::from(c.programs.contains(&program)), c, ())), None, |()| format!("claims the program {program}"));
@@ -333,7 +452,7 @@ impl Realms<'_> {
 
     /// The keeper of the first of `asks` that has ONE and can answer now (or whoever stands in for it), and why it is; else
     /// why nobody is.
-    fn kept<'q>(&self, asks: impl IntoIterator<Item = &'q str>, cwd: Option<&Path>) -> Result<(String, String), String> {
+    pub(crate) fn kept<'q>(&self, asks: impl IntoIterator<Item = &'q str>, cwd: Option<&Path>) -> Result<(String, String), String> {
         let (claims, mut why) = (self.claims(), "nobody claims it".to_owned());
         for ask in asks {
             match self.alarm_keeper(&claims, ask, cwd) {
@@ -458,6 +577,14 @@ mod tests {
         assert_eq!(who(&claims, &tool.display().to_string(), &app), "elsewhere", "its absolute beginning");
         claims.push(Claim::of("apart", "crates/elsewhere-thing").standing_in(app.to_str()));
         assert_eq!(who(&claims, there.as_str(), &app), "elsewhere", "a record standing in another checkout claims nothing of this one");
+        let cv_like = home.0.join("cv-like");
+        std::fs::create_dir_all(cv_like.join("crates/cv-core")).unwrap();
+        std::fs::create_dir_all(cv_like.join(".git")).unwrap();
+        std::fs::write(cv_like.join("crates/cv-core/x.rs"), "").unwrap();
+        std::fs::create_dir_all(app.join(".git")).unwrap();
+        claims.push(Claim::of("cv-expert", &format!("{}", cv_like.display())).standing_in(app.to_str()));
+        let cv_ask = cv_like.join("crates/cv-core/x.rs").display().to_string();
+        assert_eq!(who(&claims, cv_ask.as_str(), &app), "cv-expert", "an absolute folder of another repository answers for that repository");
     }
 
     /// Three checkouts and the registry over them: `held` is the project a path lies in and authors a lead; `spelled`
@@ -582,8 +709,8 @@ mod tests {
     #[test]
     fn a_tie_in_words_goes_to_the_seat_holding_the_last_word() {
         const LIVE: &[(&str, &str)] = &[
-            ("fleet-demorb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
-            ("demotc-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
+            ("fleet-demosb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
+            ("demovc-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
         ];
         let who = |realms: &Realms, claims: &[Claim], ask: &str| match realms.keeper(claims, ask, None) {
             Keeper::One { seat, .. } => seat,
@@ -595,8 +722,8 @@ mod tests {
         let realms = Realms { global: &live_home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         assert_eq!(claims.len(), 2, "the two live records must be read");
-        for (ask, seat) in [("voice models", "demotc-claude"), ("voice", "fleet-demorb-claude"), ("voice call", "fleet-demorb-claude"),
-            ("voice page", "fleet-demorb-claude"), ("speech engine", "demotc-claude")] {
+        for (ask, seat) in [("voice models", "demovc-claude"), ("voice", "fleet-demosb-claude"), ("voice call", "fleet-demosb-claude"),
+            ("voice page", "fleet-demosb-claude"), ("speech engine", "demovc-claude")] {
             assert_eq!(who(&realms, &claims, ask), seat, "{ask}");
         }
 
@@ -615,21 +742,21 @@ mod tests {
         let h = home(
             "keeps-area",
             &[
-                ("fleet-demorb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
-                ("fleet-demodc", "rust/crates/fleetd-hooks | hook facts"),
+                ("fleet-demosb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
+                ("fleet-demofc", "rust/crates/fleetd-hooks | hook facts"),
                 ("no-area-seat", ""),
             ],
         );
         let state_root = h.0.join("state");
         let realms = Realms { global: &h.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(realms.keeps_area("fleet-demorb-claude", "console"));
-        assert!(realms.keeps_area("FLEET-DEMORB-CLAUDE", "console"));
-        assert!(realms.keeps_area("fleet-demorb-claude", "notify"));
-        assert!(realms.keeps_area("fleet-demodc", "hooks"));
-        assert!(!realms.keeps_area("fleet-demodc", "console"));
+        assert!(realms.keeps_area("fleet-demosb-claude", "console"));
+        assert!(realms.keeps_area("FLEET-DEMOSB-CLAUDE", "console"));
+        assert!(realms.keeps_area("fleet-demosb-claude", "notify"));
+        assert!(realms.keeps_area("fleet-demofc", "hooks"));
+        assert!(!realms.keeps_area("fleet-demofc", "console"));
         assert!(!realms.keeps_area("no-area-seat", "console"));
-        assert!(!realms.keeps_area("fleet-demorb-claude", "hooks"));
-        assert!(!realms.keeps_area("fleet-demorb-claude", "../console"));
+        assert!(!realms.keeps_area("fleet-demosb-claude", "hooks"));
+        assert!(!realms.keeps_area("fleet-demosb-claude", "../console"));
         assert!(!realms.keeps_area("", "console"));
 
         // Tie on the same crate path fails closed for BOTH claimants.
@@ -645,15 +772,130 @@ mod tests {
         assert!(!tied_realms.keeps_area("seat-b", "console"));
 
         // Archived keeper fails closed.
-        let arch = home("keeps-area-arch", &[("fleet-demorb-claude", "rust/crates/fleetd-console | console")]);
-        let arch_path = crate::record::archive_path(&arch.0, "fleet-demorb-claude");
+        let arch = home("keeps-area-arch", &[("fleet-demosb-claude", "rust/crates/fleetd-console | console")]);
+        let arch_path = crate::record::archive_path(&arch.0, "fleet-demosb-claude");
         std::fs::create_dir_all(arch_path.parent().unwrap()).unwrap();
         std::fs::write(
             &arch_path,
-            json!({"v": 1, "seat": "fleet-demorb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
+            json!({"v": 1, "seat": "fleet-demosb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
         )
         .unwrap();
         let arch_realms = Realms { global: &arch.0, state_root: &arch.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(!arch_realms.keeps_area("fleet-demorb-claude", "console"));
+        assert!(!arch_realms.keeps_area("fleet-demosb-claude", "console"));
+    }
+
+    /// One commit in `repo`, stamped with `seat`'s `Fleet-Seat` trailer, over a file named `name`.
+    fn commit(repo: &Path, name: &str, seat: Option<&str>) {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(repo)
+            .args(["-c", "user.name=tester", "-c", "user.email=tester@invalid"])
+            .args(["commit", "--allow-empty", "-q", "-m", name]);
+        if let Some(s) = seat { cmd.arg("-m").arg(format!("Fleet-Seat: {s}")); }
+        let status = cmd
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .status()
+            .unwrap();
+        assert!(status.success(), "git commit {name} failed");
+    }
+
+    /// A real repository of `commits` `(name, seat)` pairs: the holder fallback reads it with git, so the fixture is a
+    /// real checkout, not the empty `.git` folders the claims fixture makes.
+    fn built_home(tag: &str, commits: &[(&str, Option<&str>)]) -> (Home, PathBuf) {
+        let home = home(tag, &[]);
+        let repo = home.0.join("app");
+        std::fs::remove_dir_all(repo.join(".git")).unwrap();
+        let status = std::process::Command::new("git").arg("init").arg("-q").arg(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_TERMINAL_PROMPT", "0")
+            .status().unwrap();
+        assert!(status.success(), "git init failed");
+        for (name, seat) in commits { commit(&repo, name, *seat); }
+        (home, repo)
+    }
+
+    // danger: reached-people: a path no record claims is answered from the repository's last builders, never nobody
+    #[test]
+    fn a_path_no_record_claims_names_the_repositorys_last_builders() {
+        // (1) The majority builder of the history answers, and the minority does not.
+        let (home, repo) = built_home("holders", &[("a", Some("majority-seat")), ("b", Some("majority-seat")), ("c", Some("minority-seat")), ("d", Some("majority-seat"))]);
+        let state_root = home.0.join("state");
+        let realms = Realms { global: &home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
+        let claims = realms.claims();
+        let ask = repo.join("a").display().to_string();
+        assert_eq!(realms.keeper(&claims, &ask, Some(&repo)), Keeper::One { seat: "majority-seat".into(), why: "built most of the last 3".into() }, "{ask}");
+        // (2) A tie says TWO, never settled here: the experts' meld settles it.
+        let (tied, _) = built_home("holders-tie", &[("a", Some("seat-a")), ("b", Some("seat-b"))]);
+        let tied_realms = Realms { global: &tied.0, state_root: &tied.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
+        let ask = tied.0.join("app/a").display().to_string();
+        assert_eq!(tied_realms.keeper(&tied_realms.claims(), &ask, Some(&tied.0.join("app"))), Keeper::Two { seats: vec!["seat-a".into(), "seat-b".into()] }, "{ask}");
+        // (3) A history that names no seat answers nobody, and the path still names its lead: no false holder.
+        let (bare, _) = built_home("holders-bare", &[("a", None), ("b", None)]);
+        let bare_realms = Realms { global: &bare.0, state_root: &bare.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
+        let ask = bare.0.join("app/a").display().to_string();
+        assert_eq!(bare_realms.keeper(&bare_realms.claims(), &ask, Some(&bare.0.join("app"))), Keeper::Nobody, "{ask}");
+        // (4) A path a record DOES claim answers from the record, never from the history's builders.
+        let (claimed, repo) = built_home("holders-claimed", &[("a", Some("builder-seat")), ("b", Some("builder-seat"))]);
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/main.rs"), "").unwrap();
+        std::fs::write(claimed.0.join("state/seats/claimer.json"), json!({"v": 2, "seat": "claimer", "area": "src | the source"}).to_string()).unwrap();
+        let claimed_realms = Realms { global: &claimed.0, state_root: &claimed.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
+        let ask = repo.join("src/main.rs").display().to_string();
+        assert_eq!(claimed_realms.keeper(&claimed_realms.claims(), &ask, Some(&repo)), Keeper::One { seat: "claimer".into(), why: "claims src".into() }, "{ask}");
+        let (roled, repo) = built_home("holders-roled", &[("a", Some("busy-worker")), ("b", Some("busy-worker")), ("c", Some("busy-worker")), ("d", Some("the-expert"))]);
+        std::fs::write(roled.0.join("state/seats/busy-worker.json"), json!({"v": 2, "seat": "busy-worker", "role": "worker"}).to_string()).unwrap();
+        std::fs::write(roled.0.join("state/seats/the-expert.json"), json!({"v": 2, "seat": "the-expert", "role": "expert"}).to_string()).unwrap();
+        let roled_realms = Realms { global: &roled.0, state_root: &roled.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
+        let ask = repo.join("a").display().to_string();
+        assert_eq!(roled_realms.keeper(&roled_realms.claims(), &ask, Some(&repo)), Keeper::One { seat: "the-expert".into(), why: "built most of the last 1".into() }, "{ask}");
+        // (6) A worker built all of it and no expert or lead built any: nobody answers, and the path still names its
+        // lead — the filter excluded, it did not read no trailer.
+        let (allworker, repo) = built_home("holders-allworker", &[("a", Some("busy-worker")), ("b", Some("busy-worker"))]);
+        std::fs::write(allworker.0.join("state/seats/busy-worker.json"), json!({"v": 2, "seat": "busy-worker", "role": "worker"}).to_string()).unwrap();
+        let allworker_realms = Realms { global: &allworker.0, state_root: &allworker.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
+        let ask = repo.join("a").display().to_string();
+        assert_eq!(allworker_realms.keeper(&allworker_realms.claims(), &ask, Some(&repo)), Keeper::Nobody, "{ask}");
+    }
+
+    /// A linked worktree of `repo`: a folder whose `.git` is a pointer file to `repo/.git/worktrees/<name>`, whose
+    /// `commondir` reads `../..` so the worktree names the checkout it was cut from (git's own layout).
+    fn worktree_of(repo: &Path, name: &str) -> PathBuf {
+        let wt = repo.parent().unwrap().join(format!("{repo_name}-wt-{name}", repo_name = repo.file_name().unwrap().to_string_lossy()));
+        std::fs::remove_dir_all(&wt).ok();
+        std::fs::create_dir_all(repo.join(".git/worktrees").join(name)).unwrap();
+        std::fs::write(repo.join(".git/worktrees").join(name).join("commondir"), "../..\n").unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees").join(name).display())).unwrap();
+        wt
+    }
+
+    #[test]
+    fn a_relative_claim_answers_from_a_worktree_of_the_same_repository() {
+        let home = home("wt-claim", &[]);
+        let repo = home.0.join("app");
+        let wt = worktree_of(&repo, "seat");
+        std::fs::create_dir_all(repo.join("rust/crates/app-page/src")).unwrap();
+        std::fs::write(repo.join("rust/crates/app-page/src/voice_front.rs"), "").unwrap();
+        std::fs::create_dir_all(wt.join("rust/crates/app-page/src")).unwrap();
+        std::fs::write(wt.join("rust/crates/app-page/src/voice_front.rs"), "").unwrap();
+        // The record stands in the worktree and claims a relative beginning of the repository.
+        std::fs::write(home.0.join("state/seats/keeper.json"), json!({"v": 2, "seat": "keeper", "area": "rust/crates/app-page | the page", "worktree": wt.display().to_string()}).to_string()).unwrap();
+        let state_root = home.0.join("state");
+        let realms = Realms { global: &home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
+        let mut claims = realms.claims();
+        assert_eq!(claims.len(), 1, "the record must be read");
+        let ask = "rust/crates/app-page/src/voice_front.rs";
+        // From the worktree folder: the claim answers, never the holder fallback.
+        assert_eq!(realms.keeper(&claims, ask, Some(&wt)), Keeper::One { seat: "keeper".into(), why: format!("claims {}", repo.join("rust/crates/app-page").display()) }, "asked from the worktree");
+        // From the repository itself: the same claim answers (the case that already worked).
+        assert_eq!(realms.keeper(&claims, ask, Some(&repo)), Keeper::One { seat: "keeper".into(), why: format!("claims {}", repo.join("rust/crates/app-page").display()) }, "asked from the repository");
+        let elsewhere = home.0.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("go/kept-client")).unwrap();
+        std::fs::create_dir_all(wt.join("go/kept-client")).unwrap();
+        std::fs::write(wt.join("go/kept-client/main.go"), "").unwrap();
+        claims.push(Claim::of("keeper-elsewhere", &repo.join("go/kept-client").display().to_string()).standing_in(elsewhere.to_str()));
+        let ask = "go/kept-client/main.go";
+        assert_eq!(realms.keeper(&claims, ask, Some(&wt)), Keeper::One { seat: "keeper-elsewhere".into(), why: format!("claims {}", repo.join("go/kept-client").display()) }, "relative ask from a worktree, absolute claim of another checkout");
     }
 }

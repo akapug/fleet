@@ -1,7 +1,7 @@
 //! What makes a guest more than a visitor: what is new for it (news, wait), what it says of itself (facts, mood), and which
 //! of its calls stand open to it ([rights]). The gate (guest.rs) checks the seat and the words before any of this runs.
 
-use super::{clean, clip, id_of, run_of, Gate, Reply, Run, REFUSED};
+use super::{clean, clip, id_of, own, run_of, undashed, Gate, Reply, Run, MAX_TEXT, REFUSED};
 use crate::duty::settings::{read_settings_cached, setting_or_shipped};
 use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
 use fleetd_infra::time::{epoch_ts, now_epoch};
@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 /// `SEAT=right,right` words: what each guest may do beside the room, its messages and reading its tasks.
 pub const RIGHTS_KEY: &str = "seats.guest_rights";
-/// A guest the setting does not name has these. `tests` runs a program of the guest's choice on a build machine, so it is given by name.
-const DEFAULT_RIGHTS: &str = "news,tasks,culture,land";
+/// A guest the setting does not name has these, each with what it does. `tests` runs a program of the guest's choice on a
+/// build machine, so it is given by name.
+const DEFAULT_RIGHTS: [(&str, &str); 5] = [("news", "hear what is new, tell facts and mood"), ("tasks", "add, change and close tasks of its project"),
+    ("culture", "fetch the skills and work rules"), ("land", "ask for its branch to be taken in"), ("lesson", "hand in a lesson for the store")];
 const EVENTS: [&str; 4] = ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"];
 /// Under the 10,000 characters a hook may hand its agent.
 const ROWS_MAX: usize = 10;
@@ -36,29 +38,49 @@ const HINT_AGAIN_S: f64 = 4.0 * 3600.0;
 const MOOD_LOOK_S: f64 = 600.0;
 
 /// Which right a call needs; None for the calls every guest has.
-fn right(call: &[&str]) -> Option<&'static str> {
+pub(super) fn right(call: &[&str]) -> Option<&'static str> {
     match call {
         ["news" | "wait" | "facts" | "mood", ..] => Some("news"),
-        ["task", "add" | "update", ..] => Some("tasks"),
+        ["task", "add" | "update" | "close", ..] => Some("tasks"),
         ["culture", ..] => Some("culture"),
         ["hints", ..] => Some("hints"),
+        ["lesson", ..] => Some("lesson"),
         // Who may hand work in may read what it builds on.
         ["push" | "pull", ..] => Some("push"),
         ["test" | "job", ..] => Some("tests"),
         ["land", ..] => Some("land"),
+        ["wish", ..] => Some("wish"),
         _ => None,
     }
 }
 
-/// The rights of `seat`. A setting that does not read gives none, as one that names the seat with none does.
+/// The setting's words, and which of them is `seat`'s own list. None: the setting does not read.
+fn lists(global: &Path, seat: &str) -> Option<(Vec<String>, Option<usize>)> {
+    let settings = read_settings_cached(global).ok()?; // fail-open-allow: a setting that does not read opens nothing
+    let words: Vec<String> = settings.get(RIGHTS_KEY).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+    let own = words.iter().position(|w| w.split_once('=').is_some_and(|(name, _)| name.trim() == seat));
+    Some((words, own))
+}
+
+fn listed(word: &str) -> impl Iterator<Item = &str> {
+    word.split_once('=').map_or("", |(_, rights)| rights).split(',').map(str::trim).filter(|r| !r.is_empty())
+}
+
+/// The rights of `seat`. A setting that does not read gives none, as one that names the seat with none does. `-RIGHT` in a
+/// list gives nothing: it says the right is left out on purpose.
 pub(super) fn rights(global: &Path, seat: &str) -> BTreeSet<String> {
-    let settings = match read_settings_cached(global) {
-        Ok(settings) => settings,
-        Err(_) => return BTreeSet::new(), // fail-open-allow: a setting that does not read opens nothing
-    };
-    let own = settings.get(RIGHTS_KEY).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-        .find_map(|w| w.split_once('=').filter(|(name, _)| name.trim() == seat).map(|(_, rights)| rights.to_owned()));
-    own.as_deref().unwrap_or(DEFAULT_RIGHTS).split(',').map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect()
+    match lists(global, seat) {
+        None => BTreeSet::new(),
+        Some((words, Some(own))) => listed(&words[own]).filter(|r| !r.starts_with('-')).map(str::to_owned).collect(),
+        Some((_, None)) => DEFAULT_RIGHTS.iter().map(|(r, _)| (*r).to_owned()).collect(),
+    }
+}
+
+/// The default rights the own list of `seat` neither has nor leaves out. An empty list is none on purpose.
+pub(super) fn behind(global: &Path, seat: &str) -> Vec<&'static str> {
+    let Some((words, Some(own))) = lists(global, seat) else { return Vec::new() };
+    let said: Vec<&str> = listed(&words[own]).map(|r| r.trim_start_matches('-')).collect();
+    DEFAULT_RIGHTS.iter().map(|(r, _)| *r).filter(|r| !said.is_empty() && !said.contains(r)).collect()
 }
 
 /// (room, row), oldest first.
@@ -97,6 +119,55 @@ impl Seen {
 }
 
 impl Gate {
+    /// The keeper of members a lesson goes to: the one named for it ([`crate::told::members_holder`]), else the estate's
+    /// integrator (`seats.integrator_seat`), else the project's lead.
+    pub(super) fn keeper(&self) -> Option<String> {
+        let held = crate::told::members_holder(&self.global, now_epoch());
+        let integrator = read_settings_cached(&self.global).ok().and_then(|s| {
+            s.get("seats.integrator_seat").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        });
+        held.or(integrator).or_else(|| self.lead.clone())
+    }
+
+    /// Names to the keeper of members, once per right, what this seat's own list lacks of the default. True: the keeper has
+    /// been told of all of it. Nothing is granted here.
+    pub(super) fn tell_behind(&self) -> bool {
+        if self.behind.is_empty() {
+            return false;
+        }
+        // Busy: the next call tells.
+        let Ok(held) = LockGuard::try_exclusive(&self.beside("seen.lock")) else { return false };
+        let path = self.beside("seen.json");
+        let doc: Map<String, Value> = match read_regular(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(), // fail-open-allow: as look() reads it, a torn file is a first look
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(_) => return false,
+        };
+        let mut seen = Seen { path, doc, _held: Some(held) };
+        let mut told = seen.doc.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+        let new: Vec<&str> = self.behind.iter().copied().filter(|r| !told.contains(&json!(r))).collect();
+        if new.is_empty() {
+            return true;
+        }
+        let (Some(keeper), Some((mut words, Some(own)))) = (self.keeper(), lists(&self.global, &self.seat)) else { return false };
+        let what: String = DEFAULT_RIGHTS.iter().filter(|(r, _)| new.contains(r)).map(|(r, does)| format!("\n- {r}: {does}")).collect();
+        words[own] = format!("{},{}", words[own].trim_end_matches([',', ' ']), new.join(","));
+        let row = format!(
+            "@{keeper} [ACT] {seat} (a member on another computer) has its own list in {RIGHTS_KEY}. It omits these default rights:{what}\nNothing was given. To give it:\nfleet settings set {RIGHTS_KEY} '{}'\nTo leave one out on purpose, write -RIGHT for it in that list (-{}). Each is named once.",
+            json!(words), new[0], seat = self.seat
+        );
+        let post = Run { stdin: Some(row), ..run_of(&["fleet", "chat", "post", "--dm", &keeper, "--stdin"]) };
+        if !matches!(self.run(&post), Ok((0, ..))) {
+            return false;
+        }
+        told.extend(new.iter().map(|r| json!(r)));
+        seen.doc.insert("told".into(), told.into());
+        if let Err(e) = seen.keep() {
+            eprintln!("guest: the keeper will be told again ({e})");
+        }
+        true
+    }
+
     pub(super) fn allowed(&self, call: &[&str]) -> Result<(), String> {
         match right(call) {
             Some(right) if !self.rights.contains(right) => Err(format!("this seat has not the right {right:?}; who runs this fleet gives it ({RIGHTS_KEY})")),
@@ -121,7 +192,8 @@ impl Gate {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("what was seen did not read ({e})")),
         };
-        let first = doc.is_none();
+        // The file may hold only what the keeper was told.
+        let first = !doc.as_ref().is_some_and(|doc| doc.contains_key("at"));
         let mut seen = Seen { path, doc: doc.unwrap_or_default(), _held: Some(held) };
         let now = now_epoch();
         let since = epoch_ts(if first { now - FIRST_LOOK_S } else { seen.number("at") - 5.0 } as i64);
@@ -202,8 +274,55 @@ impl Gate {
             return None;
         }
         seen.doc.insert("mood_asked".into(), json!(now));
-        let said = last.map_or("none yet".to_owned(), |(word, at)| format!("{word}, {} ago", fleetd_infra::time::age_m_hm(now - at)));
-        Some(format!("MOOD: last check-in: {said}. How is work, really? fleet mood WORD 1-5 (1 very unhappy, 5 nothing missing); under 5, what would make it a 5 goes on stdin. Then carry on."))
+        Some(format!("MOOD: last check-in: {}. How is work, really? {} Then carry on.", checked_in(last, now), mood_how()))
+    }
+
+    /// `mood`: the member's own check-in. Bare, `help` or its own name shows the last one and the line to type.
+    pub(super) fn mood(&self, words: &[&str], stdin: &mut dyn Read) -> Result<Reply, String> {
+        if matches!(words, [] | ["help"]) || matches!(words, [name] if name.eq_ignore_ascii_case(&self.seat)) {
+            let last = crate::mood::last_checkin(&self.global.join(".state"), &self.seat);
+            return Ok(Reply::said(0, format!("Your last check-in: {}. {}\n", checked_in(last, now_epoch()), mood_how())));
+        }
+        let (word, rating) = check_in_words(words).ok_or(format!("say a word and 1 to 5 in one line, only your own ({}); bare `fleet mood` shows the five lines; under 5: the one thing missing goes on standard input; news goes to your lead", self.seat))?;
+        let rating = rating.to_string();
+        let mut argv = vec!["fleet", "seat", "mood", "set", &word, "--rating", &rating];
+        let mut missing = Vec::new();
+        if rating != "5" {
+            stdin.take(MAX_TEXT as u64).read_to_end(&mut missing).map_err(|e| format!("the text did not read ({e})"))?;
+        }
+        let missing = String::from_utf8_lossy(&missing).replace('\0', " ");
+        let missing = missing.trim();
+        if missing.len() > 200 {
+            return Err("what is missing is at most 200 bytes".into());
+        }
+        if !missing.is_empty() {
+            argv.extend(["--blocker", undashed(missing)?]);
+        }
+        let (code, out, err) = self.run(&run_of(&argv))?;
+        Ok(Reply { err: own(err), ..Reply::said(code, own(out)) })
+    }
+
+    /// An ask answered by a refused call comes again with the next rows told, not a span later. Another look under way, or a
+    /// file that does not read, leaves it to the span.
+    pub(super) fn ask_again(&self) {
+        let Ok(_held) = LockGuard::try_exclusive(&self.beside("seen.lock")) else { return };
+        let path = self.beside("seen.json");
+        let Some(mut doc) = read_regular(&path).ok().and_then(|b| serde_json::from_slice::<Map<String, Value>>(&b).ok()) else { return };
+        let asked = doc.remove("mood_asked").is_some() | doc.remove("mood_look").is_some();
+        if asked {
+            if let Err(e) = (Seen { path, doc, _held: None }).keep() {
+                eprintln!("guest: the ask comes again only later ({e})");
+            }
+        }
+    }
+
+    /// `text`, with the ask for a mood after it when one is due.
+    fn with_mood(&self, text: String, seen: &mut Seen) -> String {
+        match self.mood_line(seen) {
+            None => text,
+            Some(line) if text.is_empty() => line,
+            Some(line) => format!("{text}\n\n{line}"),
+        }
     }
 
     /// `news`: plain words. `news EVENT`: one JSON object, the answer an agent program takes from its hook at EVENT. Nothing at all
@@ -214,10 +333,9 @@ impl Gate {
         }
         let Some((rows, mut seen)) = self.look()? else { return Ok(Reply::said(0, String::new())) };
         let mut text = self.told(&rows);
-        if matches!(event, "" | "SessionStart" | "UserPromptSubmit") {
-            if let Some(line) = self.mood_line(&mut seen) {
-                text = if text.is_empty() { line } else { format!("{text}\n\n{line}") };
-            }
+        // Rows carry the ask at every event; with none, a Stop is not held for it and a step is not interrupted.
+        if !rows.is_empty() || matches!(event, "" | "SessionStart" | "UserPromptSubmit") {
+            text = self.with_mood(text, &mut seen);
         }
         let said = match (text.is_empty(), event) {
             (true, _) => String::new(),
@@ -238,9 +356,10 @@ impl Gate {
         replace_atomic(&turn, mine.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())?;
         let (start, limit) = (Instant::now(), Duration::from_secs(secs));
         loop {
-            if let Some((rows, seen)) = self.look()? {
+            if let Some((rows, mut seen)) = self.look()? {
                 if !rows.is_empty() {
-                    return Ok(Reply { seen: Some(seen), ..Reply::said(0, format!("{}\n", self.told(&rows))) });
+                    let text = self.with_mood(self.told(&rows), &mut seen);
+                    return Ok(Reply { seen: Some(seen), ..Reply::said(0, format!("{text}\n")) });
                 }
                 if start.elapsed() < LOOK_EVERY {
                     seen.keep()?;
@@ -350,6 +469,36 @@ fn fact(key: &str, value: &Value) -> bool {
         "hooks" => one(&["ok", "silent", "off"]),
         "wake" => one(&["armed", "off"]),
         _ => false,
+    }
+}
+
+fn checked_in(last: Option<(String, f64)>, now: f64) -> String {
+    last.map_or("none yet".to_owned(), |(word, at)| format!("{word}, {} ago", fleetd_infra::time::age_m_hm(now - at)))
+}
+
+/// The five levels as (number, typed word), best first.
+fn plain_levels() -> impl DoubleEndedIterator<Item = (i64, String)> {
+    crate::mood::LEVELS.iter().map(|(n, name, _)| (*n, name.replace(' ', "-")))
+}
+
+/// How to check in, for the ask and for bare `mood`: one line a level, worst first, so that no one line is copied unmeant.
+fn mood_how() -> String {
+    let lines: String = plain_levels().rev().map(|(n, word)| format!("fleet mood {word} {n}\n")).collect();
+    format!("Type the ONE line that is true for you now; nobody is blamed for a low one.\n{lines}Under 5, what would make it a 5 may go on stdin.")
+}
+
+/// The word and level of a check-in as typed, in either order. A number alone gets the plain word of its level; a word
+/// alone is taken when its level is plain. None: it could mean more than one thing.
+fn check_in_words(words: &[&str]) -> Option<(String, i64)> {
+    let level = |w: &str| w.parse::<i64>().ok().filter(|n| w.len() == 1 && (1..=5).contains(n));
+    let word = |w: &str| (1..=24).contains(&w.len()) && w.starts_with(|c: char| c.is_ascii_lowercase()) && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    match words {
+        [w, n] | [n, w] if word(w) && level(n).is_some() => Some(((*w).to_owned(), level(n)?)),
+        [one] => match level(one) {
+            Some(n) => plain_levels().find(|(at, _)| *at == n).map(|(at, name)| (name, at)),
+            None => plain_levels().find(|(_, name)| name == one).map(|(at, name)| (name, at)),
+        },
+        _ => None,
     }
 }
 

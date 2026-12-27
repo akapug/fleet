@@ -81,7 +81,7 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"launch") => fleetd_seats::start_writes(&words[1..]),
         Some(&"now") => crate::now::writes(&words),
         Some(&"models") => fleetd_store::settings::models::writes(&words[1..]),
-        // `projects add|state|repoint` write only with --apply (fleetd_store::registry_write); every other word reads.
+        // `projects add|state|repoint|forget|restore|remove-clone|onboard` write only with --apply; every other word reads.
         Some(&"projects") => words.contains(&"--apply"),
         Some(&"harness") => crate::harness::writes(&words[1..]),
         Some(&"fleet") => fleetd_seats::fleet::writes(&words[1..]),
@@ -380,6 +380,7 @@ fn whoami(caller: &Value, call: &Call<'_>) -> Result<Value, Refusal> {
     for (out, from) in [
         ("name", "name"),
         ("seat", "seat_id"),
+        ("public_key_hex", "public_key_hex"),
         ("session_id", "session_id"),
         ("harness", "harness"),
     ] {
@@ -893,7 +894,7 @@ mod tests {
     #[test]
     fn whoami_answers_identity_not_tenancy() {
         let caller = json!({"principal_id": "p", "project_id": "proj", "session_id": "s", "seat_id": null,
-            "team_id": "t", "name": "n", "capabilities": ["x"]});
+            "team_id": "t", "name": "n", "capabilities": ["x"], "public_key_hex": "k"});
         let duty = FrontDuty {
             meter: Arc::new(Meter::default()),
             heap: Arc::new(HeapCensus::new()),
@@ -920,7 +921,7 @@ mod tests {
         };
         assert_eq!(
             ask(&request),
-            Ok(json!({"principal_id": "p", "name": "n", "session_id": "s"}))
+            Ok(json!({"principal_id": "p", "name": "n", "public_key_hex": "k", "session_id": "s"}))
         );
         request.insert("env_seat".into(), json!("claim"));
         assert_eq!(ask(&request).unwrap()["env_seat"], "claim");

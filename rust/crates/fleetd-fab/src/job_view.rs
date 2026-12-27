@@ -18,7 +18,7 @@ pub const USE_KEY: &str = "outside_view";
 /// The whole list a job is sent stays under this many bytes, far below what one env pair may hold.
 const LIST_MAX: usize = 16_384;
 
-/// One kind: the programs (a name, or its file name with one `*`), requirement keys and grants that say a job is of it, and what
+/// One kind: the programs (a name, or its file name with one `*`), requirements (a key, or a whole `KEY=VALUE`) and grants that say a job is of it, and what
 /// it needs beside the row `always`. A path may hold `*`; one a node lacks is passed over. Toolchains kept in the login's home
 /// (job.sandbox_home_keep) are bound for every job already, and so is the docker socket and the user bus for a job granted them.
 struct Kind { name: &'static str, programs: &'static [&'static str], requires: &'static [&'static str], grants: &'static [&'static str], paths: &'static str }
@@ -36,7 +36,7 @@ const KINDS: [Kind; 11] = [
     Kind { name: "browser", programs: &["playwright", "chromium*", "google-chrome*", "firefox*"], requires: &["browser"], grants: &[], paths: "/opt/google /var/cache/fontconfig /dev/dri" },
     Kind { name: "card", programs: &["nvidia-smi", "rocm*", "clinfo", "xpu-smi", "vulkaninfo", "llama-*", "vllm"], requires: &["card", "cards", "gpu", "cuda", "rocm", "vram"], grants: &["card"],
         paths: "/dev/dri /dev/kfd /dev/nvidia* /dev/accel /dev/infiniband /opt/rocm* /opt/intel* /opt/nvidia* /opt/amdgpu*" },
-    Kind { name: "vm", programs: &["qemu-*", "kvm", "virsh"], requires: &["kvm"], grants: &[], paths: "/dev/kvm /dev/vhost-net /dev/vhost-vsock /dev/vsock /dev/net /dev/fuse" },
+    Kind { name: "vm", programs: &["qemu-*", "kvm", "virsh", "own-kernel"], requires: &["kvm", "probe=kvm-qemu", "probe=own-kernel"], grants: &[], paths: "/dev/kvm /dev/vhost-net /dev/vhost-vsock /dev/vsock /dev/net /dev/fuse" },
     Kind { name: "release", programs: &["package-release", "public-release*", "own_build.py", "cargo-zigbuild", "zig"], requires: &[], grants: &[], paths: "/opt/zig* /opt/android-ndk* /opt/osxcross*" },
 ];
 
@@ -86,7 +86,7 @@ fn is_named(program: &str, sign: &str) -> bool {
 pub fn word(mode: Option<&Value>, paths: Option<&Value>, job: &JobRecord, docker: bool) -> Option<String> {
     let mode = match Mode::read(mode).unwrap_or(Mode::Report) { Mode::Off => return None, Mode::Report => "report", Mode::Enforce => "enforce" };
     let programs = crate::programs::Programs::of(&job.command).names;
-    let requires: Vec<&str> = job.extra.get("requires").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|r| r.split('=').next().unwrap_or(r)).collect();
+    let requires: Vec<&str> = job.extra.get("requires").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).flat_map(|r| [r, r.split('=').next().unwrap_or(r)]).collect();
     let mine: Vec<&Kind> = KINDS.iter().filter(|k| k.programs == ["*"] || programs.iter().any(|p| k.programs.iter().any(|s| is_named(p, s)))
         || k.requires.iter().any(|r| requires.contains(r)) || (docker && k.grants.contains(&"docker")) || k.grants.contains(&crate::job_kinds::kind_of(job))).collect();
     let more = added(paths).unwrap_or_default();
@@ -145,6 +145,8 @@ mod tests {
             (&["npx", "vitest"], json!({ "requires": ["browser=chromium"] }), false, "always,node,browser"),
             (&["run.sh"], json!({}), true, "always,docker"),
             (&["run.sh"], json!({ "requires": ["kvm"] }), false, "always,vm"),
+            (&["run.sh"], json!({ "requires": ["probe=own-kernel"] }), false, "always,vm"),
+            (&["run.sh"], json!({ "requires": ["probe=pxe-host"] }), false, "always"),
             (&["scripts/package-release"], json!({}), false, "always,release"),
             (&["run.sh"], json!({ "requires": ["card=0"] }), false, "always,card"),
             (&["run.sh"], json!({}), false, "always"),

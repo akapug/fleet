@@ -446,6 +446,7 @@ pub fn absent() -> Map<String, Value> {
 
 pub fn speaker_header(row: &crate::render::Row, settings: &Settings) -> Cow<'static, str> {
     use crate::names::{OWNER_HEADER, PEER_HEADER, SERVICE_HEADER};
+    if crate::needs_act::by_phone(row, settings) { return format!("{} ", crate::names::PHONE_MARK).into(); }
     if crate::needs_act::owner_message(row, settings) {
         if let Some(id) = crate::ownerproof::typed_record(settings, row) {
             return format!("{OWNER_HEADER}{id}) ").into();

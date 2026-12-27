@@ -495,12 +495,13 @@ pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &st
 /// verb that timed out may still bring the seat up, and Rest is one press away.
 fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: &str, action: &str, now: f64) -> WriteRes {
     let cap = if action == "resume" { "Resume" } else { "Relaunch" };
+    let (held, owners) = (fleetd_seats::wake::read::rest_record(store.global_dir(), seat), rest::owner_names(store.global_dir()));
+    let resting = fleetd_seats::wake::policy::standing_rest(&held, seat, now, false, &owners).is_some();
     // A door with no verb bound ends no rest it could not follow with a start.
     if store.seat_verb().is_none() { ask_seat_verb(store, &[], "Not done")?; }
-    let (held, owners) = (fleetd_seats::wake::read::rest_record(store.global_dir(), seat), rest::owner_names(store.global_dir()));
     let closed = action == "resume" && matches!(&held, fleetd_seats::wake::Reader::Read(r) if r.rest.get(rest::CLOSED).is_some_and(Value::is_object));
     let (mut ended, mut notes) = (None, Vec::new());
-    if !closed && fleetd_seats::wake::policy::standing_rest(&held, seat, now, false, &owners).is_some() {
+    if !closed && resting {
         let because = format!("the owner pressed {cap}");
         match seat_duty(store).rest_end_by_hand(seat, store.owner_name(), "owner", Some(&because), Some(&because), now).map_err(e503)? {
             fleetd_seats::duty::RestEndOutcome::Refused(asked) => {
@@ -549,7 +550,7 @@ fn queued_said(store: &DecisionStore, seat: &str) -> String {
         return format!("{seat} restarts when its turn is over, in about a minute if it is idle: a new process, the same conversation.");
     };
     let who = if at_work == 1 { "a helper of it is".to_owned() } else { format!("{at_work} of its helpers are") };
-    format!("{seat} runs on, because {who} still at work, and restarts by itself after that. It waits until {until}: a helper that still works then saves its work, stops with the restart and goes on after it.")
+    format!("{seat} runs on, because {who} still running, and restarts by itself after that. It waits until {until}: a helper that still works then saves its work, stops with the restart and goes on after it.")
 }
 
 /// A rest in the words of the page ([`crate::seat_rest::plain`]).
@@ -567,12 +568,12 @@ fn rested(seat: &str, at: &Value) -> (String, Option<String>) {
         "interrupted" => ("Its turn was ended. Its program stays open.", true),
         "held" => ("It was already frozen, and stays so.", true),
         "frozen" => ("Its turn could not be ended, so its program is frozen.", true),
-        _ => ("It is not known that its turn has ended, so it may still be working. Details says why.", false),
+        _ => ("It is not known that its turn has ended, so it may still be burning. Details says why.", false),
     };
     let label = format!("{OWNER_REST_LABEL}: ");
     let why = arr_clone(at.get("notes")).iter().filter_map(Value::as_str).chain(str_f(at, "sentence")).chain(str_f(at, "said"))
         .map(|w| w.strip_prefix(&label).unwrap_or(w)).collect::<Vec<_>>().join("\n");
-    (format!("{seat} is resting, and nothing wakes it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
+    (format!("{seat} is at rest, and nothing wakes it until its rest ends. {did}"), (!sure && !why.is_empty()).then_some(why))
 }
 
 /// A verb's refusal for the page. Words it does not show are kept in [`crate::seat_refusal::KEPT_IN`], which it then names.
@@ -935,7 +936,7 @@ fn post_node(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     };
     match action {
         "down" => node_down(verb, node),
-        "free" => node_free(verb, node),
+        "free" => node_free(verb, node, trim_str(payload.get("reason"))),
         _ => Err(e400("action is free or down")),
     }
 }
@@ -968,17 +969,17 @@ fn node_down(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
     }
 }
 
-/// `free`: a drain hold goes back by its own door — `fab node return`'s probe, canary and generation — and a
-/// maintenance hold by `fab maint <node> clear`. The clear runs only once the return answered: `fab maint clear`
-/// ends whatever hold is in force, a drain's included and unchecked, so behind a return that failed or never
-/// answered it would lift the hold the canary just refused. "under no drain hold" and a lifted drain are the two
-/// answers that leave it nothing guarded to bypass: the plain hold standing alone, or the one that rose from under.
-fn node_free(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
+/// `free`: a drain hold goes back by its own door — `fab node return`'s probe, canary and generation — and a maintenance hold by `fab maint <node> clear`.
+fn node_free(verb: &crate::live::OwnerVerb, node: &str, reason: &str) -> WriteRes {
     let returned = verb(&["node", "return", node]);
     let clear = returned
         .as_ref()
         .is_some_and(|(rc, said)| *rc == 0 || said.contains("under no drain hold"));
-    let cleared = clear.then(|| verb(&["maint", node, "clear"]));
+    let mut clear_args = vec!["maint", node, "clear"];
+    if !reason.is_empty() {
+        clear_args.extend_from_slice(&["--if-reason-prefix", reason]);
+    }
+    let cleared = clear.then(|| verb(&clear_args));
     let mut answers = vec![("node return", verb_line(&returned))];
     if let Some(c) = &cleared {
         answers.push(("maint clear", verb_line(c)));

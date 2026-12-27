@@ -262,7 +262,7 @@ fn until_stamp(text: &str) -> Option<&str> {
         let token = stamp.split(char::is_whitespace).next().unwrap_or("");
         let tb = token.as_bytes();
         if tb.len() < 5 || !tb[..4].iter().all(u8::is_ascii_digit) || tb[4] != b'-' { continue; }
-        return Some(token.strip_suffix([';', ',', ')']).filter(|t| t.len() >= 5).unwrap_or(token));
+        return Some(token.strip_suffix([';', ',', ')', ':']).filter(|t| t.len() >= 5).unwrap_or(token));
     }
     None
 }

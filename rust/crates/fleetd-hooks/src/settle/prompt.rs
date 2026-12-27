@@ -650,6 +650,7 @@ struct SeenState {
     posture_notice_notices: i64,
     /// The open owner directives this context last heard (their digest) and the turn that said them.
     directives: Option<(String, i64)>,
+    state_owes: Option<String>,
     fleet_phase: Option<Value>,
     pace5h: Option<String>,
     pace7dhomed: Option<String>,
@@ -677,6 +678,7 @@ impl SeenState {
             posture_notice: None,
             posture_notice_notices: 0,
             directives: None,
+            state_owes: None,
             fleet_phase: None,
             pace5h: None,
             pace7dhomed: None,
@@ -808,6 +810,7 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         posture_notice: said_at(d.get("posture_notice")),
         posture_notice_notices: count_field(&d, "posture_notice_notices"),
         directives: said_at(d.get("directives")),
+        state_owes: text(d.get("state_owes")),
         fleet_phase,
         pace5h: text(d.get("pace5h")),
         pace7dhomed: text(d.get("pace7dhomed")),
@@ -1146,6 +1149,20 @@ pub(crate) fn forget_ending(seen_dir: &Path, session: &str) {
     }
 }
 
+pub(crate) fn heard_state_owes(seen_dir: &Path, session: &str) -> Option<String> {
+    if session.is_empty() {
+        return None;
+    }
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
+    if crate::sessionstart::reset_pending(&path) {
+        return None;
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return None;
+    };
+    text(d.get("state_owes")).filter(|d| !d.is_empty())
+}
+
 pub(crate) fn heard_posture_notice(
     seen_dir: &Path,
     session: &str,
@@ -1248,6 +1265,9 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
     });
     if let Some(ref pn) = seen.posture_notice {
         out["posture_notice"] = json!(pn);
+    }
+    if let Some(ref d) = seen.state_owes {
+        out["state_owes"] = json!(d);
     }
     if seen.posture_notice_notices > 0 {
         out["posture_notice_notices"] = json!(seen.posture_notice_notices);
@@ -1467,6 +1487,7 @@ pub struct Rendered {
     pub(crate) posture_notice: Option<String>,
     /// The digest of the open owner directives this answer says, written into the seen file once the answer has left.
     pub(crate) directives: Option<String>,
+    pub(crate) state_owes: Option<String>,
     /// Characters the passive-ending posture line ran past `hooktext.posture_line_chars`, if any (never truncates).
     pub posture_over_budget: Option<usize>,
     /// Delivered JIT entries `(typed_id, score, content_fp)` recorded into `seen.fired` / `seen.fps` after the answer leaves.
@@ -1524,6 +1545,7 @@ impl Rendered {
                     "posture_ending": self.posture_ending,
                     "posture_notice": self.posture_notice,
                     "directives": self.directives,
+                    "state_owes": self.state_owes,
                     "jit_delivered": jit_delivered,
                     "ghost_tip": self.ghost_tip,
                     "first_turn": self.first_turn,
@@ -1607,6 +1629,7 @@ impl Rendered {
             ending_short: None,
             posture_notice: text(r.get("posture_notice")),
             directives: text(r.get("directives")),
+            state_owes: text(r.get("state_owes")),
             jit_delivered,
             ghost_tip: r.get("ghost_tip").filter(|v| v.is_object()).cloned(),
             first_turn: text(r.get("first_turn")),
@@ -2172,6 +2195,9 @@ pub(crate) fn record_observed(
         }
         if let Some(digest) = rendered.directives.clone() {
             seen.directives = Some((digest, turn));
+        }
+        if let Some(digest) = rendered.state_owes.clone() {
+            seen.state_owes = (!digest.is_empty()).then_some(digest);
         }
         seen_save(&seen_dir, session, &seen, &ts);
     }

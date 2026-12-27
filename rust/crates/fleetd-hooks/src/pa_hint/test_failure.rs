@@ -39,6 +39,8 @@ const LOG_PIECE_BYTES: usize = 128 * 1024;
 const LOG_BUDGET: Duration = Duration::from_millis(40);
 // Asking fab whose the jobs of a log that was read are, all of a call's together.
 const OWNER_BUDGET: Duration = Duration::from_secs(1);
+// One `bash -n` over a call's text; an answer past it says nothing.
+const PARSE_BUDGET: Duration = Duration::from_secs(2);
 // A command to run again is copied whole or not at all; a longer one is named by its filter.
 const MAX_AGAIN_BYTES: usize = 400;
 // A command can name many jobs; the note tells one red.
@@ -122,6 +124,29 @@ pub(crate) fn note(
     let again = run.again(results, job.as_deref()).filter(|_| !cured).map(|l| format!("{AGAIN}{l}"));
     let more: Vec<String> = whose.map(|w| format!("{WHOSE}{}", w.line)).into_iter().chain(again).collect();
     (is_told || !more.is_empty()).then(|| ([note.lines, more].concat().join("\n"), hold))
+}
+
+/// Said beside bash's own syntax error when the call's text is what does not parse.
+const UNPARSED: &str = "Your own command does not parse (bash -n on it says the same): the shell stopped at your text, \
+and fleet's wrapper only lends the file name in the error. An apostrophe inside '...' ends the quote; for long text: \
+fab task comment task/N --stdin <<'E' (also fleet dm, fleet chat post).";
+
+/// [`UNPARSED`] for a shell call that failed because its own text does not parse. Only an answer that holds a syntax error
+/// in bash's words has the text asked, by one `bash -n`: a program or a script the call ran may print the same words.
+pub(crate) fn unparsed(payload: &Map<String, Value>, trap_root: &Path) -> Option<&'static str> {
+    let command = payload.get("tool_input")?.get("command")?.as_str()?;
+    let resp = payload.get("tool_response").unwrap_or(&Value::Null);
+    let said = [resp, &resp["stdout"], &resp["stderr"], &resp["output"], &resp["error"], &payload.get("error").cloned().unwrap_or_default()]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .flat_map(window)
+        .any(|l| l.contains(": line ") && (l.contains("syntax error") || l.contains("unexpected EOF")));
+    if !said {
+        return None;
+    }
+    let command = crate::hubcost::trap_payload(trap_root, command).map_or(command.into(), std::borrow::Cow::Owned);
+    let read = fleetd_infra::child::bounded(std::process::Command::new("bash").arg("-n"), Some(command.as_bytes()), PARSE_BUDGET).ok()?;
+    (read.code() == Some(2)).then_some(UNPARSED)
 }
 
 /// What is told of one red: its first line and the lines under it.
@@ -696,6 +721,23 @@ mod tests {
         // Only the chain's own trap folder unwraps: elsewhere the operand is a script's data, never a command.
         for script in ["/g/.state/hub-cost/scripts/t.sh", "/g/.state/hooks/.state/hub-cost/scripts/x/t.sh", "/tmp/t.sh", "t.sh"] {
             assert_eq!(at(script), None, "{script}");
+        }
+        let script = "/g/.state/hooks/.state/hub-cost/scripts/toolu_6b2fabb2273b.sh";
+        let broken = "fab task comment task/23069 'READING\nthe row's own text (real: src/wake.rs)'";
+        let said = format!("Exit code 2\n{script}: eval: line 2: syntax error near unexpected token `('");
+        let printed = "Exit code 2\n./gen.sh: line 3: syntax error near unexpected token `('";
+        for (cmd, error, told) in [
+            (broken, said.as_str(), true),
+            ("echo 'open", "Exit code 2\n/bin/bash: eval: line 1: unexpected EOF while looking for matching `''", true),
+            ("./gen.sh", printed, false),
+            ("python3 gen.py", "Exit code 1\n  File \"gen.py\", line 3\nSyntaxError: invalid syntax", false),
+            (broken, "Exit code 1\nno such row", false),
+        ] {
+            let wrapped = format!("bash {script} {}", crate::hosted::shell_quote(cmd));
+            for command in [cmd, wrapped.as_str()] {
+                let p = json!({"tool_name":"Bash", "tool_input":{"command":command}, "error":error});
+                assert_eq!(unparsed(p.as_object().unwrap(), root).is_some(), told, "{command}");
+            }
         }
     }
 

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 /// How long a row stands when nobody says, and the least and most it may be asked for.
 pub const TTL_S: u64 = 6 * 3600;
-const TTL_BOUNDS_S: std::ops::RangeInclusive<u64> = 600..=3 * 86_400;
+pub const TTL_BOUNDS_S: std::ops::RangeInclusive<u64> = 600..=3 * 86_400;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Row {

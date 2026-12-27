@@ -90,7 +90,7 @@ pub const CONFIG: &[Read] = &[
     r("fab.docker_requires_ask", "node_runner.rs", r#"fab.get("docker_requires_ask")"#), r("fab.test.failure_debug", "node_runner.rs", r#"test.get("failure_debug")"#),
     r("fab.test.failure_debug_cap_s", "node_runner.rs", r#"test.get("failure_debug_cap_s")"#), r("fab.test.failure_debug_bin", "node_runner.rs", r#"test.get("failure_debug_bin")"#),
     r("fab.test.reds_first_max_age_min", "reds_first.rs", r#"test.get("reds_first_max_age_min")"#), r("fab.test.unknown_name", "reds_first.rs", r#"test.get("unknown_name")"#),
-    r("fab.p0_seats", "project_config.rs", r#"fab.get("p0_seats")"#),
+    r("fab.p0_seats", "project_config.rs", r#"fab.get("p0_seats")"#), r("fab.cache_ram", "cache_ram.rs", r#"fab.get("cache_ram")"#),
 ];
 
 /// Sections a project config took and nothing reads, with what does the job instead. A doc that holds one keeps it.
@@ -130,9 +130,9 @@ pub(crate) fn told_fields(params: &Value) -> impl Iterator<Item = &'static (&'st
 }
 
 /// Each part of a config doc nothing reads, at its highest key, with its value.
-fn unread_config<'a>(doc: &'a Map<String, Value>, at: &str, out: &mut Vec<(String, &'a Value)>) {
-    let fits = |path: &str, whole: bool| CONFIG.iter().any(|r| {
-        let (mut want, mut have) = (r.name.split('.'), path.split('.'));
+fn unread_config<'a>(doc: &'a Map<String, Value>, at: &mut Vec<&'a str>, out: &mut Vec<(Vec<&'a str>, &'a Value)>) {
+    let fits = |path: &[&str], whole: bool| CONFIG.iter().any(|r| {
+        let (mut want, mut have) = (r.name.split('.'), path.iter().copied());
         loop {
             match (want.next(), have.next()) {
                 (None, None) => return true,
@@ -144,32 +144,40 @@ fn unread_config<'a>(doc: &'a Map<String, Value>, at: &str, out: &mut Vec<(Strin
     });
     // A trial's end stands beside its key (project_config.rs), and is read with it.
     for (k, v) in doc.iter().filter(|(k, _)| *k != fleetd_infra::settings_until::RECORDS) {
-        let path = if at.is_empty() { k.clone() } else { format!("{at}.{k}") };
-        if fits(&path, true) { continue; }
-        match v.as_object() {
-            Some(inner) if fits(&path, false) => unread_config(inner, &path, out),
-            _ if fits(&path, false) => {}
-            _ => out.push((path, v)),
+        at.push(k.as_str());
+        if !fits(at, true) {
+            match v.as_object() {
+                Some(inner) if fits(at, false) => unread_config(inner, at, out),
+                _ if fits(at, false) => {}
+                _ => out.push((at.clone(), v)),
+            }
         }
+        at.pop();
     }
 }
 
 /// What a project's config doc holds that nothing reads: `path: why`, or none.
 pub(crate) fn unread_in(doc: Option<&Value>) -> Vec<String> {
     let mut found = Vec::new();
-    if let Some(doc) = doc.and_then(Value::as_object) { unread_config(doc, "", &mut found); }
-    found.into_iter().map(|(path, _)| match row(CONFIG_UNREAD, &path) { Some(why) => format!("{path} ({why})"), None => path }).collect()
+    if let Some(doc) = doc.and_then(Value::as_object) { unread_config(doc, &mut Vec::new(), &mut found); }
+    found.into_iter().map(|(segs, _)| {
+        let path = segs.join(".");
+        match row(CONFIG_UNREAD, &path) { Some(why) => format!("{path} ({why})"), None => path }
+    }).collect()
 }
 
 /// A new doc may carry on what the held one already has; a key nothing reads is refused when it is new or changed.
 pub(crate) fn refuse_unread_config(doc: &Value, held: &Value) -> Result<(), FabError> {
     let mut found = Vec::new();
-    if let Some(doc) = doc.as_object() { unread_config(doc, "", &mut found); }
+    if let Some(doc) = doc.as_object() { unread_config(doc, &mut Vec::new(), &mut found); }
     // A suite's name may hold a dot, so the held value is found by walking the held doc the same way.
     let mut before = Vec::new();
-    if let Some(held) = held.as_object() { unread_config(held, "", &mut before); }
+    if let Some(held) = held.as_object() { unread_config(held, &mut Vec::new(), &mut before); }
     let set: Vec<String> = found.into_iter().filter(|kept| !before.contains(kept))
-        .map(|(path, _)| match row(CONFIG_UNREAD, &path) { Some(why) => format!("{path} ({why})"), None => path }).collect();
+        .map(|(segs, _)| {
+            let path = segs.join(".");
+            match row(CONFIG_UNREAD, &path) { Some(why) => format!("{path} ({why})"), None => path }
+        }).collect();
     if set.is_empty() { return Ok(()); }
     Err(FabError::bad_request(format!("this fabd does not read {} of a project config; nothing was written", set.join("; "))))
 }

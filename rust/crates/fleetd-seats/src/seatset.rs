@@ -1,15 +1,21 @@
 
 use super::{may_act, registry_json, SeatsDuty};
+use crate::keycheck::ROLE_RIGHTS;
 use crate::record;
 use fleetd_infra::duty::{Call, CliAnswer};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD | --area TEXT|none | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
+pub(super) const USAGE: &str = "usage: fleet seat set <seat> --project NAME | --node ALIAS | --family WORD | --role WORD [--with-rights] | --drop-right CAPABILITY --why TEXT | --area TEXT|none | --effort LEVEL|none | --cwd PATH [--move] | --directory PATH \
 | --external-proxy-port PORT [--unit UNIT] | --pane-host NAME | --qualified N --why TEXT [--until T] [--pool ID] \
 | --until T|none | --repo PATH | --model M | --launcher PATH|none | --engine-held TEXT|none [--until T] \
 | --chats-to-training TEXT|true|false|none | (--env KEY=VALUE | --unset-env KEY)...\n\
+--role WORD records the role and names the rights it would bring (seats.role_grants) without giving one;\n\
+--with-rights on the same call gives them to the seat's key.\n\
+--drop-right CAPABILITY takes that one right from the seat's key and leaves its others, the key and its id.\n\
+Whoever could give the right may take it, never from a key holding a right the caller does not hold.\n\
+--why TEXT is recorded with it in the identity log.\n\
 --cwd PATH moves the seat's working folder everywhere its record spells it: worktree, the cwd and\n\
 room_worktree it carries, minted_home.cwd, and a wall park's binding, re-bound so a parked seat still wakes.\n\
 --cwd NEW --move also moves the room itself: `git worktree move` in the repository that owns it, `git worktree\n\
@@ -48,8 +54,8 @@ same assignment (KEY with the same old value). KEY is [A-Z_][A-Z0-9_]*; a VALUE 
 it and may hold no NUL or line break. A KEY naming KEY, TOKEN, SECRET, PASS or AUTH has its values printed as\n\
 <redacted>. A record with no agent_cmd refuses.";
 
-const LEGS: [&str; 16] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
-    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training", "--area"];
+const LEGS: [&str; 17] = ["--project", "--node", "--family", "--cwd", "--directory", "--external-proxy-port", "--pane-host",
+    "--qualified", "--repo", "--model", "--launcher", "--engine-held", "--role", "--effort", "--chats-to-training", "--area", "--drop-right"];
 
 pub(super) fn unchanged(subject: &str, state: &str) -> CliAnswer {
     CliAnswer::out(0, vec![format!("{subject}: already {state}: nothing was written and nobody was told")])
@@ -95,7 +101,7 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
         Ok(got) => got,
         Err(answer) => return answer,
     };
-    let (words, flags) = match parse(&rest, &valued, &["--move"]) {
+    let (words, flags) = match parse(&rest, &valued, &["--move", "--with-rights"]) {
         Parsed::Words(w, f) => (w, f),
         Parsed::Usage(why) => return CliAnswer::refuse(2, format!("fleet seat set: {why}\n{USAGE}")),
         Parsed::NotServed(note) => return not_served(note),
@@ -107,9 +113,9 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     let until_companion = has("--qualified") || has("--engine-held");
     if has("--until") && !until_companion { legs.push("--until"); }
     if !env.is_empty() { legs.push("--env"); }
-    let extras = has("--why") || has("--pool");
-    if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) {
-        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --area TEXT|none, --cwd PATH [--move], \
+    let extras = (has("--why") && !has("--drop-right")) || has("--pool");
+    if words.len() != 1 || !record::valid_name(&words[0]) || legs.len() != 1 || (extras && !has("--qualified")) || (has("--unit") && !has("--external-proxy-port")) || (has("--move") && !has("--cwd")) || (has("--with-rights") && !has("--role")) {
+        return CliAnswer::refuse(2, format!("fleet seat set: one seat and one of --project NAME, --node ALIAS, --family WORD, --role WORD [--with-rights], --drop-right CAPABILITY --why TEXT, --area TEXT|none, --cwd PATH [--move], \
 --directory PATH, --external-proxy-port PORT [--unit UNIT], --pane-host NAME, --qualified N --why TEXT, --until T|none, --repo PATH, --model M, \
 --launcher PATH|none, --engine-held TEXT|none or (--env KEY=VALUE | --unset-env KEY)...\n{USAGE}"));
     }
@@ -118,7 +124,8 @@ pub(super) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAn
     match legs[0] {
         "--node" => set_node(duty, call, seat, &val("--node")),
         "--family" => set_family(duty, call, seat, &val("--family")),
-        "--role" => set_role(duty, call, seat, &val("--role")),
+        "--role" => set_role(duty, call, seat, &val("--role"), has("--with-rights")),
+        "--drop-right" => drop_right(duty, call, seat, &val("--drop-right"), &val("--why")),
         "--area" => set_area(duty, call, seat, &val("--area")),
         "--effort" => set_effort(duty, call, seat, &val("--effort")),
         "--cwd" if has("--move") => move_cwd(duty, call, seat, &val("--cwd")),
@@ -243,22 +250,97 @@ fn set_family(duty: &SeatsDuty, call: &Call<'_>, seat: &str, family: &str) -> Cl
     put_one(duty, seat, "family", "family", json!(family), Map::new())
 }
 
-/// `--role WORD`: the role word the record names, by which the seat-key check grants the seat's key its role's capabilities
-/// (`seats.role_grants`, at its next pass) and the first turn reads its purpose line. The seat itself or a `seats.manage`
-/// holder, and a role that gives capabilities asks the promote capability, as `fleet seat add --role` does. A role
-/// dropped here leaves its grants on the key: the pass names them beyond the role and never revokes them.
-fn set_role(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> CliAnswer {
+/// `--role WORD [--with-rights]`: the role word the record names, by which the first turn reads its purpose line. The rights
+/// it would bring (`seats.role_grants`) are named, and given to the seat's key only with `--with-rights`: the record says
+/// which were given ([`ROLE_RIGHTS`]), and the seat-key check gives no other. The seat itself or a `seats.manage` holder, and
+/// a role that gives capabilities asks the promote capability, as `fleet seat add --role` does. What the key holds stands
+/// whatever the role: [`drop_right`] takes one right.
+fn set_role(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str, with_rights: bool) -> CliAnswer {
     if let Some(no) = denied(duty, call, seat) { return no; }
     let word = role.trim().to_lowercase();
     if !crate::identity::valid_label(&word) {
         return refuse(format!("--role {} is not a role word", crate::pytext::py_repr(role)));
     }
     if let Some(no) = super::enrolment::role_refusal(duty, call, Some(&word), "fleet seat set") { return no; }
-    let mut answer = put_one(duty, seat, "role", "role", json!(word), Map::new());
+    let gives = super::enrolment::role_gives(duty, &word);
+    let wrote = fenced_put(duty, seat, |rec| {
+        let mut fields = Map::from_iter([("role".to_owned(), json!(word))]);
+        // The same role named again takes back nothing that was given with it; another role starts with nothing given.
+        let kept = crate::keycheck::role_word(rec).as_deref() == Some(word.as_str()) || (gives.is_empty() && !rec.contains_key(ROLE_RIGHTS));
+        if with_rights && !gives.is_empty() {
+            fields.insert(ROLE_RIGHTS.into(), json!(gives));
+        } else if !kept {
+            fields.insert(ROLE_RIGHTS.into(), json!([]));
+        }
+        if fields.iter().all(|(key, want)| rec.get(key) == Some(want)) {
+            return Err(unchanged(&format!("fleet seat set {seat}"), &format!("its role, {word}")));
+        }
+        Ok(fields)
+    });
+    let mut answer = match wrote {
+        Ok(before) => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s role is {word} (was {}); beside the rights given with it, every other field of its record is unchanged \
+(the register stamps the write's own time)", was(before.get("role")))]),
+        Err(answer) => answer,
+    };
     if answer.rc == 0 {
-        answer.lines.extend(super::enrolment::role_grant_now(duty, call, seat, &word));
+        answer.lines.extend(if with_rights {
+            super::enrolment::role_grant_now(duty, call, seat, &word)
+                .or_else(|| Some(format!("fleet seat set: role {word} brings no rights ({}), so --with-rights gave none", crate::identity::ROLE_GRANTS)))
+        } else {
+            super::enrolment::role_rights_named(duty, call, seat, &word)
+        });
     }
     answer
+}
+
+/// `--drop-right CAPABILITY --why TEXT`: take one right from the seat's key; the key, its id and its other rights stand. The
+/// store judges the caller by the rule that gives the right, and logs who took it and why (store/promote.rs `take`), so
+/// this asks no `seats.manage` of its own. A right the seat's name earns is refused: the seat-key check would give it back.
+/// The record's [`ROLE_RIGHTS`] is struck first, so no pass between the two gives the right again.
+fn drop_right(duty: &SeatsDuty, call: &Call<'_>, seat: &str, cap: &str, why: &str) -> CliAnswer {
+    let cap = cap.trim();
+    let no = |text: String| CliAnswer::refuse(1, format!("fleet seat set: --drop-right {cap}: {text}; nothing was written"));
+    if why.trim().is_empty() { return no("say why with --why TEXT; it is recorded with your name".into()); }
+    let settings = match super::settings::start_settings_map(&duty.global_dir) {
+        Ok(map) => map,
+        Err(err) => return no(format!("the settings did not read ({err})")),
+    };
+    let setting = |key: &str| settings.get(key).cloned().unwrap_or(Value::Null);
+    let fab_global = super::start::fab_home(duty.global_dir.parent().unwrap_or(&duty.global_dir)).join("_global");
+    match crate::keycheck::name_rights(&setting, &duty.global_dir, &fab_global, seat) {
+        Ok(earned) if earned.iter().any(|c| c == cap) => return no(format!("{seat} has it by its name or its team, not by a role or a grant, and the seat-key check would give it back")),
+        Ok(_) => {}
+        Err(why) => return no(why),
+    }
+    let held: Vec<String> = match super::identity_admin::take_right(duty, call, seat, cap, why, true) {
+        Ok(plan) => serde_json::from_value(plan["held"].clone()).unwrap_or_default(),
+        Err(why) => return no(why),
+    };
+    // Which rights stay given with its role. A record that names none yet gets what its key holds of them, never more.
+    let struck = |rec: &Map<String, Value>| -> Option<Vec<String>> {
+        let role = crate::keycheck::role_of(rec)?;
+        let given = role.rights.unwrap_or_else(|| super::enrolment::role_gives(duty, &role.word).into_iter()
+            .filter(|c| held.iter().any(|h| h == c)).map(str::to_owned).collect());
+        given.iter().any(|c| c == cap).then(|| given.into_iter().filter(|c| c != cap).collect())
+    };
+    let recorded = match duty.register().peek_map(seat) {
+        Ok(rec) => rec.is_some_and(|rec| struck(&rec).is_some()),
+        Err(err) => return no(format!("{seat}'s record does not read ({err})")),
+    };
+    if recorded {
+        let wrote = fenced_put(duty, seat, |rec| Ok(struck(rec).map(|rights| (ROLE_RIGHTS.to_owned(), json!(rights))).into_iter().collect()));
+        if let Err(answer) = wrote { return answer; }
+    }
+    match super::identity_admin::take_right(duty, call, seat, cap, why, false) {
+        Ok(Value::Null) if recorded => CliAnswer::out(0, vec![format!("fleet seat set: {seat}'s key held no {cap}; its record no longer gives it with its role")]),
+        Ok(Value::Null) => unchanged(&format!("fleet seat set {seat}"), &format!("without {cap}")),
+        Ok(_) => {
+            let stay: Vec<&str> = held.iter().map(String::as_str).filter(|c| *c != cap).collect();
+            CliAnswer::out(0, vec![format!("fleet seat set: {cap} taken from {seat}'s key by {} ({}); it keeps {}. `fleet seat grant {seat} {cap}` gives it back",
+                call.caller_text("name").filter(|n| !n.is_empty()).unwrap_or("this caller"), why.trim(), stay.join(", "))])
+        }
+        Err(err) => CliAnswer::refuse(1, format!("fleet seat set: {seat}'s key still holds {cap}: {err}{}", if recorded { "; its record no longer gives it with its role" } else { "" })),
+    }
 }
 
 fn set_area(duty: &SeatsDuty, call: &Call<'_>, seat: &str, raw: &str) -> CliAnswer {

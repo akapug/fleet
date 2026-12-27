@@ -781,11 +781,10 @@ fn live_words(ctx: &LiveFactContext, key: &str, default: &[&str]) -> Vec<String>
     }
 }
 
-fn live_str(ctx: &LiveFactContext, key: &str, default: &str) -> String {
-    match super::seat::live_setting(ctx, key) {
-        Some(Value::String(s)) if !s.is_empty() => s,
-        _ => default.to_string(),
-    }
+fn live_str_off_if_unread(ctx: &LiveFactContext, key: &str) -> String {
+    fleetd_infra::settings_read::off_if_unread(
+        super::seat::live_setting(ctx, key).and_then(|v| v.as_str().map(str::to_string)),
+    )
 }
 
 /// Maximum warm task folds held per process (`follow_goal_cache`'s bound of eight).
@@ -957,7 +956,7 @@ pub(super) fn resolve_goal(
         None => (None, None, None, None),
     };
     let cursor = cursor_val.map(|c| (session.to_string(), c));
-    let question = live_str(ctx, "refocus.question", "");
+    let question = live_str_off_if_unread(ctx, "refocus.question");
     let q_trimmed = question.trim();
     let q_sep = if q_trimmed.is_empty() { "" } else { " " };
     if let Some((cond, ts)) = goal {
@@ -989,9 +988,9 @@ pub(super) fn resolve_goal(
 }
 
 fn frame_line(ctx: &LiveFactContext, seat: &str) -> Option<GoalAnswer> {
-    let frame = live_str(ctx, "compaction.selfcheck_frame_text", "");
+    let frame = live_str_off_if_unread(ctx, "compaction.selfcheck_frame_text");
     let frame = frame.trim().trim_end_matches([';', '.', ',']).trim();
-    let question = live_str(ctx, "refocus.question", "");
+    let question = live_str_off_if_unread(ctx, "refocus.question");
     let (frame, ask) = match (frame, question.trim()) {
         ("", "") => return None,
         ("", q) => (q.to_string(), "".to_string()),

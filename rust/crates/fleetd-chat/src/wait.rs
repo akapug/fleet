@@ -1560,6 +1560,9 @@ fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Ma
     if room.starts_with(DM_PREFIX) || crate::render::truthy(row.get("dm")) {
         return if fyi && crate::needs_act::urgent_over_fyi(settings, row) { "act" } else { "dm" };
     }
+    if crate::deliverable::pair_row(settings, row, room, names) && crate::needs_act::has_question_or_ask(text) {
+        return "ask";
+    }
     if fyi {
         return if crate::needs_act::urgent_over_fyi(settings, row) { "act" } else { "fyi" };
     }
@@ -1649,16 +1652,17 @@ fn where_tag(room: &str) -> String {
 }
 
 fn follow_lead_index(room_rows: &[(String, Map<String, Value>)], settings: &crate::settings::Settings) -> usize {
-    fn rank<'a>(i: usize, room: &str, row: &'a Map<String, Value>, settings: &crate::settings::Settings) -> (bool, bool, &'a str, usize) {
+    let names = crate::needs_act::owner_names(settings);
+    fn rank<'a>(i: usize, room: &str, row: &'a Map<String, Value>, settings: &crate::settings::Settings) -> (bool, bool, bool, &'a str, usize) {
         let proven = crate::ownerproof::typed_record(settings, row).is_some();
         let dm = room.starts_with(DM_PREFIX);
         let ts = row.get("ts").and_then(Value::as_str).unwrap_or("");
-        (proven, dm, ts, i)
+        (proven, crate::needs_act::owner_message(row, settings), dm, ts, i)
     }
     room_rows
         .iter()
         .enumerate()
-        .filter(|(_, (_, row))| crate::needs_act::owner_message(row, settings))
+        .filter(|(_, (_, row))| crate::needs_act::bears_owner_name(row, &names))
         .max_by(|(i1, (r1, row1)), (i2, (r2, row2))| rank(*i1, r1, row1, settings).cmp(&rank(*i2, r2, row2, settings)))
         .map_or(0, |(i, _)| i)
 }
@@ -1706,8 +1710,10 @@ fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, 
             return (lines.join("\n"), whole);
         }
     }
-    let shown_rows = if follow { std::slice::from_ref(&room_rows[lead_idx]) } else { room_rows.as_slice() };
-    let body = shown_rows.iter().map(|(room, row)| {
+    let mut shown_rows: Vec<&(String, Map<String, Value>)> = if follow { vec![&room_rows[lead_idx]] } else { room_rows.iter().collect() };
+    let owners = crate::needs_act::owner_names(&settings);
+    shown_rows.sort_by_key(|(_, row)| !crate::needs_act::bears_owner_name(row, &owners));
+    let body = shown_rows.into_iter().map(|(room, row)| {
         let (line, complete) = crate::wake::render_delivery(row, &where_tag(room), seat, &names_vec, &settings);
         if complete && !crate::render::truthy(row.get("react")) {
             if let Some(id) = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) {
@@ -1739,7 +1745,7 @@ fn format_ring_line(store: &ChatStore, seat: &str, my_names: &BTreeSet<String>, 
 struct WakeCand {
     /// Addressed to the seat, or an owner row: never folded into the arm digest.
     keep: bool,
-    proven_owner: bool,
+    his: bool,
     room: String,
     row: Map<String, Value>,
     chat_row: ChatRow,
@@ -1751,10 +1757,10 @@ struct WakeCand {
 
 impl UnreadScan {
     /// Offer one wake candidate on the ring, or count it omitted past `max_rows` without moving its room's offer.
-    /// Proven console owner rows are always offered so the owner's message arrives whole on turn 1; if an earlier row in
+    /// Rows in the owner's name are always offered so his message arrives on turn 1; if an earlier row in
     /// the same room was omitted, keep that room's cursor at its pre-omission position so no earlier row is skipped.
     fn offer(&mut self, cand: WakeCand, max_rows: Option<usize>) {
-        if max_rows.is_some_and(|max| self.rows.len() >= max) && !cand.proven_owner {
+        if max_rows.is_some_and(|max| self.rows.len() >= max) && !cand.his {
             self.omitted += 1;
             self.omitted_rooms.insert(cand.room);
             return;
@@ -1894,9 +1900,8 @@ fn scan_unread_for_wait(
                 let anchor = Some(crate::delivery::row_key(&row));
                 let pos = OfferedPos { dev, ino, off: end, ct: win.ct, rid, anchor, skip: win.skip.clone() };
                 let keep = addressed || (is_arm && classify_wake_kind(&settings, &r, &row, &names_vec) == "owner");
-                let proven_owner = crate::needs_act::owner_message(&row, &settings)
-                    && crate::ownerproof::typed_record(&settings, &row).is_some();
-                wake_cands.push(WakeCand { keep, proven_owner, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
+                let his = crate::needs_act::bears_owner_name(&row, &crate::needs_act::owner_names(&settings));
+                wake_cands.push(WakeCand { keep, his, room: r.clone(), row, chat_row, pos, at: ([dev, ino, end], start), sender });
             }
         }
         let end_prog = ScanProgress { dev, ino, off: next_off, ct: win.ct, rid: win.ground.clone(), skip: win.skip.clone(), seq: 0 };
@@ -1922,7 +1927,7 @@ fn scan_unread_for_wait(
         wake_cands = kept;
     }
     if max_rows.is_some_and(|max| wake_cands.len() > max) {
-        let owner_rooms: BTreeSet<String> = wake_cands.iter().filter(|c| c.proven_owner).map(|c| c.room.clone()).collect();
+        let owner_rooms: BTreeSet<String> = wake_cands.iter().filter(|c| c.his).map(|c| c.room.clone()).collect();
         if !owner_rooms.is_empty() {
             let (mut prioritized, rest): (Vec<WakeCand>, Vec<WakeCand>) =
                 wake_cands.into_iter().partition(|c| owner_rooms.contains(&c.room));
@@ -2178,6 +2183,10 @@ mod tests {
             scan.found.push(([1, 2, i as u64 + 1], 0));
         }
         fs::write(store.room_path("ops"), log).unwrap();
+        // A row in the owner's name leads a follower's ring with no origin to prove it.
+        let his = json!({"from": crate::needs_act::owner_names(&store.settings())[0], "text": "hm"});
+        let rows = [scan.room_rows[0].clone(), ("ops".into(), his.as_object().unwrap().clone())];
+        assert_eq!(follow_lead_index(&rows, &store.settings()), 1);
         scan.set_aside(&BTreeSet::from(["ops|1|2|1".into()]));
         let (_, all) = format_ring_line(&store, "alice", &names, &scan, false);
         assert_eq!(all["ops"], ["000000000001", "000000000002"]);

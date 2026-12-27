@@ -445,12 +445,12 @@ pub fn seat_learn(global_dir: &Path, caps: Option<&BTreeSet<String>>, args: &[St
 
 /// An absent key takes its catalog default (`shipped_fleet.json`: `actuators.friction.window_s` 3600,
 /// `.threshold` 3); a key that is present but not a number REFUSES rather than being silently defaulted.
-fn num_or_default(settings: &BTreeMap<String, Value>, key: &str, default: f64) -> Result<f64, Fault> {
+fn num_or_default(settings: &BTreeMap<String, Value>, key: &str) -> Result<f64, Fault> {
     match setting(settings, key) {
         Ok(v) => v
             .as_f64()
             .ok_or_else(|| ("TypeError", format!("{key} is not a number"))),
-        Err(_) => Ok(default),
+        Err(_) => Ok(fleetd_infra::settings_read::fleet_default_f64(key)),
     }
 }
 
@@ -464,8 +464,8 @@ pub fn friction_refusal(
     if !actuators_on(settings)? {
         return Ok(Some(json!({"status": "disabled"})));
     }
-    let window_s = num_or_default(settings, "actuators.friction.window_s", 3600.0)?;
-    let threshold = num_or_default(settings, "actuators.friction.threshold", 3.0)?;
+    let window_s = num_or_default(settings, "actuators.friction.window_s")?;
+    let threshold = num_or_default(settings, "actuators.friction.threshold")?;
     // NaN-safe without a negated comparison: `x <= 0.0` is false for NaN, so is_nan() has to carry it.
     if window_s.is_nan() || window_s <= 0.0 || threshold.is_nan() || threshold <= 0.0 {
         return Err((
@@ -744,7 +744,8 @@ fn len_of(path: &Path) -> i64 {
 /// census and the mood row read through it); its list ends with the boundary file itself, which this caller
 /// opens on its own, so the match is taken over the generations before it.
 fn retained_generation(base: &Path, saved: &Value, at: f64, settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
-    let retain = num_or_default(settings, "friction.retain_days", 29.0).unwrap_or(29.0) as i64;
+    let retain = num_or_default(settings, "friction.retain_days")
+        .unwrap_or_else(|_| fleetd_infra::settings_read::fleet_default_f64("friction.retain_days")) as i64;
     let (want_dev, want_ino) = identity_of(saved)?;
     use std::os::unix::fs::MetadataExt;
     fleetd_infra::friction::generations(base, None, at, retain)

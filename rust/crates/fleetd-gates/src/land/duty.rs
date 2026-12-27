@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Usage text for `fleet land`.
-const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
+const USAGE: &str = "usage: %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s round [--repo DIR]\n       %s read SHA [WORDS | --no WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nPuts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), starts the next behind-main round now (`round`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
 
 /// Flags that only belonged to the removed plain `fleet land [--apply]` command.
 const OLD_PLAIN_FLAGS: [&str; 6] = ["--apply", "--repo", "--fix", "--via-fabd", "--json", "--past-jam"];
@@ -168,6 +168,8 @@ pub struct LandDuty {
     pub(super) seal: Option<Arc<super::stand::Seal>>,
     /// A test takes a pull request in this process, where no engine stands. Never so in a release.
     pub(super) requests_here: bool,
+    /// Settled `FileStamp` and error/unowned-head cooldown cache for `tell_new_dead_parts`.
+    pub(super) dead_parts_gate: std::sync::Mutex<super::next::DeadPartsGate>,
 }
 
 impl LandDuty {
@@ -197,6 +199,7 @@ impl LandDuty {
             fab: None,
             seal: None,
             requests_here: false,
+            dead_parts_gate: std::sync::Mutex::default(),
         }
         .with_git_env(&[])
         .with_env(&[])
@@ -722,10 +725,11 @@ impl Duty for LandDuty {
         &["land", "gate", "landproj"]
     }
 
-    /// A gate that submits hands its caller's FAB_EXCLUDE_HOSTS to the fab client, as `fab test` reads it from its shell.
+    /// A gate that submits hands its caller's FAB_EXCLUDE_HOSTS and FAB_BOOKING to the fab client, as `fab test` reads
+    /// them from its shell (the latter is what USAGE's `--booking ID` line calls "the same for every job of the shell").
     fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
         let gate = fleetd_infra::duty::words(request).is_some_and(|w| w.first().map(String::as_str) == Some("gate") && crate::gate_run::submits(&w[1..]));
-        if gate { &[crate::gate_run::EXCLUDE_HOSTS] } else { &[] }
+        if gate { &[crate::gate_run::EXCLUDE_HOSTS, crate::gate_run::BOOKING] } else { &[] }
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -767,6 +771,7 @@ impl Duty for LandDuty {
                     Some("unread") => return Ok(self.next_unread(&words[2..], call, caller).to_value()),
                     Some("undo") => return Ok(self.next_undo(&words[2..], call, caller).to_value()),
                     Some("giveup") => return Ok(self.next_giveup(&words[2..], call, caller).to_value()),
+                    Some("round") => return Ok(self.next_round(&words[2..], call, caller).to_value()),
                     Some("try") => return Ok(self.next_try(&words[2..], call, caller).to_value()),
                     Some("heads") => return Ok(self.next_heads(&words[2..], call).to_value()),
                     _ => {}
@@ -820,6 +825,7 @@ impl Duty for LandDuty {
                     seat: caller.get("name").and_then(Value::as_str),
                     tools: &tools,
                     exclude_hosts: call.request.get("env").and_then(|env| env.get(crate::gate_run::EXCLUDE_HOSTS)).and_then(Value::as_str),
+                    booking: call.request.get("env").and_then(|env| env.get(crate::gate_run::BOOKING)).and_then(Value::as_str),
                 };
                 Ok(crate::gate_run::answer(&ctx, &words[1..]).to_value())
             }

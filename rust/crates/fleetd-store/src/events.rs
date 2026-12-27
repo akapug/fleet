@@ -23,11 +23,7 @@ pub const EVENTS_MAX: u64 = 5 * 1024 * 1024;
 /// The summary's display width and storage bound (pk.py `SUMMARY_WIDTH`, `SUMMARY_MAX`).
 pub const SUMMARY_WIDTH: usize = 200;
 pub const SUMMARY_MAX: usize = 4000;
-/// Default bounded wait for `events/writer.lock` (`fleetd.events_writer_lock_wait_ms`).
-const LOCK_WAIT_MS: u64 = 2000;
 const LOCK_POLL_MS: u64 = 10;
-/// Default for `fleetd.events_receipts_max`: the receipts the in-process ledger holds.
-const RECEIPTS_MAX: u64 = 16_384;
 const MAX_WITNESS_RECORD_BYTES: usize = 64 * 1024;
 
 /// The ops this duty answers; each is a handler row of duty 11 in the route table.
@@ -157,7 +153,9 @@ impl EventsDuty {
             ));
         }
         let root = fleetd_infra::fs::effective_settings_root(&self.settings_root);
-        let wait = crate::settings::products::host_setting(root, "fleetd.events_writer_lock_wait_ms").and_then(|v| v.as_u64()).unwrap_or(LOCK_WAIT_MS);
+        let wait = crate::settings::products::host_setting(root, "fleetd.events_writer_lock_wait_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("fleetd.events_writer_lock_wait_ms"));
         LockGuard::exclusive_until(
             &dir.join("writer.lock"),
             Instant::now() + fleetd_infra::time::safe_duration_secs(wait as f64 / 1000.0),
@@ -171,7 +169,7 @@ impl EventsDuty {
         crate::settings::products::host_setting(&self.state_root, "fleetd.events_receipts_max")
             .and_then(|v| v.as_u64())
             .filter(|n| *n > 0)
-            .unwrap_or(RECEIPTS_MAX) as usize
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("fleetd.events_receipts_max")) as usize
     }
 
     /// Fold the receipt lines appended since the last read (the caller holds the lock). A line that
@@ -1012,7 +1010,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let duty = EventsDuty::new(&root);
-        assert_eq!(duty.receipts_max(), RECEIPTS_MAX as usize);
+        assert_eq!(duty.receipts_max(), fleetd_infra::settings_read::fleet_default_usize("fleetd.events_receipts_max"));
         fs::write(root.join("settings.json"), br#"{"fleetd.events_receipts_max": 3}"#).unwrap();
         assert_eq!(duty.receipts_max(), 3);
         let r = duty.census().into_iter().next().unwrap();

@@ -25,6 +25,8 @@ func commandUsage(verb string, args []string) bool {
 // localUsage is the usage of a verb this client parses itself; "" for one whose service answers its help.
 func localUsage(verb string) (usage string) {
 	switch verb {
+	case "fleet web read":
+		usage = webReadUsage
 	case "fab init-local":
 		usage = initLocalUsage
 	case "fleet door":
@@ -50,8 +52,8 @@ func localUsage(verb string) (usage string) {
 		usage = "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--replace ROTATES your wait (an older wait of this seat stands down), needing seats.manage when --seat names another seat] [--down RETIRES this seat's wait and arms nothing, or with --waiter PID:START ONLY the wait of that one process incarnation, the one a census record judged]\n" +
 			"Arm it by your harness. Where the harness streams a background command's output (Claude Code: setting beacons.arm_recipes " +
 			"names a --follow recipe for claude-native and claude-proxy) arm it WARM, once: " + chatWarmArm("S") + ". Each row " +
-			"reaches you as its event while it runs, so nothing re-arms per row; arm it again only when the Monitor reports its " +
-			"timeout (setting beacons.lease_s). A seat whose harness has no streaming monitor (a vendor CLI) arms the one-shot: " +
+			"reaches you as its event while it runs, so nothing re-arms per row; arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs). " +
+			"Setting beacons.lease_s sets that timeout. A seat whose harness has no streaming monitor (a vendor CLI) arms the one-shot: " +
 			"`fleet chat wait --seat S` as a Bash run_in_background task. It stays up through your working " +
 			"turns, whose tool-boundary hook hands you each row, and prints and exits only to wake you idle (or for a row the hook " +
 			"left past setting beacon_doorbell.busy_hook_s); the exit is the wake, so re-arm once per wake. Nothing waits by help.\n" +

@@ -31,7 +31,7 @@ const MAX_WITHDRAW_REASON_CHARS: usize = 120;
 /// Minimum number of most-recent tool calls preserved even if their timestamps fall outside `tail_window_s`.
 pub const MIN_KEEP_COMMANDS: usize = 5;
 /// Maximum trailing transcript bytes scanned for transcript-embedded withdrawal events.
-const TRANSCRIPT_WITHDRAW_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const TRANSCRIPT_WITHDRAW_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 /// Streaming read buffer size for transcript withdrawal scans (avoids multi-MiB Vec doubling).
 const WITHDRAWAL_SCAN_BUF_BYTES: usize = 64 << 10;
 /// Anchor length hashed at head and before `complete_end` to verify append-only transcript integrity.
@@ -583,9 +583,58 @@ enum ParsedWithdrawalOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct IndexedWithdrawalEvent {
+pub(super) struct IndexedWithdrawalEvent {
     line_start: u64,
     op: ParsedWithdrawalOp,
+}
+
+pub(super) fn parse_withdrawal_line_indexed(line: &[u8], line_start: u64) -> Option<IndexedWithdrawalEvent> {
+    if !contains_bytes(line, b"withdrawal") {
+        return None;
+    }
+    let text = String::from_utf8_lossy(line);
+    let op = parse_withdrawal_line(&text, true)?;
+    Some(IndexedWithdrawalEvent { line_start, op })
+}
+
+/// Seed `TRANSCRIPT_WITHDRAWAL_CACHE` from another full-window transcript scan (e.g. `skills::scan_claude_transcript`)
+/// so `compaction-block` never streams the same 16 MiB transcript twice inside one `fold_carry` call.
+pub(super) fn seed_transcript_withdrawal_cache(
+    path: &Path,
+    fh: &mut File,
+    stamp: FileStamp,
+    window_start: u64,
+    complete_end: u64,
+    events: Vec<IndexedWithdrawalEvent>,
+    eof_event: Option<IndexedWithdrawalEvent>,
+) {
+    let already_covered = transcript_withdrawal_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(path)
+        .is_some_and(|e| e.stamp == stamp && e.window_start <= window_start);
+    if already_covered {
+        return;
+    }
+    let mut probe_bytes = 0u64;
+    let Some((anchor_head, anchor_tail)) = compute_anchors(fh, complete_end, &mut probe_bytes) else {
+        return;
+    };
+    let entry = TranscriptWithdrawalEntry {
+        tick: 0,
+        stamp,
+        window_start,
+        complete_end,
+        anchor_head,
+        anchor_tail,
+        events,
+        eof_event,
+    };
+    transcript_withdrawal_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(path.to_path_buf(), entry);
 }
 
 #[derive(Clone)]
@@ -862,12 +911,15 @@ fn verify_anchors(fh: &mut File, entry: &TranscriptWithdrawalEntry, bytes_read: 
     tail == entry.anchor_tail
 }
 
+type LineVisitor<'a> = &'a mut dyn FnMut(u64, &[u8], bool);
+
 fn stream_scan_withdrawals(
     fh: &mut File,
     read_from: u64,
     read_end: u64,
     skip_start_offset: Option<u64>,
     bytes_read: &mut u64,
+    mut on_line: Option<LineVisitor<'_>>,
 ) -> Option<(Vec<IndexedWithdrawalEvent>, Option<IndexedWithdrawalEvent>, Option<u64>)> {
     if read_from >= read_end {
         return Some((Vec::new(), None, None));
@@ -896,6 +948,9 @@ fn stream_scan_withdrawals(
         if skip_start_offset.is_some_and(|s| line_start <= s) {
             continue;
         }
+        if let Some(cb) = on_line.as_deref_mut() {
+            cb(line_start, &line_buf, has_nl);
+        }
         if !contains_bytes(&line_buf, b"withdrawal") {
             continue;
         }
@@ -917,6 +972,7 @@ fn scan_slice_withdrawals(
     buf: &[u8],
     read_from: u64,
     skip_start_offset: Option<u64>,
+    mut on_line: Option<LineVisitor<'_>>,
 ) -> (Vec<IndexedWithdrawalEvent>, Option<IndexedWithdrawalEvent>, Option<u64>) {
     if buf.is_empty() {
         return (Vec::new(), None, None);
@@ -941,6 +997,9 @@ fn scan_slice_withdrawals(
         }
         if skip_start_offset.is_some_and(|s| line_start <= s) {
             continue;
+        }
+        if let Some(cb) = on_line.as_deref_mut() {
+            cb(line_start, line_buf, has_nl);
         }
         if !contains_bytes(line_buf, b"withdrawal") {
             continue;
@@ -1050,6 +1109,16 @@ fn scan_transcript_withdrawals_with_tail(
     now_wall: f64,
     settings: Option<&BTreeMap<String, Value>>,
 ) -> (Vec<ParsedWithdrawalOp>, u64) {
+    scan_transcript_withdrawals_inner(transcript, scan_bytes, now_wall, settings, None)
+}
+
+fn scan_transcript_withdrawals_inner(
+    transcript: &str,
+    scan_bytes: u64,
+    now_wall: f64,
+    settings: Option<&BTreeMap<String, Value>>,
+    skill_seed: Option<&Path>,
+) -> (Vec<ParsedWithdrawalOp>, u64) {
     if transcript.is_empty() || scan_bytes == 0 {
         return (Vec::new(), 0);
     }
@@ -1130,9 +1199,9 @@ fn scan_transcript_withdrawals_with_tail(
                 });
                 let scanned = if let Some(ref tail) = warm_tail {
                     let slice_off = (entry.complete_end - tail.file_start) as usize;
-                    Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], entry.complete_end, None))
+                    Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], entry.complete_end, None, None))
                 } else {
-                    stream_scan_withdrawals(&mut fh, entry.complete_end, fsize, None, &mut bytes_read)
+                    stream_scan_withdrawals(&mut fh, entry.complete_end, fsize, None, &mut bytes_read, None)
                 };
                 if let Some((new_events, new_eof, new_complete)) = scanned {
                     let advanced = new_complete.is_some_and(|c| c > entry.complete_end);
@@ -1202,29 +1271,50 @@ fn scan_transcript_withdrawals_with_tail(
     } else {
         None
     };
+    let seed_global = skill_seed.filter(|g| {
+        transcript.ends_with(".jsonl")
+            && (fstart == 0 || scan_bytes >= super::skills::MAX_SCAN_BYTES)
+            && !super::skills::has_claude_cache_entry(&path, g, fstamp, fstart)
+    });
+    let mut skill_events = std::collections::VecDeque::new();
+    let mut skill_trailing = Vec::new();
+    let mut on_skill_line = |line_start: u64, line_buf: &[u8], has_nl: bool| {
+        if let Some(g) = seed_global {
+            super::skills::push_claude_skill_line(line_buf, line_start, has_nl, g, &mut skill_events, &mut skill_trailing);
+        }
+    };
     let Some((events, eof_event, maybe_complete)) = (if let Some(ref tail) = warm_cold_tail {
         let slice_off = (fstart - tail.file_start) as usize;
-        Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], fstart, skip_opt))
+        let cb: Option<LineVisitor<'_>> = seed_global.is_some().then_some(&mut on_skill_line as _);
+        Some(scan_slice_withdrawals(&tail.as_slice()[slice_off..], fstart, skip_opt, cb))
     } else if let Some(ref tail) = warm_partial_tail {
         if let Some(rel_nl) = tail.as_slice().iter().position(|&b| b == b'\n') {
             let boundary = tail.file_start.saturating_add(rel_nl as u64).saturating_add(1);
-            stream_scan_withdrawals(&mut fh, fstart, boundary, skip_opt, &mut bytes_read).map(
+            let cb1: Option<LineVisitor<'_>> = seed_global.is_some().then_some(&mut on_skill_line as _);
+            stream_scan_withdrawals(&mut fh, fstart, boundary, skip_opt, &mut bytes_read, cb1).map(
                 |(mut pref_events, _pref_eof, pref_complete)| {
+                    let cb2: Option<LineVisitor<'_>> = seed_global.is_some().then_some(&mut on_skill_line as _);
                     let (tail_events, tail_eof, tail_complete) =
-                        scan_slice_withdrawals(&tail.as_slice()[rel_nl + 1..], boundary, None);
+                        scan_slice_withdrawals(&tail.as_slice()[rel_nl + 1..], boundary, None, cb2);
                     pref_events.extend(tail_events);
                     (pref_events, tail_eof, tail_complete.or(pref_complete))
                 },
             )
         } else {
-            stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read)
+            let cb: Option<LineVisitor<'_>> = seed_global.is_some().then_some(&mut on_skill_line as _);
+            stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read, cb)
         }
     } else {
-        stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read)
+        let cb: Option<LineVisitor<'_>> = seed_global.is_some().then_some(&mut on_skill_line as _);
+        stream_scan_withdrawals(&mut fh, fstart, fsize, skip_opt, &mut bytes_read, cb)
     }) else {
         return (Vec::new(), bytes_read);
     };
+    drop(on_skill_line);
     let complete_end = maybe_complete.unwrap_or(0);
+    if let Some(g) = seed_global {
+        super::skills::seed_claude_cache(&path, g, &mut fh, fstamp, fstart, complete_end, skill_events, skill_trailing);
+    }
     let out = filter_window_ops(&events, eof_event.as_ref(), fstart);
     let anchors = warm_cold_tail
         .as_ref()
@@ -1307,7 +1397,7 @@ pub(super) fn sync_transcript_withdrawals_bounded(
     if session.is_empty() || transcript.is_empty() || scan_bytes == 0 {
         return;
     }
-    let (ops, _) = scan_transcript_withdrawals_with_tail(transcript, scan_bytes, wall_now_s(), settings);
+    let (ops, _) = scan_transcript_withdrawals_inner(transcript, scan_bytes, wall_now_s(), settings, Some(global_dir));
     if ops.is_empty() {
         return;
     }

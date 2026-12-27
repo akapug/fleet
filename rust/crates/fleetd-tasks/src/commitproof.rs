@@ -250,18 +250,102 @@ pub(crate) fn named_paths(row: &Row) -> Vec<String> {
 }
 
 /// A directory ref specific enough to scope one crate/subdir (`>= 3` clean non-empty segments, no leading `/` or `~`,
-/// no `://`, no `.` or `..`, not a `lane/*` or `key:val` ref, and not already a file path via [`path_ref`]). Delegates
-/// segment checks to [`crate::handoff::names_dir`].
+/// no `://`, no `.` or `..`, not a `lane/*`, `stack/*` or `key:val` ref, and not already a file path via [`path_ref`]).
+/// Delegates segment checks to [`crate::handoff::names_dir`].
 pub(crate) fn dir_ref(text: &str) -> Option<String> {
     let raw = text.trim();
     if raw.is_empty() || raw.starts_with('/') || raw.starts_with('~') || raw.contains("://") || raw.contains(':') {
         return None;
     }
     let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() || (!raw.ends_with('/') && path_ref(trimmed)) || !crate::handoff::names_dir(trimmed) {
+    if trimmed.is_empty()
+        || trimmed.starts_with("stack/")
+        || (!raw.ends_with('/') && path_ref(trimmed))
+        || !crate::handoff::names_dir(trimmed)
+    {
         return None;
     }
     Some(trimmed.to_owned())
+}
+
+/// Classified `--ref` entry for `fab task update --ref` and `ref_fields`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TaskRef {
+    /// A repo-relative file path (with `:LINE` suffix stripped) or 3+ segment directory prefix read by the commit door.
+    Path(String),
+    /// A well-formed typed non-path ref (`<scheme>:<value>`, `lane/<name>`, `task/<N>`, `goal/<N>`, `stack/...`).
+    Typed(String),
+}
+
+/// True when `text` is a well-formed typed `scheme:value` ref:
+/// - `scheme` is non-empty, starts with ASCII lowercase `a-z`, all bytes in `a-z`, `0-9`, `-`, `_`, and != `"claimed"`
+///   (claim locks are managed exclusively by `fab task claim` / `handoff`);
+/// - `value` is non-empty, does not start with `"//"` (rejects URL schemes like `http://`, `https://`, `file://`),
+///   and all bytes are `is_ascii_graphic()`.
+fn is_typed_scheme_ref(text: &str) -> bool {
+    let Some((scheme, val)) = text.split_once(':') else { return false };
+    let scheme_ok = scheme.as_bytes().first().is_some_and(|b| b.is_ascii_lowercase())
+        && scheme.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        && scheme != "claimed";
+    scheme_ok && !val.is_empty() && !val.starts_with("//") && val.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Classify a single trimmed ref string into a repo path ref or a well-formed typed non-path ref; `None` if bogus.
+pub(crate) fn classify_ref(text: &str) -> Option<TaskRef> {
+    if text.is_empty() || text.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+        return None;
+    }
+    if let Some(name) = bare_lane(text, true) {
+        return crate::gitfiles::refname_ok(format!("refs/heads/lane/{name}").as_bytes())
+            .then(|| TaskRef::Typed(text.to_owned()));
+    }
+    if let Some(num) = text.strip_prefix("task/").or_else(|| text.strip_prefix("goal/")) {
+        return (!num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| TaskRef::Typed(text.to_owned()));
+    }
+    if let Some(rest) = text.strip_prefix("stack/") {
+        return (!rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_graphic())
+            && !rest.split('/').any(|seg| matches!(seg, "" | "." | "..")))
+            .then(|| TaskRef::Typed(text.to_owned()));
+    }
+    if is_typed_scheme_ref(text) {
+        return Some(TaskRef::Typed(text.to_owned()));
+    }
+    if let Some(path) = named_path(text) {
+        if !path.split('/').any(|part| matches!(part, "." | "..")) {
+            return Some(TaskRef::Path(path));
+        }
+    }
+    if let Some(dir) = dir_ref(text) {
+        return Some(TaskRef::Path(dir));
+    }
+    None
+}
+
+/// Validator for `fab task update --ref`: enforces `tasks.field_max`, non-emptiness, and [`classify_ref`],
+/// accepting repo-relative paths and well-formed typed refs (`mood:SEAT`, `meld:...`, `waits-on:...`, `lane/NAME`, ...)
+/// while refusing bare/untyped non-path strings, URL schemes, absolute/tilde paths, and `claimed:` spoofing.
+pub(crate) fn validate_task_ref(raw: &str, field_max: usize) -> Result<TaskRef, String> {
+    let trimmed = raw.trim();
+    let text = crate::text::field(trimmed);
+    if text.chars().count() > field_max {
+        return Err(format!(
+            "--ref carries {} characters, over the {field_max}-character bound (tasks.field_max)",
+            text.chars().count()
+        ));
+    }
+    if text.is_empty() {
+        return Err("--ref names a repo-relative path or typed ref (e.g. src/file.rs, mood:SEAT)".into());
+    }
+    classify_ref(&text).ok_or_else(|| {
+        format!(
+            "--ref {} names neither a path a commit can touch nor a well-formed typed ref: \
+             give a repo-relative path (a slash and a final extension, or a 3+ segment directory, no scheme, no leading `/` or `~`) \
+             or a typed ref (`scheme:value` other than `claimed:` and URL schemes, `lane/NAME`, `task/N`, `goal/N`, `stack/...`).",
+            crate::text::repr(trimmed)
+        )
+    })
 }
 
 /// The repo-relative directory prefixes a row names in its `refs`, in order, each once.
@@ -420,7 +504,7 @@ fn row_repos(projects: &serde_json::Map<String, Value>, row: &Row, primary: Opti
 }
 
 /// Normalize a lane reference (`refs/heads/lane/foo`, `lane/foo`, or `foo`) to its bare lane name (`foo`).
-fn bare_lane(raw: &str, require_prefix: bool) -> Option<String> {
+pub fn bare_lane(raw: &str, require_prefix: bool) -> Option<String> {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("refs/heads/lane/").or_else(|| t.strip_prefix("lane/")) {
         let rest = rest.trim();
@@ -646,7 +730,7 @@ fn checkout(projects: &serde_json::Map<String, Value>, project: &str) -> Option<
 
 /// The checkouts a project's commits live in: its registered one and its declared extra ones; none when the registry does
 /// not read or names none. `union_fab_home` is the `tasks.fab_home` setting.
-pub(crate) fn project_checkouts(root: &Path, project: &str, union_fab_home: &str) -> Vec<PathBuf> {
+pub fn project_checkouts(root: &Path, project: &str, union_fab_home: &str) -> Vec<PathBuf> {
     let Ok(projects) = read_projects(root) else { return Vec::new() };
     let Some(registered) = checkout(&projects, project) else { return Vec::new() };
     let declared = project_override_list(&fab_home_for(root, union_fab_home), root, Some(project), EXTRA_REPOS_KEY);
@@ -995,7 +1079,7 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                 .iter()
                 .filter(|f| {
                     paths.iter().any(|p| p == *f)
-                        || dirs.iter().any(|d| f.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('/')))
+                        || dirs.iter().any(|d| *f == d.as_str() || f.strip_prefix(d.as_str()).is_some_and(|rest| rest.starts_with('/')))
                 })
                 .cloned()
                 .collect();
@@ -1003,7 +1087,9 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
             hit.dedup();
             if hit.is_empty() {
                 if let Some(said) = fit.said_by(root, project) {
-                    if let Some(cited) = message_cites_file_line(repo, sha, git) {
+                    let cited = message_cites_file_line(repo, sha, git)
+                        .filter(|cited| files.iter().any(|f| f == citation_path(cited)));
+                    if let Some(cited) = cited {
                         if !saids.contains(&cited) {
                             saids.push(cited);
                         }
@@ -1016,8 +1102,8 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                 match fit {
                     Fit::Observation(Some(id)) if message_cites(repo, sha, id, git) => continue,
                     Fit::Close { lanes, row_id, observed_shas, .. } => {
-                        if !lanes.is_empty()
-                            && lane_proof(repo, sha, &trunk_sha, lanes, &shas, git, &mut lane_hits).is_some()
+                        if (!lanes.is_empty() || row_id.is_some())
+                            && lane_proof(repo, sha, &trunk_sha, lanes, *row_id, &shas, git, &mut lane_hits).is_some()
                         {
                             continue;
                         }
@@ -1033,8 +1119,8 @@ fn prove_in(repo: &Path, root: &Path, project: Option<&str>, tokens: &[String], 
                         }
                     }
                     Fit::UnscopedClose { lanes, row_id, observed_shas } => {
-                        if !lanes.is_empty()
-                            && lane_proof(repo, sha, &trunk_sha, lanes, &shas, git, &mut lane_hits).is_some()
+                        if (!lanes.is_empty() || row_id.is_some())
+                            && lane_proof(repo, sha, &trunk_sha, lanes, *row_id, &shas, git, &mut lane_hits).is_some()
                         {
                             continue;
                         }
@@ -1103,15 +1189,83 @@ fn merge_of_lane(repo: &Path, commit: &str, lanes: &[String], git: &Git) -> Opti
     lane_authorship(repo, lanes, &[(tip.clone(), tip.clone())], git).remove(&tip)
 }
 
-/// Matches a landed lane name (`lane/<name>` or `lane/<name>~<digits>`) against this row's bound lane names (`lanes`).
-fn land_lane_matches<'a>(landed: &str, lanes: &'a [String]) -> Option<&'a str> {
+/// Strips `lane/` and an optional re-entry `~<digits>` suffix from a landed lane name.
+fn land_lane_base(landed: &str) -> Option<String> {
     let bare = bare_lane(landed, true)?;
     let base = match bare.rsplit_once('~') {
         Some((prefix, digits)) if !prefix.is_empty() && !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) => prefix,
         Some(_) => return None,
         None => bare.as_str(),
     };
-    lanes.iter().find(|l| l.as_str() == base).map(String::as_str)
+    Some(base.to_owned())
+}
+
+/// Returns `Some(base)` when `base` (stripped of `lane/` and optional `~<digits>`) names a helper lane for `row_id`
+/// (`helper-<seat>-task-<N>` with exact numeric `<N>`, so `task-991` never matches `task-9910`).
+fn helper_lane_for_row(base: &str, row_id: &str) -> Option<String> {
+    let row_num = row_id
+        .strip_prefix("task/")
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))?;
+    let (seat, task_num) = base.strip_prefix("helper-")?.rsplit_once("-task-")?;
+    if seat.is_empty()
+        || !seat.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || task_num != row_num
+    {
+        return None;
+    }
+    Some(base.to_owned())
+}
+
+fn land_lane_matches_row(landed: &str, lanes: &[String], row_id: Option<&str>) -> Option<String> {
+    let base = land_lane_base(landed)?;
+    if let Some(matched) = lanes.iter().find(|l| l.as_str() == base) {
+        return Some(matched.clone());
+    }
+    row_id.and_then(|id| helper_lane_for_row(&base, id))
+}
+
+/// True when `target_sha` was reverted by a later commit along `--first-parent` of `trunk_sha` (and that revert was
+/// not itself later reverted/reapplied).
+fn is_reverted_on_trunk(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Git) -> bool {
+    is_reverted_on_trunk_depth(repo, target_sha, trunk_sha, git, 0)
+}
+
+fn is_reverted_on_trunk_depth(repo: &Path, target_sha: &str, trunk_sha: &str, git: &Git, depth: usize) -> bool {
+    if target_sha == trunk_sha || depth >= 8 {
+        return false;
+    }
+    let range = format!("{target_sha}..{trunk_sha}");
+    let grep = format!("--grep=This reverts commit {target_sha}");
+    let ran = git.call(
+        repo,
+        &["log", "--first-parent", "--fixed-strings", &grep, "--format=%H%x00%B%x1e", &range],
+        How { unset: &SELECTION_ENV, raw: true, ..How::default() },
+    );
+    if !ran.ok() {
+        return false;
+    }
+    for rec in ran.out.split('\x1e') {
+        let rec = rec.trim_start_matches('\n');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(2, '\0');
+        let (Some(rev_sha), Some(body)) = (parts.next(), parts.next()) else { continue };
+        let reverts_target = body.lines().any(|l| {
+            l.strip_prefix("This reverts commit ")
+                .and_then(|rest| rest.strip_prefix(target_sha))
+                .is_some_and(|tail| tail.is_empty() || tail == "." || !tail.chars().next().unwrap_or(' ').is_ascii_hexdigit())
+        });
+        if reverts_target && !is_reverted_on_trunk_depth(repo, rev_sha, trunk_sha, git, depth + 1) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The bare lane a commit's own message names as its landing (`land lane/<name>` in the subject, or the `Land-Record:` `change` field), stripped of `lane/` and any `~<digits>` re-entry suffix.
+pub fn commit_lane(message: &str) -> Option<String> {
+    land_merge_lane_from_message(message).and_then(|landed| land_lane_base(&landed))
 }
 
 /// Extracts the landed lane name (`lane/<name>[~<digits>]`) from a non-revert land merge commit message.
@@ -1137,23 +1291,32 @@ fn land_merge_lane_from_message(body: &str) -> Option<String> {
     bare_lane(tok, true).map(|_| tok.to_owned())
 }
 
-/// Proves `sha` via a land merge commit on trunk whose landed lane matches `lanes` (including `<bound_lane>~<digits>`):
-/// either `sha` itself is that land merge, or `sha` was merged onto trunk as parent #2 / branch commit of that land merge.
-fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], git: &Git) -> Option<String> {
+fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], row_id: Option<&str>, git: &Git) -> Option<String> {
     if second_parent(repo, sha, git).is_some() {
         if let Some(msg) = commit_message(repo, sha, git) {
             if let Some(landed) = land_merge_lane_from_message(&msg) {
-                if let Some(matched) = land_lane_matches(&landed, lanes) {
-                    return Some(format!("lane/{matched}"));
+                if let Some(matched) = land_lane_matches_row(&landed, lanes, row_id) {
+                    if !is_reverted_on_trunk(repo, sha, trunk_sha, git) {
+                        return Some(format!("lane/{matched}"));
+                    }
                 }
             }
         }
     }
-    if sha == trunk_sha || lanes.is_empty() {
+    if sha == trunk_sha {
+        return None;
+    }
+    let mut greps: Vec<String> = lanes.iter().map(|l| format!("--grep=lane/{l}")).collect();
+    if let Some(row_num) = row_id
+        .and_then(|id| id.strip_prefix("task/"))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        greps.push(format!("--grep=-task-{row_num}"));
+    }
+    if greps.is_empty() {
         return None;
     }
     let range = format!("{sha}..{trunk_sha}");
-    let greps: Vec<String> = lanes.iter().map(|l| format!("--grep=lane/{l}")).collect();
     let mut args: Vec<&str> = vec!["log", "--first-parent", "--merges", "--ancestry-path", "--fixed-strings"];
     args.extend(greps.iter().map(String::as_str));
     args.extend(["--format=%H%x00%P%x00%B%x1e", &range]);
@@ -1167,41 +1330,50 @@ fn land_merge_proof(repo: &Path, sha: &str, trunk_sha: &str, lanes: &[String], g
             continue;
         }
         let mut parts = rec.splitn(3, '\0');
-        let (_merge_sha, Some(parents), Some(body)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let (Some(merge_sha), Some(parents), Some(body)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let mut ps = parents.split_whitespace();
         let (Some(p1), Some(p2)) = (ps.next(), ps.next()) else { continue };
         let Some(landed) = land_merge_lane_from_message(body) else { continue };
-        let Some(matched) = land_lane_matches(&landed, lanes) else { continue };
+        let Some(matched) = land_lane_matches_row(&landed, lanes, row_id) else { continue };
         let merged_here = p2 == sha
             || (is_ancestor_commit(repo, sha, p2, git) == Ok(true)
                 && is_ancestor_commit(repo, sha, p1, git) == Ok(false));
-        if merged_here {
+        if merged_here
+            && !is_reverted_on_trunk(repo, merge_sha, trunk_sha, git)
+            && !is_reverted_on_trunk(repo, sha, trunk_sha, git)
+        {
             return Some(format!("lane/{matched}"));
         }
     }
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lane_proof(
     repo: &Path,
     sha: &str,
     trunk_sha: &str,
     lanes: &[String],
+    row_id: Option<&str>,
     shas: &[(String, String)],
     git: &Git,
     lane_hits: &mut Option<serde_json::Map<String, Value>>,
 ) -> Option<String> {
-    let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, shas, git));
-    if let Some(lane) = hits.get(sha).and_then(Value::as_str) {
-        return Some(lane.to_owned());
+    if !lanes.is_empty() {
+        let hits = lane_hits.get_or_insert_with(|| lane_authorship(repo, lanes, shas, git));
+        if let Some(lane) = hits.get(sha).and_then(Value::as_str) {
+            return Some(lane.to_owned());
+        }
+        if let Some(lane) = merge_of_lane(repo, sha, lanes, git) {
+            let name = lane.as_str().unwrap_or_default().to_owned();
+            hits.insert(sha.to_owned(), lane);
+            return Some(name);
+        }
     }
-    if let Some(lane) = merge_of_lane(repo, sha, lanes, git) {
-        let name = lane.as_str().unwrap_or_default().to_owned();
-        hits.insert(sha.to_owned(), lane);
-        return Some(name);
-    }
-    let matched = land_merge_proof(repo, sha, trunk_sha, lanes, git)?;
-    hits.insert(sha.to_owned(), Value::from(matched.clone()));
+    let matched = land_merge_proof(repo, sha, trunk_sha, lanes, row_id, git)?;
+    lane_hits
+        .get_or_insert_with(serde_json::Map::new)
+        .insert(sha.to_owned(), Value::from(matched.clone()));
     Some(matched)
 }
 
@@ -1629,6 +1801,10 @@ fn message_cites_file_line(repo: &Path, sha: &str, git: &Git) -> Option<String> 
         .map(str::to_owned)
 }
 
+fn citation_path(citation: &str) -> &str {
+    citation.split(':').next().unwrap_or(citation)
+}
+
 fn full_sha(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -1644,7 +1820,7 @@ fn said(ran: &Ran) -> String {
     }
 }
 
-fn tagged_project(row: &Row) -> Option<String> {
+pub fn tagged_project(row: &Row) -> Option<String> {
     for key in ["about", "project"] {
         let v = s(row, key);
         if !v.is_empty() {
@@ -2087,10 +2263,40 @@ mod close_tests {
         let miss = row(&["src/b.rs:88"]);
         assert!(repo.check(&miss, &hit, true).unwrap_err().contains("touches none"));
         assert!(repo.check(&miss, &other, true).unwrap().is_some());
-        // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`).
-        assert!(named_paths(&row(&["claimed:fleet-demodc"])).is_empty());
+        // A `:` whose tail is no line number still names no path (`claimed:SEAT`, `lane/NAME`, `mood:SEAT`, `pain:SLUG`).
+        assert!(named_paths(&row(&["claimed:fleet-demofc"])).is_empty());
         assert!(named_paths(&row(&["lane/qwen-proxyusage-skip-1216"])).is_empty());
+        assert!(named_paths(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
+        assert!(named_dir_prefixes(&row(&["mood:seat-support", "pain:slow-land"])).is_empty());
+        assert!(!has_close_scope(&row(&["mood:seat-support"])));
+        let with_mood = row(&["src/a.rs", "mood:seat-support"]);
+        assert_eq!(repo.check(&with_mood, &hit, true).unwrap().unwrap()["paths"], json!(["src/a.rs"]));
+        assert!(repo.check(&with_mood, &other, true).unwrap_err().contains("touches none"));
         assert_eq!(named_paths(&row(&["src/a.rs:88"])), vec!["src/a.rs".to_owned()]);
+    }
+
+    #[test]
+    fn a_changed_file_equal_to_a_folder_ref_counts() {
+        let repo = Checkout::new("eqref");
+        // A file whose final segment holds no extension is not a path (path_ref), so a ref naming it is a folder
+        // (dir_ref): three or more plain segments, no extension on the last one.
+        fs::create_dir_all(repo.0.join("rust/crates")).unwrap();
+        let hit = repo.change("rust/crates/Makefile", "cure");
+        let other = repo.change("rust/crates/other.rs", "elsewhere");
+        let row = |refs: &[&str]| Row::from_iter([("id".to_owned(), json!("task/25435")), ("refs".to_owned(), json!(refs))]);
+        // The ref names the file itself: the commit that changed it proves.
+        let r = row(&["rust/crates/Makefile"]);
+        assert!(has_close_scope(&r), "rust/crates/Makefile names no close scope");
+        let proof = repo.check(&r, &hit, true);
+        assert!(proof.is_ok(), "check: {:?}", proof);
+        assert_eq!(repo.check(&r, &hit, true).unwrap().unwrap()["paths"], json!(["rust/crates/Makefile"]));
+        // A commit that changed a different file still refuses: the folder prefix without "/" never matches.
+        assert!(repo.check(&r, &other, true).unwrap_err().contains("touches none"));
+        // A folder ref (three or more segments) still matches what lies below it.
+        let dir = row(&["rust/crates/bin"]);
+        fs::create_dir_all(repo.0.join("rust/crates/bin")).unwrap();
+        let under = repo.change("rust/crates/bin/tool.rs", "under rust/crates/bin");
+        assert_eq!(repo.check(&dir, &under, true).unwrap().unwrap()["paths"], json!(["rust/crates/bin/tool.rs"]));
     }
 
     #[test]
@@ -2128,6 +2334,7 @@ mod close_tests {
         // Checkout::new makes the directory and inits `main` in it; a fixed name would collide with a sibling test
         // of the same run, so this one takes a fresh directory of its own.
         let repo = Checkout::new("leadcite");
+        let root = repo.0.clone();
         // `project-1` is the sibling tests' project name: this fixture registers it and authors its one lead.
         let row = Row::from_iter([
             ("id".to_owned(), json!("task/24695")),
@@ -2135,10 +2342,14 @@ mod close_tests {
             ("refs".to_owned(), json!(["rust/crates/fleetd-seats/src/duty_ops.rs"])),
         ]);
         // The cure lands on another file than the row named at birth, and its message says where the fault stands.
-        repo.git(&["commit", "-q", "--allow-empty", "-m", "cure task/24695", "-m", "the rest hold stands at rust/crates/fleetd-tasks/src/update.rs:702 and is carried over"]);
+        // The commit CARRIES the file it cites, which is what makes the citation proof and not a mention.
+        fs::create_dir_all(root.join("rust/crates/fleetd-tasks/src")).unwrap();
+        repo.change(
+            "rust/crates/fleetd-tasks/src/update.rs",
+            "cure task/24695: the rest hold stands at rust/crates/fleetd-tasks/src/update.rs:702 and is carried over",
+        );
         let cure = repo.git(&["rev-parse", "HEAD"]);
         // The project, registered, and its ONE lead authored, in the same home the door reads (the checkout).
-        let root = repo.0.clone();
         let here = json!(repo.0.display().to_string());
         fs::write(root.join("registry.json"), serde_json::to_string(&json!({"projects": {"project-1": {"name": "project-1", "path": here}}})).unwrap()).unwrap();
         fs::write(
@@ -2156,10 +2367,16 @@ mod close_tests {
         let other = repo.git(&["rev-parse", "HEAD"]);
         let refusal = repo.check_by(&row, &format!("met {other}"), true, Some("seat-lead")).unwrap_err();
         assert!(refusal.contains("touches none of the paths this row names"), "{refusal}");
+        // THE TOOTH: a commit on ANOTHER MATTER whose message NAMES a FILE:LINE still refuses. The citation proves
+        // only when the commit carries the file it names; a message that merely mentions one proves nothing.
+        repo.git(&["commit", "-q", "--allow-empty", "-m", "chore: tidy the docs", "-m", "see rust/crates/fleetd-chat/src/lib.rs:1"]);
+        let other_citing = repo.git(&["rev-parse", "HEAD"]);
+        let refusal = repo.check_by(&row, &format!("met {other_citing}"), true, Some("seat-lead")).unwrap_err();
+        assert!(refusal.contains("touches none of the paths this row names"), "{refusal}");
         // THE TOOTH: the same citing commit, closed by a seat that is not the lead, still refuses.
         let refusal = repo.check_by(&row, &note, true, Some("seat-other")).unwrap_err();
         assert!(refusal.contains("touches none of the paths this row names"), "{refusal}");
-        let _ = (cure, note);
+        let _ = (cure, note, root);
     }
 
     #[test]
@@ -2285,13 +2502,74 @@ mod close_tests {
             repo.git(&["branch", "-D", tmp]);
             (merge, tip)
         };
-        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demodc-task-15033~3");
+        let (re_merge, re_tip) = land_as("tmp-15033", "src/re.rs", "lane/helper-fleet-demofc-task-15033~3");
         let (other_merge, other_tip) = land_as("tmp-other", "src/other2.rs", "lane/other-seat-work~3");
-        let lane_row = lanes_only(&["lane/helper-fleet-demodc-task-15033"]);
-        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demodc-task-15033");
-        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demodc-task-15033");
+        let lane_row = lanes_only(&["lane/helper-fleet-demofc-task-15033"]);
+        assert_eq!(repo.check(&lane_row, &re_merge, true).unwrap().unwrap()["lanes"][&re_merge], "lane/helper-fleet-demofc-task-15033");
+        assert_eq!(repo.check(&lane_row, &re_tip, true).unwrap().unwrap()["lanes"][&re_tip], "lane/helper-fleet-demofc-task-15033");
         assert!(repo.check(&lane_row, &other_merge, true).is_err());
         assert!(repo.check(&lane_row, &other_tip, true).is_err());
+
+        let (h_merge, h_tip) = land_as("tmp-h991", "src/h991.rs", "lane/helper-worker-q-task-991");
+        let (h_re_merge, h_re_tip) = land_as("tmp-h991-re", "src/h991_re.rs", "lane/helper-worker-q-task-991~2");
+        repo.git(&["checkout", "-qb", "tmp-h991-subj"]);
+        let h_subj_tip = repo.change("src/h991_subj.rs", "subject-only helper land");
+        repo.git(&["checkout", "-q", "main"]);
+        repo.git(&["merge", "-q", "--no-ff", "-m", "land lane/helper-worker-q-task-991", "tmp-h991-subj"]);
+        let h_subj_merge = repo.git(&["rev-parse", "HEAD"]);
+        repo.git(&["branch", "-D", "tmp-h991-subj"]);
+
+        let row_diff_path = Row::from_iter([
+            ("id".to_owned(), json!("task/991")),
+            ("refs".to_owned(), json!(["src/daemon.rs"])),
+        ]);
+        let row_unscoped = Row::from_iter([("id".to_owned(), json!("task/991"))]);
+        for r in [&row_diff_path, &row_unscoped] {
+            for sha in [&h_merge, &h_tip, &h_re_merge, &h_re_tip, &h_subj_merge, &h_subj_tip] {
+                let rec = repo.check(r, sha, true).unwrap_or_else(|e| panic!("expected helper land proof for {sha}: {e}")).unwrap();
+                assert_eq!(rec["lanes"][sha], "lane/helper-worker-q-task-991", "{sha}");
+            }
+        }
+
+        // Planted false: prefix collision (`task-9910` vs `task-991`) and foreign row id (`task-992`).
+        let (col_merge, col_tip) = land_as("tmp-h9910", "src/h9910.rs", "lane/helper-worker-q-task-9910");
+        let (for_merge, for_tip) = land_as("tmp-h992", "src/h992.rs", "lane/helper-worker-q-task-992");
+        for sha in [&col_merge, &col_tip, &for_merge, &for_tip] {
+            assert!(repo.check(&row_diff_path, sha, true).is_err(), "foreign/prefix helper lane must refuse: {sha}");
+            assert!(repo.check(&row_unscoped, sha, true).is_err(), "foreign/prefix helper lane (unscoped) must refuse: {sha}");
+        }
+
+        // Planted false: non-trunk commit (never merged into main).
+        repo.git(&["checkout", "-qb", "tmp-offtrunk"]);
+        let off_tip = repo.change("src/off.rs", "off trunk");
+        repo.git(&["checkout", "-q", "main"]);
+        assert!(repo.check(&row_diff_path, &off_tip, true).unwrap_err().contains("not on the trunk"));
+        repo.git(&["branch", "-D", "tmp-offtrunk"]);
+
+        // Planted false: reverted trunk land merge (merge, its tip, and the undo commit itself must ALL refuse).
+        let (rev_merge, rev_tip) = land_as("tmp-h991-rev", "src/h991_rev.rs", "lane/helper-worker-q-task-991~3");
+        let undo_msg = format!(
+            "take out lane/helper-worker-q-task-991~3: red\n\nThis reverts commit {rev_merge}.\n\nLand-Record: {}",
+            json!({"change": format!("undo {rev_merge} of lane/helper-worker-q-task-991~3"), "author": "worker-q", "undoes": "lane/helper-worker-q-task-991~3"})
+        );
+        repo.git(&["revert", "--no-commit", "-m", "1", &rev_merge]);
+        repo.git(&["commit", "-qm", &undo_msg]);
+        let undo_sha = repo.git(&["rev-parse", "HEAD"]);
+        for sha in [&rev_merge, &rev_tip, &undo_sha] {
+            assert!(repo.check(&row_diff_path, sha, true).is_err(), "reverted land / undo must refuse: {sha}");
+            assert!(repo.check(&row_unscoped, sha, true).is_err(), "reverted land / undo (unscoped) must refuse: {sha}");
+        }
+
+        // Planted false: plain (non-merge) commit on trunk mentioning task/991 or forging a Land-Record.
+        let plain_see = repo.change("src/plain1.rs", "unrelated\n\nsee task/991");
+        let plain_forged = repo.change(
+            "src/plain2.rs",
+            &format!("land lane/helper-worker-q-task-991\n\nLand-Record: {}", json!({"change": "lane/helper-worker-q-task-991", "author": "seat", "undoes": null})),
+        );
+        for sha in [&plain_see, &plain_forged] {
+            assert!(repo.check(&row_diff_path, sha, true).is_err(), "plain commit must refuse: {sha}");
+            assert!(repo.check(&row_unscoped, sha, true).is_err(), "plain commit (unscoped) must refuse: {sha}");
+        }
     }
 }
 

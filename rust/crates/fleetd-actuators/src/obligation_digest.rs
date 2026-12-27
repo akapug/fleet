@@ -97,6 +97,7 @@ mod tests {
                 Held {
                     owner: "".into(),
                     deadline: UNIX_EPOCH + Duration::from_secs(100),
+                    opened_at: UNIX_EPOCH + Duration::from_secs(50),
                     remedy: "retro-complete-digest".into(),
                     why: "update artifact".into(),
                     state: State::Breached,
@@ -109,6 +110,7 @@ mod tests {
                 Held {
                     owner: "seat-a".into(),
                     deadline: UNIX_EPOCH + Duration::from_secs(200),
+                    opened_at: UNIX_EPOCH + Duration::from_secs(150),
                     remedy: "keeper".into(),
                     why: "fix red".into(),
                     state: State::Discharged,

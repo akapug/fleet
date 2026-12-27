@@ -710,7 +710,7 @@ impl ResolveDuty {
             return Ok(answer("", "fleet store: unknown native store verb\n", 2));
         };
         if matches!(cmd, "--help" | "-h") && rest_initial.is_empty() {
-            return Ok(answer("usage: fleet store <verb> [--help]\n  verbs: add, backup, confirm, counts, coverage, demote, doctor, events, evidence, gates, get, gloss, keywords, lint, list, miss, noise, pin, pinned, practice, reject, rescope, resolve, retire, retract, revise, supersede, warrant, whispers, xrev-clear\n", "", 0));
+            return Ok(answer("usage: fleet store <verb> [--help]\n  verbs: add, backup, confirm, counts, coverage, demote, doctor, events, evidence, gates, get, gloss, keywords, lint, list, miss, noise, pin, pinned, practice, reject, rescope, resolve, retire, retract, revise, share, supersede, warrant, whispers, xrev-clear\n", "", 0));
         }
         let paged = matches!(cmd, "list" | "events");
         let (skip, after_skip) = if paged {
@@ -766,11 +766,11 @@ impl ResolveDuty {
         let now = wall_time()?;
         let selected = match explicit {
             Some(name) => Some(name.to_owned()),
-            None if cmd != "add" => self.lens.project_for_cwd(cwd)?,
+            None if !matches!(cmd, "add" | "share") => self.lens.project_for_cwd(cwd)?,
             None => None,
         };
         let project = selected.as_deref();
-        let scope_err = if explicit.is_none() && cmd != "add" {
+        let scope_err = if explicit.is_none() && !matches!(cmd, "add" | "share") {
             if let Some(proj) = project {
                 let lane = store_jit::lane(&self.state_root, Some(proj), now);
                 scope_notice(proj, &lane.scope_counts)
@@ -869,6 +869,7 @@ impl ResolveDuty {
                     &ns,
                     now,
                 ),
+                "share" => crate::store_share::cmd_share(&self.state_root, &ns, actor, now),
                 "coverage" => store_coverage::cmd_coverage(
                     &self.state_root,
                     &self.settings,

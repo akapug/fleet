@@ -3,6 +3,11 @@
 //! `autoswitch.run` are reserved for the dedicated [`super::grant`] writer, never promotion. Each call is ONE
 //! journaled operation under [`NAMESPACE`], as an `identity.add` act, through [`super::write::apply_operation`].
 //! `dry_run` reads the same plan under the same grants and writes nothing.
+//!
+//! ONE RIGHT TAKEN BACK (`take`, `fleet seat set <seat> --drop-right <cap> --why TEXT`): the same plan, held to the same
+//! rule as giving that right, revokes the seat's grant of the one capability named and nothing else: its key, its ids
+//! and its other grants stand. Narrower than giving in two ways: a key holding a right its taker does not hold is above
+//! the taker, and `identity.add` is never taken alone. The receipt names who took it and why.
 
 use serde_json::{Map, Value};
 
@@ -44,6 +49,8 @@ struct PromotionRequest {
     what: String,
     /// A seats lead's promotion: the capabilities it may hand on (the role words'), authorized by [`DELEGATE_BY`].
     delegate: Option<Vec<String>>,
+    /// Take the one capability in `wanted` back instead of giving it, and why.
+    take: Option<String>,
 }
 
 fn validate_request(request: &Map<String, Value>) -> Result<PromotionRequest, StoreError> {
@@ -128,7 +135,18 @@ fn validate_request(request: &Map<String, Value>) -> Result<PromotionRequest, St
         ),
         Some(_) => return Err(invalid_capabilities()),
     };
-    Ok(PromotionRequest { name: name.to_owned(), key, dry_run, by: by.to_owned(), role, wanted, what, delegate })
+    let take = match request.get("take") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(why)) if !why.trim().is_empty() && role.is_none() && wanted.len() == 1 => Some(why.trim().to_owned()),
+        Some(_) => return Err(StoreError::new(code::INVALID_INPUT, "taking a right back names one capability and says why")),
+    };
+    if take.is_some() && wanted[0] == VERB {
+        return Err(StoreError::new(
+            code::INVALID_CAPABILITIES,
+            format!("{VERB} is never taken alone: `fleetc identity-revoke --name {name}` ends the key"),
+        ));
+    }
+    Ok(PromotionRequest { name: name.to_owned(), key, dry_run, by: by.to_owned(), role, wanted, what, delegate, take })
 }
 
 fn dedicated_grant_only(capability: &str) -> bool {
@@ -152,7 +170,21 @@ struct PromotionPlan {
     enrolled_role: Option<String>,
     principal_id: String,
     held: Vec<String>,
-    added: Vec<String>,
+    /// What the act changes: the grants it adds, or, for a `take`, the one it ends.
+    moved: Vec<String>,
+}
+
+/// The live capabilities of `principal` in the caller's project and repository.
+fn live_grants(tx: &mut dyn Tx, caller: &Context, principal: &str) -> Result<std::collections::BTreeSet<String>, StoreError> {
+    let rows = tx.query_all(
+        "SELECT capability FROM grants WHERE principal_id=? AND project_id=? AND repo_id IS ? AND revoked=0",
+        &[
+            Sql::Text(principal.to_owned()),
+            Sql::Text(caller.project_id.clone()),
+            caller.repo_id.clone().map(Sql::Text).unwrap_or(Sql::Null),
+        ],
+    )?;
+    Ok(rows.iter().filter_map(|row| row.first().and_then(Sql::as_text).map(str::to_owned)).collect())
 }
 
 fn promotion_plan(tx: &mut dyn Tx, caller: &Context, ask: &PromotionRequest) -> Result<PromotionPlan, StoreError> {
@@ -180,7 +212,7 @@ fn promotion_plan(tx: &mut dyn Tx, caller: &Context, ask: &PromotionRequest) -> 
         &[
             Sql::Text(name.to_owned()),
             Sql::Text(project.clone()),
-            repo.clone().map(Sql::Text).unwrap_or(Sql::Null),
+            repo.map(Sql::Text).unwrap_or(Sql::Null),
         ],
     )?;
     let Some(target) = target else {
@@ -194,27 +226,26 @@ fn promotion_plan(tx: &mut dyn Tx, caller: &Context, ask: &PromotionRequest) -> 
     };
     let enrolled = tx.query_one(
         "SELECT role FROM identity_roles WHERE project_id=? AND principal_id=?",
-        &[Sql::Text(project.clone()), Sql::Text(principal_id.to_owned())],
+        &[Sql::Text(project), Sql::Text(principal_id.to_owned())],
     )?;
     let enrolled_role = enrolled
         .as_ref()
         .and_then(|row| row.first())
         .and_then(Sql::as_text)
         .map(str::to_owned);
-    let rows = tx.query_all(
-        "SELECT capability FROM grants WHERE principal_id=? AND project_id=? AND repo_id IS ? AND revoked=0",
-        &[
-            Sql::Text(principal_id.to_owned()),
-            Sql::Text(project),
-            repo.map(Sql::Text).unwrap_or(Sql::Null),
-        ],
-    )?;
-    let held: std::collections::BTreeSet<String> = rows
-        .iter()
-        .filter_map(|row| row.first().and_then(Sql::as_text).map(str::to_owned))
-        .collect();
-    let added: Vec<String> = wanted.iter().filter(|cap| !held.contains(*cap)).cloned().collect();
-    Ok(PromotionPlan { enrolled_role, principal_id: principal_id.to_owned(), held: held.into_iter().collect(), added })
+    let held = live_grants(tx, caller, principal_id)?;
+    if ask.take.is_some() {
+        let mine = live_grants(tx, caller, &caller.principal_id)?;
+        let above: Vec<&str> = held.difference(&mine).map(String::as_str).collect();
+        if !above.is_empty() {
+            return Err(StoreError::new(
+                code::AUTH_DENIED,
+                format!("{name}'s key holds {}, which the caller's does not, so it is above the caller; a key holding them takes its rights", above.join(", ")),
+            ));
+        }
+    }
+    let moved: Vec<String> = wanted.iter().filter(|cap| held.contains(*cap) == ask.take.is_some()).cloned().collect();
+    Ok(PromotionPlan { enrolled_role, principal_id: principal_id.to_owned(), held: held.into_iter().collect(), moved })
 }
 
 fn not_an_enrolled_seat(name: &str) -> StoreError {
@@ -256,6 +287,9 @@ pub fn promote<D: Driver>(
     if ask.delegate.is_some() {
         payload.insert("delegated_by".to_owned(), Value::String(DELEGATE_BY.to_owned()));
     }
+    if let Some(why) = &ask.take {
+        payload.insert("take".to_owned(), Value::String(why.clone()));
+    }
 
     let plan = std::cell::RefCell::new(None::<PromotionPlan>);
     let mut validate = |tx: &mut dyn Tx| -> Result<(), StoreError> {
@@ -265,15 +299,21 @@ pub fn promote<D: Driver>(
     let mut mutate = |tx: &mut dyn Tx| -> Result<Value, StoreError> {
         let plan = plan.borrow();
         let plan = plan.as_ref().ok_or_else(|| StoreError::bare(ALREADY_HOLDING))?;
-        if plan.added.is_empty() {
+        if plan.moved.is_empty() {
             return Err(StoreError::bare(ALREADY_HOLDING));
         }
-        super::grant::insert_grants(tx, &plan.principal_id, &caller.project_id, &caller.repo_id, &plan.added)?;
+        if let Some(why) = &ask.take {
+            for cap in &plan.moved {
+                super::grant::revoke_grant(tx, &plan.principal_id, &caller.project_id, &caller.repo_id, cap)?;
+            }
+            return Ok(serde_json::json!({ "name": ask.name, "taken": plan.moved, "by": caller.name, "why": why }));
+        }
+        super::grant::insert_grants(tx, &plan.principal_id, &caller.project_id, &caller.repo_id, &plan.moved)?;
         Ok(serde_json::json!({
             "name": ask.name,
             "role": ask.role,
             "enrolled_role": plan.enrolled_role,
-            "added": plan.added,
+            "added": plan.moved,
         }))
     };
     let applied = if ask.delegate.is_some() {
@@ -283,7 +323,10 @@ pub fn promote<D: Driver>(
     };
     match applied {
         Ok(receipt) => Ok(Promoted::Committed(Box::new(receipt))),
-        Err(err) if err.code == ALREADY_HOLDING => Ok(Promoted::Unchanged(unchanged_line(&ask.name, &ask.what))),
+        Err(err) if err.code == ALREADY_HOLDING => Ok(Promoted::Unchanged(match ask.take {
+            None => unchanged_line(&ask.name, &ask.what),
+            Some(_) => format!("identity {}: holds no {}: nothing was written and nobody was told", ask.name, ask.what),
+        })),
         Err(err) => Err(err),
     }
 }
@@ -293,7 +336,7 @@ fn preview_doc(ask: &PromotionRequest, plan: &PromotionPlan) -> Value {
         "name": ask.name,
         "enrolled_role": plan.enrolled_role,
         "held": plan.held,
-        "added": plan.added,
+        (if ask.take.is_some() { "taken" } else { "added" }): plan.moved,
         "role": ask.role,
         "dry_run": true,
     })

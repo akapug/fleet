@@ -196,11 +196,13 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// The effective key directory: `seats.key_dir` absolute as given, a relative one under the global dir; empty reads none.
 pub fn key_dir(global_dir: &Path, settings: &BTreeMap<String, Value>) -> Option<PathBuf> {
-    let raw = settings.get("seats.key_dir").and_then(Value::as_str).unwrap_or("");
+    let raw = fleetd_infra::settings_read::off_if_unread(
+        settings.get("seats.key_dir").and_then(Value::as_str).map(str::to_owned),
+    );
     if raw.is_empty() {
         return None;
     }
-    let path = Path::new(raw);
+    let path = Path::new(&raw);
     Some(if path.is_absolute() { path.to_path_buf() } else { global_dir.join(path) })
 }
 
@@ -514,7 +516,7 @@ fn join_banner(
         );
     }
     // The one arm every beacon text teaches (fleetd_seats::wake::waiters::beacon_arm): the seat's `beacons.arm_recipes`
-    // recipe, WARM (a Monitor --follow, re-armed only at its timeout) where the recipe follows, else the one-shot.
+    // recipe, WARM (a Monitor --follow, re-armed at its timeout or when a line asks) where the recipe follows, else the one-shot.
     let names = seam.0.arm_names(seat);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let arm = fleetd_seats::wake::waiters::beacon_arm(&names, seat, &|k| settings.get(k).cloned());

@@ -41,13 +41,23 @@ pub(crate) fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
-/// The fab home's host override (`<fab home>/_global/settings.json`, `{key: value}`), the land's and the keeper's one read of
-/// it; a file that does not read is every default.
+/// The fab or fleet home's host override (`<home>/_global/settings.json`, `{key: value}`), the land's and the keeper's one read of it; a file that does not read is every default.
 pub(crate) fn override_doc(fab_home: &Path) -> Map<String, Value> {
-    std::fs::read(fab_home.join("_global").join("settings.json"))
+    let raw: Map<String, Value> = std::fs::read(fab_home.join("_global").join("settings.json"))
         .ok()
         .and_then(|raw| fleetd_infra::json::decode(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if raw.is_empty() {
+        return raw;
+    }
+    let mut doc = fleetd_infra::settings_until::until_view(&raw, now());
+    for catalog in [
+        fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fab.json")),
+        fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fleet.json")),
+    ] {
+        fleetd_infra::settings_keyed::merge_shipped(&mut doc, catalog);
+    }
+    doc
 }
 
 pub(crate) fn over<'a>(doc: &'a Map<String, Value>, key: &str, at: f64) -> Option<&'a Value> {

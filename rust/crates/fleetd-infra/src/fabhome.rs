@@ -1,8 +1,9 @@
-//! 1. `FAB_HOME` set and not empty: that path, user-expanded and absolute. 2. Else a named fleet home
-//! (`FLEET_HOME`, else `MELD_HOME`; the first one SET decides, so a set but empty FLEET_HOME never falls through to
-//! MELD_HOME) that is the same directory as `<HOME>/.fleet` (spelling, else realpath): `<HOME>/.fab`. 3. Else a
-//! named non-default fleet home: that fleet home, so a sandboxed fleet keeps fab inside it. 4. Else `<HOME>/.fab`;
-//! None when HOME is unset or empty.
+//! 1. `FAB_HOME` set and not empty: that path, user-expanded and absolute.
+//! 2. Else a named fleet home (`FLEET_HOME`, else `MELD_HOME`; the first one SET decides, so a set but empty
+//!    FLEET_HOME never falls through to MELD_HOME) that is the same directory as `<HOME>/.fleet` (spelling, else
+//!    realpath): `<HOME>/.fab`.
+//! 3. Else a named non-default fleet home: that fleet home, so a sandboxed fleet keeps fab inside it.
+//! 4. Else `<HOME>/.fab`; None when HOME is unset or empty.
 use std::path::{Component, Path, PathBuf};
 
 /// The name that pins fab's home outright.

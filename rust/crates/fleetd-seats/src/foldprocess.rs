@@ -343,18 +343,29 @@ pub fn fold_source(
         _ => crate::foldwithdraw::Tombstoned::default(),
     };
     let mut fold = crate::fold::Fold::new(recs, source_id.clone());
-    knobs.apply(&mut fold);
-    fold.outcome_hints = true;
-    let mut folded = match fold.run().map_err(|e| Refused::Why(format!("the fold: {e}")))? {
-        crate::fold::FoldAnswer::Folded(recs) => {
-            let (recs, moved, closed) = crate::fold::paired(&recs, &made_at.replace('Z', ".000Z"), !draft, &crate::fold::uuid4);
-            if let Value::Object(walk) = &mut fold.walk {
-                walk.insert("moved_after_results".into(), Value::from(moved));
-                walk.insert("open_calls_closed".into(), Value::from(closed));
-            }
-            crate::fold::FoldAnswer::Folded(recs)
+    let mut folded = match knobs.recipe.as_deref() {
+        Some(crate::foldfresh::RECIPE) => crate::foldfresh::fold(&mut fold, made_at)
+            .map_err(|e| Refused::Why(format!("the fold: {e}")))?,
+        Some(other) => {
+            return Err(Refused::Why(format!(
+                "the {other} recipe is not ported in the fold child; the fold runs the legacy recipe or fresh-eyes"
+            )))
         }
-        other => other,
+        None => {
+            knobs.apply(&mut fold);
+            fold.outcome_hints = true;
+            match fold.run().map_err(|e| Refused::Why(format!("the fold: {e}")))? {
+                crate::fold::FoldAnswer::Folded(recs) => {
+                    let (recs, moved, closed) = crate::fold::paired(&recs, &made_at.replace('Z', ".000Z"), !draft, &crate::fold::uuid4);
+                    if let Value::Object(walk) = &mut fold.walk {
+                        walk.insert("moved_after_results".into(), Value::from(moved));
+                        walk.insert("open_calls_closed".into(), Value::from(closed));
+                    }
+                    crate::fold::FoldAnswer::Folded(recs)
+                }
+                other => other,
+            }
+        }
     };
     if tombstoned.items > 0 {
         fold.stats.insert(
@@ -364,6 +375,8 @@ pub fn fold_source(
     }
     inputs.src = fold.src.clone();
     inputs.cut = fold.cut.clone();
+    // The notice's body names the recipe that ran: fresh-eyes gets its own honest sentence (crate::foldnotice).
+    inputs.fresh = matches!(knobs.recipe.as_deref(), Some(crate::foldfresh::RECIPE));
     inputs.walk = fold.walk.clone();
     inputs.beacon_wakes = fold.walk.get("beacon_wakes").and_then(Value::as_i64).unwrap_or(0);
     inputs.reports = fold.rep.clone();

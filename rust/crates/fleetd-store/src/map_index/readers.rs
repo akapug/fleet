@@ -125,7 +125,7 @@ impl super::MapIndex {
         };
         let floor = self.floor(terms);
         let (counts, exact) = self.tasks.words.counted(terms);
-        let cap = self.int_setting("map.cap.tasks", 6);
+        let cap = self.int_setting("map.cap.tasks");
 
         if let (Some(counts), true) = (counts, exact) {
             let mut ranked: Vec<(i64, f64, usize, String)> = Vec::new();
@@ -335,10 +335,10 @@ impl super::MapIndex {
             nb.cmp(&na).then_with(|| vb.cmp(&va))
         });
 
-        let cap_src = self.int_setting(&format!("map.cap.{source}"), 4);
-        let factor = self.int_setting("map.md_parse_factor", 3);
+        let cap_src = self.int_setting(&format!("map.cap.{source}"));
+        let factor = self.int_setting("map.md_parse_factor");
         let takes_len = (cap_src * factor).min(found.len());
-        let parse_cap = self.int_setting("map.parse_cap_bytes", 4_194_304) as u64;
+        let parse_cap = self.int_setting("map.parse_cap_bytes") as u64;
 
         let mut hits = Vec::new();
         let mut cut: Option<String> = None;
@@ -561,7 +561,7 @@ impl super::MapIndex {
         }
         ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
         let total = ranked.len();
-        let cap = self.int_setting("map.cap.commits", 4);
+        let cap = self.int_setting("map.cap.commits");
         let mut hits = Vec::new();
         for (score, _, _, k) in ranked.into_iter().take(cap) {
             let short_sha: String = k.sha.chars().take(10).collect();
@@ -608,7 +608,7 @@ impl super::MapIndex {
         } else {
             Vec::new()
         };
-        let cap = self.int_setting("map.cap.chat", 4);
+        let cap = self.int_setting("map.cap.chat");
 
         let (order, room_names, offsets, lengths, stamps) = {
             let g = relock(&self.rooms.state);
@@ -752,7 +752,7 @@ impl super::MapIndex {
 
     fn read_cv(&self, terms: &[String], until: Instant, region: Option<&str>) -> ReaderOutcome {
         // With no cv here the source answers empty and says why: nothing is asked, and nothing reads as broken.
-        let exe = match fleetd_infra::cv::cv_here(&self.str_setting("sessions.cv_exe", "cv")) {
+        let exe = match fleetd_infra::cv::cv_here(&self.str_setting("sessions.cv_exe")) {
             Ok(Ok(program)) => program,
             Ok(Err(why)) => return ReaderOutcome::Unready { state: STATE_UNREADABLE, why },
             Err(_) => {
@@ -760,7 +760,7 @@ impl super::MapIndex {
                 return ReaderOutcome::Ok { hits: Vec::new(), count: 0, exact: true, as_of: None, reason };
             }
         };
-        let limit = self.int_setting("map.cv_limit", 10);
+        let limit = self.int_setting("map.cv_limit");
         let now = Instant::now();
         if now >= until {
             return ReaderOutcome::Timeout;
@@ -783,7 +783,7 @@ impl super::MapIndex {
                 ),
             };
         }
-        let ceiling = self.int_setting("map.cv_max_inflight", 4);
+        let ceiling = self.int_setting("map.cv_max_inflight");
         {
             let mut seats = relock(&self.cv_seats);
             if *seats >= ceiling {
@@ -824,7 +824,12 @@ impl super::MapIndex {
         if !roots.is_empty() {
             envs.push(("CLUSTERVISION_CLAUDE_ROOTS", roots.join(":")));
         }
-        let tmpdir = self.str_setting("sessions.cv_tmpdir", "").trim().to_string();
+        let tmpdir = fleetd_infra::settings_read::off_if_unread(
+            self.setting("sessions.cv_tmpdir")
+                .and_then(|v| v.as_str().map(str::to_string)),
+        )
+        .trim()
+        .to_string();
         if !tmpdir.is_empty() && Path::new(&tmpdir).is_dir() {
             envs.push(("TMPDIR", tmpdir));
         }
@@ -1047,7 +1052,7 @@ impl super::MapIndex {
         let mut room = budget.saturating_sub(recs.len());
         let caps: Vec<usize> = recs
             .iter()
-            .map(|r| self.int_setting(&format!("map.cap.{}", r.source), 4).min(r.hits.len()))
+            .map(|r| self.int_setting(&format!("map.cap.{}", r.source)).min(r.hits.len()))
             .collect();
         let mut take = vec![0usize; recs.len()];
         let mut moved = true;

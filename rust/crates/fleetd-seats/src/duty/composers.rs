@@ -1,6 +1,7 @@
 //! FOUR ANSWERS, NEVER TWO: `fleet-pending` (exact recorded injection, seen once), `fleet-stranded` (the same injection
-//! held past PERSIST_S = 30 s, or past its freshness horizon), `clear` (empty, placeholder chrome, or text no fleet
-//! record matches) and `cannot-tell` (unreadable pane, no draft read on the host, or no pane inventory). JSON:
+//! held past PERSIST_S = 30 s, or past its freshness horizon), `clear` (empty, placeholder chrome, or a Claude Code
+//! pane's text no fleet record matches) and `cannot-tell` (unreadable pane or box, another agent's text no fleet record
+//! matches, which a person may be typing, no draft read on the host, or no pane inventory). JSON:
 //! `{"error": null|str, "panes": [{handle, title, worktree, state, composer, why}], "counts": {state: n}}`. The old
 //! release's guarded `--submit HANDLE` actuator has not moved and is refused by name.
 
@@ -15,7 +16,8 @@ pub(super) const STATES: [&str; 4] = [FLEET_PENDING, FLEET_STRANDED, CLEAR, CANN
 const USAGE: &str = "usage: fleet seat composers [--json]";
 const PERSIST_S: f64 = 30.0;
 const PLACEHOLDERS: [&str; 1] = ["press up to edit queued messages"];
-const AUTOSUGGEST: &str = "composer text matches no line fleet recorded: it is the harness's autosuggest (real only once Tab is pressed), never a human draft";
+const AUTOSUGGEST: &str = "composer text matches no line fleet recorded: it may be a suggestion or a draft";
+const UNPROVEN: &str = "text fleet did not type and no suggestion: a person may be typing";
 
 /// One recorded injection: the fields the probe reads.
 struct Injection {
@@ -57,9 +59,13 @@ fn recorded_injections(global_dir: &Path, now: f64) -> BTreeMap<String, Injectio
     found
 }
 
-fn classify(draft: &str, injection: Option<&Injection>, now: f64) -> (&'static str, String) {
+fn classify(draft: &str, state: &crate::host::DraftState, suggests: bool, injection: Option<&Injection>, now: f64) -> (&'static str, String) {
     let flat = draft.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
+        // Claude Code's empty box names no draft, so there an unnamed one is the idle pane; elsewhere it proves nothing.
+        if !suggests && *state != crate::host::DraftState::String {
+            return (CANNOT_TELL, format!("the input box did not read ({state:?})"));
+        }
         return (CLEAR, "composer empty".into());
     }
     if PLACEHOLDERS.iter().any(|p| flat.eq_ignore_ascii_case(p)) {
@@ -67,7 +73,7 @@ fn classify(draft: &str, injection: Option<&Injection>, now: f64) -> (&'static s
     }
     let text = injection.map(|i| i.text.split_whitespace().collect::<Vec<_>>().join(" ")).unwrap_or_default();
     if text.is_empty() || flat != text {
-        return (CLEAR, AUTOSUGGEST.into());
+        return if suggests { (CLEAR, AUTOSUGGEST.into()) } else { (CANNOT_TELL, UNPROVEN.into()) };
     }
     let injection = injection.expect("text non-empty implies injection");
     match injection.held_at {
@@ -129,6 +135,10 @@ fn seat_composers_with(duty: &SeatsDuty, rest: &[String], host: Option<&dyn crat
             Err(e) => (Vec::new(), Some(format!("pane inventory unavailable: {}", e))),
             Ok(panes) => {
                 let injections = recorded_injections(&duty.global_dir, now);
+                // The harness each seat's record names, for a pane its host names no agent in (as a send judges it,
+                // `Gated::agent_in`). Unread records prove no pane Claude Code's.
+                let records = duty.records().unwrap_or_default();
+                let harness = |handle: &str| records.values().find(|r| r.get("handle").and_then(Value::as_str) == Some(handle)).and_then(|r| r.get("harness").and_then(Value::as_str));
                 let mut rows = Vec::new();
                 for pane in panes {
                     let handle = pane.handle.clone();
@@ -146,8 +156,10 @@ fn seat_composers_with(duty: &SeatsDuty, rest: &[String], host: Option<&dyn crat
                             row["composer"] = json!("");
                             row["why"] = json!(format!("pane read failed: {}", e));
                         }
-                        Some(Ok((draft, _))) => {
-                            let (state, why) = classify(&draft, injections.get(&handle), now);
+                        Some(Ok((draft, read))) => {
+                            let agent = pane.agent.as_deref().filter(|a| !a.trim().is_empty()).or_else(|| if pane.shell { None } else { harness(&handle) });
+                            let suggests = !crate::host::draft_counts(agent);
+                            let (state, why) = classify(&draft, &read, suggests, injections.get(&handle), now);
                             row["state"] = json!(state);
                             row["composer"] = json!(draft.split_whitespace().collect::<Vec<_>>().join(" "));
                             row["why"] = json!(why);

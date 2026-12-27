@@ -216,10 +216,10 @@ impl<'a> Poster<'a> {
     }
 }
 
-const ROW_FIELDS: [&str; 23] = [
+const ROW_FIELDS: [&str; 24] = [
     "ts", "from", "text", "id", "addressees", "dm", "dm_display", "slot", "reply_to", "rts", "rfrom", "rtext", "display_from",
     "meld_marker", "foreign", "tagged", "rapid", "hold_why", "relay_owner", "routed_to", "helper",
-    crate::ownerproof::FIELD, crate::modelstamp::FIELD,
+    crate::ownerproof::FIELD, crate::modelstamp::FIELD, crate::meld::MELD_UNTIL,
 ];
 const FOREIGN_FLAGS: [(&str, &str); 4] = [
     ("--foreign-service", "service"),
@@ -1136,7 +1136,8 @@ impl Poster<'_> {
         Ok(out)
     }
 
-    /// A row the exact words pass is then asked about by `chat.row_ask` (rowask.rs): near-equal or overlong, once.
+    /// A row the exact words pass is then asked about by `chat.row_ask` (rowask.rs): near-equal once, or overlong (asked
+    /// once more if a rewritten answer is still over the limit, at most two asks).
     fn resend_refusal(&self, row: &Map<String, Value>, room: &str) -> Option<String> {
         let target = if crate::render::truthy(row.get("dm")) {
             self.store.resolve_dm_target(room).unwrap_or_else(|_| room.to_string())
@@ -1550,6 +1551,11 @@ impl Poster<'_> {
                 return Some("chat.post: a meld marker is the one its row's text ends with".into());
             }
         }
+        if let Some(hours) = row.get(crate::meld::MELD_UNTIL) {
+            if !meld || !hours.as_array().is_some_and(|h| h.iter().all(Value::is_i64)) {
+                return Some("chat.post: only a meeting row names the hours it goes on at (fleet chat meld say --until)".into());
+            }
+        }
         if let Some(why) = row.get(crate::modelstamp::FIELD).and_then(|f| crate::modelstamp::commit_check(self.store, &self.me.name, text, f)) {
             return Some(why);
         }
@@ -1919,15 +1925,10 @@ impl Poster<'_> {
             return format!("{lead}; {}", launder(&detail));
         }
         let action = match status {
-            "busy" => "no wake typed; pane is busy",
-            "held" => "no wake typed; pane input is not safe",
-            "held-seat" => "no wake typed; seat is held",
-            "cooldown" => "no new wake typed; pane wake on cooldown",
-            "deferred" => "no wake typed; pane wake deferred",
-            "pending" => "no new wake typed; a pane write is pending",
-            "queued" => "wake queued, not yet confirmed",
+            "held" | "held-seat" => "kept, goes in by itself",
+            "cooldown" => "no second wake typed",
             "already" => "no duplicate wake typed",
-            "no-pane" | "skipped" => "no wake typed",
+            "skipped" => "no wake typed",
             _ => "wake not confirmed",
         };
         format!("{lead}; {action} ({})", launder(&detail))
@@ -2059,7 +2060,7 @@ impl Poster<'_> {
                 );
                 Some(self.settings.text("chat.rest_unknown_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &reason))
             }
-            Reader::Read(rec) if rest::over(&rec, now) => None,
+            Reader::Read(rec) if rest::over(&rec, now) || rest::any_word(&rec) => None,
             Reader::Read(rec) if rest::answers_only(&rec) => rest::answers_words(&rec).map(|words| format!("fleet chat: addressee @{}: {words}. A row that names a commit or asks a question reaches it now, any other waits until then; the post was written.", launder(target))),
             Reader::Read(rec) => Some(self.settings.text("chat.rest_held_sender_line").replace("{seat}", &launder(target)).replace("{reason}", &launder(&rest::phrase_named(&rec, &rest::owner_names(self.store.settings_root()))))),
         }
@@ -2492,8 +2493,9 @@ mod tests {
         // No register at hand is doubt, and doubt sends.
         assert_eq!(dm("no-such-seat"), Ok(()), "an empty register judges no name");
         // Seat records and no roster row yet: the register names who there is.
-        std::fs::create_dir_all(dir.join("seats")).unwrap();
-        std::fs::write(dir.join("seats").join("napper.json"), "{}").unwrap();
+        let records = dir.join("seats");
+        std::fs::create_dir_all(&records).unwrap();
+        fleetd_seats::record::put_map(&Register::new(&records, &records), "napper", &mut Map::new()).unwrap();
         for roster in [None, Some(json!({"a": {}, "napper": {}}))] {
             if let Some(rows) = roster {
                 std::fs::write(dir.join("chat").join(".roster.json"), rows.to_string()).unwrap();
@@ -2655,7 +2657,7 @@ mod tests {
         // Real time, as `wake_notes` reads it: the record's `until` is measured against the pass's own clock.
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let mark = |until: f64| json!({"topic": "fleetd front", "sid": "sid", "until": until});
-        let stopped = json!({"by": "fleet-demoqc-expert", "at": "2026-12-25T20:38:03Z"});
+        let stopped = json!({"by": "fleet-demorc-expert", "at": "2026-12-25T20:38:03Z"});
         // The last three are the controls: each must read exactly as it did before.
         for (seat, expert, stop) in [
             ("expert-sleeping", Some(mark(now - 3600.0)), Some(stopped.clone())),
@@ -2926,7 +2928,7 @@ mod tests {
         set(&["a=600/600"]);
         let long = "proof ".repeat(150);
         let asked = p.prepare("post", std::slice::from_ref(&long), None, "three", "aa00000000c3", None).unwrap_err();
-        assert!(asked.text.contains("what changed, the proof, what it needs") && asked.text.contains("under 600 characters"), "{}", asked.text);
+        assert!(asked.text.starts_with("TOO LONG, send 3 lines: what; sha; ask of whom.") && asked.text.contains("max 600 a minute"), "{}", asked.text);
         let kept = asked.text.split_whitespace().find(|word| word.ends_with(".txt")).expect("the refusal names the kept file");
         assert_eq!(std::fs::read_to_string(kept).unwrap(), long.trim(), "nothing said is lost");
         p.prepare("post", std::slice::from_ref(&long), None, "three", "aa00000000c4", None).expect("the same row sent again passes");
@@ -2959,17 +2961,25 @@ mod tests {
         say("cut", "aa00000000a1", &one).expect("the first piece is under the limit");
         sent("cut", "aa00000000a1", &one, 0.0);
         let asked = say("cut", "aa00000000a2", &two).unwrap_err();
-        assert!(asked.contains(&format!("this and your row aa00000000a1 are one text of {sum} characters")), "{asked}");
-        assert!(asked.starts_with("fleet chat: not sent: shorten it, do not split it"), "{asked}");
+        assert!(asked.contains(&format!("This and your row aa00000000a1 are one text of {sum} characters")), "{asked}");
+        assert!(asked.starts_with("TOO LONG, send 3 lines: what; sha; ask of whom.") && asked.contains("retry unchanged or wait 3 seconds"), "{asked}");
         let asked = say("cut", "aa00000000a3", &three).expect_err("the next piece of the same script does not answer the ask");
         assert!(asked.contains("aa00000000a1"), "{asked}");
-        // The seat reads the ask and answers it: that goes, whole or not, and what follows is a text of its own.
+        // The seat reads the ask and answers with a different text still over 1,500: asked a second time, then the next send goes,
+        // and what follows is a text of its own.
         let folder = store.state_family_dir("row-ask").join(crate::store::seat_key("a"));
-        let mark = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "asked")).unwrap();
-        std::fs::File::options().write(true).open(&mark).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(6)).unwrap();
+        let age_mark = || {
+            let mark = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|e| e == "asked")).unwrap();
+            std::fs::File::options().write(true).open(&mark).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(6)).unwrap();
+        };
+        age_mark();
         let whole = format!("{one} {two} {three}");
-        say("cut", "aa00000000a4", &whole).expect("asked once, then it goes");
-        sent("cut", "aa00000000a4", &whole, 0.0);
+        let second = say("cut", "aa00000000a4", &whole).expect_err("a rewritten answer still over 1500 is asked a second time");
+        assert!(second.starts_with("STILL TOO LONG:") && second.contains("aa00000000a1"), "{second}");
+        age_mark();
+        let third = format!("{whole} again");
+        say("cut", "aa00000000a4", &third).expect("at most two asks, then it goes");
+        sent("cut", "aa00000000a4", &third, 0.0);
         say("cut", "aa00000000a5", "one short word after it").expect("a row after the answer is not added to it");
 
         sent("apart", "aa00000000b1", &one, 61.0);
@@ -3042,7 +3052,7 @@ mod tests {
 
         // 5. Control: normal seat's overlong non-owner row is still asked once.
         let asked = p.prepare("post", &[long], None, "ops", "aa00000000d5", None).unwrap_err();
-        assert!(asked.text.contains("under 200 characters"), "{}", asked.text);
+        assert!(asked.text.contains("max 200 a minute"), "{}", asked.text);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3270,18 +3280,18 @@ mod tests {
             &store,
             &settings,
             &wake,
-            Caller { name: "demowc-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
+            Caller { name: "demoxc-claude".into(), public_key_hex: String::new(), principal_id: None, project_id: None },
         );
         // The token is the one the read printed: built by the renderer, not typed by hand.
-        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demohc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
+        let row: serde_json::Map<String, Value> = json!({"from": "fleet-demojc-qwen-2", "helper": "5fc57022ded8abcdef"}).as_object().unwrap().clone();
         let label = crate::render::helper_sender_label(&row).expect("a helper row prints its label");
-        assert_eq!(label, "fleet-demohc-qwen-2/helper/5fc57022ded8");
+        assert_eq!(label, "fleet-demojc-qwen-2/helper/5fc57022ded8");
         let refusal = p
             .prepare("dm", &[label.clone(), "the parser edge case is fixed".into()], None, "ops", "aa00000000d1", None)
             .expect_err("a dm to a helper's label is refused");
         let said = refusal.text.clone();
         assert!(
-            said.contains("Tell fleet-demohc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
+            said.contains("Tell fleet-demojc-qwen-2, its parent passes it on by SendMessage to 5fc57022ded8."),
             "the refusal must name the way that works, got: {said}"
         );
         assert!(!said.contains("lane slot"), "a helper label is not a lane slot, got: {said}");

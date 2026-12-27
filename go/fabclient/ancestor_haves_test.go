@@ -78,8 +78,10 @@ func newAncestorStore(t *testing.T) *ancestorStore {
 
 // serve answers source.check as fabd does on a miss (the haves given, objects_held of the asked objects the store holds
 // when readsObjects) and source.put by unbundling the upload into the store. checkExtra is laid over each check reply.
-func (s *ancestorStore) serve(t *testing.T, haves []any, checkExtra map[string]any, readsObjects bool) (*Binding, *[]map[string]any) {
+// haves, when not nil, is asked of the store on every check, the way sources.rs held_tips reads the pins it set.
+func (s *ancestorStore) serve(t *testing.T, haves []any, checkExtra map[string]any, readsObjects bool, havesFromStore ...bool) (*Binding, *[]map[string]any) {
 	t.Helper()
+	live := len(havesFromStore) > 0 && havesFromStore[0]
 	dir, err := os.MkdirTemp("/tmp", "fab-ancestors-")
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +116,20 @@ func (s *ancestorStore) serve(t *testing.T, haves []any, checkExtra map[string]a
 					mu.Lock()
 					checks = append(checks, req)
 					mu.Unlock()
-					reply := map[string]any{"ok": true, "tree": nil, "origin": "miss", "haves": haves, "pack_threads": 1, "object_haves_max": 0}
+					named := haves
+					if live {
+						named = pinnedTips(t, s.store)
+						// sources.rs source_check answers a tip the store already holds with its tree, and Held reads
+						// that tree to say the box has it.
+						tip := fmt.Sprint(req["tip"])
+						if out, err := exec.Command("git", "--git-dir", s.store, "rev-parse", tip+"^{tree}").Output(); err == nil {
+							tree := map[string]any{"ok": true, "tree": strings.TrimSpace(string(out)), "origin": "store",
+								"haves": named, "pack_threads": 1, "object_haves_max": 0}
+							_ = WriteFrame(conn, tree)
+							return
+						}
+					}
+					reply := map[string]any{"ok": true, "tree": nil, "origin": "miss", "haves": named, "pack_threads": 1, "object_haves_max": 0}
 					for k, v := range checkExtra {
 						reply[k] = v
 					}
@@ -138,6 +153,11 @@ func (s *ancestorStore) serve(t *testing.T, haves []any, checkExtra map[string]a
 					}
 					if err == nil {
 						err = exec.Command("git", "--git-dir", s.store, "bundle", "unbundle", path).Run()
+					}
+					if err == nil && live {
+						// sources.rs source_put pins every tip it took, and held_tips reads those pins back.
+						tip := fmt.Sprint(req["tip"])
+						err = exec.Command("git", "--git-dir", s.store, "update-ref", "--", "refs/fab-tips/"+tip, tip).Run()
 					}
 					if err != nil {
 						_ = WriteFrame(conn, map[string]any{"ok": false, "error": "BAD_REQUEST", "detail": fmt.Sprint(err)})
@@ -218,4 +238,77 @@ func TestAHeldHaveThatIsAnAncestorAsksNothingMore(t *testing.T) {
 	if len(*checks) != 1 {
 		t.Fatalf("source.check asked %d times, want once: the held parent is an ancestor", len(*checks))
 	}
+}
+
+// pinnedTips names the tips a store pins, in committerdate order, the way sources.rs held_tips reads them back.
+func pinnedTips(t *testing.T, store string) []any {
+	out, err := exec.Command("git", "--git-dir", store, "for-each-ref", "--count=32",
+		"--format=%(objectname)", "--sort=-committerdate", "refs/fab-tips").Output()
+	if err != nil {
+		t.Fatalf("the store names no tip: %v", err)
+	}
+	var named []any
+	for _, line := range strings.Split(string(out), "\n") {
+		if len(named) == 32 {
+			break // SOURCE_HAVES_MAX, the most a check names
+		}
+		if strings.TrimSpace(line) != "" {
+			named = append(named, strings.TrimSpace(line))
+		}
+	}
+	return named
+}
+
+func TestASecondJobFromAShallowCheckoutSendsUnderOneMegabyte(t *testing.T) {
+	base := t.TempDir()
+	origin := filepath.Join(base, "origin")
+	ancestorGit(t, base, nil, "init", "-q", origin)
+	for i := 1; i <= 320; i++ {
+		// 4 KB that does not compress, as newAncestorStore's 1 MiB bulk.bin is: a bundle packs what it can.
+		body := make([]byte, 4096)
+		if _, err := rand.Read(body); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(origin, "fill"+strconv.Itoa(i)+".txt"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		ancestorGit(t, origin, nil, "add", "fill"+strconv.Itoa(i)+".txt")
+	}
+	ancestorGit(t, origin, nil, "commit", "-qm", "sixty files")
+	work := filepath.Join(base, "shallow")
+	clone := exec.Command("git", "clone", "-q", "--depth", "1", "file://"+origin, work)
+	clone.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("shallow clone: %v: %s", err, out)
+	}
+	if got := ancestorGit(t, work, nil, "rev-parse", "--is-shallow-repository"); got != "true" {
+		t.Fatalf("the checkout is not shallow: %q", got)
+	}
+	s := &ancestorStore{work: work, store: filepath.Join(base, "store")}
+	ancestorGit(t, base, nil, "init", "-q", "--bare", s.store)
+	b, _ := s.serve(t, nil, nil, false, true)
+
+	job := func(change string) int64 {
+		t.Helper()
+		if change != "" {
+			if err := os.WriteFile(filepath.Join(work, "fill1.txt"), []byte(change), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		tip, _, err := SnapshotSafe(s.work, Held(b, "p", "r")) // the ask main.go:1151 makes
+		if err != nil {
+			t.Fatalf("SnapshotSafe: %v", err)
+		}
+		s.tip = tip
+		return s.ship(t, b)
+	}
+	whole := job("")
+	if whole < 1<<20 {
+		t.Fatalf("the first job carried %d bytes: the tree under 1 MB proves nothing about the second", whole)
+	}
+	delta := job("changed\n")
+	if delta >= 1<<20 {
+		t.Fatalf("the second job carried %d bytes against a first job of %d: a shallow checkout sends the whole tree again", delta, whole)
+	}
+	t.Logf("first %d bytes, second %d bytes", whole, delta)
 }

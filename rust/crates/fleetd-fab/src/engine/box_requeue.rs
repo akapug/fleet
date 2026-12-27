@@ -50,6 +50,25 @@ impl JobEngine {
     /// Whether the attempt's RAM tmp had filled: fab chose its size, so memory it met then was not all the job's own.
     fn ram_tmp_full(r: &TerminalResources) -> bool { r.tmp.as_ref().is_some_and(|t| t.full) }
 
+    /// Why an attempt whose cgroup refused new tasks (`pids.events` `max > 0`) is the job's own end:
+    /// it hit its task bound, so it must not requeue to exhaust another node.
+    pub(super) fn pids_max_own_end(snap: &StoreSnapshot, req: &ExecutionRequest) -> Option<String> {
+        let hit = snap.attempts.get(&req.attempt_id)
+            .and_then(|a| serde_json::from_value::<TerminalResources>(a.extra.get("terminal_resources")?.clone()).ok())?
+            .pids_max?;
+        Some(if hit.limit > 0 {
+            format!(
+                "tasks_max: this job met its task bound of {} on {} (the greater of job.tasks_max and job.tasks_per_core x its cores; pids.events max {}): new processes or threads were refused",
+                hit.limit, req.host, hit.events
+            )
+        } else {
+            format!(
+                "tasks_max: this job met its task bound on {} (job.tasks_max, job.tasks_per_core; pids.events max {}): new processes or threads were refused",
+                req.host, hit.events
+            )
+        })
+    }
+
     /// Why an attempt the kernel killed for memory is the job's own end after all: it met the limit itself, and so did an
     /// attempt of it before (`oom_killed`), neither with a filled RAM tmp. Infra for ever would hide a change that eats the memory.
     pub(super) fn oom_own_end(snap: &StoreSnapshot, req: &ExecutionRequest) -> Option<String> {

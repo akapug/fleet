@@ -14,6 +14,7 @@ pub mod alloc;
 pub mod account;
 pub mod argv;
 pub mod attribution;
+pub mod breakglass;
 #[cfg(unix)]
 pub mod checkpoint;
 pub mod child;
@@ -59,6 +60,7 @@ pub mod ledger;
 pub mod ledger_resume;
 pub mod lines;
 pub mod localread;
+pub mod roomstatus;
 // The one wait for an event (rust/testsupport/wait.rs); `wait` is this crate's own module.
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
@@ -70,6 +72,10 @@ mod teeth;
 #[path = "../tests/support/file_open.rs"]
 #[doc(hidden)]
 pub mod test_file_open;
+#[cfg(all(feature = "test-support", target_os = "linux"))]
+#[path = "../tests/support/dial.rs"]
+#[doc(hidden)]
+pub mod test_dial;
 #[cfg(all(feature = "test-support", unix))]
 #[path = "../tests/support/mtime.rs"]
 #[doc(hidden)]
@@ -94,8 +100,11 @@ pub mod parts;
 pub mod proc;
 pub mod programtext;
 pub mod proc_events;
+pub mod phoneline;
+pub mod pushproof;
 pub mod pyjson;
 pub mod reading;
+pub mod release_estate;
 pub mod seatkeeps;
 pub mod regex;
 pub mod release_flips;
@@ -108,6 +117,7 @@ pub mod role_traits;
 pub mod seat_name;
 pub mod session_gate;
 pub mod settings_keyed;
+pub mod settings_read;
 pub mod settings_spec;
 pub mod settings_until;
 pub mod seatfamily;
@@ -119,6 +129,7 @@ pub mod signals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod sockdiag;
 pub mod statusline;
+pub mod stepins;
 #[cfg(unix)]
 pub mod tail;
 pub mod taskid;

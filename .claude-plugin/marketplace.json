@@ -1,0 +1,44 @@
+{
+  "name": "fleet",
+  "owner": {
+    "name": "Fleet"
+  },
+  "description": "Skills from Fleet that also work without it.",
+  "plugins": [
+    {
+      "name": "fleet-skills",
+      "source": "./contrib/cultures",
+      "description": "Skills from Fleet, a tool that runs teams of coding agents: seventeen working skills and nine team styles. They work without it; where one coordinates, it names the Fleet command and the plain path both.",
+      "license": "AGPL-3.0 AND MIT",
+      "strict": false,
+      "skills": [
+        "./arc/skills/best-practices",
+        "./arc/skills/commonsense",
+        "./arc/skills/consolidate",
+        "./arc/skills/council-of-models",
+        "./arc/skills/drift",
+        "./arc/skills/ground-truth-cross-reference-loop",
+        "./arc/skills/grill-me",
+        "./arc/skills/hillclimb",
+        "./arc/skills/inference-optimisation",
+        "./arc/skills/interpret-goal",
+        "./arc/skills/rea",
+        "./arc/skills/reframe",
+        "./arc/skills/refine",
+        "./arc/skills/repo-explorer",
+        "./arc/skills/slop-audit",
+        "./arc/skills/ste-writing",
+        "./arc/skills/xchk",
+        "./courtroom/skills/courtroom",
+        "./dnd-party/skills/dnd-party",
+        "./kitchen-brigade/skills/kitchen-brigade",
+        "./movie-production/skills/movie-production",
+        "./newsroom/skills/newsroom",
+        "./olympus/skills/olympus",
+        "./pokemon/skills/pokemon",
+        "./starfleet/skills/starfleet",
+        "./startup-company/skills/startup-company"
+      ]
+    }
+  ]
+}

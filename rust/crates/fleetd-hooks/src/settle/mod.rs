@@ -196,6 +196,24 @@ pub fn blocks(out: &str, code: i64) -> bool {
             == Some("deny")
 }
 
+/// On `Event::Stop`, `{"continue": false, "stopReason": ...}` halts continuation (so the turn
+/// DOES end) rather than blocking the stop.
+pub fn stop_blocks(out: &str, code: i64) -> bool {
+    if !blocks(out, code) {
+        return false;
+    }
+    if code == 0 {
+        if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(out.trim().as_bytes()) {
+            if doc.get("continue") == Some(&Value::Bool(false))
+                && doc.get("stopReason").and_then(Value::as_str).is_some()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn committed(env: &record::Env<'_>, s: &Settlement) {
     committed_inner(env, s, false);
 }
@@ -230,7 +248,7 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
     if let (false, Some(canonical), Some(runtime)) = (subagent, s.canonical.as_deref(), s.payload.get("session_id").and_then(Value::as_str)) {
         runtime_session::note(global_dir, canonical, runtime);
     }
-    let ends = s.event == Event::Stop && !blocks(&s.action, s.exit);
+    let ends = s.event == Event::Stop && !stop_blocks(&s.action, s.exit);
     if ends {
         let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
         turn_close(global_dir, session, None, s.at);

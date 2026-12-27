@@ -77,6 +77,18 @@ fn events(rows: &[Value]) -> Vec<Event> {
     out
 }
 
+fn cause_words(cause: &str) -> String {
+    match cause {
+        "waited-for-a-person" => "waited for a person".into(),
+        "waited-for-a-machine" => "waited for a machine".into(),
+        "land-line" => "waited for the landing line".into(),
+        "a-red" => "a red test".into(),
+        "never-started" => "never started".into(),
+        "wrong-guess" => "guessed wrong".into(),
+        other => other.replace('-', " "),
+    }
+}
+
 /// The Monday-start week `at` lands in, labelled by its first day's date.
 fn week_of(at: f64) -> String {
     let days = (at / 86_400.0).floor() as i64;
@@ -190,31 +202,42 @@ pub fn draw(data: &PageData) -> String {
         out.push_str("<p class=\"sub\">No task with a date has been finished yet.</p>");
         return framed(&out);
     }
-    out.push_str("<div class=\"scroll\"><table class=\"cols\"><thead><tr><th>Week of</th><th>On time</th><th>Early</th><th>Late</th><th>Closed</th><th>Landed</th><th>Why late</th></tr></thead><tbody>");
+    let landed_col = weeks.iter().any(|w| w["lands"].as_u64().unwrap_or(0) > 0);
+    out.push_str("<div class=\"scroll\"><table class=\"cols\"><thead><tr><th>Week of</th><th>On time</th><th>Early</th><th>Late</th><th>Closed</th>");
+    if landed_col {
+        out.push_str("<th>Landed</th>");
+    }
+    out.push_str("<th>Why late</th></tr></thead><tbody>");
     for w in &weeks {
-        let causes = w
+        let mut unsaid = w["late"].as_u64().unwrap_or(0);
+        let mut causes: Vec<String> = w
             .get("causes")
             .and_then(Value::as_object)
-            .map(|c| {
-                c.iter()
-                    .map(|(cause, n)| format!("{} ×{}", esc(cause), esc(&n.to_string())))
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            .into_iter()
+            .flatten()
+            .map(|(cause, n)| {
+                unsaid = unsaid.saturating_sub(n.as_u64().unwrap_or(0));
+                format!("{} ×{}", esc(&cause_words(cause)), esc(&n.to_string()))
             })
-            .unwrap_or_default();
+            .collect();
+        // The machine door closes late with no cause: those are counted too, so the reasons add up.
+        if unsaid > 0 {
+            causes.push(format!("no reason ×{unsaid}"));
+        }
+        let causes = causes.join(", ");
+        let landed = if landed_col { format!("<td>{}</td>", esc(&w["lands"].to_string())) } else { String::new() };
         out.push_str(&format!(
-            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td>{landed}<td>{}</td></tr>",
             esc(w["week"].as_str().unwrap_or("")),
             esc(&w["kept"].to_string()),
             esc(&w["early"].to_string()),
             esc(&w["late"].to_string()),
             esc(&w["closes"].to_string()),
-            esc(&w["lands"].to_string()),
             causes,
         ));
     }
     out.push_str("</tbody></table></div>");
-    out.push_str("<p class=\"sub\">Counted when a task with a date is closed or its change lands. A late one names one reason.</p>");
+    out.push_str("<p class=\"sub\">Counted when a task with a date is closed or its change lands.</p>");
     framed(&out)
 }
 

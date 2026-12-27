@@ -28,6 +28,7 @@ mod verdict;
 pub use dissent::lines as dissent_lines;
 pub use rapid::{commit_check as rapid_commit_check, lines as rapid_melds_lines, wait as rapid_wait};
 pub use stallwake::Watch;
+pub(crate) use stallwake::UNTIL as MELD_UNTIL;
 /// `review(tip, peers)`: each peer's review eligibility (the seat domain's answer).
 pub type Review<'a> = &'a dyn Fn(&str, &[String]) -> BTreeMap<String, Value>;
 /// The rows one call showed or claims: (index, the lines that showed it, or None for a row read silently).
@@ -158,17 +159,27 @@ fn name_run(s: &str, from: usize, extra: &str) -> usize {
     from + s[from..].chars().take_while(|&c| word_char(c) || c == '.' || c == '-' || extra.contains(c)).map(char::len_utf8).sum::<usize>()
 }
 
-/// `_EPOCH_RE.search`: `\[MELD(?:-INVITE)? e:(\d+)\]`.
+/// `_EPOCH_RE.match`: `\A(?:@[\w.-]+\s+)*\[MELD(?:-INVITE)? e:(\d+)\]`.
 fn epoch_stamp(text: &str) -> Option<i64> {
-    text.match_indices("[MELD").find_map(|(i, _)| {
-        let mut j = i + 5;
-        if text[j..].starts_with("-INVITE") {
-            j += 7;
+    let mut t = text.trim_start_matches(py_space);
+    while let Some(rest) = t.strip_prefix('@') {
+        let end = rest.chars().take_while(|c| word_char(*c) || matches!(c, '.' | '-' | '_')).count();
+        if end == 0 {
+            break;
         }
-        let j = j + text[j..].strip_prefix(" e:").map(|_| 3)?;
-        let (n, end) = digits_at(text, j)?;
-        text[end..].starts_with(']').then_some(n)
-    })
+        let after = &rest[end..];
+        t = match after.strip_prefix(' ') {
+            Some(next) => next.trim_start_matches(py_space),
+            None => break,
+        };
+    }
+    let mut j = t.strip_prefix("[MELD").map(|_| 5)?;
+    if t[j..].starts_with("-INVITE") {
+        j += 7;
+    }
+    let j = j + t[j..].strip_prefix(" e:").map(|_| 3)?;
+    let (n, end) = digits_at(t, j)?;
+    t[end..].starts_with(']').then_some(n)
 }
 
 /// `_READY_RE.search`: `\bREADY:(\d+)\b`.
@@ -356,15 +367,25 @@ impl Room {
         Self::of(self.rows.iter().cloned().chain(more).collect())
     }
 
-    /// The rows of `epoch`: those stamped with it, and the unstamped ones between its problem statement and the next
-    /// epoch's. A plain ABORT ends the meeting it was posted in, never one opened later in the same room.
-    fn during(&self, epoch: i64) -> Self {
+    /// The index range `[start, end)` of `epoch`'s unstamped rows: from its newest problem statement (else first
+    /// stamped row) up to the next epoch's problem statement.
+    fn epoch_span(&self, epoch: i64) -> (usize, usize) {
         let seeds = self.seeds();
         let stamped = |s: &Option<Said>| s.as_ref().is_some_and(|s| s.epoch == Some(epoch));
         let start = seeds.iter().filter(|s| s.0 == epoch).map(|s| s.3).max().or_else(|| self.said.iter().position(stamped)).unwrap_or(0);
         let end = seeds.iter().filter(|s| s.3 > start && s.0 != epoch).map(|s| s.3).min().unwrap_or(self.said.len());
-        let kept = |i: usize, s: &Said| s.epoch.map_or(i >= start && i < end, |e| e == epoch);
-        Self::of(self.rows.iter().zip(&self.said).enumerate().filter(|(i, (_, s))| s.as_ref().is_some_and(|s| kept(*i, s))).map(|(_, (row, _))| row.clone()).collect())
+        (start, end)
+    }
+
+    fn row_in_epoch(span: (usize, usize), epoch: i64, idx: usize, s: &Said) -> bool {
+        s.epoch.map_or(idx >= span.0 && idx < span.1, |e| e == epoch)
+    }
+
+    /// The rows of `epoch`: those stamped with it, and the unstamped ones between its problem statement and the next
+    /// epoch's. A plain ABORT ends the meeting it was posted in, never one opened later in the same room.
+    fn during(&self, epoch: i64) -> Self {
+        let span = self.epoch_span(epoch);
+        Self::of(self.rows.iter().zip(&self.said).enumerate().filter(|(i, (_, s))| s.as_ref().is_some_and(|s| Self::row_in_epoch(span, epoch, *i, s))).map(|(_, (row, _))| row.clone()).collect())
     }
 
     fn said(&self) -> impl Iterator<Item = &Said> {
@@ -393,6 +414,10 @@ impl Room {
                 (conv.last().is_none_or(|c| *c == s.from)).then(|| (e, s.from.clone(), s.text.clone(), i))
             })
             .collect()
+    }
+
+    fn seed_at(&self, epoch: i64) -> (Option<i64>, Option<String>, Option<String>) {
+        self.seed(Some(epoch), true)
     }
 
     /// `_seed`: (epoch, convener, text) of the newest problem statement, or the one at `epoch`; loose, a room with none
@@ -567,10 +592,11 @@ impl Side<'_> {
             seed,
             ..St::default()
         };
+        let span = room.epoch_span(epoch);
         let mut mine = room.rows.len();
         for (i, got) in room.said.iter().enumerate() {
             let Some(got) = got else { continue };
-            if got.from != seat || got.epoch.is_some_and(|e| e != epoch) {
+            if got.from != seat || !Room::row_in_epoch(span, epoch, i, got) {
                 continue;
             }
             if got.ready.is_some() && got.marker.is_none() {
@@ -592,7 +618,8 @@ impl Side<'_> {
             st.accept.extend(room.door_turns().into_iter().filter(|(_, e)| *e == epoch).map(|(f, _)| f));
             st.accept.remove(seat);
         }
-        for s in room.said[..idx.min(room.said.len())].iter().flatten() {
+        for (i, s) in room.said[..idx.min(room.said.len())].iter().enumerate() {
+            let Some(s) = s.as_ref().filter(|s| Room::row_in_epoch(span, epoch, i, s)) else { continue };
             self.step(&mut st, s);
         }
         st
@@ -765,7 +792,7 @@ impl CachedMeldRoom {
         Some(hit)
     }
 
-    fn insert_extra_epoch(&self, epoch: i64, sub: Arc<Room>) {
+    fn insert_extra_epoch(&self, rooms: &Mutex<MeldRoomCache>, epoch: i64, sub: Arc<Room>) {
         let bytes = room_approx_bytes(&sub);
         if bytes > MELD_EXTRA_EPOCHS_MAX_BYTES {
             return;
@@ -787,6 +814,9 @@ impl CachedMeldRoom {
             }
         }
         self.extra_bytes.store(cache.total_bytes, Ordering::Relaxed);
+        drop(cache);
+        // History grows after the room lookup; the next read may never come.
+        rooms.lock().unwrap_or_else(|e| e.into_inner()).trim();
     }
 
     fn extra_bytes(&self) -> usize {
@@ -833,6 +863,25 @@ struct MeldRoomCache {
     tick: u64,
     total_bytes: usize,
     entries: HashMap<PathBuf, MeldRoomEntry>,
+}
+
+impl MeldRoomCache {
+    /// Bytes the cache holds: each room's entry plus the extra historical epochs it keeps (which the census counts).
+    fn charge(&self) -> usize {
+        self.total_bytes.saturating_add(self.entries.values().map(|e| e.room.extra_bytes()).sum::<usize>())
+    }
+
+    /// Drop the least recently read rooms until the cache is within both bounds, extras included.
+    fn trim(&mut self) {
+        while self.entries.len() > MELD_ROOM_CACHE_MAX || self.charge() > MELD_ROOM_CACHE_MAX_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            if let Some(gone) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(gone.entry_bytes);
+            }
+        }
+    }
 }
 
 static MELD_ROOM_CACHE: OnceLock<Mutex<MeldRoomCache>> = OnceLock::new();
@@ -943,14 +992,7 @@ fn load_cached_meld_room(store: &ChatStore, room_name: &str) -> Option<Arc<Cache
             path,
             MeldRoomEntry { stamp, room: Arc::clone(&cached), entry_bytes, tick },
         );
-        while held.entries.len() > MELD_ROOM_CACHE_MAX || held.total_bytes > MELD_ROOM_CACHE_MAX_BYTES {
-            let Some(oldest) = held.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            if let Some(gone) = held.entries.remove(&oldest) {
-                held.total_bytes = held.total_bytes.saturating_sub(gone.entry_bytes);
-            }
-        }
+        held.trim();
     }
     Some(cached)
 }
@@ -973,10 +1015,7 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
             )
             .bound(MELD_ROOM_CACHE_MAX)
             .bound_bytes(MELD_ROOM_CACHE_MAX_BYTES as u64)
-            .read(held, |r, c| {
-                let extra: usize = c.entries.values().map(|e| e.room.extra_bytes()).sum();
-                r.entries(c.entries.len()).bytes(c.total_bytes.saturating_add(extra) as u64)
-            }),
+            .read(held, |r, c| r.entries(c.entries.len()).bytes(c.charge() as u64)),
         );
     }
     out
@@ -1203,10 +1242,11 @@ impl Door<'_> {
 
     /// `_floor_now`: whose floor it is at this seat's epoch, from the last marker it sent (anywhere) or read (before `idx`).
     fn floor_now(&self, room: &Room, st: &St, idx: usize) -> &'static str {
+        let span = room.epoch_span(st.epoch);
         let mut floor = if st.role == "convener" { "you" } else { "them" };
         for (i, s) in room.said.iter().enumerate() {
             let Some(s) = s else { continue };
-            if s.epoch.is_some_and(|e| e != st.epoch) || seed_stamp(&s.text).is_some() {
+            if !Room::row_in_epoch(span, st.epoch, i, s) || seed_stamp(&s.text).is_some() {
                 continue;
             }
             match s.marker {
@@ -1461,10 +1501,11 @@ impl Door<'_> {
 
     /// `_chunk`: the next chunk from a member at or after `start`; rc None when there is none.
     fn chunk(&self, room_name: &str, room: &Room, st: &mut St, start: usize) -> Chunk {
+        let span = room.epoch_span(st.epoch);
         let mut got = Chunk { rc: None, lines: Vec::new(), next: room.rows.len(), ignored: Vec::new(), late: 0, seen: Vec::new() };
         for i in start..room.rows.len() {
             let closing = st.own_done;
-            let Some(said) = room.said[i].as_ref() else { continue };
+            let Some(said) = room.said[i].as_ref().filter(|s| Room::row_in_epoch(span, st.epoch, i, s)) else { continue };
             let event = self.step(st, said);
             let Some((kind, marker, frm)) = event.clone().filter(|e| !matches!(e.0, "outsider" | "late")) else {
                 match event {
@@ -1500,14 +1541,25 @@ impl Door<'_> {
         got
     }
 
+    /// Whether this seat has closed its side of a meeting that still goes on, so a row may open it again.
+    fn side_open(&self, room_name: &str, room: &Room, st: &St) -> bool {
+        status(st) == "done" && !matches!(self.life(room_name, room, st).state.as_str(), "closed" | "abandoned")
+    }
+
     fn reopened(&self, room_name: &str, room: &Room, st: &St) -> Vec<usize> {
-        if status(st) != "done" || matches!(self.life(room_name, room, st).state.as_str(), "closed" | "abandoned") {
+        if self.side_open(room_name, room, st) { self.after_close(room, st) } else { Vec::new() }
+    }
+
+    /// A member's YIELD or HOLD posted after the newest marked row of this seat's closed side, oldest first.
+    fn after_close(&self, room: &Room, st: &St) -> Vec<usize> {
+        if !st.own_done {
             return Vec::new();
         }
-        let here = |s: &Said| s.epoch.is_none_or(|e| e == st.epoch) && s.marker.is_some() && seed_stamp(&s.text).is_none();
-        let Some(mine) = room.said.iter().rposition(|s| s.as_ref().is_some_and(|s| s.from == self.seat && here(s))) else { return Vec::new() };
-        let theirs = |s: &Said| s.from != self.seat && here(s) && matches!(s.marker, Some("YIELD" | "HOLD")) && (st.accept.contains(&s.from) || st.convener.as_deref() == Some(s.from.as_str()));
-        (mine + 1..room.said.len()).filter(|&i| room.said[i].as_ref().is_some_and(theirs)).collect()
+        let span = room.epoch_span(st.epoch);
+        let here = |i: usize, s: &Said| Room::row_in_epoch(span, st.epoch, i, s) && s.marker.is_some() && seed_stamp(&s.text).is_none();
+        let Some(mine) = room.said.iter().enumerate().rposition(|(i, s)| s.as_ref().is_some_and(|s| s.from == self.seat && here(i, s))) else { return Vec::new() };
+        let theirs = |i: usize, s: &Said| s.from != self.seat && here(i, s) && matches!(s.marker, Some("YIELD" | "HOLD")) && (st.accept.contains(&s.from) || st.convener.as_deref() == Some(s.from.as_str()));
+        (mine + 1..room.said.len()).filter(|&i| room.said[i].as_ref().is_some_and(|s| theirs(i, s))).collect()
     }
 
     /// One row as `recv` hands it over: whole, or when too long for a read, its id and first line, which claims nothing.
@@ -1611,6 +1663,10 @@ fn is_minted(room: &str) -> bool {
     let Some(rest) = room.strip_prefix("meld-") else { return false };
     let Some((n, tail)) = rest.split_once('-') else { return false };
     !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (1..=64).contains(&tail.len()) && tail.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_meld_room(room: &str) -> bool {
+    standing::is_standing_room(room) || is_minted(room) || is_pair(room)
 }
 
 /// `_ROW_ROOM`: a meld room minted for one task row.
@@ -2097,17 +2153,26 @@ impl Door<'_> {
         }
         let mut got = self.chunk(&room_name, &room, &mut st, idx);
         let mut key = None;
-        if got.rc.is_none() {
-            for i in self.reopened(&room_name, &room, &st) {
-                let (line, claim) = self.handed(&room_name, &room, &st, i);
-                got.lines.push(line);
-                got.seen.extend(claim);
+        let open = self.side_open(&room_name, &room, &st);
+        // The rows this read passes, handed over even as the meeting ends; an open side is shown every unanswered one.
+        let mut lines = Vec::new();
+        for i in self.after_close(&room, &st).into_iter().filter(|&i| (idx..got.next).contains(&i) || open && got.rc.is_none()) {
+            let (line, claim) = self.handed(&room_name, &room, &st, i);
+            lines.push(line);
+            got.seen.extend(claim);
+        }
+        if !lines.is_empty() {
+            if open {
                 key = Some("reopened");
+            } else {
+                lines.push(t("after_close_over", &[]));
             }
-            if key.is_some() {
-                got.lines.extend(self.ignored(&got.ignored, &st.accept));
+            if got.rc.is_none() {
+                got.lines = if open { self.ignored(&got.ignored, &st.accept) } else { self.nothing_lines(&room_name, &room, &st, &got.ignored, 0) };
                 got.rc = Some(0);
             }
+            lines.append(&mut got.lines);
+            got.lines = lines;
         }
         self.save_position(&room_name, &room.rows, epoch, got.next, None);
         let read = Some((room_name.clone(), room.rows.clone(), got.next, self.pair_claims(&room, epoch, idx).into_iter().chain(got.seen).collect()));
@@ -2543,13 +2608,15 @@ impl Door<'_> {
         if marker == "HOLD" && self.review_tip(&st).is_some() && !holding(text.trim_matches(py_space)) && crate::holdclass::parse_hold_class(&text).is_none() {
             return Err(self.refuse("hold_class_required", &[]));
         }
+        let span = room.epoch_span(epoch);
         let mut closed: BTreeSet<String> = st.done.intersection(&members).cloned().collect();
-        closed.extend(room.said().filter(|s| members.contains(&s.from) && s.epoch.is_none_or(|e| e == epoch) && s.marker == Some("DONE")).map(|s| s.from.clone()));
+        closed.extend(room.said.iter().enumerate().filter_map(|(i, s)| s.as_ref().filter(|s| members.contains(&s.from) && Room::row_in_epoch(span, epoch, i, s) && s.marker == Some("DONE")).map(|s| s.from.clone())));
         if matches!(marker.as_str(), "YIELD" | "HOLD") {
             let answered: BTreeSet<String> = room
-                .said()
-                .filter(|s| s.epoch.is_none_or(|e| e == epoch) && matches!(s.marker, Some("DONE" | "ABORT")))
-                .map(|s| cf(&s.from))
+                .said
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| s.as_ref().filter(|s| Room::row_in_epoch(span, epoch, i, s) && matches!(s.marker, Some("DONE" | "ABORT"))).map(|s| cf(&s.from)))
                 .collect();
             let mut present = members.clone();
             present.insert(self.seat.clone());
@@ -2754,7 +2821,7 @@ impl Door<'_> {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
             .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
-            .filter(|room| !room.is_empty() && moved_within(self.store, room, window))
+            .filter(|room| !room.is_empty() && is_meld_room(room) && moved_within(self.store, room, window))
             .collect();
         let mut out = Vec::new();
         for room_name in rooms {
@@ -2825,7 +2892,7 @@ fn seat_meeting(store: &ChatStore, team: &meeting::Norms, seat: &str, room_name:
     } else {
         let full = Room::read_unheld(store, room_name).ok()?;
         let sub = Arc::new(full.during(epoch));
-        cached.insert_extra_epoch(epoch, Arc::clone(&sub));
+        cached.insert_extra_epoch(meld_room_cache(), epoch, Arc::clone(&sub));
         sub
     };
     let (_, convener, seed) = room.seed(Some(epoch), true);
@@ -2888,7 +2955,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
         .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
-        .filter(|room| !room.is_empty() && moved_within(store, room, window))
+        .filter(|room| !room.is_empty() && is_meld_room(room) && moved_within(store, room, window))
         .collect();
     let team = status_team(settings);
     let mut out = Vec::new();
@@ -3845,5 +3912,97 @@ mod prod_panic_audit2_tests {
             "appending ABORT for historical epoch 3 must invalidate cached extra_epochs immediately"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: historical epochs can leave a quiet cache over its byte bound until the next read.
+    #[test]
+    fn the_meld_room_cache_byte_bound_counts_each_rooms_extra_epochs() {
+        let mut cache = MeldRoomCache::default();
+        let sub = Arc::new(Room::of(Vec::new()));
+        let bytes = room_approx_bytes(&sub);
+        let mut put = |name: &str, entry_bytes: usize, tick: u64| {
+            let stamp = FileStamp { dev: 0, ino: tick, len: 0, mtime: 0, mtime_nsec: 0, ctime: 0, ctime_nsec: 0 };
+            let room = Arc::new(build_cached_meld_room(&sub));
+            cache.total_bytes += entry_bytes;
+            cache.entries.insert(PathBuf::from(name), MeldRoomEntry { stamp, room: Arc::clone(&room), entry_bytes, tick });
+            room
+        };
+        put("old", bytes, 1);
+        let current = put("current", MELD_ROOM_CACHE_MAX_BYTES - bytes - 1, 2);
+        assert_eq!(cache.charge(), MELD_ROOM_CACHE_MAX_BYTES - 1);
+        let rooms = Mutex::new(cache);
+
+        current.insert_extra_epoch(&rooms, 1, Arc::clone(&sub));
+        {
+            let held = rooms.lock().unwrap();
+            assert_eq!(held.entries.len(), 1, "adding history must trim immediately");
+            assert!(held.entries.contains_key(&PathBuf::from("current")), "the least recent room goes first");
+            assert_eq!(held.charge(), MELD_ROOM_CACHE_MAX_BYTES - 1);
+        }
+        let second = Arc::new(Room::of(Vec::new()));
+        current.insert_extra_epoch(&rooms, 2, Arc::clone(&second));
+        assert_eq!(rooms.lock().unwrap().charge(), 0, "even the current room can outgrow the bound");
+        assert!(Arc::ptr_eq(&current.get_extra_epoch(2).unwrap(), &second));
+    }
+
+    /// danger: stuck: stray .meldread files pointing at ordinary multi-MB project rooms caused owed_melds to re-read the entire project log on every refresh
+    #[test]
+    fn owed_melds_skips_non_meld_room_meldread_without_reading_it() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-owed-melds-skip-nonmeld-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let (global, chat) = (dir.join("global"), dir.join("chat"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::write(global.join("settings.json"), serde_json::json!({"meld.owed_turn_window_h": 48}).to_string()).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let settings = crate::settings::Settings::new(&global);
+        let now = crate::readop::now_epoch();
+        let iso = fleetd_infra::time::epoch_ts;
+
+        // Seed a real meld room where seat-b owes a turn, plus a ~1.5 MiB ordinary project room with a stray .meldread file.
+        let meld_room = "meld-0-standing-seat-a-seat-b";
+        let seed_rows = [
+            serde_json::json!({"id": "dd0000000001", "ts": iso(now - 7_200), "from": "seat-a", "text": "[MELD e:1] PROBLEM: non-meld guard | convener=seat-a invited=seat-b | NORMS: style=pair stall=30m abandon=24h quote=off\n[HOLD]", "meld_marker": "HOLD"}),
+            serde_json::json!({"id": "dd0000000002", "ts": iso(now - 7_100), "from": "seat-b", "text": "@seat-a [MELD e:1] READY:1 (seat-b joined)"}),
+            serde_json::json!({"id": "dd0000000003", "ts": iso(now - 3_600), "from": "seat-a", "text": "@seat-b [MELD e:1] seat-a take [YIELD]", "meld_marker": "YIELD"}),
+        ];
+        std::fs::write(store.room_path(meld_room), seed_rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        std::fs::write(chat.join(format!("{meld_room}.meldread.{}.json", seat_key("seat-b"))), serde_json::json!({"room": meld_room}).to_string()).unwrap();
+
+        let proj_room = "project-chat";
+        let proj_path = store.room_path(proj_room);
+        let pad = "p".repeat(2048);
+        let mut proj_body = String::with_capacity(1_600_000);
+        for i in 0..700usize {
+            let row = serde_json::json!({"id": format!("ee{i:010x}"), "ts": iso(now - 60), "from": "seat-a", "text": format!("chat row {i} {pad}")});
+            proj_body.push_str(&row.to_string());
+            proj_body.push('\n');
+        }
+        std::fs::write(&proj_path, &proj_body).unwrap();
+        std::fs::write(chat.join(format!("{proj_room}.meldread.{}.json", seat_key("seat-b"))), serde_json::json!({"room": proj_room, "self": "seat-b", "epoch": 1}).to_string()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+
+        let cold = owed_melds(&store, &settings, "seat-b", 300, now);
+        assert_eq!(cold.len(), 1);
+        assert_eq!(cold[0].room, meld_room);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        for k in 0..5usize {
+            // Active project rooms receive regular chat traffic between owed-by-refresh ticks.
+            let mut f = std::fs::OpenOptions::new().append(true).open(&proj_path).unwrap();
+            let extra = serde_json::json!({"id": format!("ef{k:010x}"), "ts": iso(now), "from": "seat-a", "text": "ping"});
+            writeln!(f, "{extra}").unwrap();
+            let warm = owed_melds(&store, &settings, "seat-b", 300, now);
+            assert_eq!(warm.len(), 1);
+            assert_eq!(warm[0].room, meld_room);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        eprintln!("[METRIC owed_melds_5x_non_meld] warm_rchar={warm_rchar}");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(warm_rchar < 128 * 1024, "5x owed_melds with stray non-meld .meldread read {warm_rchar} B (expected < 128 KiB)");
     }
 }

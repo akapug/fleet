@@ -62,6 +62,7 @@ type Mounted = (Arc<Mutex<RemedyFn>>, bool);
 pub struct Held {
     pub owner: String,
     pub deadline: SystemTime,
+    pub opened_at: SystemTime,
     pub remedy: String,
     pub why: String,
     pub state: State,
@@ -220,6 +221,8 @@ pub struct Kernel {
     registered: HashMap<String, Option<u8>>,
     /// How long an append waits on another writer of the record, and its retry step.
     lock_wait: (Duration, Duration),
+    /// Shared `say(kind, about, to, text, still)` notice ledger beside `bones-outcomes.jsonl`.
+    say: crate::say::SayBook,
 }
 
 impl Kernel {
@@ -228,6 +231,7 @@ impl Kernel {
         registered: HashMap<String, Option<u8>>,
         lock_wait: (Duration, Duration),
     ) -> Kernel {
+        let say_path = path.parent().unwrap_or_else(|| Path::new(".")).join(crate::say::SAY_FILE);
         Kernel {
             held: Mutex::new(BTreeMap::new()),
             remedies: Mutex::new(HashMap::new()),
@@ -235,7 +239,25 @@ impl Kernel {
             path,
             registered,
             lock_wait,
+            say: crate::say::SayBook::at_file(say_path, lock_wait),
         }
+    }
+
+    /// Shared `say` ledger handle owned by this kernel.
+    pub fn say_book(&self) -> crate::say::SayBook {
+        self.say.clone()
+    }
+
+    pub fn say(
+        &self,
+        kind: &str,
+        about: &str,
+        to: &str,
+        text: &str,
+        still: &crate::say::Still,
+        deliver: impl FnMut(&crate::say::Delivery<'_>) -> Result<(), String>,
+    ) -> Result<crate::say::SayOutcome, String> {
+        self.say.say(kind, about, to, text, still, deliver)
     }
 
     #[cfg(test)]
@@ -675,6 +697,7 @@ impl Kernel {
             Reading::new("bones.kernel.outcomes", "kernel.rs:Kernel::outcomes", "MAX_CACHED_OUTCOMES")
                 .bound(MAX_CACHED_OUTCOMES)
                 .read(&self.outcomes, |r, o| r.entries(o.rows.len()).bytes(o.heap_bytes() as u64)),
+            self.say.census(),
         ]
     }
 }
@@ -764,6 +787,7 @@ mod tests {
             Held {
                 owner: "seat".into(),
                 deadline: now,
+                opened_at: now,
                 remedy: "rem".into(),
                 why: "test".into(),
                 state: State::Open,
@@ -849,6 +873,7 @@ mod hardening_w2_tests {
             Held {
                 owner: "seat".into(),
                 deadline: now,
+                opened_at: now,
                 remedy: "rem".into(),
                 why: "test".into(),
                 state: State::Open,

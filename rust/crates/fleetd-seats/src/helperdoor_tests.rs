@@ -677,3 +677,317 @@ fn living_summary_and_brief_match_living_without_calls_window() {
     assert!(brf.helpers[0].calls.is_empty(), "brief skips CALLS_BYTES open calls");
     assert!(full.helpers[0].calls.iter().any(|c| c.contains("long-job")), "full keeps CALLS_BYTES open calls: {:?}", full.helpers[0].calls);
 }
+
+// danger: stuck: a helper stopped by TaskStop holds its row and blocks new starts until it ages out; a stopped helper messaged again must count as living.
+#[test]
+fn living_table_covers_stopped_revived_quiet_and_unreadable_claude_helpers() {
+    use std::io::Write as _;
+
+    let ts = |off: f64| crate::record::epoch_ts(T0 + off).unwrap();
+    let since = T0 - 100.0;
+    let brief = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Work task/25244"}});
+    let tool_use = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "echo hi"}}]}});
+    let interrupted = |at: f64| json!({"type": "user", "timestamp": ts(at), "interruptedBySystem": true, "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+    let resumed = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Continue task/25244"}});
+
+    let parent_taskstop_ok = |id: &str, at: f64| {
+        let ask = json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "content": [{"type": "tool_use", "id": format!("ts_{id}"), "name": "TaskStop", "input": {"task_id": id}}]}});
+        let ans = json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("ts_{id}"), "content": format!("Successfully stopped task: {id}")}]}, "toolUseResult": {"message": format!("Successfully stopped task: {id} (builder)"), "task_id": id, "task_type": "local_agent", "command": "builder"}});
+        format!("{ask}\n{ans}\n")
+    };
+    let parent_taskstop_refused = |id: &str, at: f64| {
+        let ask = json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "content": [{"type": "tool_use", "id": format!("ts_ref_{id}"), "name": "TaskStop", "input": {"task_id": id}}]}});
+        let ans = json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("ts_ref_{id}"), "is_error": true, "content": "Permission denied for TaskStop: BLOCKED"}]}});
+        format!("{ask}\n{ans}\n")
+    };
+    let parent_queued_killed = |id: &str, at: f64| {
+        format!("{}\n", json!({
+            "type": "attachment",
+            "timestamp": ts(at),
+            "attachment": {
+                "type": "queued_command",
+                "prompt": format!("<task-notification>\n<task-id>{id}</task-id>\n<status>killed</status>\n<summary>Agent was stopped by Claude</summary>\n</task-notification>")
+            }
+        }))
+    };
+
+    // Table of living-helper states: (case, id, helper lines, parent lines, expect_living).
+    let cases: [(&str, &str, Vec<Value>, String, bool); 7] = [
+        ("quiet", "h_q", vec![brief(-50.0), tool_use(-40.0)], String::new(), true),
+        ("stopped (interrupted)", "h_i", vec![brief(-50.0), tool_use(-40.0), interrupted(-30.0)], String::new(), false),
+        ("stopped (parent TaskStop, no helper interrupt)", "h_ts", vec![brief(-50.0), tool_use(-40.0)], parent_taskstop_ok("h_ts", -30.0), false),
+        ("stopped (parent queued_command killed)", "h_qk", vec![brief(-50.0), tool_use(-40.0)], parent_queued_killed("h_qk", -30.0), false),
+        ("refused TaskStop still living", "h_ref", vec![brief(-50.0), tool_use(-40.0)], parent_taskstop_refused("h_ref", -30.0), true),
+        ("stopped and messaged again (after interrupt)", "h_ri", vec![brief(-50.0), tool_use(-40.0), interrupted(-30.0), resumed(-20.0)], String::new(), true),
+        ("stopped and messaged again (after parent TaskStop)", "h_rev", vec![brief(-50.0), tool_use(-40.0), resumed(-20.0)], parent_taskstop_ok("h_rev", -30.0), true),
+    ];
+
+    for (idx, (label, id, hlines, plines, expect_living)) in cases.iter().enumerate() {
+        let s = Seat::new();
+        let proj = s.root.join("p");
+        let sub = proj.join(format!("sess-{idx}/subagents"));
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(proj.join(format!("sess-{idx}.jsonl")), plines).unwrap();
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": "Work task/25244"}).to_string()).unwrap();
+        let hpath = sub.join(format!("agent-{id}.jsonl"));
+        std::fs::write(&hpath, hlines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        assert_eq!(claude_helper_running(&sub, id, &hpath), Some(*expect_living), "{label} (claude_helper_running)");
+        for (name, got) in [
+            ("living", living(std::slice::from_ref(&sub), since, None)),
+            ("living_brief", living_brief(std::slice::from_ref(&sub), since, None)),
+            ("living_summary", living_summary(std::slice::from_ref(&sub), since, None)),
+        ] {
+            assert!(got.unread.is_empty(), "{label} ({name}) unread: {:?}", got.unread);
+            assert_eq!(!got.helpers.is_empty(), *expect_living, "{label} ({name}): {:?}", got.helpers);
+        }
+    }
+
+    // Stopped twice: stopped at -30, revived at -20, stopped again at -10 -> not living.
+    let s = Seat::new();
+    let proj = s.root.join("p2");
+    let sub = proj.join("sess-twice/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let parent_tx = proj.join("sess-twice.jsonl");
+    std::fs::write(sub.join("agent-h2.meta.json"), json!({"description": "Work task/25244"}).to_string()).unwrap();
+    let hpath = sub.join("agent-h2.jsonl");
+    std::fs::write(&hpath, format!("{}\n{}\n", brief(-50.0), tool_use(-40.0))).unwrap();
+    std::fs::write(&parent_tx, parent_taskstop_ok("h2", -30.0)).unwrap();
+    assert!(living_brief(std::slice::from_ref(&sub), since, None).helpers.is_empty(), "stopped #1");
+    std::fs::OpenOptions::new().append(true).open(&hpath).unwrap().write_all(format!("{}\n", resumed(-20.0)).as_bytes()).unwrap();
+    assert_eq!(living_brief(std::slice::from_ref(&sub), since, None).helpers.len(), 1, "revived by SendMessage");
+    std::fs::OpenOptions::new().append(true).open(&parent_tx).unwrap().write_all(parent_taskstop_ok("h2", -10.0).as_bytes()).unwrap();
+    assert!(living_brief(std::slice::from_ref(&sub), since, None).helpers.is_empty(), "stopped #2");
+
+    // Unreadable file still fails closed (unread / holds row) even if parent has a TaskStop.
+    let s = Seat::new();
+    let proj = s.root.join("p3");
+    let sub = proj.join("sess-unr/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("sess-unr.jsonl"), parent_taskstop_ok("h_unr", -10.0)).unwrap();
+    std::fs::write(sub.join("agent-h_unr.meta.json"), json!({"description": "Work task/25244"}).to_string()).unwrap();
+    let target = s.root.join("sym-target.jsonl");
+    std::fs::write(&target, format!("{}\n", brief(-50.0))).unwrap();
+    let sym = sub.join("agent-h_unr.jsonl");
+    std::os::unix::fs::symlink(&target, &sym).unwrap();
+    assert_eq!(claude_helper_running(&sub, "h_unr", &sym), None, "unreadable helper must fail closed");
+    assert!(living_brief(std::slice::from_ref(&sub), since, None).unknown().is_some(), "unreadable helper must stay UNKNOWN");
+}
+
+// danger: stuck: parent stop scan deadline holds instead of blocking or dropping, and stop settings (stop_statuses, waiting_marker, interrupt_marker) invalidate cache and steer verdicts.
+#[test]
+fn taskstop_deadline_holds_and_stop_settings_steer_verdicts() {
+    use std::time::{Duration, Instant};
+
+    let ts = |off: f64| crate::record::epoch_ts(T0 + off).unwrap();
+    let since = T0 - 100.0;
+    let brief = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Work task/25336"}});
+    let tool = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "echo hi"}}]}});
+    let user_text = |text: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
+
+    let s = Seat::new();
+    let proj = s.root.join("p-set");
+    let sub = proj.join("sess-set/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let parent_tx = proj.join("sess-set.jsonl");
+    let note = |id: &str, body: &str| json!({"type": "user", "timestamp": ts(-20.0), "message": {"role": "user", "content": format!("<task-notification><task-id>{id}</task-id>{body}</task-notification>")}});
+    std::fs::write(&parent_tx, format!("{}\n{}\n", note("h1", "<status>killed</status>"), note("h2", "<status>completed</status><note>custom pause</note>"))).unwrap();
+    for id in ["h1", "h2", "h3"] {
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": "Work task/25336"}).to_string()).unwrap();
+    }
+    let (p1, p2, p3) = (sub.join("agent-h1.jsonl"), sub.join("agent-h2.jsonl"), sub.join("agent-h3.jsonl"));
+    std::fs::write(&p1, format!("{}\n{}\n", brief(-50.0), tool(-40.0))).unwrap();
+    std::fs::write(&p2, format!("{}\n{}\n", brief(-50.0), tool(-40.0))).unwrap();
+    std::fs::write(&p3, format!("{}\n{}\n{}\n", brief(-50.0), tool(-40.0), user_text("[Custom abort]", -30.0))).unwrap();
+
+    // (1) Expired deadline -> holds (TimedOut / None / kept in living_brief_with).
+    let past = Some(Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now));
+    let defaults = StopSettings::default();
+    assert_eq!(parent_stopped_at_with(&sub, "h1", T0 - 40.0, &defaults, past), StopLookup::TimedOut);
+    assert_eq!(claude_helper_running_with(&sub, "h1", &p1, &defaults, past), None);
+    let zero_budget = StopSettings { count_budget_s: 0.0, ..defaults.clone() };
+    assert_eq!(living_brief_with(std::slice::from_ref(&sub), since, None, &zero_budget).helpers.len(), 3);
+
+    // (2) Custom settings honored, and changing settings invalidates cached parent stop entries immediately.
+    let future = Some(Instant::now() + Duration::from_secs(5));
+    let custom = StopSettings {
+        stop_statuses: vec!["completed".to_owned()],
+        waiting_marker: "custom pause".to_owned(),
+        interrupt_marker: "[Custom abort]".to_owned(),
+        ..defaults.clone()
+    };
+    assert_eq!(claude_helper_running_with(&sub, "h1", &p1, &custom, future), Some(true));
+    assert_eq!(claude_helper_running_with(&sub, "h2", &p2, &custom, future), Some(true));
+    assert_eq!(claude_helper_running_with(&sub, "h3", &p3, &custom, future), Some(false));
+
+    let flipped = StopSettings {
+        stop_statuses: vec!["completed".to_owned(), "killed".to_owned()],
+        waiting_marker: String::new(),
+        interrupt_marker: String::new(),
+        ..defaults
+    };
+    assert_eq!(claude_helper_running_with(&sub, "h1", &p1, &flipped, future), Some(false));
+    assert_eq!(claude_helper_running_with(&sub, "h2", &p2, &flipped, future), Some(false));
+    assert_eq!(claude_helper_running_with(&sub, "h3", &p3, &flipped, future), Some(true));
+}
+
+// danger: stuck: a helper waiting on its own background command must not count as gone on end_turn, and >window appends stay bounded.
+#[test]
+fn taskstop_bg_wait_holds_and_parent_store_bounds_large_appends() {
+    use std::io::Write as _;
+
+    let ts = |off: f64| crate::record::epoch_ts(T0 + off).unwrap();
+    let brief = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Work task/25336"}});
+    let tool = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "echo hi"}}]}});
+    let end_turn = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Waiting"}]}});
+    let bg_mod = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "toolUseResult": {"backgroundTaskId": id}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "ok"}]}});
+    let bg_leg = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": format!("Command running in background with ID: {id}.")}]}});
+    let bg_done = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": format!("<task-notification><task-id>{id}</task-id><status>completed</status></task-notification>")}});
+    let interrupted = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+
+    // (3) Modern + legacy background commands hold across end_turn until completion or interrupt.
+    let s = Seat::new();
+    let proj = s.root.join("p-bg");
+    let sub = proj.join("sess-bg/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("sess-bg.jsonl"), format!("{}\n", json!({"type": "user", "timestamp": ts(-15.0), "message": {"role": "user", "content": "<task-notification><task-id>b1</task-id><status>completed</status><note>background work of its own still running</note></task-notification>"}}))).unwrap();
+    for id in ["b1", "b2", "b3", "b4"] {
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": "Work task/25336"}).to_string()).unwrap();
+    }
+    let (p1, p2, p3, p4) = (sub.join("agent-b1.jsonl"), sub.join("agent-b2.jsonl"), sub.join("agent-b3.jsonl"), sub.join("agent-b4.jsonl"));
+    std::fs::write(&p1, format!("{}\n{}\n{}\n{}\n", brief(-50.0), tool(-45.0), bg_mod("sh1", -40.0), end_turn(-30.0))).unwrap();
+    std::fs::write(&p2, format!("{}\n{}\n{}\n{}\n", brief(-50.0), tool(-45.0), bg_leg("sh2", -40.0), end_turn(-30.0))).unwrap();
+    std::fs::write(&p3, format!("{}\n{}\n{}\n{}\n{}\n", brief(-50.0), tool(-45.0), bg_mod("sh3", -40.0), bg_done("sh3", -35.0), end_turn(-30.0))).unwrap();
+    std::fs::write(&p4, format!("{}\n{}\n{}\n{}\n", brief(-50.0), tool(-45.0), bg_mod("sh4", -40.0), interrupted(-20.0))).unwrap();
+    assert_eq!(claude_helper_running(&sub, "b1", &p1), Some(true));
+    assert_eq!(claude_helper_running(&sub, "b2", &p2), Some(true));
+    assert_eq!(claude_helper_running(&sub, "b3", &p3), Some(false));
+    assert_eq!(claude_helper_running(&sub, "b4", &p4), Some(false));
+    std::fs::OpenOptions::new().append(true).open(&p1).unwrap().write_all(format!("{}\n{}\n", bg_done("sh1", -10.0), end_turn(-5.0)).as_bytes()).unwrap();
+    assert_eq!(claude_helper_running(&sub, "b1", &p1), Some(false));
+
+    // (4) Unified ParentStopStore bounds an append > window as cold.
+    let parent_tx = s.root.join("big.jsonl");
+    let pad = "x".repeat(4000);
+    let line = |t: f64| format!("{}\n", json!({"type": "assistant", "timestamp": ts(t), "pad": pad}));
+    std::fs::write(&parent_tx, line(-500.0)).unwrap();
+    let mut store = ParentStopStore::new(16);
+    let statuses: Vec<String> = DEFAULT_STOP_STATUSES.iter().map(|w| (*w).to_owned()).collect();
+    assert_eq!(store.lookup_stop(&parent_tx, "hb", StopSince::Epoch(T0 - 600.0), &statuses, DEFAULT_WAITING_MARKER, 64 * 1024, None), StopLookup::NotStopped);
+    let mut f = std::fs::OpenOptions::new().append(true).open(&parent_tx).unwrap();
+    for i in 0..130 { f.write_all(line(-400.0 + i as f64).as_bytes()).unwrap(); }
+    f.write_all(format!("{}\n", json!({"type": "user", "timestamp": ts(-10.0), "message": {"role": "user", "content": "<task-notification><task-id>hb</task-id><status>killed</status></task-notification>"}})).as_bytes()).unwrap();
+    drop(f);
+    let before = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+    let got = store.lookup_stop(&parent_tx, "hb", StopSince::Epoch(T0 - 50.0), &statuses, DEFAULT_WAITING_MARKER, 64 * 1024, None);
+    let read = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(before);
+    assert!(matches!(got, StopLookup::Stopped(..)));
+    assert!(read < 200 * 1024, "append > window read {read} B");
+}
+
+// danger: stuck: a helper whose background start lies >64 KiB back must hold across end_turn via incremental BgStartStore, release on append/truncate, and agree with living_brief_with.
+#[test]
+fn bg_start_beyond_64k_holds_incrementally_and_releases_on_append_or_truncate() {
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+
+    let ts = |off: f64| crate::record::epoch_ts(T0 + off).unwrap();
+    let since = T0 - 200.0;
+    let brief = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Work task/25336"}});
+    let bg_mod = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "toolUseResult": {"backgroundTaskId": id}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "ok"}]}});
+    let bg_leg = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": format!("Command running in background with ID: {id}.")}]}});
+    let bg_done = |id: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": format!("<task-notification><task-id>{id}</task-id><status>completed</status></task-notification>")}});
+    let end_turn = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Wait"}]}});
+
+    let pad = "p".repeat(3800);
+    let filler: String = (0..32).map(|i| format!("{}\n", json!({"type": "assistant", "timestamp": ts(-90.0 + i as f64 * 0.5), "pad": pad}))).collect();
+    assert!(filler.len() > 120 * 1024);
+
+    let s = Seat::new();
+    let proj = s.root.join("p-bg64");
+    let sub = proj.join("sess-bg64/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(proj.join("sess-bg64.jsonl"), "").unwrap();
+    for id in ["far_mod", "far_leg", "ended_plain"] {
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": id}).to_string()).unwrap();
+    }
+    let (p_mod, p_leg, p_end) = (sub.join("agent-far_mod.jsonl"), sub.join("agent-far_leg.jsonl"), sub.join("agent-ended_plain.jsonl"));
+    std::fs::write(&p_mod, format!("{}\n{}\n{filler}{}\n", brief(-150.0), bg_mod("sh_far_1", -140.0), end_turn(-20.0))).unwrap();
+    std::fs::write(&p_leg, format!("{}\n{}\n{filler}{}\n", brief(-150.0), bg_leg("sh_far_2", -140.0), end_turn(-20.0))).unwrap();
+    std::fs::write(&p_end, format!("{}\n{}\n", brief(-150.0), end_turn(-20.0))).unwrap();
+
+    let defaults = StopSettings::default();
+    assert_eq!(defaults.tail_bytes, 65_536);
+    let future = Some(Instant::now() + Duration::from_secs(5));
+    assert_eq!(claude_helper_running_with(&sub, "far_mod", &p_mod, &defaults, future), Some(true));
+    assert_eq!(claude_helper_running_with(&sub, "far_leg", &p_leg, &defaults, future), Some(true));
+    assert_eq!(claude_helper_running_with(&sub, "ended_plain", &p_end, &defaults, future), Some(false));
+
+    let ids = |r: Reading| -> BTreeSet<String> { r.helpers.into_iter().map(|h| h.id).collect() };
+    let got_living = living_brief_with(std::slice::from_ref(&sub), since, None, &defaults);
+    assert!(got_living.unread.is_empty());
+    assert_eq!(ids(got_living), BTreeSet::from(["far_mod".to_owned(), "far_leg".to_owned()]));
+
+    let past = Some(Instant::now().checked_sub(Duration::from_millis(1)).unwrap_or_else(Instant::now));
+    assert_eq!(claude_helper_running_with(&sub, "ended_plain", &p_end, &defaults, past), None);
+    let zero_budget = StopSettings { count_budget_s: 0.0, ..defaults.clone() };
+    assert_eq!(ids(living_brief_with(std::slice::from_ref(&sub), since, None, &zero_budget)).len(), 3);
+
+    let mut store = BgStartStore::new(16);
+    assert_eq!(store.open_bg_shells(&p_mod, future), OpenBgLookup::Open(vec!["sh_far_1".to_owned()]));
+    std::fs::OpenOptions::new().append(true).open(&p_mod).unwrap().write_all(format!("{}\n{}\n", bg_done("sh_far_1", -10.0), end_turn(-5.0)).as_bytes()).unwrap();
+    let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+    assert_eq!(store.open_bg_shells(&p_mod, future), OpenBgLookup::Open(Vec::new()));
+    assert!(fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0) < 16 * 1024);
+    assert_eq!(claude_helper_running_with(&sub, "far_mod", &p_mod, &defaults, future), Some(false));
+    assert_eq!(ids(living_brief_with(std::slice::from_ref(&sub), since, None, &defaults)), BTreeSet::from(["far_leg".to_owned()]));
+
+    std::fs::write(&p_mod, format!("{}\n{}\n{}\n", brief(-5.0), bg_mod("sh_trunc", -4.0), end_turn(-3.0))).unwrap();
+    assert_eq!(store.open_bg_shells(&p_mod, future), OpenBgLookup::Open(vec!["sh_trunc".to_owned()]));
+    assert_eq!(claude_helper_running_with(&sub, "far_mod", &p_mod, &defaults, future), Some(true));
+}
+
+// danger: stuck: Claude Code writes `finished: true` at a pause too, so a helper waiting on its own background command lost its row; it must hold until the parent is told it ended, and never past live_max_age_s.
+#[test]
+fn a_finished_flag_at_a_pause_holds_until_the_parent_hears_the_end() {
+    use std::time::{Duration, Instant};
+
+    let now = crate::record::now_epoch();
+    let ts = |off: f64| crate::record::epoch_ts(now + off).unwrap();
+    let line = |v: Value| format!("{v}\n");
+    let ended = line(json!({"type": "assistant", "timestamp": ts(-5.0), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Wait"}]}}));
+    let brief = line(json!({"type": "user", "timestamp": ts(-90.0), "message": {"role": "user", "content": "Work task/25336"}}));
+    let note = |id: &str, extra: &str, at: f64| line(json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": format!("<task-notification><task-id>{id}</task-id><status>completed</status>{extra}</task-notification>")}}));
+    let paused = "<note>This agent stopped with background work of its own still running. It may resume on its own.</note>";
+
+    let s = Seat::new();
+    let proj = s.root.join("p-pause");
+    let sub = proj.join("sess-pause/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let parent = proj.join("sess-pause.jsonl");
+    std::fs::write(&parent, note("waits", paused, -5.0) + &note("done", "", -5.0)).unwrap();
+    let tx = |id: &str| sub.join(format!("agent-{id}.jsonl"));
+    for id in ["waits", "done", "unsaid"] {
+        std::fs::write(tx(id), brief.clone() + &ended).unwrap();
+        std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": id, "finished": true}).to_string()).unwrap();
+    }
+    let stop = StopSettings::default();
+    let runs = |id: &str, stop: &StopSettings| claude_helper_running_with(&sub, id, &tx(id), stop, Some(Instant::now() + Duration::from_secs(5)));
+    let living = |stop: &StopSettings| -> BTreeSet<String> {
+        let read = living_brief_with(std::slice::from_ref(&sub), 0.0, None, stop);
+        assert!(read.unread.is_empty(), "{:?}", read.unread);
+        read.helpers.into_iter().map(|h| h.id).collect()
+    };
+    assert_eq!(runs("waits", &stop), Some(true), "paused over its own command");
+    assert_eq!(runs("done", &stop), Some(false));
+    assert_eq!(runs("unsaid", &stop), Some(false), "no note: the flag is believed");
+    assert_eq!(living(&stop), BTreeSet::from(["waits".to_owned()]));
+
+    let old = StopSettings { live_max_age_s: 0.0, ..stop.clone() };
+    assert_eq!(runs("waits", &old), Some(false), "a pause nobody ends is let go at live_max_age_s");
+    assert!(living(&old).is_empty());
+
+    let mut parent_file = std::fs::OpenOptions::new().append(true).open(&parent).unwrap();
+    std::io::Write::write_all(&mut parent_file, note("waits", "", -2.0).as_bytes()).unwrap();
+    assert_eq!(runs("waits", &stop), Some(false), "the parent heard the end");
+    assert!(living(&stop).is_empty());
+}

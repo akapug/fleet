@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use fleetd_infra::heap::Reading;
-use fleetd_land::kinds::{Answer, Check, Proof};
-use fleetd_land::log::Tail;
+use fleetd_land::kinds::{Answer, Check, Landed, Proof};
+use fleetd_land::log::{Event, Tail};
 
 /// One test on one commit, the second of the last answer. None: red and green there.
 /// 12 bytes each so bounded per-test history stays compact.
@@ -78,8 +78,25 @@ pub(super) struct Index {
     jobs: HashMap<Box<str>, (u32, Vec<u32>)>,
     /// Newest failed proof's job id for `(test, part, sha)`, kept only for non-green rows.
     red_jobs: HashMap<(Box<str>, u16, u32), Box<str>>,
+    /// What landed, by whom: for whose red a red of main is.
+    lands: Vec<Landing>,
+    seats: Names,
     max_at_s: u32,
     pending_inserts: usize,
+}
+
+/// One landing: its commit on main, when, the author the landing log names, and the task its lane names (0: none).
+#[derive(Clone, Copy)]
+struct Landing {
+    sha: u32,
+    at_s: u32,
+    who: u32,
+    task: u32,
+}
+
+fn task_of(change: &str) -> u32 {
+    let after = change.rsplit_once("task-").map_or("", |(_, rest)| rest);
+    after[..after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len()].parse().unwrap_or(0)
 }
 
 fn compact_test_rows(rows: &mut Vec<Row>, cutoff: u32, recent_green: usize, bucket_s: u32) {
@@ -126,6 +143,18 @@ fn compact_test_rows(rows: &mut Vec<Row>, cutoff: u32, recent_green: usize, buck
 }
 
 impl Index {
+    fn land(&mut self, landed: &Landed, at_ms: u64) {
+        let at_s = u32::try_from(at_ms / 1000).unwrap_or(u32::MAX);
+        self.max_at_s = self.max_at_s.max(at_s);
+        let landing = Landing { sha: self.shas.id(landed.place.commit.as_str()), at_s, who: self.seats.id(&landed.author), task: task_of(&landed.change.0) };
+        self.lands.push(landing);
+    }
+
+    /// The landings held: the commit, the author, the task.
+    pub(super) fn lands(&self) -> impl Iterator<Item = (&str, &str, u32)> {
+        self.lands.iter().map(|l| (self.shas.of(l.sha), self.seats.of(l.who), l.task))
+    }
+
     fn take(&mut self, proof: &Proof) {
         let at_s = u32::try_from(proof.ended_ms / 1000).unwrap_or(u32::MAX);
         if at_s > self.max_at_s {
@@ -197,6 +226,7 @@ impl Index {
             self.tests.get(test).is_some_and(|rows| rows.iter().any(|r| r.part == *part && r.sha == *sha && r.green != Some(true)))
         });
         self.jobs.retain(|_, (at, _)| *at >= cutoff);
+        self.lands.retain(|l| l.at_s >= cutoff);
         if self.jobs.len() > max_jobs {
             let mut ages: Vec<u32> = self.jobs.values().map(|(at, _)| *at).collect();
             let keep_idx = ages.len().saturating_sub(max_jobs);
@@ -235,6 +265,7 @@ impl Index {
                 live.insert(s);
             }
         }
+        live.extend(self.lands.iter().map(|l| l.sha));
         if live.len().saturating_mul(4) >= self.shas.all.len().saturating_mul(3) {
             return;
         }
@@ -257,6 +288,11 @@ impl Index {
                 if let Some(&new_id) = remap.get(*s as usize) {
                     *s = new_id;
                 }
+            }
+        }
+        for l in &mut self.lands {
+            if let Some(&new_id) = remap.get(l.sha as usize) {
+                l.sha = new_id;
             }
         }
         let mut fresh_red_jobs = HashMap::with_capacity(self.red_jobs.len());
@@ -307,7 +343,7 @@ impl Index {
         let jobs_vecs: usize = self.jobs.values().map(|(_, v)| v.capacity() * std::mem::size_of::<u32>()).sum();
         let red_jobs_map = self.red_jobs.capacity() * (std::mem::size_of::<((Box<str>, u16, u32), Box<str>)>() + 1);
         let red_jobs_strings: usize = self.red_jobs.iter().map(|((t, _, _), j)| t.len() + j.len()).sum();
-        names + tests_map + tests_keys + tests_vecs + jobs_map + jobs_keys + jobs_vecs + red_jobs_map + red_jobs_strings
+        names + tests_map + tests_keys + tests_vecs + jobs_map + jobs_keys + jobs_vecs + red_jobs_map + red_jobs_strings + self.seats.bytes() + self.lands.capacity() * std::mem::size_of::<Landing>()
     }
 }
 
@@ -344,15 +380,20 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
     let (entry_tick, tail, index) = logs.entries.entry(log.to_owned()).or_default();
     *entry_tick = tick;
     // Another file under the name voids what was held, and that is known only after its first row.
-    let mut new = Vec::new();
-    let whole = index.jobs.is_empty();
-    let read = tail.fold(log, |entry| entry.event.for_each_proof(|proof| if whole { index.take(&proof) } else { new.push(proof) }));
+    let (mut new, mut landed) = (Vec::new(), Vec::new());
+    let whole = index.jobs.is_empty() && index.lands.is_empty();
+    let read = tail.fold(log, |entry| match &entry.event {
+        Event::Landed(l) if whole => index.land(l, entry.at_ms),
+        Event::Landed(l) => landed.push((l.clone(), entry.at_ms)),
+        event => event.for_each_proof(|proof| if whole { index.take(&proof) } else { new.push(proof) }),
+    });
     match read {
         Ok((anew, _)) => {
             if anew && !whole {
                 *index = Index::default();
             }
             new.iter().for_each(|proof| index.take(proof));
+            landed.iter().for_each(|(l, at_ms)| index.land(l, *at_ms));
             if whole || !new.is_empty() || index.bytes() > MAX_LOG_BYTES {
                 index.compact();
             }

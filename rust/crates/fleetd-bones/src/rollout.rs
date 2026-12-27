@@ -54,7 +54,11 @@ impl Knobs {
             window_s: s.num("bones.pulse.routes_window_min") * 60.0,
             old_values: s.words("bones.pulse.old_route_values").into_iter().collect(),
             freshness_s: s.num("sensors.counter_freshness_s"),
-            min_observations: usize::try_from(s.value("sensors.counter_min_observations").as_u64().unwrap_or(3)).unwrap_or(3),
+            min_observations: s
+                .value("sensors.counter_min_observations")
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize("sensors.counter_min_observations")),
             stuck_s: s.num("sensors.counter_stuck_s"),
         }
     }

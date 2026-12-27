@@ -476,6 +476,50 @@ pub(crate) fn keyed_rows(words: &[String]) -> bool {
 
 pub(crate) use fleetd_infra::settings_keyed::merge_words as keyed_merge_words;
 
+/// Parse a list-delta override `{"add": [...], "drop": [...]}` in PyJson form: an object holding at least one of
+/// `"add"` / `"drop"`, no other keys, and each present value an array of non-empty strings.
+pub(crate) fn delta_parts(raw: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let pairs = val::as_map(raw)?;
+    if pairs.is_empty() || pairs.iter().any(|(k, _)| !matches!(k.as_str(), "add" | "drop")) {
+        return None;
+    }
+    let list = |want: &str| -> Option<Vec<String>> {
+        match raw.get(want) {
+            None => Some(Vec::new()),
+            Some(v) => val::as_list(v)?
+                .iter()
+                .map(|item| item.as_str().filter(|s| !s.trim().is_empty()).map(str::to_string))
+                .collect(),
+        }
+    };
+    Some((list("add")?, list("drop")?))
+}
+
+/// Build the canonical PyJson list-delta override `{"add": [...], "drop": [...]}`.
+pub(crate) fn make_delta(add: Vec<String>, drop: Vec<String>) -> Value {
+    val::map(vec![
+        ("add", Value::Array(add.into_iter().map(Value::Str).collect())),
+        ("drop", Value::Array(drop.into_iter().map(Value::Str).collect())),
+    ])
+}
+
+/// Resolve a `words` override (either a `{"add": [...], "drop": [...]}` list delta or `keyed: true` rows) over
+/// `base`. Returns `Some((resolved, kind_tag))` where `kind_tag` is `"delta"` or `"word"`, else `None`.
+pub(crate) fn resolve_words_override(entry: &Value, base: &Value, over: &Value) -> Option<(Value, &'static str)> {
+    if entry.get("type").and_then(Value::as_str) != Some("words") {
+        return None;
+    }
+    if let Some((add, drop)) = delta_parts(over) {
+        let base_words: Vec<String> = val::as_list(base)?
+            .iter()
+            .map(|w| w.as_str().map(str::to_string))
+            .collect::<Option<_>>()?;
+        let merged = fleetd_infra::settings_keyed::apply_delta(&base_words, &add, &drop);
+        return Some((Value::Array(merged.into_iter().map(Value::Str).collect()), "delta"));
+    }
+    keyed_merge(entry, base, over).map(|v| (v, "word"))
+}
+
 pub(crate) fn keyed_merge(entry: &Value, base: &Value, over: &Value) -> Option<Value> {
     if entry.get("keyed") != Some(&Value::Bool(true)) { return None; }
     let strs = |v: &Value| val::as_list(v)?.iter().map(|w| w.as_str().map(str::to_string)).collect::<Option<Vec<_>>>();

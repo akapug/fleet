@@ -158,8 +158,8 @@ impl<T: Send + 'static> HeldStep<T> {
 }
 
 /// Process-wide held runner for the prompt state lane (`inject.state_wall_ms`).
-pub(crate) fn state_step() -> &'static HeldStep<Option<String>> {
-    static STEP: OnceLock<HeldStep<Option<String>>> = OnceLock::new();
+pub(crate) fn state_step() -> &'static HeldStep<Option<crate::prompt_lanes::StateLane>> {
+    static STEP: OnceLock<HeldStep<Option<crate::prompt_lanes::StateLane>>> = OnceLock::new();
     STEP.get_or_init(|| HeldStep::new("state"))
 }
 

@@ -69,7 +69,7 @@ pub fn width_clause(
 
 pub fn deficit_clause(width: &str, deficit: Option<&str>) -> Option<String> {
     let said = deficit.filter(|s| !s.is_empty())?;
-    Some(format!("lanes {width}: {said} (fleet capacity board)"))
+    Some(format!("lanes {width}: {said} (fleet capacity board --mine)"))
 }
 
 pub fn nowork_clause(
@@ -80,7 +80,7 @@ pub fn nowork_clause(
 ) -> Option<String> {
     if state == "unknown" {
         return Some(format!(
-            "lanes {width}: NO WORK UNKNOWN, {} (fleet capacity board)",
+            "lanes {width}: NO WORK UNKNOWN, {} (fleet capacity board --mine)",
             why.unwrap_or("unread")
         ));
     }
@@ -92,7 +92,7 @@ pub fn nowork_clause(
             .collect::<Vec<_>>()
             .join("; ");
         return Some(format!(
-            "lanes {width}: PROVEN NO WORK, {} held row{plural}, none dispatchable: {joined} (fleet capacity board)",
+            "lanes {width}: PROVEN NO WORK, {} held row{plural}, none dispatchable: {joined} (fleet capacity board --mine)",
             rows.len()
         ));
     }

@@ -13,6 +13,7 @@
 use crate::sessions;
 use fleetd_infra::fs::{create_private_dirs, read_no_follow, replace_atomic, LockGuard, ReplaceOptions, ReplaceError};
 use fleetd_infra::json::{decode, encode};
+use fleetd_infra::pushproof;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::webpush::{self, Vapid};
 use serde_json::{json, Map, Value};
@@ -25,6 +26,8 @@ use std::time::{Duration, Instant};
 /// The one write route push subscriptions use; it is in `console.write_routes`' shipped default,
 /// so the owner-device write gate admits it exactly like every other page write.
 pub const PATH: &str = "/api/owner/push";
+/// The worker's "I showed it": the one action on [`PATH`] that is no write of the owner's and leaves no receipt of one.
+pub const SHOWN: &str = "shown";
 
 const STORE_FILE: &str = "run/owner-push.json";
 const VAPID_FILE: &str = "run/owner-push-vapid.p8";
@@ -41,6 +44,11 @@ const ALLOWED_HOSTS: &[&str] = &[
     "updates.push.services.mozilla.com",
     "notify.windows.com",
 ];
+/// Whether the tailnet's word for a device's system names a phone or a tablet. No word, or any other, is not one.
+pub fn phone_os(os: &str) -> bool {
+    ["android", "ios", "ipados"].iter().any(|name| os.eq_ignore_ascii_case(name))
+}
+
 /// The card id charset `console_sw.js` accepts (`/^[A-Za-z0-9_.:-]{1,128}$/`); the same bound
 /// here keeps a `?card=` echo and a push payload inside what the worker will open.
 fn card_id_ok(id: &str) -> bool {
@@ -230,9 +238,12 @@ impl PushHub {
     /// One owner-device write, already through the page gate (same-page Origin, `X-Fleet-Page`,
     /// a live bound session — `device_write` ran before this). `device` is the verified
     /// `login/node` binding; rows are keyed to it.
-    pub fn handle_post(&self, device: &str, fields: &Map<String, Value>) -> (u16, Value) {
+    pub fn handle_post(&self, device: &str, phone: bool, fields: &Map<String, Value>) -> (u16, Value) {
         let action = fields.get("action").and_then(Value::as_str).unwrap_or("");
         let endpoint = fields.get("endpoint").and_then(Value::as_str).unwrap_or("");
+        if action == SHOWN {
+            return self.shown(device, phone, fields.get("id").and_then(Value::as_str).unwrap_or(""));
+        }
         if !matches!(action, "subscribe" | "renew" | "test" | "remove") {
             return (400, json!({"error": "action is subscribe, renew, test or remove"}));
         }
@@ -311,7 +322,10 @@ impl PushHub {
         else {
             return (404, json!({"error": "this device has no such subscription"}));
         };
-        match self.deliver(&row, br#"{"kind":"test"}"#) {
+        // Its id is on record like any push's, so the device's "shown" of it counts.
+        let id = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default();
+        let _ = pushproof::note_sent(&self.global, pushproof::Sent { id: id.clone(), kind: "test".to_owned(), at: self.now_s(), owed: None });
+        match self.deliver(&row, json!({"kind": "test", "id": id}).to_string().as_bytes()) {
             Ok(status) if (200..300).contains(&status) => (200, json!({"ok": true})),
             Ok(status) if status == 404 || status == 410 => {
                 let _ = self.update_rows(|rows| rows.retain(|r| r.endpoint != endpoint));
@@ -320,6 +334,49 @@ impl PushHub {
             Ok(status) => (502, json!({"error": format!("the push service answered {status}")})),
             Err(why) => (502, json!({"error": why})),
         }
+    }
+
+    /// The device's worker showed the push `id`. A machine's receipt: it opens nothing and is no press of the owner.
+    fn shown(&self, device: &str, phone: bool, id: &str) -> (u16, Value) {
+        match pushproof::note_shown(&self.global, id, device, phone, self.now_s()) {
+            Ok(known) => (200, json!({"ok": true, "known": known})),
+            Err(e) => (503, json!({"error": format!("the receipt could not be saved: {e}")})),
+        }
+    }
+
+    /// The Settings page's table: each kind, when a phone and when another device last showed it, and which way it
+    /// goes now.
+    pub fn notice_table(&self) -> String {
+        let (Ok(settings), Ok(book)) = (self.live_settings(), pushproof::read(&self.global)) else {
+            return "<h2>Messages by kind</h2><p class=\"notice\">The record of shown messages did not read.</p>".to_owned();
+        };
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+            .default_of("notify.phone_kinds")
+            .map(fleetd_store::settings::val::to_serde);
+        let reaching: std::collections::BTreeSet<&str> = settings.get("notify.phone_kinds").or(shipped.as_ref())
+            .and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let mut kinds = reaching.clone();
+        kinds.extend(book.phone.keys().chain(book.shown.keys()).map(String::as_str).filter(|k| *k != "test"));
+        let chosen = settings.get(fleetd_infra::parts::PHONE).and_then(Value::as_str);
+        let web = settings.get("console.push_enabled").and_then(Value::as_bool) == Some(true) && fleetd_infra::parts::phone_web(chosen);
+        let days = pushproof::days(settings.get(pushproof::SHOWN_DAYS_KEY));
+        let now = self.now_s();
+        let rows: String = kinds.iter().map(|kind| {
+            let last = |answers: &std::collections::BTreeMap<String, pushproof::Shown>| answers.get(*kind).map_or_else(|| "never".to_owned(), |s| {
+                let node = s.device.rsplit('/').next().unwrap_or("");
+                format!("{} ago, {}", crate::render::ago_words((now - s.at).max(0.0) as u64), crate::render::esc(node))
+            });
+            let (phone, other) = (last(&book.phone), last(&book.shown));
+            let way = if !reaching.contains(kind) { "held for the digest" }
+                else if chosen == Some("none") { "nowhere" }
+                else if !fleetd_infra::parts::phone_ntfy(chosen) { "web" }
+                else if !web { "ntfy" }
+                else if chosen == Some(pushproof::PROVEN) && book.proven(kind, now, days) { "web, ntfy if not shown" }
+                else { "web and ntfy" };
+            format!("<tr><td><code>{}</code></td><td>{phone}</td><td>{other}</td><td>{way}</td></tr>", crate::render::esc(kind))
+        }).collect();
+        format!("<h2>Messages by kind</h2><div class=\"scroll\"><table class=\"cols\"><tr><th>Kind</th><th>A phone showed</th><th>Another device showed</th><th>Goes by</th></tr>{rows}</table></div>\
+            <p class=\"notice\">Only a phone's answer counts as proof. A computer's proves nothing for the phone.</p>")
     }
 
     // -- sending --------------------------------------------------------------------------------
@@ -344,16 +401,16 @@ impl PushHub {
     /// A card landed on On You: `{"card":"ID"}` is the whole payload; the worker shows only
     /// "A card is waiting on you." and builds the link itself, so a push can never send the owner
     /// anywhere but `/on-you?card=`.
-    pub fn send_card(&self, card_id: &str) -> Result<(), String> {
+    pub fn send_card(&self, card_id: &str, id: &str, kind: &str) -> Result<(), String> {
         if !card_id_ok(card_id) {
             return Err("the card id is not one the phone's worker opens".to_owned());
         }
-        self.send(&json!({"card": card_id}))
+        self.send(&json!({"card": card_id, "id": id, "kind": kind}))
     }
 
     /// An alarm no card stands for: `{"alarm":"its title"}`, which the worker shows; the link is `/on-you`.
-    pub fn send_alarm(&self, title: &str) -> Result<(), String> {
-        self.send(&json!({"alarm": title.chars().take(200).collect::<String>()}))
+    pub fn send_alarm(&self, title: &str, id: &str, kind: &str) -> Result<(), String> {
+        self.send(&json!({"alarm": title.chars().take(200).collect::<String>(), "id": id, "kind": kind}))
     }
 
     /// Every device at once, each under its own curl bound. Ok when one push service took it; else why each refused,
@@ -649,24 +706,24 @@ mod tests {
     fn subscribe_renew_remove_round_trip() {
         let (_s, _g, hub) = hub();
         let ep = "https://fcm.googleapis.com/fcm/send/dev1";
-        let (status, body) = hub.handle_post("owner/phone", &fields(subscribe_body(ep)));
+        let (status, body) = hub.handle_post("owner/phone", false, &fields(subscribe_body(ep)));
         assert_eq!((status, body["ok"].as_bool()), (200, Some(true)));
         // renew knows THIS device's row, never another's, and adds nothing.
-        assert_eq!(hub.handle_post("owner/phone", &fields(json!({"action":"renew","endpoint":ep})) ).1["known"], json!(true));
-        assert_eq!(hub.handle_post("owner/laptop", &fields(json!({"action":"renew","endpoint":ep})) ).1["known"], json!(false));
+        assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"renew","endpoint":ep})) ).1["known"], json!(true));
+        assert_eq!(hub.handle_post("owner/laptop", false, &fields(json!({"action":"renew","endpoint":ep})) ).1["known"], json!(false));
         assert_eq!(hub.read_rows().len(), 1);
         // the same endpoint again updates the row, still one row.
         let mut again = subscribe_body(ep);
         again["installed"] = json!(false);
-        assert_eq!(hub.handle_post("owner/phone", &fields(again)).0, 200);
+        assert_eq!(hub.handle_post("owner/phone", false, &fields(again)).0, 200);
         assert_eq!(hub.read_rows().len(), 1);
         assert_eq!(hub.read_rows()[0].device, "owner/phone");
         assert!(!hub.read_rows()[0].installed);
         // remove is ok when already gone too.
-        assert_eq!(hub.handle_post("owner/phone", &fields(json!({"action":"remove","endpoint":ep}))).0, 200);
-        assert_eq!(hub.handle_post("owner/phone", &fields(json!({"action":"remove","endpoint":ep}))).0, 200);
+        assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"remove","endpoint":ep}))).0, 200);
+        assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"remove","endpoint":ep}))).0, 200);
         assert!(hub.read_rows().is_empty());
-        assert_eq!(hub.handle_post("owner/phone", &fields(json!({"action":"renew","endpoint":ep}))).1["known"], json!(false));
+        assert_eq!(hub.handle_post("owner/phone", false, &fields(json!({"action":"renew","endpoint":ep}))).1["known"], json!(false));
     }
 
     #[test]
@@ -680,7 +737,7 @@ mod tests {
             json!({"action":"explode","endpoint":ep}),
             json!({"action":"subscribe","endpoint":"https://evil.example.com/x","keys":{"p256dh":webpush::b64u(&[4u8;65]),"auth":"eA"}}),
         ] {
-            assert_eq!(hub.handle_post("owner/phone", &fields(bad)).0, 400);
+            assert_eq!(hub.handle_post("owner/phone", false, &fields(bad)).0, 400);
         }
         assert!(hub.read_rows().is_empty());
     }
@@ -688,7 +745,7 @@ mod tests {
     #[test]
     fn the_store_file_is_private_and_atomic() {
         let (state, _g, hub) = hub();
-        hub.handle_post("owner/phone", &fields(subscribe_body("https://fcm.googleapis.com/x")));
+        hub.handle_post("owner/phone", false, &fields(subscribe_body("https://fcm.googleapis.com/x")));
         let path = state.0.join(STORE_FILE);
         let meta = fs::metadata(&path).unwrap();
         #[cfg(unix)]
@@ -758,17 +815,17 @@ mod tests {
     #[test]
     fn send_card_is_off_until_enabled_and_says_why() {
         let (_s, global, hub) = hub();
-        hub.handle_post("owner/phone", &fields(subscribe_body("https://fcm.googleapis.com/x")));
+        hub.handle_post("owner/phone", false, &fields(subscribe_body("https://fcm.googleapis.com/x")));
         // push_enabled absent/false: nothing is sent (and nothing can reach the network in a test).
         assert!(!hub.ready());
-        assert!(hub.send_card("card-1").is_err());
+        assert!(hub.send_card("card-1", "i", "decision").is_err());
         // enabled but the device has no live session: skipped.
         fs::write(global.0.join("settings.json"), br#"{"console.push_enabled":true}"#).unwrap();
         assert!(!hub.ready());
-        assert_eq!(hub.send_card("card-1"), Err("no signed-in owner device is subscribed".to_owned()));
+        assert_eq!(hub.send_card("card-1", "i", "decision"), Err("no signed-in owner device is subscribed".to_owned()));
         // a settings file that does not read is said, not taken for off.
         fs::write(global.0.join("settings.json"), b"{").unwrap();
-        assert!(hub.ready() && hub.send_card("card-1").is_err());
+        assert!(hub.ready() && hub.send_card("card-1", "i", "decision").is_err());
         assert_eq!(hub.read_rows().len(), 1, "a skipped send deletes nothing");
     }
 
@@ -782,7 +839,7 @@ mod tests {
         let (state, global, hub) = hub();
         let enrolled = br#"{"console.push_enabled":true,"console.owner_devices":["owner/phone"],"console.owner_logins":[],"console.worker_devices":["build/worker"]}"#;
         fs::write(global.0.join("settings.json"), enrolled).unwrap();
-        hub.handle_post("owner/phone", &fields(subscribe_body("https://fcm.googleapis.com/x")));
+        hub.handle_post("owner/phone", false, &fields(subscribe_body("https://fcm.googleapis.com/x")));
         // The session half: a live bound session for the device, minted the way sign-in does.
         sessions::SessionStore::open(&state.0, 3600, 8)
             .mint_bound("cookie".into(), "owner/phone")

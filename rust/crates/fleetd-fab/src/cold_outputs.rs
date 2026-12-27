@@ -8,10 +8,10 @@
 //!    - Untrusted disks (`one_copy: false`) require >= 2 independent replicas (distinct hosts or kernel `st_dev`).
 //!    - Every target volume enforces its configured `keep_free_gb` floor before and after copy.
 //!    - Verified cold location(s) are durably committed to `FabStore` AND verified by durable read-back from the
-//!   underlying store AND verified by live read-back from every required cold replica.
+//!      underlying store AND verified by live read-back from every required cold replica.
 //!    - Retirement runs under the fast output directory's exclusive lock (`lock_dir`), rechecking attempt, manifest,
-//!   holds (`.fab-keep`, `.fab-gate-authority`, `socket-retained`, live claim, mounts), receipt (`.fab-fetched`),
-//!   and unchanged tree fingerprint.
+//!      holds (`.fab-keep`, `.fab-gate-authority`, `socket-retained`, live claim, mounts), receipt (`.fab-fetched`),
+//!      and unchanged tree fingerprint.
 //!    - ANY failure keeps fast storage untouched (fail closed).
 
 use crate::node_gc::NodeGcPolicy;
@@ -386,6 +386,13 @@ fn parse_pax(data: &[u8]) -> (Option<String>, Option<String>, Option<u64>) {
         pos += rec_len;
     }
     (path, linkpath, size)
+}
+
+/// The bytes of the archive's first entry: the manifest, where `REMOTE_ARTIFACTS_TAR_SH` puts it.
+pub(crate) fn first_tar_entry(tar: &[u8]) -> Result<&[u8], FabError> {
+    let cut = || FabError::bad_request("truncated tar archive");
+    let size = usize::try_from(parse_octal_or_base256(tar.get(124..136).ok_or_else(cut)?)?).map_err(|_| cut())?;
+    tar.get(512..).and_then(|body| body.get(..size)).ok_or_else(cut)
 }
 
 /// Verify a streamed artifact tar against `expected_manifest_sha`, `expected_job_id`, `expected_att_id`,

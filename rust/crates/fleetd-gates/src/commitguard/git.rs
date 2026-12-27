@@ -11,6 +11,7 @@ pub const SYMLINK: &[u8] = b"120000";
 
 /// One git call's answer: rc (None when it missed the deadline), stdout, stderr.
 pub struct Out {
+    /// git's exit status, or None when the call could not be made at all (an exec failure): NOT a verdict.
     pub rc: Option<i32>,
     pub out: Vec<u8>,
     pub err: Vec<u8>,
@@ -73,6 +74,18 @@ impl Repo {
 
     pub(super) fn git_within(&self, args: &[&str], timeout: Duration) -> Out {
         self.git_bounded(args, None, &[], usize::MAX, timeout)
+    }
+
+    /// One git read with an environment overlay laid over the caller's, for a value read off the repository's own
+    /// config (an `--local` read the caller's environment must not answer for; `GIT_CONFIG`, which turns `--local`
+    /// into an error git gives every key, is dropped).
+    pub(super) fn git_local(&self, args: &[&str]) -> Out {
+        let mut repo = self.clone();
+        repo.env.push(("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()));
+        repo.env.push(("GIT_CONFIG_SYSTEM".into(), "/dev/null".into()));
+        repo.env.push(("GIT_CONFIG_NOSYSTEM".into(), "1".into()));
+        repo.env.push(("GIT_ALLOW_PROTOCOL".into(), "file:ssh".into()));
+        repo.git_read(args, None, &["GIT_CONFIG"], usize::MAX)
     }
 
     pub(super) fn git_read(&self, args: &[&str], stdin: Option<&[u8]>, drop: &[&str], max_bytes: usize) -> Out {

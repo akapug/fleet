@@ -20,11 +20,11 @@ pub fn register_dir(root: &Path, front: &str, seats: &str) -> PathBuf {
 /// setting, and that seat must not lose its passes. What does not read counts as Orca, so a pass never rests by mistake.
 pub fn orca_used(state_root: &Path) -> bool {
     let set = crate::settings::file_values(state_root);
-    let word = |key: &str, unset: &'static str| set.get(key).and_then(Value::as_str).unwrap_or(unset).to_owned();
-    if is_orca(word("seats.pane_host", "").trim()) {
+    let view = fleetd_infra::settings_read::ShippedView::fleet(&set);
+    if is_orca(view.text("seats.pane_host").trim()) {
         return true;
     }
-    let dir = match std::fs::read_dir(register_dir(state_root, &word("planner.front_seats_dir", "fleetd-front/seats"), &word("planner.seats_dir", "seats"))) {
+    let dir = match std::fs::read_dir(register_dir(state_root, &view.text("planner.front_seats_dir"), &view.text("planner.seats_dir"))) {
         Ok(dir) => dir,
         Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
     };

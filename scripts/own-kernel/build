@@ -1,0 +1,55 @@
+#!/bin/bash
+# own-kernel and the libraries it needs, from their sources.
+#   build fetch DIR    needs the network: the pinned sources into DIR (about 350 MB)
+#   build make DIR OUT no network: builds what fetch left in DIR and writes OUT/own-kernel-VERSION-x86_64.tar.zst
+#   build install DIR [PREFIX]   fetch, make, unpack under PREFIX (~/.local/lib/own-kernel, which a job sees) and link ~/.local/bin/own-kernel
+# light-modes: fetch
+# Needs an x86-64 Linux with git, curl, zstd, a C compiler and Rust with the target x86_64-unknown-linux-musl.
+set -euo pipefail
+LIBKRUN=2.0.0 LIBKRUN_COMMIT=35010041be248e17d662730b1869d249151918e2          # github.com/containers/libkrun, Apache-2.0
+FW=6.1.1 FW_SHA256=bbe49a97488feeda3fbec9fed5cac2193ee022e352ab2745f709ed64d5d622db   # its guest kernel, github.com/containers/libkrunfw
+VERSION=$LIBKRUN-1        # the last number is ours: raise it with own-kernel.c
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+say() { echo "own-kernel build: $*" >&2; }
+
+fetch() {
+  mkdir -p "$1"; cd "$1"
+  if [ ! -d libkrun ]; then git -c advice.detachedHead=false clone -q --depth 1 --branch "v$LIBKRUN" https://github.com/containers/libkrun libkrun; fi
+  [ "$(git -C libkrun rev-parse HEAD)" = "$LIBKRUN_COMMIT" ] || { say "tag v$LIBKRUN is not commit $LIBKRUN_COMMIT: nothing is built from it"; exit 1; }
+  [ -d libkrun/vendor ] || (cd libkrun && cargo vendor --locked --sync init/init-binary/Cargo.toml vendor >vendor.log 2>&1) || { tail -5 libkrun/vendor.log >&2; exit 1; }
+  [ -e krunfw.tgz ] || curl -fsSL -o krunfw.tgz "https://github.com/containers/libkrunfw/releases/download/v$FW/libkrunfw-x86_64.tgz"
+  echo "$FW_SHA256  krunfw.tgz" | sha256sum -c --quiet || { say "libkrunfw $FW has another checksum than the pinned one: nothing is built from it"; exit 1; }
+}
+
+make_it() {
+  from=$(cd "$1" && pwd); mkdir -p "$2"; out=$(cd "$2" && pwd); work=$(mktemp -d "${FAB_JOB_SCRATCH:-${TMPDIR:-/tmp}}/own-kernel-build.XXXXXX")
+  trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
+  echo "$FW_SHA256  $from/krunfw.tgz" | sha256sum -c --quiet
+  cp -r "$from/libkrun" "$work/src"; chmod -R u+w "$work/src"; cd "$work/src"
+  mkdir -p .cargo
+  printf '[source.crates-io]\nreplace-with="v"\n[source.v]\ndirectory="%s/vendor"\n[net]\noffline=true\n[target."cfg(target_env = \\"musl\\")"]\nrustflags = ["--cfg", "musl_v1_2_3"]\n' "$PWD" > .cargo/config.toml
+  unset CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET_DIR; CARGO_TARGET_DIR=$PWD/target make -j"$(nproc)" >"$work/log" 2>&1 || { tail -40 "$work/log" >&2; exit 1; }
+  d=$work/own-kernel-$VERSION; mkdir "$d"
+  cp target/release/libkrun.so.$LIBKRUN "$d/libkrun.so.2"; cp target/release/libkrun_init.so.0.1.0 "$d/libkrun_init.so.0"; strip "$d"/*.so.*
+  tar -xzf "$from/krunfw.tgz" -C "$work"; cp "$(find "$work" -name "libkrunfw.so.$FW" -type f)" "$d/libkrunfw.so.6"
+  cp LICENSE "$d/LICENSE-libkrun"
+  echo "libkrunfw.so.6 holds a Linux kernel (GPL-2.0); its source: https://github.com/containers/libkrunfw/releases/tag/v$FW" > "$d/NOTICE"
+  # libkrun opens libkrunfw by name, so the folder must be the old kind of run path, which reaches a library's own libraries.
+  cc -O2 -Wall -DVERSION="\"$VERSION\"" -Iinclude -o "$d/own-kernel" "$here/own-kernel.c" "$d/libkrun.so.2" "$d/libkrun_init.so.0" -pthread -Wl,--disable-new-dtags,-rpath,'$ORIGIN'
+  chmod 755 "$d" "$d"/*; chmod 644 "$d/NOTICE" "$d/LICENSE-libkrun"
+  f=$out/own-kernel-$VERSION-x86_64.tar.zst
+  tar -C "$work" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - "own-kernel-$VERSION" | zstd -q -19 -f -o "$f"
+  (cd "$out" && sha256sum "${f##*/}")
+}
+
+case ${1-} in
+  fetch) [ $# = 2 ] || { sed -n 2,5p "$0"; exit 2; }; fetch "$2" ;;
+  make) [ $# = 3 ] || { sed -n 2,5p "$0"; exit 2; }; make_it "$2" "$3" ;;
+  install)
+    [ $# -ge 2 ] || { sed -n 2,5p "$0"; exit 2; }
+    to=${3:-$HOME/.local/lib/own-kernel}; (fetch "$2"); (make_it "$2" "$2/out")
+    mkdir -p "$to" "$HOME/.local/bin"; zstd -dc "$2/out/own-kernel-$VERSION-x86_64.tar.zst" | tar -xf - -C "$to"
+    ln -sfn "$to/own-kernel-$VERSION/own-kernel" "$HOME/.local/bin/own-kernel"; "$HOME/.local/bin/own-kernel" --version
+    "$HOME/.local/bin/own-kernel" -- true && say "it runs: fab test --require probe=own-kernel -- CMD" ;;
+  *) sed -n 2,5p "$0"; exit 2 ;;
+esac

@@ -16,11 +16,13 @@ pub mod laneend;
 pub mod lanefill;
 pub mod lanespawn;
 pub mod liveseen;
+pub mod lookrun;
 pub mod offer;
 pub mod placebook;
 pub mod pushretry;
 pub mod notwhole;
 pub mod ownerwait;
+pub mod planparts;
 pub mod rowclock;
 pub mod saiddone;
 pub mod standdownwatch;
@@ -46,7 +48,8 @@ fn values_cache() -> &'static Mutex<Vec<ValuesEntry>> {
 
 /// The state root's flat settings (`<root>/settings.json`, the file `crate::settings` reads), read live with a
 /// racy-clean stat cache (16 roots max, skipping re-reads when `(dev, ino, len, mtime, ctime)` is unchanged and at
-/// least 2 s old, mirroring `fleetd_planner::settings::Settings::load`). An absent file, or a whole file that does not
+/// least 2 s old, mirroring `fleetd_planner::settings::Settings::load`). A list kept as `{add, drop}` and a keyed list are
+/// merged over the shipped words, once per read of the file, as `fleet settings get` answers them. An absent file, or a whole file that does not
 /// read (unreadable, not JSON, not an object), is every default; a bad value is the knob reader's to refuse.
 pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
     use std::os::unix::fs::MetadataExt;
@@ -71,7 +74,14 @@ pub fn values_arc(root: &Path) -> Arc<Map<String, Value>> {
         }
     }
     match fleetd_infra::fs::read_regular(&path).map(|b| fleetd_infra::json::decode::<Value>(&b)) {
-        Ok(Ok(Value::Object(map))) => {
+        Ok(Ok(Value::Object(mut map))) => {
+            // `[]` switches the brief gate off (`brief::tier_brief_words`); the keyed merge would answer it with the shipped rows.
+            let briefs = crate::brief::TIER_BRIEFS_KEY;
+            let gate_off = map.get(briefs).and_then(Value::as_array).is_some_and(Vec::is_empty);
+            crate::settings::by_word(&mut map);
+            if gate_off {
+                map.insert(briefs.to_owned(), Value::Array(Vec::new()));
+            }
             let doc = Arc::new(map);
             if let Some((stamp, true)) = stat {
                 let mut held = values_cache().lock().unwrap_or_else(|e| e.into_inner());

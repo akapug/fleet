@@ -4,7 +4,7 @@ pub(crate) const KEPT_IN: &str = "run/seat-refusals.jsonl";
 
 /// What a refusal's words hold (in small letters), and what the page says for it. The first that matches is said.
 const KNOWN: &[(&[&str], &str)] = &[
-    (&["resting"], "it is resting. End its rest on its page, then press Resume"),
+    (&["resting"], "it is at rest. End its rest on its page, then press Resume"),
     (&["is already live"], "it is already running. Relaunch restarts it"),
     (&["at or over the"], "its saved session is too full to open again. Ask an agent to fold it first"),
     (&["holds no conversation"], "its saved session is gone, so it cannot pick up where it left off. Ask an agent to start it fresh"),
@@ -59,7 +59,7 @@ mod tests {
     #[test]
     fn a_known_refusal_says_why_and_what_to_do() {
         let (said, keep) = plain("fleet seat resume: REFUSED - seat-a is RESTING; end the rest first; no session was started", false);
-        assert!(said.contains("it is resting") && said.contains("End its rest") && !keep, "{said}");
+        assert!(said.contains("it is at rest") && said.contains("End its rest") && !keep, "{said}");
         let (said, _) = plain("fleet seat resume: REFUSED - seat-a is already live (its process runs)", false);
         assert!(said.contains("already running"), "{said}");
     }

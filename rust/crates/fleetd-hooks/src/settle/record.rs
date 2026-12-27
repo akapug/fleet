@@ -275,7 +275,7 @@ pub(super) fn coord_write(verb: &str, sub: Option<&str>) -> bool {
         "task" => &["add", "claim", "release", "handoff", "update", "close", "comment", "standdown", "takeover"],
         "store" => &[
             "add", "revise", "supersede", "retire", "retract", "rescope", "keywords", "gates", "gloss", "evidence",
-            "confirm", "reject", "xrev-clear", "demote",
+            "confirm", "reject", "xrev-clear", "demote", "share",
         ],
         "dispatch" => &["send", "add", "verdict", "verify", "cancel", "rebind", "retip", "hold", "release", "attach-task"],
         "reflex" => &["add", "retire", "rescope"],
@@ -366,7 +366,7 @@ const READONLY_GIT_SUBS: &[&str] = &[
     "version", "ls-remote",
 ];
 const READONLY_FLEET_SUBS: &[&str] = &[
-    "q", "chat", "task", "hooks", "status", "now", "capacity", "settings", "store", "decide", "meld", "health",
+    "q", "chat", "dm", "task", "hooks", "status", "now", "capacity", "settings", "store", "decide", "meld", "health",
     "pieces", "version", "--help", "-h",
 ];
 const READONLY_FAB_SUBS: &[&str] = &["status", "job", "jobs", "task", "queue", "nodes", "version", "--help", "-h"];
@@ -772,15 +772,37 @@ fn readonly_bash(env: &Env<'_>, cmd: &str, cache: &mut Option<Vec<shell::Command
     if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
         return false;
     }
-    let assistant: Vec<&str> = env
-        .setting("assistant.command")
+    let (assistant_prog, assistant_sub) = assistant_words(env.settings);
+    let cmds = cached_commands(env, cmd, cache);
+    !cmds.is_empty() && cmds.iter().all(|c| readonly_command(c, assistant_prog, assistant_sub))
+}
+
+fn assistant_words(settings: &BTreeMap<String, Value>) -> (Option<&str>, Option<&str>) {
+    let assistant: Vec<&str> = settings
+        .get("assistant.command")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    let assistant_prog = assistant.first().copied();
-    let assistant_sub = assistant.get(1).copied();
-    let cmds = cached_commands(env, cmd, cache);
-    !cmds.is_empty() && cmds.iter().all(|c| readonly_command(c, assistant_prog, assistant_sub))
+    (assistant.first().copied(), assistant.get(1).copied())
+}
+
+/// Standalone fail-closed check for callers outside `settle::record` (such as [`crate::editcheck`]): true only when
+/// `shell::read` parses `cmd` completely (`unread.is_none()`) with no substitutions or file redirects and every
+/// simple command is in the allowlisted read-only set.
+pub(crate) fn is_readonly_bash(settings: &BTreeMap<String, Value>, cmd: &str) -> bool {
+    if cmd.is_empty() || cmd.contains('`') || cmd.contains("$(") || cmd.contains("<(") || cmd.contains(">(") {
+        return false;
+    }
+    let depth = settings.get("judge.max_depth").and_then(Value::as_u64).unwrap_or(4) as usize;
+    let parsed = shell::read(cmd, None, &BTreeMap::new(), depth);
+    if parsed.unread.is_some() || parsed.commands.is_empty() {
+        return false;
+    }
+    let (assistant_prog, assistant_sub) = assistant_words(settings);
+    parsed
+        .commands
+        .iter()
+        .all(|c| c.origin != "remote" && readonly_command(c, assistant_prog, assistant_sub))
 }
 
 fn mark_worktree_mutated(cache_root: &str) {

@@ -197,6 +197,18 @@ impl Reds {
         self.clocks.of(test)?.last_red.as_deref()
     }
 
+    /// How often it was red since its last pass, on whichever heads: one landing after the other does not begin the count anew.
+    pub fn fails(&self, test: &TestId) -> u32 {
+        self.clocks.of(test).map_or(0, |c| c.red_fails())
+    }
+
+    /// Whether it was red on the very head where a hunt of it proves: a pass there by luck is no cure. On a newer one it would
+    /// close the red.
+    pub fn is_red_where_proven(&self, red: &Red) -> bool {
+        let listed = self.listed.as_ref().and_then(|c| self.clocks.head(c)).filter(|h| *h >= red.first_red.head);
+        self.last(&red.test).is_some_and(|last| last.head >= listed.unwrap_or(self.newest))
+    }
+
     /// Whether main's newest head is asked before a hunt. Not where it was red there already, nor when it passed there and came
     /// back red, nor when its change is known and stays on main.
     pub fn asks_main_first(&self, red: &Red) -> bool {
@@ -255,7 +267,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=6 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }));
         }
         say(Event::Listed { place: place(6), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let words = |p: &Proof| {
@@ -311,7 +323,7 @@ mod tests {
         let say = |e: Event| log.append(1, e).unwrap();
         for n in 1..=3 {
             let touched = Touched::default();
-            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None }));
+            say(Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }));
         }
         say(Event::Listed { place: place(3), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] });
         let red = |n: u64| {

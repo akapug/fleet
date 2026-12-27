@@ -112,7 +112,8 @@ impl BoardCache {
             guard.failed.clone()
         };
         let (cache, op) = (self.clone(), Arc::clone(op));
-        let _ = std::thread::Builder::new().name("console-cap-board".into()).spawn(move || cache.get_or_refresh(&op, ttl_s));
+        let _ = std::thread::Builder::new().name("console-cap-board".into())
+            .spawn(move || fleetd_infra::dutyio::fold("console-cap-board", || cache.get_or_refresh(&op, ttl_s)));
         Err(failed.unwrap_or_else(|| BEING_READ.into()))
     }
 

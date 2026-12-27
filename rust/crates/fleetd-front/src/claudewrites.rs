@@ -245,7 +245,9 @@ fn number_text(v: &Py) -> String {
 fn read_compaction(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
     let Some(doc) = settings_doc(cdir) else { return ("UNKNOWN".into(), "UNKNOWN".into()) };
     let held = !matches!(doc.get("autoCompactEnabled"), Some(Py::Bool(false)));
-    let want = ctx.setting_bool("seatconfig.auto_compact_enabled").unwrap_or(false);
+    let want = ctx
+        .setting_bool("seatconfig.auto_compact_enabled")
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("seatconfig.auto_compact_enabled"));
     (
         if held { "on" } else { "off" }.into(),
         if held == want { "observed match" } else { "observed different" }.into(),
@@ -505,7 +507,9 @@ fn read_budget(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
 
 fn read_retention(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
     let Some(doc) = settings_doc(cdir) else { return ("UNKNOWN".into(), "UNKNOWN".into()) };
-    let want = ctx.setting_i64("corpus.claude_cleanup_days").unwrap_or(0) as f64;
+    let want = ctx
+        .setting_i64("corpus.claude_cleanup_days")
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_i64("corpus.claude_cleanup_days")) as f64;
     let Some(held) = doc.get("cleanupPeriodDays").filter(|v| !matches!(v, Py::Null)) else {
         return ("absent".into(), "observed different".into());
     };
@@ -1033,8 +1037,8 @@ const OUTSIDE: &[OutsideDef] = &[
     },
     OutsideDef {
         place: Place::In("seats.vendor_cli_skills_home", "skills"),
-        when: "an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills",
-        undo: "`rm {path}` if it is a link into `~/.fleet`",
+        when: "an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills; where Codex made that folder itself, one link a skill inside it",
+        undo: "`rm {path}` if it is a link into `~/.fleet`, else `find {path} -maxdepth 1 -lname '*/.fleet/*' -delete`",
         off: None,
     },
     OutsideDef {
@@ -1046,7 +1050,7 @@ const OUTSIDE: &[OutsideDef] = &[
     OutsideDef {
         place: Place::At("<project>/.git/config"),
         when: "`fleet projects add --apply`, and each lane an agent claims",
-        undo: "`fleet projects forget NAME --apply` before you remove Fleet; after it `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch",
+        undo: "`fleet projects forget NAME --apply` before you remove Fleet: it takes its lines `fab.trunkRef` and `fab.trunkRemote` out, or puts back what stood there before; `git branch -D lane/NAME` takes a lane's lines out with its branch",
         off: None,
     },
     OutsideDef {

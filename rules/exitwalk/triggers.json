@@ -1142,13 +1142,26 @@
             "herdr": [
               [
                 "pane",
-                "send"
+                "send-text"
               ],
               [
                 "pane",
-                "type"
+                "send-keys"
               ],
               [
+                "pane",
+                "run"
+              ],
+              [
+                "agent",
+                "prompt"
+              ],
+              [
+                "agent",
+                "send-keys"
+              ],
+              [
+                "agent",
                 "send"
               ]
             ]
@@ -1161,9 +1174,7 @@
               "--text",
               "-t"
             ],
-            "herdr": [
-              "--text"
-            ]
+            "herdr": []
           },
           "submits": {
             "tmux": [
@@ -1176,7 +1187,10 @@
               "--enter"
             ],
             "herdr": [
-              "--enter"
+              "Enter",
+              "enter",
+              "run",
+              "prompt"
             ]
           },
           "targets": {
@@ -1188,10 +1202,7 @@
               "--id",
               "--pane"
             ],
-            "herdr": [
-              "--pane",
-              "-p"
-            ]
+            "herdr": []
           },
           "grammar": {
             "tmux": {

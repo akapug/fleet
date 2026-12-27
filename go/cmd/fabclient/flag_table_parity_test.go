@@ -242,7 +242,7 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 		"job":       flagsOf(filepath.Join(fabcDir, "main.go"), "cmdJobWaiting", "resizeFields", "dropNoopJSON"),
 		"status":    flagsOf(filepath.Join(fabcDir, "read.go"), "cmdStatus"),
 		"capacity":  flagsOf(filepath.Join(fabcDir, "read.go"), "cmdCapacity"),
-		"nodes":     flagsOf(filepath.Join(fabcDir, "oldforms.go"), "cmdNodes"),
+		"nodes":     flagsOf(filepath.Join(fabcDir, "oldforms.go"), "cmdNodes", "listNodes"),
 		"whoami":    flagsOf(filepath.Join(fabcDir, "nodes.go"), "nodeBinding"),
 		"tail":      flagsOf(filepath.Join(fabcDir, "read.go"), "cmdTail"),
 		"kill":      flagsOf(filepath.Join(fabcDir, "oldforms.go"), "cmdOldForm"),
@@ -418,5 +418,16 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 	fcJobVerbs := subverbs(filepath.Join(fcDir, "main.go"), "cmdJob")
 	if miss := diff(fabcJobVerbs, fcJobVerbs); len(miss) > 0 {
 		t.Errorf("verb \"job\": cmd/fabc sub-verbs missing from go/cmd/fabclient: %v", miss)
+	}
+
+	helpBytes, err := os.ReadFile(filepath.Join(fabcDir, "nodes.go"))
+	if err != nil {
+		t.Fatalf("read cmd/fabc/nodes.go: %v", err)
+	}
+	help := string(helpBytes)
+	for _, fl := range doc.Verbs["test"].Both {
+		if isLongFlag(fl) && !strings.Contains(help, fl) {
+			t.Errorf("verb \"test\": fabflags.json both lists %s, which the job-flags help never names", fl)
+		}
 	}
 }

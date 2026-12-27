@@ -88,7 +88,7 @@ for K in "$@"; do
   G=; [ -r "$L/$K.cgroup" ] && read -r G < "$L/$K.cgroup" 2>/dev/null
   A=0
   if [ -n "$G" ] && [ -r "$G/cgroup.events" ]; then
-    while read -r W1 V; do [ "$W1" = populated ] && [ "$V" = 1 ] && A=1 && break; done < "$G/cgroup.events" 2>/dev/null
+    while read -r W1 V; do [ "$W1" = populated ] && [ "$V" = 1 ] && A=1 && break; done 2>/dev/null < "$G/cgroup.events"
   fi
   S=-; [ -r "$L/$K.phase" ] && read -r S < "$L/$K.phase" 2>/dev/null
   EXPECT=
@@ -103,7 +103,7 @@ for K in "$@"; do
   fi
   MEMUSED=
   if [ "$E" = - ] && [ "$A" = 1 ] && [ -n "$G" ] && _fab_jobmem "$G"; then MEMUSED="memused-v1 $JM "; fi
-  M=-; D=-; SCRATCH_TARGET=; HOTDISK=; DOCKER=; SLOT=; COST=; STOPPED=; KINDS=; TMPUSE=; OOM=; INCR=; CARGO=; VIEW=
+  M=-; D=-; SCRATCH_TARGET=; HOTDISK=; DOCKER=; SLOT=; COST=; STOPPED=; KINDS=; TMPUSE=; OOM=; INCR=; CARGO=; VIEW=; PIDSMAX=
   if [ "${E:--}" != - ]; then
     # Its command's CPU microseconds as it ended (REMOTE_RUN_SH EXIT_COST_SH): cost-v1 <usec>.
     if [ -r "$L/$K.cost" ]; then
@@ -185,6 +185,13 @@ for K in "$@"; do
         case "$VP" in ''|*[!A-Za-z0-9._/+@:,?-]*) ;; *) [ -z "$VX" ] && VIEW="view-v1 $VU $VW $VB $VP ";; esac;;
       esac
     fi
+    # The job's cgroup met its task bound (REMOTE_RUN_SH _fab_pids_end): pidsmax-v1 <limit> <events>.
+    if [ -r "$L/$K.pidsmax" ]; then
+      PL=; PE=; PX=; read -r -n 64 PL PE PX < "$L/$K.pidsmax" 2>/dev/null
+      case "$PL:$PE" in :*|*:|*[!0-9:]*) ;; *)
+        [ -z "$PX" ] && [ "${#PL}" -le 19 ] && [ "${#PE}" -le 19 ] && [ "$PE" -gt 0 ] && PIDSMAX="pidsmax-v1 $PL $PE ";;
+      esac
+    fi
     if [ -e "$L/$K.docker" ]; then
       DR=; DB=; EXTRA=; read -r -n 64 DR DB EXTRA < "$L/$K.docker" 2>/dev/null
       case "$DR" in ''|*[!0-9]*) DR=-;; esac
@@ -196,8 +203,8 @@ for K in "$@"; do
     fi
   fi
   Y=-; [ -r "$L/$K.python" ] && read -r Y < "$L/$K.python" 2>/dev/null
-  printf '%s %s %s %s %s %s 0 0 0 - - - lifecycle-v1 - - resources-v1 %s %s absence-v1 0 %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
-    "$K" "$CL" "${E:--}" "${G:--}" "$A" "${S:--}" "$M" "$D" "$DOCKER" "$EXPECT" "$WRITTEN" "$MEMUSED" "$SCRATCH_TARGET" "$HOTDISK" "$SLOT" "$COST" "$STOPPED" "$KINDS" "$TMPUSE" "$OOM" "$INCR" "$CARGO" "$VIEW" "${Y:--}"
+  printf '%s %s %s %s %s %s 0 0 0 - - - lifecycle-v1 - - resources-v1 %s %s absence-v1 0 %s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n' \
+    "$K" "$CL" "${E:--}" "${G:--}" "$A" "${S:--}" "$M" "$D" "$DOCKER" "$EXPECT" "$WRITTEN" "$MEMUSED" "$SCRATCH_TARGET" "$HOTDISK" "$SLOT" "$COST" "$STOPPED" "$KINDS" "$TMPUSE" "$OOM" "$INCR" "$CARGO" "$VIEW" "$PIDSMAX" "${Y:--}"
 done
 "#;
 
@@ -214,8 +221,8 @@ _fab_jobmem() {
   local X= FB= W1 V
   JM=; JS=
   [ -r "$1/memory.current" ] && [ -r "$1/memory.stat" ] || return 1
-  read -r -n 21 X < "$1/memory.current" 2>/dev/null
-  while read -r W1 V; do case "$W1" in file) FB=$V;; shmem) JS=$V; break;; esac; done < "$1/memory.stat" 2>/dev/null
+  read -r -n 21 X 2>/dev/null < "$1/memory.current"
+  while read -r W1 V; do case "$W1" in file) FB=$V;; shmem) JS=$V; break;; esac; done 2>/dev/null < "$1/memory.stat"
   case "$X" in ''|*[!0-9]*|????????????????????*) return 1;; esac
   case "$FB" in ''|*[!0-9]*|????????????????????*) return 1;; esac
   if [ "$X" -gt "$FB" ]; then JM=$((X - FB)); else JM=0; fi
@@ -237,7 +244,7 @@ _fab_tmpheld() {
   TH=$(( (B - F) * S ))
 }
 _fab_memjob() {
-  local P=0 N=0 T=0 TP= TH= L= S="$(( $4 / 1000 )).$(printf '%03d' $(( $4 % 1000 )))"
+  local P=0 N=0 T=0 TP= TH= L= PK= PV= PM=0 S="$(( $4 / 1000 )).$(printf '%03d' $(( $4 % 1000 )))"
   trap 'exit 0' TERM
   while kill -0 "$3" 2>/dev/null; do
     if _fab_jobmem "$1"; then
@@ -248,6 +255,10 @@ _fab_memjob() {
         L=$JS; [ "$TH" -gt "$T" ] && T=$TH
         printf '%s %s\n' "$T" "$TH" > "$5" 2>/dev/null
       fi
+    fi
+    if [ -n "${7:-}" ] && [ -r "$1/pids.events" ]; then
+      PM=0; while read -r PK PV; do [ "$PK" != max ] || PM=$PV; done 2>/dev/null < "$1/pids.events"
+      case "$PM" in ''|0|*[!0-9]*) ;; *) printf '%s\n' "$PM" > "$7" 2>/dev/null;; esac
     fi
     _fab_nap "$S"
   done
@@ -369,7 +380,14 @@ pub struct TerminalResources {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub cargo: Option<bool>,
     /// What it used of its node outside its list (`view-v1`, crate::job_view); None when nobody watched it.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub view: Option<crate::job_view::Outside>,
+    /// The job's cgroup refused new tasks at its `pids.max` bound (`pidsmax-v1`, the run's `.pidsmax`); None when never met.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub pids_max: Option<PidsMaxHit>,
 }
+
+/// A job's cgroup hit its task bound (`pids.events` `max > 0`), as read before the scope vanished
+/// (`REMOTE_RUN_SH` `_fab_pids_end` or `LocalProcessExecutor`): the effective limit (0 if unread) and event count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PidsMaxHit { pub limit: u64, pub events: u64 }
 
 /// An out-of-memory kill in a job's own scope, as its node read it when the job ended (REMOTE_RUN_SH _fab_oom_end): the
 /// cgroup whose memory limit was met (`box`: the node's own RAM; `job`: the job's own limit) and that limit, the unit that
@@ -480,10 +498,15 @@ pub fn parse_lookup_row(line: &str) -> Option<LookupObservation> {
     let incremental = consume_tag(tail, "incremental-v1", 1).is_some_and(|(_, n)| { tail = n; true });
     let cargo = consume_tag(tail, "cargo-v1", 1).and_then(|(v, n)| { tail = n; match v.first() { Some(&"1") => Some(true), Some(&"0") => Some(false), _ => None } });
     let view = consume_tag(tail, "view-v1", 4).and_then(|(v, n)| { tail = n; crate::job_view::Outside::parse(&v) });
+    let pids_max = consume_tag(tail, "pidsmax-v1", 2).and_then(|(v, n)| {
+        tail = n;
+        let [limit, events] = v.as_slice() else { return None };
+        Some(PidsMaxHit { limit: bytes(limit)?, events: bytes(events).filter(|&e| e > 0)? })
+    });
     let cgroup_empty = fixed[4] == "0";
     let terminal_resources = (fixed[2].parse::<i32>().is_ok()
-        && (memory_bytes.is_some() || scratch_bytes.is_some() || scratch_target.is_some() || hot_disk.is_some() || slot.is_some() || cpu_usec.is_some() || stopped_by.is_some() || !steps.is_empty() || tmp.is_some() || oom.is_some() || incremental || cargo.is_some() || view.is_some()))
-        .then_some(TerminalResources { memory_bytes, scratch_bytes, scratch_target, unmetered, hot_disk, cgroup_empty, slot, cpu_usec, stopped_by, steps, tmp, oom, incremental, cargo, view });
+        && (memory_bytes.is_some() || scratch_bytes.is_some() || scratch_target.is_some() || hot_disk.is_some() || slot.is_some() || cpu_usec.is_some() || stopped_by.is_some() || !steps.is_empty() || tmp.is_some() || oom.is_some() || incremental || cargo.is_some() || view.is_some() || pids_max.is_some()))
+        .then_some(TerminalResources { memory_bytes, scratch_bytes, scratch_target, unmetered, hot_disk, cgroup_empty, slot, cpu_usec, stopped_by, steps, tmp, oom, incremental, cargo, view, pids_max });
     Some(LookupObservation {
         key: fixed[0].to_owned(), state: state.to_owned(), expect_min, written_bytes, memory_used_bytes,
         python: if tail.is_empty() { "-".to_owned() } else { tail.to_owned() }, terminal_resources,
@@ -531,7 +554,7 @@ pub struct NodeRunnerClaims {
 /// holds is out of the node's free RAM already. The rest is held back from the next RAM tmp (`tmp_room_bytes`) and never
 /// from a job's own memory: admission does not read it, so no job waits for another's tmp.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TmpClaim { pub host: String, pub hold_bytes: u64, pub used_bytes: u64 }
+pub struct TmpClaim { pub host: String, pub hold_bytes: u64, pub used_bytes: u64, pub cache: Option<crate::cache_ram::CacheRam> }
 
 fn format_gb(bytes: u64) -> String {
     let gb = bytes as f64 / GIB as f64;
@@ -570,7 +593,7 @@ impl NodeRunnerClaims {
     }
 
     /// Whether `e` is a claim admission on `host` counts (claimed_for_admission).
-    fn claims_on(&self, host: &str, key: &str, e: &MemoryNeedEntry, light: bool) -> bool {
+    pub(crate) fn claims_on(&self, host: &str, key: &str, e: &MemoryNeedEntry, light: bool) -> bool {
         (light || self.policy.memory_claims) && e.host == host && (light || e.need_bytes > e.ask_bytes || self.ramping.contains_key(key))
     }
 
@@ -580,7 +603,7 @@ impl NodeRunnerClaims {
     }
 
     /// What `key`'s claim takes of the compute slice: its need, or for a plain ask what its job holds and has yet to grow.
-    fn claim_whole(&self, key: &str, e: &MemoryNeedEntry, light: bool) -> u64 {
+    pub(crate) fn claim_whole(&self, key: &str, e: &MemoryNeedEntry, light: bool) -> u64 {
         self.ramp_rest(key, e, light).map_or(e.need_bytes, |rest| rest.saturating_add(self.memory_used.get(key).copied().unwrap_or(0)))
     }
 
@@ -646,28 +669,6 @@ impl NodeRunnerClaims {
             Some(b) => room.min(b.saturating_sub(c.whole_bytes)),
             None => room,
         }
-    }
-
-    /// The most a new RAM tmp may take on `host` beside a job of `need_bytes`: what is left of the free RAM past every claim,
-    /// the floor, that job and what the other RAM tmps have yet to write, and of the compute slice past every claim, that job
-    /// and all the other RAM tmps hold or have yet to write. A job in `shown` counts there by what it has shown.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn tmp_room_bytes(&self, host: &str, exclude_key: &str, need_bytes: u64, live_free_bytes: u64, slice_budget_bytes: Option<u64>, floor_bytes: Option<u64>, shown: &crate::job_tmp::Shown) -> u64 {
-        let (c, _, free_need, _) = self.admission_terms(host, exclude_key, need_bytes, slice_budget_bytes, floor_bytes);
-        let (mut whole_less, mut rest_less) = (0u64, 0u64);
-        // A light node holds each job to its cap: that is its claim to the end.
-        for (key, kind_peak) in shown.peaks.iter().filter(|(key, _)| floor_bytes.is_none() && key.as_str() != exclude_key) {
-            let (Some(e), Some(&peak), Some(&used)) = (self.memory_needs.get(key), self.memory_peak.get(key), self.memory_used.get(key)) else { continue };
-            if !self.claims_on(host, key, e, false) { continue; }
-            let counts = (peak / 100).saturating_mul(shown.pct).max(*kind_peak).max(used);
-            whole_less = whole_less.saturating_add(self.claim_whole(key, e, false).saturating_sub(counts));
-            rest_less = rest_less.saturating_add(self.claim_rest(key, e, false).saturating_sub(if self.policy.memory_claims_used { counts - used } else { counts }));
-        }
-        let (free_need, whole) = (free_need.saturating_sub(rest_less), c.whole_bytes.saturating_sub(whole_less));
-        let (hold, rest) = self.tmp.iter().filter(|(key, t)| key.as_str() != exclude_key && t.host == host)
-            .fold((0u64, 0u64), |(hold, rest), (_, t)| (hold.saturating_add(t.hold_bytes.max(t.used_bytes)), rest.saturating_add(t.hold_bytes.saturating_sub(t.used_bytes))));
-        let room = live_free_bytes.saturating_sub(free_need).saturating_sub(rest);
-        slice_budget_bytes.map_or(room, |b| room.min(b.saturating_sub(whole).saturating_sub(need_bytes).saturating_sub(hold)))
     }
 
     /// The free RAM `host` needs for this job when free RAM alone refuses it, with the same terms as
@@ -922,10 +923,10 @@ impl NodeWatchChannel {
     }
 }
 
-fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
+pub(crate) fn shell_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "'\\''")) }
 fn env_sh(node_root: &str) -> String {
     let q = shell_quote(node_root);
-    format!("FABD_LOGIN_HOME=\"$HOME\"\ncase {q} in /*) R={q};; *) R=\"$HOME/\"{q};; esac\nHOME=\"$R/home\"\nmkdir -p \"$HOME/fab/logs\" \"$HOME/fab/out\" \"$R/out\" \"$R/claims\" 2>/dev/null || true\n")
+    format!("FABD_LOGIN_HOME=\"$HOME\"\ncase {q} in /*) R={q};; *) R=\"$HOME/\"{q};; esac\nHOME=\"$R/home\"\n[ ! -d \"$R/tools/bin\" ] || export PATH=\"$R/tools/bin:$PATH\"\nmkdir -p \"$HOME/fab/logs\" \"$HOME/fab/out\" \"$R/out\" \"$R/claims\" 2>/dev/null || true\n")
 }
 pub fn watch_sh(watch_bin: &str) -> String { format!("export FABD_LOGIN_HOME\nexec {} watch \"$HOME/fab/logs\"\n", shell_quote(watch_bin)) }
 
@@ -1388,7 +1389,7 @@ if [ -d "$PS_DIR" ] && [ -r "$PS_DIR" ] && [ -x "$PS_DIR" ]; then
 fi
 printf 'power_ac %s\n' "$PA"
 H="${R:-$HOME}/hot"; [ -e "$H" ] || H="${R:-$HOME}"
-D=-; ! _fab_df "$H" || { read -r S A _ <<<"$REPLY"; D="$S $A"; }; printf 'hot_disk_kb %s\n' "$D"
+D=-; ! _fab_df "$H" || D=$REPLY; printf 'hot_disk_kb %s\n' "$D"
 # The CPUs held apart for bookings of fixed cores: the hub gives back a hold its bookings no longer account for.
 for BF in "$HOME"/fab/logs/own/book-*:0; do [ ! -e "$BF" ] || ! read -r BL _ <"$BF" || { BK=${BF##*/book-}; printf 'book_hold %s %s\n' "${BK%:0}" "$BL"; }; done
 # The overflow work volume beside the hot store (placement.disk_overflow, _fab_work_vol): SIZE AVAIL DEV MOUNT, "-" when none reads.
@@ -1457,6 +1458,15 @@ if [ -r "$ST" ] && tk; then
   fi
 fi
 printf 'cpu_idle_pct %s\n' "$IDLE"
+# The weights where fab's jobs part from other logins' work: this login's user slice, and the sum of the other user slices.
+WF=- WO=- US="$CG/user.slice/user-$UID.slice"
+if [ -r "$US/cpu.weight" ] && read -r WF <"$US/cpu.weight"; then
+  for S in "$CG"/user.slice/user-*.slice; do
+    [ "$S" != "$US" ] && [ -r "$S/cpu.weight" ] && read -r V <"$S/cpu.weight" || continue
+    [ "$WO" != - ] || WO=0; WO=$((WO + V))
+  done
+fi
+printf 'cpu_weight %s %s\n' "$WF" "$WO"
 PP=${FABD_PRESSURE_ROOT:-/proc/pressure}
 psi() { V=-; [ -r "$1" ] || return 0; while read -r K M; do [ "$K" = "$2" ] || continue; for W in $M; do case $W in "$3"=*) V=${W#*=};; esac; done; break; done <"$1"; }
 psi "$PP/cpu" some avg10; printf 'cpu_psi_some_avg10 %s\n' "$V"
@@ -1485,7 +1495,7 @@ done
 _fab_cu() {
   local C=- M=- K V
   if [ -d "$1" ]; then
-    if [ -r "$1/cpu.stat" ]; then while read -r K V; do [ "$K" = usage_usec ] && C=$V && break; done <"$1/cpu.stat"; fi
+    if [ -r "$1/cpu.stat" ]; then while read -r K V; do [ "$K" = usage_usec ] && C=$V && break; done 2>/dev/null <"$1/cpu.stat"; fi
     if [ -r "$1/memory.current" ]; then read -r M <"$1/memory.current" || M=-; fi
   elif [ -r "$CG/cgroup.controllers" ]; then C=0 M=0
   fi
@@ -1571,9 +1581,17 @@ D="$BASE/$1"
 cd -- "$D" || exit 1
 exec 9<. && "$_L" -s -w 60 9 || { echo "fabd-node: the output is being removed or its lock cannot be taken" >&2; exit 1; }
 [ . -ef "$D" ] && [ -f ./.fabd-artifacts.json ] && [ ! -L ./.fabd-artifacts.json ] || exit 3
-set -- ./.fabd-artifacts.json
-[ -e tree ] && set -- "$@" ./tree
-exec tar -cf - "$@"
+if [ "${3+one}" ]; then
+  F=$3; set -- ./.fabd-artifacts.json
+  if [ -n "$F" ]; then
+    [ -f "./tree/$F" ] && [ ! -L "./tree/$F" ] || exit 3
+    set -- "$@" "./tree/$F"
+  fi
+else
+  set -- ./.fabd-artifacts.json
+  [ -e tree ] && set -- "$@" ./tree
+fi
+exec tar -cf - -- "$@"
 "#);
 /// Leaves .fab-fetched in attempt $1's output, by which node gc knows its receiver has it (node_gc_remote.sh out_fetched), only
 /// while the manifest there has the sha256 $2 that receiver unpacked and checked. 3: no such output, or another one.
@@ -1612,7 +1630,7 @@ fn probe_with(cfg: &NodeRunnerConfig, cache_credit_pct: f64, timeout: Duration, 
         (format!("[ -z \"$TOOLS\" ] || exec {{CPFD}}< <( {{ {}\n}} 2>/dev/null )\n", cfg.capability_probes), " && { [ -z \"$TOOLS\" ] || _fab_drain \"$CPFD\"; }")
     };
     let bar = (cache_credit_pct * 100.0).round() as u64;
-    format!("CS={}\nDS={}\nBD={}\nCP={bar}\nPD_MS={}\nHELD={}\nTOOLS=1; [ -z \"$HELD\" ] || {{ read -r BOOT </proc/sys/kernel/random/boot_id && [ \"$BOOT\" = \"$HELD\" ] && TOOLS=; }}\n{more}{caps}{PROBE_SH}{drain}", shell_quote(&cfg.compute_slice), shell_quote(&cfg.docker_slice), shell_quote(bd), timeout.as_millis() * 3 / 5, shell_quote(held))
+    format!("CS={}\nDS={}\nBD={}\nCP={bar}\nPD_MS={}\nHELD={}\nTOOLS=1; [ -z \"$HELD\" ] || {{ read -r BOOT </proc/sys/kernel/random/boot_id && [ \"$BOOT\" = \"$HELD\" ] && TOOLS=; }}\n{more}{caps}{PROBE_SH}{drain} && {{ {}:; }}", shell_quote(&cfg.compute_slice), shell_quote(&cfg.docker_slice), shell_quote(bd), timeout.as_millis() * 3 / 5, shell_quote(held), crate::cache_ram::probe_sh(GATE_LOCK_CMD))
 }
 
 #[cfg(test)]
@@ -1647,21 +1665,54 @@ fn valid_remote_key(key: &str) -> Result<&str, FabError> {
     Ok(seg)
 }
 
-fn remote_exec_cmd(node_root: &str, script: &str, args: &[&str]) -> String {
-    let mut remote = format!("bash -c {} fabd-exec", shell_quote(&format!("{}{}", env_sh(node_root), script)));
-    for a in args {
-        remote.push(' ');
-        remote.push_str(&shell_quote(a));
+/// The remote command, and what its stdin must begin with. The command is one argument to ssh here and to the node's shell
+/// there, each bounded by MAX_ARG_STRLEN (node gc's script and lists passed it: "Argument list too long"), so one that
+/// would not fit is a short reader and the script goes first on stdin. The args stay on the command line while they fit:
+/// a run is known to be alive by the attempt id in its argv (_fab_alive, node gc att_live). Past that they go with the
+/// script. `read -N` takes exactly those bytes, so what the caller feeds after them is the script's; a script that did not
+/// arrive whole does not run.
+fn remote_exec_cmd(node_root: &str, script: &str, args: &[&str]) -> (String, Vec<u8>) {
+    let script = format!("{}{}", env_sh(node_root), script);
+    let quoted = args.iter().map(|a| format!(" {}", shell_quote(a))).collect::<String>();
+    let whole = format!("bash -c {} fabd-exec{quoted}", shell_quote(&script));
+    if whole.len() < MAX_ARG_STRLEN {
+        return (whole, Vec::new());
     }
-    remote
+    let fed = |lead: String, args: &str| {
+        let reader = format!(
+            r#"LC_ALL=C IFS= read -r -N {} _FAB_SH; case $_FAB_SH in *"{SCRIPT_END}") eval "$_FAB_SH";; *) echo "fabd-node: the script did not arrive whole" >&2; exit 125;; esac"#,
+            lead.len()
+        );
+        (format!("bash -c {} fabd-exec{args}", shell_quote(&reader)), lead.into_bytes())
+    };
+    let with_args = fed(format!("{script}\n{SCRIPT_END}"), &quoted);
+    if with_args.0.len() < MAX_ARG_STRLEN {
+        return with_args;
+    }
+    fed(format!("set --{quoted}\n{script}\n{SCRIPT_END}"), "")
 }
+const SCRIPT_END: &str = "#fab-script-end";
 
 /// An ssh argv and who it may dial: every connection to a node is built from one (`ssh_base_cmd`, the ship's push), so none
 /// goes around `NodeContact::refusal`.
+///
+/// A machine lent for a time (crate::lent) is dialed by `lent` and its row's own words, never by `argv`: no config, key or agent
+/// of this login reaches it.
 #[derive(Clone)]
-struct Dial { argv: Vec<String>, contact: Arc<crate::node_contact::NodeContact> }
+struct Dial { argv: Vec<String>, lent: Vec<String>, contact: Arc<crate::node_contact::NodeContact> }
 
 impl Dial {
+    /// The argv that ends before the host, and the node root there: a lent machine's own over `node_root`.
+    fn to<'a>(&self, host: &str, node_root: &'a str) -> (Vec<String>, std::borrow::Cow<'a, str>) {
+        match self.contact.lent_dial(host) {
+            Some((words, root)) => (self.lent.iter().cloned().chain(words).chain(["--".to_owned()]).collect(), root.into()),
+            None => (self.argv.clone(), node_root.into()),
+        }
+    }
+
+    /// Whether there is any way to `host`: the configured ssh, or its own as a lent machine.
+    fn reaches(&self, host: &str) -> bool { !self.argv.is_empty() || self.contact.lent_dial(host).is_some() }
+
     fn may(&self, host: &str) -> Result<(), FabError> {
         self.contact.refusal(host, &self.argv).map_or(Ok(()), |why| Err(FabError::new(ErrorCode::Unavailable, why)))
     }
@@ -1669,15 +1720,35 @@ impl Dial {
 
 impl std::ops::Deref for Dial { type Target = Vec<String>; fn deref(&self) -> &Vec<String> { &self.argv } }
 
+/// `ssh_fed_cmd` for a caller that feeds its command no script: one too long for an argument is refused by its size.
 fn ssh_base_cmd(ssh: &Dial, host: &str, node_root: &str, script: &str, args: &[&str]) -> Result<Command, FabError> {
+    let (cmd, lead) = ssh_fed_cmd(ssh, host, node_root, script, args)?;
+    if !lead.is_empty() {
+        return Err(FabError::new(ErrorCode::TooLarge, format!("the script for {host} and its arguments are {} bytes, past the {MAX_ARG_STRLEN}-byte bound on one argument", lead.len())));
+    }
+    Ok(cmd)
+}
+
+/// The command for `script` on `host`, and the bytes its stdin must begin with (remote_exec_cmd; none when it fits).
+fn ssh_fed_cmd(ssh: &Dial, host: &str, node_root: &str, script: &str, args: &[&str]) -> Result<(Command, Vec<u8>), FabError> {
     valid_ssh_host(host)?;
     ssh.may(host)?;
-    let Some((prog, base_args)) = ssh.split_first() else {
+    let (argv, node_root) = ssh.to(host, node_root);
+    let Some((prog, base_args)) = argv.split_first() else {
         return Err(FabError::internal("node runner has no ssh command configured"));
     };
     let mut cmd = Command::new(prog);
-    cmd.args(base_args).arg(host).arg(remote_exec_cmd(node_root, script, args));
-    Ok(cmd)
+    let (remote, lead) = remote_exec_cmd(&node_root, script, args);
+    cmd.args(base_args).arg(host).arg(remote);
+    Ok((cmd, lead))
+}
+
+fn run_ssh_fed((cmd, mut lead): (Command, Vec<u8>), host: &str, stdin: Option<&[u8]>, timeout: Duration, err_code: ErrorCode) -> Result<SshOutput, FabError> {
+    if lead.is_empty() {
+        return run_ssh_bounded(cmd, host, stdin, timeout, err_code);
+    }
+    lead.extend_from_slice(stdin.unwrap_or_default());
+    run_ssh_bounded(cmd, host, Some(&lead), timeout, err_code)
 }
 
 fn run_ssh_bounded(mut cmd: Command, host: &str, stdin: Option<&[u8]>, timeout: Duration, err_code: ErrorCode) -> Result<SshOutput, FabError> {
@@ -1694,7 +1765,7 @@ fn fetch_artifacts_tar_with(
     host: &str,
     node_root: &str,
     attempt_key: &str,
-    root: Option<&str>,
+    (root, only): (Option<&str>, Option<&str>),
     max_bytes: usize,
     ssh_timeout: Duration,
 ) -> Result<Option<Vec<u8>>, FabError> {
@@ -1703,12 +1774,14 @@ fn fetch_artifacts_tar_with(
     if let Some(r) = root {
         crate::cold_outputs::valid_cold_out_root(r)?;
     }
-    if ssh.is_empty() {
+    if !ssh.reaches(host) {
         return Ok(None);
     }
-    let args: Vec<&str> = match root {
-        Some(r) => vec![attempt_key, r],
-        None => vec![attempt_key],
+    // $2 "" is the fast output folder; a $3, even "", sends the manifest and that one file, not the tree.
+    let args: Vec<&str> = match (root, only) {
+        (r, Some(one)) => vec![attempt_key, r.unwrap_or_default(), one],
+        (Some(r), None) => vec![attempt_key, r],
+        (None, None) => vec![attempt_key],
     };
     let mut cmd = ssh_base_cmd(ssh, host, node_root, REMOTE_ARTIFACTS_TAR_SH, &args)?;
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -1819,11 +1892,12 @@ fn cleanup_watch_child(
 }
 
 impl NodeRunner {
-    pub fn new(cfg: NodeRunnerConfig) -> Self { Self { dial: Dial { argv: cfg.ssh_cmd.clone(), contact: Arc::default() }, cache_credit_pct: AtomicU64::new(cfg.cache_credit_pressure_max_pct.to_bits()), cfg: Arc::new(cfg), watches: Arc::new(Mutex::new(HashMap::new())), placement_pool: Mutex::new(None) } }
+    pub fn new(cfg: NodeRunnerConfig) -> Self { Self { dial: Dial { argv: cfg.ssh_cmd.clone(), lent: crate::lent::base_argv(), contact: Arc::default() }, cache_credit_pct: AtomicU64::new(cfg.cache_credit_pressure_max_pct.to_bits()), cfg: Arc::new(cfg), watches: Arc::new(Mutex::new(HashMap::new())), placement_pool: Mutex::new(None) } }
     /// The daemon's: it dials only whom the configuration's `NodeContact` lets it.
     pub fn for_config(config: &FabConfig) -> Self {
         let mut runner = Self::new(NodeRunnerConfig::from_fab_config(config));
         runner.dial.contact = Arc::clone(&config.node_contact);
+        runner.dial.lent = dial_argv(config, &crate::lent::base_argv());
         runner
     }
     /// Close the standing watch on a node the inventory no longer names.
@@ -1835,7 +1909,9 @@ impl NodeRunner {
         self.cache_credit_pct.store(cache_credit_pressure(live).unwrap_or(self.cfg.cache_credit_pressure_max_pct).to_bits(), Ordering::Relaxed);
     }
     fn cache_credit(&self) -> f64 { f64::from_bits(self.cache_credit_pct.load(Ordering::Relaxed)) }
-    pub(crate) fn is_remote_enabled(&self) -> bool { !self.cfg.ssh_cmd.is_empty() }
+    pub(crate) fn is_remote_enabled(&self) -> bool { !self.cfg.ssh_cmd.is_empty() || self.dial.contact.any_lent() }
+    /// Whether there is any way to `host` (`Dial::reaches`).
+    pub(crate) fn reaches(&self, host: &str) -> bool { self.dial.reaches(host) }
     pub fn start_placement_probes(&self) {
         if let Ok(mut g) = self.placement_pool.lock() { if g.is_none() { *g = Some(Arc::new(ProbePool::new(self.cfg.max_probe_workers, "fabd-place-probe"))); } }
     }
@@ -1855,6 +1931,7 @@ impl NodeRunner {
     }
 
     fn spawn_watch(&self, host: &str, wake: Arc<dyn Fn() + Send + Sync>) {
+        if self.dial.contact.lent(host).is_some() { return; } // nothing of fab's is installed there to watch with
         let Ok(mut cmd) = ssh_base_cmd(&self.dial, host, &self.cfg.node_root, &watch_sh(&self.cfg.watch_bin), &[]) else { return; };
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         if fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None).is_err() { return; }
@@ -1905,7 +1982,9 @@ impl NodeRunner {
         if !cfg.node_watch_calls { return None; }
         let ch = watches.lock().ok().and_then(|g| g.get(host).cloned())?;
         if !ch.calls_v1() || ch.is_ended() { return None; }
-        let reply = ch.call(&format!("{}{}", env_sh(&cfg.node_root), script), args, timeout.unwrap_or(cfg.ssh_timeout))?;
+        let script = format!("{}{}", env_sh(&cfg.node_root), script);
+        if script.len() >= MAX_ARG_STRLEN { return None; } // the watcher runs it as one argument; ssh feeds it over stdin
+        let reply = ch.call(&script, args, timeout.unwrap_or(cfg.ssh_timeout))?;
         let rc = reply.rc.filter(|&c| c != 255)?;
         if rc == WATCH_OUTPUT_LIMIT_RC {
             // The command answered; retrying via direct SSH would bypass the capture limit.
@@ -1915,8 +1994,8 @@ impl NodeRunner {
     }
 
     fn ssh_with(cfg: &NodeRunnerConfig, dial: &Dial, host: &str, script: &str, args: &[&str], opts: SshCallOpts<'_>) -> Result<SshOutput, FabError> {
-        let cmd = ssh_base_cmd(dial, host, &cfg.node_root, script, args)?;
-        run_ssh_bounded(cmd, host, opts.stdin_bytes, opts.timeout.unwrap_or(cfg.ssh_timeout), ErrorCode::Internal)
+        let cmd = ssh_fed_cmd(dial, host, &cfg.node_root, script, args)?;
+        run_ssh_fed(cmd, host, opts.stdin_bytes, opts.timeout.unwrap_or(cfg.ssh_timeout), ErrorCode::Internal)
     }
 
     pub fn ssh_read(&self, host: &str, script: &str, args: &[&str], timeout: Option<Duration>) -> Result<SshOutput, FabError> {
@@ -1935,8 +2014,8 @@ impl NodeRunner {
         opts: SshCallOpts<'_>,
     ) -> Result<SshOutput, FabError> {
         let root = node_root.filter(|r| !r.is_empty()).unwrap_or(&self.cfg.node_root);
-        let cmd = ssh_base_cmd(&self.dial, host, root, script, args)?;
-        run_ssh_bounded(cmd, host, opts.stdin_bytes, opts.timeout.unwrap_or(self.cfg.ssh_timeout), ErrorCode::Internal)
+        let cmd = ssh_fed_cmd(&self.dial, host, root, script, args)?;
+        run_ssh_fed(cmd, host, opts.stdin_bytes, opts.timeout.unwrap_or(self.cfg.ssh_timeout), ErrorCode::Internal)
     }
 
     /// Stream an attempt's collected artifact tar from `host` (fast dir when `root` is `None`, else verified cold root).
@@ -1948,7 +2027,7 @@ impl NodeRunner {
         root: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        fetch_artifacts_tar_with(&self.dial, host, node_root.filter(|r| !r.is_empty()).unwrap_or(&self.cfg.node_root), attempt_key, root, max_bytes, self.cfg.ssh_timeout)
+        fetch_artifacts_tar_with(&self.dial, host, node_root.filter(|r| !r.is_empty()).unwrap_or(&self.cfg.node_root), attempt_key, (root, None), max_bytes, self.cfg.ssh_timeout)
     }
 
     pub fn read_op(&self, host: &str, op: NodeReadOp<'_>, timeout: Option<Duration>) -> Result<SshOutput, FabError> {
@@ -2070,7 +2149,8 @@ FAB_DOCKER_BIN=${JV[FAB_DOCKER_BIN]-}
 # labels, which node gc's class docker removes it by once that attempt is over (nodejob.docker_launch; a caller's own
 # fab.keep-until label holds an object longer). A container also gets the job's cores as its --cpus (DOCKER_LEAST_CPUS): it
 # runs beside the job's cgroup, never in it (Docker's systemd driver cannot enter a user manager's subtree), so nothing
-# else bounds it. The cap is each container's own and is read as it is created: a resize reaches the next one.
+# else bounds it. The cap is each container's own and is read as it is created from /run/fab-grant (written on resize
+# and grant_round growth), floored by DOCKER_LEAST_CPUS.
 case ",$6," in *,docker,*)
   _FD=$(PATH=$JP; type -P docker) || _FD=  # looked up as the job would, never run here
   case "$_FD" in "${FAB_JOB_SCRATCH:-/nonexistent}"/*) _FD=;; esac
@@ -2107,8 +2187,22 @@ case "$w1:$w2" in
   run:*|create:*) at=$p1;;
   container:run|container:create|network:create|volume:create) at=$p2;;
 esac
+V=("$@")
+case "$w1:$w2" in rm:*|container:rm|container:remove)
+  # A container's anonymous volumes carry no label and outlive a plain rm, unknown to node gc: they go with it (-v), if
+  # every container named here is this attempt's own.
+  [ "$w1" = rm ] && at=$p1 || at=$p2
+  N=(); for a in "${V[@]:at}"; do case "$a" in -*) ;; *) N+=("$a");; esac; done
+  own=
+  if [ -n "$A" ] && [ "${#N[@]}" -gt 0 ]; then
+    # Prefix each line with '=' so command substitution cannot strip a trailing empty line from an unlabelled container.
+    mine=$("$D" "${V[@]:0:p1-1}" container inspect -f '={{index .Config.Labels "fab.attempt"}}' "${N[@]}" 2>/dev/null)
+    own=$A; while IFS= read -r a; do [ "$a" = "=$A" ] || own=; done <<< "$mine"
+  fi
+  exec "$D" "${V[@]:0:at}" ${own:+-v} "${V[@]:at}";;
+esac
 [ "$at" -gt 0 ] || exec "$D" "$@"
-V=("$@"); O=("${V[@]:0:at}"); i=$at
+O=("${V[@]:0:at}"); i=$at
 [ -z "$A" ] || O+=("--label=fab.job=$J" "--label=fab.attempt=$A" "--label=fab.root=$R")
 if [ -n "$k" ] && [ "$C" -gt 0 ]; then
   # The grant as it stands (a resize writes it), else the one the job started with.
@@ -2256,6 +2350,7 @@ if [ -n "$T" ]; then
   fi
 fi
 A+=("${MK[@]}")
+[ -z "${FAB_CACHE_RAM:-}" ] || A+=(--bind "$FAB_CACHE_RAM" "$FAB_CACHE_RAM")  # over the sandbox's own /dev/shm (crate::cache_ram)
 if [ -n "${FAB_JOB_SCRATCH:-}" ] && [ -n "${FAB_INPUT_DIR:-}" ] && [ "$FAB_INPUT_DIR" = "$FAB_JOB_SCRATCH/input/data" ] && [ -d "$FAB_INPUT_DIR" ]; then
   A+=(--ro-bind "$FAB_INPUT_DIR" "$FAB_INPUT_DIR")
 fi
@@ -2491,6 +2586,9 @@ if [ "$VM" = enforce ]; then
   done
   A=("${V[@]}" "${A[@]:3}" --remount-ro /)
   echo "fabd-node: job.view enforce: of the node this job sees its list ($VK) and no other path; job.view_paths adds one"
+elif [ "$VM" = report ] && [ -e /dev/kvm ]; then
+  # Whoever opens /dev/kvm talks to the node's kernel: closed already where the job's list lacks it (a file nobody may open).
+  case " $VL " in *" /dev/kvm "*) ;; *) exec {KF}</dev/null; A+=(--perms 0000 --ro-bind-data "$KF" /dev/kvm);; esac
 fi
 unset SSH_AUTH_SOCK SSH_AGENT_PID DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR FAB_VOLUME_BINDS FAB_CHECKOUT_MOUNT FAB_TARGET_MOUNT FAB_RUSTC_RAM_GB FAB_JOB_VIEW FAB_JOB_VIEW_RECORD FAB_INTERNAL_JOB_ENV FAB_INTERNAL_GRANT FAB_DOCKER_LEAST_CPUS
 # First, so a word this script sets for the job stands over the submitter's.
@@ -2910,7 +3008,7 @@ pub fn build_sandbox_argv(node_root: &str, keep: &str, hide: &str, key: &str, no
 }
 
 
-const DEFAULT_COMPUTE_SLICE: &str = "fab.slice";
+pub(crate) const DEFAULT_COMPUTE_SLICE: &str = "fab.slice";
 const DEFAULT_DOCKER_SLICE: &str = "fab-docker.slice";
 pub(crate) const DEFAULT_BROWSERS_DIR: &str = ".cache/ms-playwright";
 
@@ -3058,7 +3156,7 @@ const DEFAULT_CPU_BURST: bool = true;
 /// `job.cpu_weight_class_factor`, judged at load (daemon.rs). The runner starts scopes by it, and admission asks it which
 /// running scopes give back the cores they use past their grants (JobEngine::burst_given_back).
 #[derive(Debug, Clone)]
-pub(crate) struct CpuShare { burst: bool, pub(crate) weight_by_claim: bool, class_factor: BTreeMap<String, f64> }
+pub(crate) struct CpuShare { burst: bool, pub(crate) weight_by_claim: bool, per_core: u64, class_factor: BTreeMap<String, f64> }
 
 impl CpuShare {
     pub(crate) fn read(config: &FabConfig) -> Self {
@@ -3066,30 +3164,59 @@ impl CpuShare {
         Self {
             burst: on("job.cpu_burst", DEFAULT_CPU_BURST),
             weight_by_claim: on("job.weight_by_claim", DEFAULT_WEIGHT_BY_CLAIM),
+            per_core: extra_u64(config, "job.cpu_weight_per_core", DEFAULT_CPU_WEIGHT_PER_CORE).max(1),
             // A value that slipped past the load's check reads as the shipped table.
             class_factor: cpu_weight_class_factors(config.extra.get("job.cpu_weight_class_factor"))
                 .unwrap_or_else(|_| cpu_weight_class_factors(None).unwrap_or_default()),
         }
     }
 
-    fn factor(&self, class: &str) -> f64 {
+    pub(crate) fn factor(&self, class: &str) -> f64 {
         if !self.weight_by_claim { return 1.0; }
         self.class_factor.get(if class.is_empty() { "normal" } else { class }).copied().unwrap_or(1.0)
+    }
+
+    pub(crate) fn weight(&self, cores: u32, claim: &CpuClaim) -> u64 {
+        let claimed = match claim.least { Some(least) if self.weight_by_claim => least.min(cores), _ => cores };
+        let w = f64::from(claimed.max(1)) * self.per_core as f64 * self.factor(&claim.class);
+        // `as` saturates (an infinite weight reads u64::MAX, NaN 0), and the clamp keeps systemd's bounds.
+        (w.round() as u64).clamp(1, 10_000)
     }
 
     pub(crate) fn bursts(&self, claim: &CpuClaim) -> bool {
         self.burst && self.factor(&claim.class) <= self.factor("normal")
     }
+
+    /// A scope capped only because its class outweighs normal (`land`, `p0`): eligible to follow idle CPUs
+    /// (`idle_cap_round`), and only while `job.cpu_burst` is on.
+    pub(crate) fn capped_by_weight(&self, claim: &CpuClaim) -> bool {
+        self.burst && self.factor(&claim.class) > self.factor("normal")
+    }
 }
 
-const DEFAULT_CPU_QUOTA_PERCENT_PER_CORE: u64 = 125;
-/// `job.docker_least_cpus`: each container a job creates through its docker front (SANDBOX_SH) may use the job's
-/// cores (`--cpus`), or this many where the job holds fewer; a smaller limit of the caller's stands and a larger
+pub(crate) const DEFAULT_CPU_QUOTA_PERCENT_PER_CORE: u64 = 125;
+/// `job.docker_least_cpus`: each container a job creates through its docker front (SANDBOX_SH) may use its job's
+/// grant (`--cpus`), or this many where the grant is smaller; a smaller limit of the caller's stands and a larger
 /// one is lowered. 0: no limit.
 pub const DOCKER_LEAST_CPUS: &str = "job.docker_least_cpus";
 pub const DEFAULT_DOCKER_LEAST_CPUS: u64 = 2;
 /// The engine's word for it to SANDBOX_SH, on a docker job.
 pub(crate) const DOCKER_LEAST_CPUS_ENV: &str = "FAB_DOCKER_LEAST_CPUS";
+/// `job.tasks_max`: per-job cgroup task ceiling (`TasksMax` / `pids.max`), bounding processes and threads together
+/// so a runaway fork loop stops at its own bound instead of exhausting the node. 0 means no bound (`infinity`).
+pub const TASKS_MAX: &str = "job.tasks_max";
+pub const DEFAULT_TASKS_MAX: u64 = 16_384;
+pub const MAX_TASKS_MAX: u64 = 1_000_000;
+/// `job.tasks_per_core`: the task bound grows with the cores a job may hold where it is sent ([`task_bound`]); 0: it does not.
+pub const TASKS_PER_CORE: &str = "job.tasks_per_core";
+pub const DEFAULT_TASKS_PER_CORE: u64 = 512;
+/// A job's bound: the greater of `job.tasks_max` and `per_core` x `cores`, never over [`MAX_TASKS_MAX`]; 0 (no bound) stays 0.
+pub(crate) fn task_bound(tasks_max: u64, per_core: u64, cores: u32) -> u64 {
+    if tasks_max == 0 { return 0; }
+    tasks_max.max(per_core.saturating_mul(u64::from(cores))).min(MAX_TASKS_MAX)
+}
+/// Internal supervisor-only env marker carrying effective `job.tasks_max` from `JobEngine` into executors (stripped before child env).
+pub(crate) const INTERNAL_TASKS_MAX_ENV: &str = "FAB_INTERNAL_TASKS_MAX";
 
 /// What a scope held for a waiting gate may use per granted core (`Executor::hold_attempt`): job.cpu_quota_percent_per_core,
 /// never under 100 (0 sets none there, and a hold always caps). Past 100 a held job that uses its grant reads past it, so the
@@ -3117,10 +3244,10 @@ pub(crate) const SCRATCH_VOLUME_OVERFLOW: &str = "overflow";
 /// and makes none. Read only beside INTERNAL_SCRATCH_VOLUME_ENV and a Warm target; never forwarded to the job.
 pub(crate) const INTERNAL_SPILL_TARGET_ENV: &str = "FAB_INTERNAL_SPILL_TARGET";
 
-/// The hub's word for the kind of build a job is (`build_kind`); the run script keeps what each kind uses (_ct_used). Never forwarded.
+/// The hub's word for the kind of build a job is, then for all builds like it (`build_kind`); the run script keeps what each kind uses (_ct_used). Never forwarded.
 pub(crate) const INTERNAL_BUILD_KIND_ENV: &str = "FAB_INTERNAL_BUILD_KIND";
 
-/// One kind of build: the job's kind (kind_identity) with what its own env tells cargo and rustc, 16 hex.
+/// One kind of build: the job's kind (kind_identity), or for the builds like it the crates it tests or its program, with what its own env tells cargo and rustc, 16 hex.
 pub(crate) fn build_kind(kind: &str, env: &BTreeMap<String, String>) -> String {
     let own = env.iter().filter(|(k, _)| k.starts_with("CARGO") || k.starts_with("RUST")).map(|(k, v)| format!("\0{k}={v}")).collect::<String>();
     fleetd_infra::crypto::sha256_hex(format!("{kind}{own}").as_bytes())[..16].to_owned()
@@ -3161,6 +3288,7 @@ printf 'spill %s\n' "$S"
 "#);
 /// Internal supervisor-only env marker carrying effective `artifact.error_exit` from `JobEngine` into executors (stripped before child env).
 pub(crate) const INTERNAL_ARTIFACT_ERROR_EXIT_ENV: &str = "FAB_INTERNAL_ARTIFACT_ERROR_EXIT";
+pub(crate) const INTERNAL_SCRATCH_ASK_GB_ENV: &str = "FAB_INTERNAL_SCRATCH_ASK_GB";
 /// The size in MB of a sandboxed job's RAM tmp (crate::job_tmp, stamped as it was placed): REMOTE_RUN_SH hands it on and
 /// SANDBOX_SH mounts it on TMPDIR; 0 or unset leaves TMPDIR in the job's scratch on disk. A job's own env never names it.
 pub(crate) const JOB_TMPFS_ENV: &str = "FAB_JOB_TMPFS_MB";
@@ -3279,7 +3407,7 @@ _LOG="$HOME/fab/logs"; umask 077
 _M=; [ -r "$_LOG/$ATT.mpid" ] && read -r _M < "$_LOG/$ATT.mpid" 2>/dev/null
 _fab_alive() {  # the run REMOTE_RUN_SH started for this attempt still runs: its pid, its argv naming the attempt
   case "$_M" in ''|*[!0-9]*) return 1;; esac
-  [ -r "/proc/$_M/cmdline" ] && tr '\0' '\n' < "/proc/$_M/cmdline" 2>/dev/null | grep -Fxq -- "$ATT"
+  [ -r "/proc/$_M/cmdline" ] && tr '\0' '\n' 2>/dev/null < "/proc/$_M/cmdline" | grep -Fxq -- "$ATT"
 }
 _fab_state() {
   local _rc= _ki=
@@ -3403,8 +3531,16 @@ _fab_cost() {
   [ -r "$1" ] && read -r G < "$1" 2>/dev/null
   if [ -n "$G" ] && [ -r "$G/cpu.stat" ]; then
     # To its end, never a break: the cgroup can go between a read and bash's seek back to the line after it, and bash
-    # then keeps the rest of the file for the next `read` of any file.
-    while read -r K V; do [ "$K" != usage_usec ] || U=$V; done < "$G/cpu.stat" 2>/dev/null
+    # then keeps the rest of the file for the next `read` of any file. Its errors are turned off before it is opened:
+    # gone between the two, it is no reading, and nothing for the job's log.
+    while read -r K V; do [ "$K" != usage_usec ] || U=$V; done 2>/dev/null < "$G/cpu.stat"
+  fi
+  # The scope's own last reading, taken INSIDE it before the unit went (.fab-launch, "$5" of its argv, passed as $4).
+  # systemd removes an empty scope's cgroup as its last process exits, so `wait` returning can already be too late for the
+  # read above; the launcher cannot be. Read only when the scope's own counter is not there, and after it: it counts what
+  # this scope ran, the scope's own figure to the end. An empty $4 is no reading, never a path.
+  if [ -z "$U" ] && [ -n "${4:-}" ] && [ -r "$4" ]; then
+    while read -r K V; do [ "$K" != usage_usec ] || U=$V; done 2>/dev/null < "$4"
   fi
   case "$U" in ''|*[!0-9]*) U=;; esac
   if [ -z "$U" ] && [ -n "$2" ]; then
@@ -3556,6 +3692,35 @@ _fab_room_rm() {
 }
 "#;
 
+/// The env pair that hands the node's scripts `node.spare_checkouts_max`: the engine's alone, dropped from a submitter's env.
+pub const SPARE_CHECKOUTS_ENV: &str = "FAB_SPARE_CHECKOUTS";
+/// `_fab_spare_checkout`: the checkout of a run that ended stays on the node as the next one of its repo starts
+/// from it (CHECKOUT_WT_SH). A checkout is a third of a gigabyte that one job reads; written anew for each, it was
+/// a seventh of all bytes a build drive took. At `$_SPARES` of them on the node the oldest goes, and all go where
+/// the drive is at its floor. Never one a process may still write in, a room past 2 GiB, or one on the overflow
+/// volume.
+const SPARE_CHECKOUT_SH: &str = r#"
+_fab_spare_checkout() {
+  local D="$_NR/hot/spare-checkouts" a n i=0 cg="${_MG:-}"
+  case "$_SPARES:${_ROOM_B:--}" in 0:*|:*|*[!0-9:]*) return 0;; esac
+  [ -n "$RKEY" ] && [ "$WDIR" = "$SCRATCH/wt" ] && [ ! -L "$SCRATCH" ] && [ -d "$WDIR" ] && [ ! -L "$WDIR" ] && [ ! -L "$D" ] && [ "$_ROOM_B" -lt 2147483648 ] || return 0
+  [ -n "$UNIT" ] || return 0
+  [ -n "$CG" ] || CG=$(systemctl --user show -p ControlGroup --value "$UNIT.scope" 2>/dev/null || true)
+  case "$CG" in *..*) ;; /*) cg="${FAB_CGROUP_ROOT:-/sys/fs/cgroup}$CG";; esac
+  [ -n "$cg" ] || return 0
+  if [ -e "$cg" ]; then
+    grep -qsx 'populated 0' "$cg/cgroup.events" || return 0
+  else
+    [ "$(systemctl --user show -p ActiveState --value "$UNIT.scope" 2>/dev/null)" = inactive ] || return 0
+  fi
+  n=$_SPARES; a=$(df -Pk -- "$SCRATCH" 2>/dev/null | awk 'NR == 2 {print $4}'); case "$a" in ''|*[!0-9]*) return 0;; esac
+  [ "$a" -gt $((${_FAB_MIN_FREE_GB:-0} * 1048576)) ] || n=0
+  while IFS= read -r a; do i=$((i + 1)); mv -T -- "$a" "$SCRATCH/spare.$i" 2>/dev/null; done < <(ls -1dt -- "$D"/*/* 2>/dev/null | tail -n "+$((n > 0 ? n : 1))")
+  [ "$n" -gt 0 ] && mkdir -p -m 700 -- "$D/$RKEY" && rm -rf -- "$WDIR/.git" && touch -- "$WDIR" && mv -T -- "$WDIR" "$D/$RKEY/$ATT" 2>/dev/null
+  return 0
+}
+"#;
+
 /// The room of an attempt (`$1`) whose launch ended before its run started: the checkout, the input and the room on the
 /// overflow volume shipped for it. A run removes its own room, so one whose run started is left alone.
 const DROP_UNSTARTED_ROOM_SH: &str = r#"
@@ -3567,16 +3732,11 @@ _fab_room_rm
 /// The attempt's run script.
 const REMOTE_RUN_SH: &str = r#"
 _fab_scratch_cap() {  # _FSCAP: the 1024-byte blocks (ulimit -f's unit) this job's files may each reach — the room left
-  # on this node's build disk above the placement floor (node.min_free_gb), so one job that fills it cannot fill the
-  # node's shared store. Never under 32 GiB, also at or below the floor: one block over it would else be a cap of one block,
-  # and the kernel ends every job there at its first write. Empty when the room cannot be read: then no cap is set here.
-  # One unit throughout, ulimit -f's own: 1024-byte blocks. df -Pk's $4 is already blocks, and 1 GiB is 1048576 of
-  # them, so k is the floor in that same unit. Turning f into bytes and back leaves the floor divided by 1024 (40 GB
-  # read as 40 MB), which is as good as not subtracted: a job could fill the disk down to nothing.
-  _FSCAP=; local k=$(( ${_FAB_MIN_FREE_GB:-0} * 1048576 )) f
+  _FSCAP=; local k=$(( ${_FAB_MIN_FREE_GB:-0} * 1048576 )) ask=$(( ${_FAB_SCRATCH_ASK_GB:-0} * 1048576 )) f
   f=$(df -Pk -- "$SCRATCH" 2>/dev/null | awk 'NR == 2 {print $4}')
   case "$f" in ''|*[!0-9]*) return 0;; esac
   _FSCAP=$(( f - k > 33554432 ? f - k : 33554432 ))
+  [ "$ask" -gt "$_FSCAP" ] && _FSCAP=$ask
   return 0
 }
 _fab_run() {
@@ -3661,7 +3821,7 @@ if [ -n "$_TK" ] && [ -d "$_TP" ] && [ ! -L "$_TP" ]; then
   fi
 fi
 export LANG="${LANG:-C.UTF-8}" TMPDIR="${_TL:-$SCRATCH/tmp}"
-unset FAB_JOB_TMPFS_MB FAB_JOB_TMP_ON_DISK
+unset FAB_JOB_TMPFS_MB FAB_JOB_TMP_ON_DISK FAB_CACHE_RAM
 _UN=$(id -un 2>/dev/null || true); [ -n "$_UN" ] && export USER="${USER:-$_UN}" LOGNAME="${LOGNAME:-$_UN}"
 _NFH=$(ulimit -Hn 2>/dev/null || true); _NFS=$(ulimit -Sn 2>/dev/null || true)
 case "$_NFS" in ''|*[!0-9]*) ;; *)
@@ -3723,12 +3883,15 @@ else
   unset FAB_HOME_PROFILE
   export HOME="$_NR/home"
 fi
-unset CARGO_TARGET_DIR FAB_COMPILE_CACHE FAB_LINK_SLOTS FAB_LINK_HELD FAB_LINK_CC FAB_RUSTC_RAM_GB FAB_INCREMENTAL FAB_JOB_VIEW FAB_JOB_VIEW_RECORD RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER SCCACHE_DIR SCCACHE_CACHE_SIZE SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT COREPACK_HOME FAB_MEMORY_PROPS FAB_VOLUME_BINDS FAB_TARGET_PROFILES FAB_INTERNAL_ARTIFACT_ERROR_EXIT FAB_INTERNAL_GRANT FAB_DOCKER_LEAST_CPUS
+unset CARGO_TARGET_DIR FAB_COMPILE_CACHE FAB_LINK_SLOTS FAB_LINK_HELD FAB_LINK_CC FAB_RUSTC_RAM_GB FAB_INCREMENTAL FAB_JOB_VIEW FAB_JOB_VIEW_RECORD FAB_SPARE_CHECKOUTS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER SCCACHE_DIR SCCACHE_CACHE_SIZE SCCACHE_SERVER_UDS SCCACHE_SERVER_PORT COREPACK_HOME FAB_MEMORY_PROPS FAB_VOLUME_BINDS FAB_TARGET_PROFILES FAB_INTERNAL_ARTIFACT_ERROR_EXIT FAB_INTERNAL_GRANT FAB_DOCKER_LEAST_CPUS
 # fab's own words for this script and SANDBOX_SH (FAB_WORDS), then an empty name; the hub never takes one from a submitter.
 while IFS= read -r -d '' _EK <&3 && [ -n "$_EK" ]; do
   IFS= read -r -d '' _EV <&3 || break
-  case "$_EK" in FAB_LINK_SLOTS|FAB_COMPILE_CACHE|FAB_JOB_TMPFS_MB|FAB_JOB_TMP_ON_DISK|FAB_RUSTC_RAM_GB|FAB_INCREMENTAL|FAB_CHECKOUT_MOUNT|FAB_TARGET_MOUNT|FAB_DOCKER_LEAST_CPUS|FAB_JOB_VIEW) export -- "$_EK=$_EV" ;; esac
+  case "$_EK" in FAB_LINK_SLOTS|FAB_COMPILE_CACHE|FAB_JOB_TMPFS_MB|FAB_JOB_TMP_ON_DISK|FAB_RUSTC_RAM_GB|FAB_INCREMENTAL|FAB_CHECKOUT_MOUNT|FAB_TARGET_MOUNT|FAB_DOCKER_LEAST_CPUS|FAB_JOB_VIEW|FAB_SPARE_CHECKOUTS|FAB_CACHE_RAM) export -- "$_EK=$_EV" ;; esac
 done
+_SPARES=${FAB_SPARE_CHECKOUTS:-}; unset FAB_SPARE_CHECKOUTS
+[ ! -e "$SCRATCH/checkout-again" ] || echo "fabd-node: this checkout began as the one an earlier job left here (node.spare_checkouts_max)"
+[ ! -e "$SCRATCH/checkout-anew" ] || echo "fabd-node: the checkout an earlier job left here could not be used, so this one was written anew (node.spare_checkouts_max)"
 case "${FAB_JOB_VIEW:-}" in report\ *) rm -f -- "$_LOG/$ATT.view"; export FAB_JOB_VIEW_RECORD="$_LOG/$ATT.view";; esac  # its record stands outside what the job can write
 # The submitter's env is the job's and never this shell's: whatever its names (BASH_ENV, PATH, LD_PRELOAD, HOME, or SCRATCH, a
 # variable of this script) it would steer what runs, binds and is removed out here, as the node login. It waits in _JV, is
@@ -3761,6 +3924,7 @@ else
        echo "fabd-node: this job's tmp (TMPDIR) is on disk, $(df --output=source -- "$SCRATCH/tmp" 2>/dev/null | tail -n 1), a small sync there now: $_S0; ${_TMP_WHY:-no reason sent}"; unset _S0 ;;
   esac
 fi
+_CRW=${FAB_CACHE_RAM-}; _own_not FAB_CACHE_RAM; [ -z "$_CRW" ] || _cr_take "$_CRW"; [ -z "$CRD" ] || _own FAB_CACHE_RAM="$CRD"
 # The job's own words ride the session's stdin after its env pairs,
 # so no command of any length meets the ssh command line: its artifact list, its argument count, then each argument,
 # every field ended by a NUL. A frame that ends early or reads wrong refuses here, before anything of the job runs.
@@ -3785,6 +3949,7 @@ _own_not SSH_CLIENT SSH2_CLIENT SSH_CONNECTION SSH_TTY SSH_AUTH_SOCK
 unset FAB_MEMORY_PROPS FAB_VOLUME_BINDS FAB_TARGET_PROFILES FABD_LOGIN_HOME FAB_INTERNAL_ARTIFACT_ERROR_EXIT
 case "${SHLVL:-}" in ''|*[!0-9]*|0) export SHLVL=1;; esac
 _own FAB_ID="$ATT" FAB_JOB_ID="$JID" FAB_ATTEMPT_ID="$ATT" FAB_CORES="$CORES" FAB_CORES_GRANTED="$CORES" FAB_COMPUTE_SLICE="$SLICE" FAB_JOB_SCRATCH="$SCRATCH" FAB_JOB_DURABLE="$DURABLE"
+_own_not FAB_KEY
 [ -n "$RKEY" ] && _own FAB_KEY="$RKEY"
 # The job's resize door (DOOR_SH): its own FIFO, never one the submitter's env named.
 _own_not FAB_RESIZE; DFD=; DPID=; _DOOR="$SCRATCH/resize"
@@ -3895,8 +4060,9 @@ fi
 # The Cargo target (CargoTarget): CT="<mode> <repo key> <slots max> <slots reserve> <slot max GiB> <its setting>
 # <wait max s> <poll ms> <measure s> <floor MB> <keep per crate> <generations> <stamp> <spill wait s|-> <min held bytes|0>"; mode
 # warm|room|none|own. A spill wait is a spilled job's (engine SpillTarget): _ct_lease finds it a warm slot.
-read -r CTM CTK CTN CTR CTG CTS CTW CTP CTX CTF CTU CTV CTH CTO CTI CTE CTB _ <<< "$CT"
+read -r CTM CTK CTN CTR CTG CTS CTW CTP CTX CTF CTU CTV CTH CTO CTI CTE CTB CTY _ <<< "$CT"
 case "$CTB" in *[!0-9a-f]*) CTB=;; esac
+case "$CTY" in *[!0-9a-f]*) CTY=;; esac
 case "$CTN:$CTR:$CTG:$CTW:$CTP:$CTX:$CTF:$CTU:$CTV:$CTH" in *[!0-9:]*|*::*|:*|*:) CTM=room;; esac
 case "$CTO" in ''|-) CTO=;; *[!0-9]*) CTO=; CTM=room;; esac
 case "$CTI" in ''|*[!0-9]*) CTI=0;; esac
@@ -3958,13 +4124,15 @@ _ct_near() {  # stdin: "M<commit>:<manifest>:<line>" of the project's own manife
 # that built units in it). Every diff together gets $_CT_CLOSEST_S s, and one it does not reach, a commit this
 # node no longer has, or a slot directory made again still stays ahead of empty slots when its.bytes qualifies.
 _ct_order() {
-  local root=$1 cap=$2 n c id b f h u S U want=0 best=0 most=0 near=() rest=() ask=() need=(); local -A tree=() held=() has=()
+  local root=$1 cap=$2 n c id b f h u S U what want=0 best=0 most=0 near=() rest=() ask=() need=(); local -A tree=() held=() has=()
   _ORD=(); _SAY=()
   for ((n = 0; n < cap; n++)); do rest+=("$n"); done
   if [ "${_CT_CLOSEST_S:-0}" -le 0 ] || [ "$cap" -lt 2 ]; then _ORD=("${rest[@]}"); return; fi
-  U="$root/.lease/.units.$CTK.${CTB:-}"
-  [ -z "${CTB:-}" ] || [ ! -f "$U" ] || [ -L "$U" ] || mapfile -t need 2>/dev/null < "$U"
-  want=${#need[@]}
+  for u in "${CTB:-}" "${CTY:-}"; do  # its own kind's list, else that of the last build like it
+    U="$root/.lease/.units.$CTK.$u"; [ -n "$u" ] && [ -f "$U" ] && [ ! -L "$U" ] || continue
+    mapfile -t need 2>/dev/null < "$U"; want=${#need[@]}; [ "$want" = 0 ] || break
+  done
+  what="of this kind"; [ "$u" = "${CTB:-}" ] || what="like this one"
   for n in "${rest[@]}"; do
     S="$root/$CTK"; [ "$n" = 0 ] || S="$S.$n"
     [ -f "$root/.lease/$CTK.$n.bytes" ] && [ ! -L "$root/.lease/$CTK.$n.bytes" ] && [ -d "$S" ] && [ ! -L "$S" ] || continue
@@ -3992,7 +4160,7 @@ _ct_order() {
   for ((n = 0; n < cap; n++)); do
     h=${has[$n]:-0}; b=; f=0; c="${tree[$n]:-}"
     [ -z "$c" ] || read -r b f <<< "${_CTD[$c]:-}"
-    if [ "$want" -gt 0 ]; then _SAY[$n]="it holds $h of the $want units a build of this kind used last"; else _SAY[$n]="what a build of this kind uses has no record yet"; fi
+    if [ "$want" -gt 0 ]; then _SAY[$n]="it holds $h of the $want units a build $what used last"; else _SAY[$n]="what a build of this kind uses has no record yet"; fi
     [ -z "$b" ] || _SAY[$n]+="; its last checkout is ${f:=0} files from it, $b of the project's crates to rebuild"
     if [ -n "${held[$n]:-}" ] && { [ $((held[$n] * 100)) -ge $((most * _CT_CLOSEST_PCT)) ] || { [ "$h" -gt "$best" ] && [ $((h * 100)) -ge $((want * _CT_CLOSEST_PCT)) ]; }; }; then
       : "${b:=99999}"; [ "$want" = 0 ] || [ "$b" -le $((want / 2)) ] || b=$((want / 2))
@@ -4147,18 +4315,24 @@ _ct_lease() {  # lease a warm target slot: the first free one in _ct_order, a ne
     sleep "$((CTP / 1000)).$(printf '%03d' $((CTP % 1000)))"
   done
 }
-# .lease/.units.<repo>.<kind>: the units a kind of build uses, a directory a line. Cargo names a unit by all that makes it another
-# build (features, profile, flags, rustc), so what of the list is in a slot is what the next build of that kind need not compile.
-# A run writes those of the old list that its slot holds and those it built. One not written for a day goes.
+# .lease/.units.<repo>.<kind>: the units a kind of build uses, a directory a line. Cargo names a unit by all that
+# makes it another build (features, profile, flags, rustc), so what of the list is in a slot is what the next
+# build of that kind need not compile. A run writes those of the old list that its slot holds, those it built, and
+# all they were built on. One not written for a day goes.
 _ct_used() {
-  local U="$CTT/.lease/.units.$CTK.${CTB:-}" u
-  [ -n "${CTB:-}" ] && [ "${WTCR:-0}" = 1 ] && [ "${CTX:-0}" -gt 0 ] || return 0
-  { if [ -f "$U" ] && [ ! -L "$U" ]; then while read -r u; do [ ! -d "$WTS/$u" ] || printf '%s\n' "$u"; done < "$U"; fi
-    ( cd -- "$WTS" && timeout "$CTX" find . -xdev -maxdepth 7 -type d \( -name deps -o -name incremental -o -name examples -o -name out \) -prune -o \
+  local U k u new="$CTT/.lease/.units-$ATT"
+  [ -n "${CTB:-}${CTY:-}" ] && [ "${WTCR:-0}" = 1 ] && [ "${CTX:-0}" -gt 0 ] || return 0
+  ( cd -- "$WTS" && timeout "$CTX" find . -xdev -maxdepth 7 -type d \( -name deps -o -name incremental -o -name examples -o -name out \) -prune -o \
       -type f -name '*.json' -path '*fingerprint/*' -newer "$CTT/.lease/$CTK.$WTN" -printf '%P\n' ) 2>/dev/null |
-      sed -nE 's#^(([A-Za-z0-9._+-]+/){1,3}[.]fingerprint/[A-Za-z0-9._+-]+-[0-9a-f]{16})/[^/]+$#\1#p; s#^(([A-Za-z0-9._+-]+/){1,3}build/[A-Za-z0-9._+-]+/[0-9a-f]{16})/fingerprint/[^/]+$#\1#p'
-  } | sort -u | head -n 8000 > "$U.$ATT"
-  if [ -s "$U.$ATT" ]; then mv -f -- "$U.$ATT" "$U"; else rm -f -- "$U.$ATT"; fi
+      sed -nE 's#^(([A-Za-z0-9._+-]+/){1,3}[.]fingerprint/[A-Za-z0-9._+-]+-[0-9a-f]{16})/[^/]+$#\1#p; s#^(([A-Za-z0-9._+-]+/){1,3}build/[A-Za-z0-9._+-]+/[0-9a-f]{16})/fingerprint/[^/]+$#\1#p' |
+      awk -F '\t' 'part == 1 { S[++n] = $0; K[$0] = 1; next } { E[$1] = E[$1] "\t" $2 }
+        END { while (n) { u = S[n--]; print u; m = split(E[u], d, "\t"); for (i = 2; i <= m; i++) if (!(d[i] in K)) { K[d[i]] = 1; S[++n] = d[i] } } }' part=1 - part=2 <(_sw_edges "$WTS" "$CTX") > "$new"
+  for k in "${CTB:-}" "${CTY:-}"; do
+    [ -n "$k" ] || continue; U="$CTT/.lease/.units.$CTK.$k"
+    { cat "$new"; if [ -f "$U" ] && [ ! -L "$U" ]; then while read -r u; do [ ! -d "$WTS/$u" ] || printf '%s\n' "$u"; done < "$U"; fi; } | sort -u | head -n 8000 > "$new.l"
+    [ ! -s "$new.l" ] || mv -f -- "$new.l" "$U"
+  done
+  rm -f -- "$new" "$new.l"
   find "$CTT/.lease" -maxdepth 1 -type f -name '.units.*' -mmin +1440 -exec rm -f -- {} + 2>/dev/null
 }
 # The plans of a sweep and a trim sit beside the lease, out of the payload's view, never in the room: it is the job's, which
@@ -4522,7 +4696,7 @@ _collect_artifacts() {
       if [ -e "$_dst" ] || [ -L "$_dst" ]; then
         _art_err="ValueError: overlapping artifact selector $_sel"
       elif [ ! -e "$_cand" ] && [ ! -L "$_cand" ]; then
-        _art_err="FileNotFoundError: $_sel"
+        _art_err="FileNotFoundError: $_sel is not in the job's checkout. The job must write it there (its working folder at the start), not into FAB_INPUT_DIR"
       elif ! _rroot=$(realpath -e -- "$_root" 2>/dev/null); then
         _art_err="FileNotFoundError: $_sel"
       elif [ -n "$_BOXED" ] && [ "$_rroot" != "$_root" ]; then
@@ -4588,13 +4762,15 @@ _collect_artifacts() {
 }
 _fab_tmp_end() {  # $1 the job's exit code: .tmpuse "<most bytes held> <size> <1 when it filled>", and a RAM tmp that filled named
   # in the job's log. The sampler reads it once a second; a fill between two reads shows only as the job's own failed write,
-  # which is the RAM tmp's when the disk its scratch is on has that much room.
-  local P= SZ=$((_TMP_MB * 1048576)) F=0 AV= HOW=
+  # and that write is the RAM tmp's when the line carrying the words names this job's tmp and the disk its scratch is on has
+  # that much room. The words alone say nothing: a test that prints them to state what it expected, and a write that failed
+  # on a place with room, would each be read as a full tmp and hold the kind off RAM for job.tmp_ram_full_hold_s.
+  local P= SZ=$((_TMP_MB * 1048576)) F=0 AV= HOW= T=${TMPDIR:-$SCRATCH/tmp}
   [ "$_TMP_MB" -gt 0 ] || return 0
   [ -r "$_LOG/$ATT.tmpuse" ] && read -r -n 40 P AV < "$_LOG/$ATT.tmpuse" 2>/dev/null
   case "$P" in ''|*[!0-9]*) P=0;; esac
   if [ $((P / 1048576 * 100)) -ge $((_TMP_MB * 95)) ]; then F=1; HOW="it held $((P / 1048576)) MB"
-  elif [ "$1" != 0 ] && tail -c 65536 -- "$_LOG/$ATT.log" 2>/dev/null | grep -aqE 'No space left on device|Bus error|SIGBUS'; then
+  elif [ "$1" != 0 ] && [ -n "$T" ] && tail -c 65536 -- "$_LOG/$ATT.log" 2>/dev/null | grep -aE 'No space left on device|Bus error|SIGBUS' | grep -aqF -- "$T"; then
     AV=$(df -Pk -- "$SCRATCH" 2>/dev/null | awk 'NR == 2 {print $4}')
     case "$AV" in ''|*[!0-9]*) ;; *) [ $((AV / 1024)) -ge "$_TMP_MB" ] && { F=1; HOW="a write of the job found no space while its disk had $((AV / 1024)) MB free"; };; esac
   fi
@@ -4609,7 +4785,7 @@ _fab_oom_count() {  # $1 a cgroup: V, how often its own memory limit was met wit
   local K X F="$1/memory.events.local"
   [ -z "${2:-}" ] || F="$1/memory.events"
   V=; [ -r "$F" ] || return 1
-  while read -r K X; do [ "$K" != oom ] || V=$X; done < "$F" 2>/dev/null  # to its end, as _fab_cost reads cpu.stat
+  while read -r K X; do [ "$K" != oom ] || V=$X; done 2>/dev/null < "$F"  # to its end, as _fab_cost reads cpu.stat
   case "$V" in ''|*[!0-9]*) V=; return 1;; esac
 }
 _fab_oom_base() {  # _OOM0: each cgroup above the job's scope and its count, before the job has run; _OOMB: the slice's with all below it
@@ -4629,7 +4805,7 @@ _fab_oom_end() {  # $1 the job's exit code: .oomkill and a line in its log when 
   done
   case "$S" in *Result=oom-kill*) ;; *) return 0;; esac
   [ -r "$_LOG/$ATT.cgroup" ] && read -r G < "$_LOG/$ATT.cgroup" 2>/dev/null
-  for X in ${_OOM0[@]+"${_OOM0[@]}"}; do D=${X#* }; _fab_oom_count "$D" && [ "$V" -gt "${X%% *}" ] && { LIM=${D##*/}; read -r MAX < "$D/memory.max" 2>/dev/null; break; }; done
+  for X in ${_OOM0[@]+"${_OOM0[@]}"}; do D=${X#* }; _fab_oom_count "$D" && [ "$V" -gt "${X%% *}" ] && { LIM=${D##*/}; read -r MAX 2>/dev/null < "$D/memory.max"; break; }; done
   if [ -z "$LIM" ]; then
     LIM=box; while read -r K V X; do [ "$K" = MemTotal: ] && { MAX=$((V * 1024)); break; }; done < "${FABD_PROC_ROOT:-/proc}/meminfo"
     # Its own limit only when one below its slice was met since the start, and its peak, where systemd kept one, came near
@@ -4649,13 +4825,39 @@ _fab_oom_end() {  # $1 the job's exit code: .oomkill and a line in its log when 
     for D in "$TOP"/system.slice/*.{service,scope} "$TOP"/user.slice/user-*.slice "${G%%.service/*}.service"/{*.service,*.slice/*.service,*.slice/*.scope,*.slice/*.slice/*.scope}; do
       [ -r "$D/memory.current" ] && [ "$D" != "$G" ] || continue
       case "$G/" in "$D"/*) continue;; esac
-      read -r V < "$D/memory.current" 2>/dev/null; case "$V" in ''|*[!0-9]*) continue;; esac
+      read -r V 2>/dev/null < "$D/memory.current"; case "$V" in ''|*[!0-9]*) continue;; esac
       [ "$V" -gt "$UB" ] && { UB=$V; U=${D##*/}; }
     done
   fi
   U=${U//[!A-Za-z0-9@._-]/_}; LIM=${LIM//[!A-Za-z0-9@._-]/_}
   printf '%s %s %s %s %s\n' "$LIM" "$MAX" "${U:0:200}" "$UB" "$HELD" > "$_LOG/$ATT.oomkill"
   echo "fabd-node: the kernel killed a process of this job for want of memory: $LIM met its limit of $((MAX >> 20)) MB. The biggest user was $U with $((UB >> 20)) MB; this job held $((HELD >> 20)) MB at most."
+}
+_fab_pids_end() {  # .pidsmax "<limit> <events>" and a log line when the job's cgroup refused tasks (pids.events max > 0)
+  local G= PM=0 K= V= F= LIM="${_TM_EFF:-0}"
+  [ -r "$_LOG/$ATT.pids" ] && read -r F < "$_LOG/$ATT.pids" 2>/dev/null
+  case "$F" in ''|*[!0-9]*) F=0;; esac
+  PM=$F
+  [ -r "$_LOG/$ATT.cgroup" ] && read -r G < "$_LOG/$ATT.cgroup" 2>/dev/null
+  if [ -n "$G" ] && [ -r "$G/pids.events" ]; then
+    while read -r K V; do
+      [ "$K" != max ] || { case "$V" in ''|*[!0-9]*) ;; *) [ "$V" -le "$PM" ] || PM=$V;; esac; }
+    done 2>/dev/null < "$G/pids.events"
+    if [ "$LIM" = 0 ] || [ "$LIM" = infinity ]; then
+      if [ -r "$G/pids.max" ]; then
+        read -r K < "$G/pids.max" 2>/dev/null
+        case "$K" in ''|*[!0-9]*) ;; *) LIM=$K;; esac
+      fi
+    fi
+  fi
+  [ "$PM" -gt 0 ] || return 0
+  case "$LIM" in ''|*[!0-9]*) LIM=0;; esac
+  printf '%s %s\n' "$LIM" "$PM" > "$_LOG/$ATT.pidsmax"
+  if [ "$LIM" -gt 0 ]; then
+    echo "fabd-node: this job met its task bound of $LIM (the greater of job.tasks_max and job.tasks_per_core x its cores; pids.events max $PM): new processes or threads were refused."
+  else
+    echo "fabd-node: this job met its task bound (job.tasks_max, job.tasks_per_core; pids.events max $PM): new processes or threads were refused."
+  fi
 }
 _fab_resources() {  # $1 the scratch reading: .resources "<memory> <scratch>", the memory the sampler's peak (.memjob) once
   # it read the job _MJ_MIN times, else "-"
@@ -4685,15 +4887,15 @@ _ct_finish() {  # write resources, trim leased slot, and write slot record befor
   _ct_cargo_ran
   # A room on the overflow volume (SPILL_ROOM_SH) is a link to its own directory there, and du of a link reads 0.
   RM=$SCRATCH; if [ -L "$RM" ]; then RM=$(readlink -- "$RM"); case "$RM" in /*/fab-spill/"$ATT") ;; *) RM=;; esac; fi
-  RB=-; [ -z "$RM" ] || RB=$(_ct_bytes "$RM")
+  RB=-; [ -z "$RM" ] || RB=$(_ct_bytes "$RM"); _ROOM_B=$RB
   if [ -n "$WTS" ] && { [ -L "$WTS" ] || [ ! -d "$WTS" ]; }; then
     echo "fabd-node: warm target slot $WTN not swept or trimmed at exit: $WTS is no longer a directory"
     WTS=
   fi
   if [ -n "$WTS" ]; then
     SB=$(_ct_bytes "$WTS")
+    _ct_sweep  # before _ct_used, which reads every fingerprint: where a read sets a file's time, each unit would pass for one of this run
     _ct_used
-    _ct_sweep
     [ "$RB" != - ] && [ "$SB" != - ] && TOT=$((RB + SB))
   else TOT=$RB; fi
   _fab_resources "$TOT"
@@ -4746,6 +4948,11 @@ _nolease() {  # the slot lease is this script's own: the payload and its childre
   [ -n "$WTFD" ] && exec {WTFD}>&-
   [ -n "$DFD" ] && exec {DFD}>&-
   [ -n "$OFD" ] && exec {OFD}>&-
+  [ -n "$CRFD" ] && exec {CRFD}>&-
+  # This shell started in the background, so it ignores SIGINT and SIGQUIT and so would the job (bash 5.3 and 3.2;
+  # systemd-run --scope hands an ignored signal on). Bash 3.2's trap cannot set them back.
+  trap - INT QUIT
+  [ "${BASH_VERSINFO[0]}" -ge 4 ] || [ ! -x /usr/bin/perl ] || set -- /usr/bin/perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; exec { $ARGV[0] } @ARGV; exit 127' -- "$@"
   exec "$@"
 }
 case "$CTM" in
@@ -4776,12 +4983,20 @@ export FAB_INTERNAL_JOB_ENV="$SCRATCH/.fab-env"
 [ -n "$_BOXED" ] || set -- bash -c "$_JOB_ENV_SH" fabd-env "$@"
 # The grant as it stands, for its docker front: written before the job starts, and in place by every resize.
 printf '%s\n' "$CORES" > "$_LOG/$ATT.grant"; [ -z "$_BOXED" ] || export FAB_INTERNAL_GRANT="$_LOG/$ATT.grant"
-UNIT=; MPID=; OWPID=; _OOM0=(); _OOMB=; ORD="${SLICE%.slice}-ordinary.slice"
+UNIT=; MPID=; OWPID=; _OOM0=(); _OOMB=; _TM_VAL=infinity; _TM_EFF=infinity; ORD="${SLICE%.slice}-ordinary.slice"
 if [ -S "${XDG_RUNTIME_DIR}/systemd/private" ] && command -v systemd-run >/dev/null 2>&1; then
   UNIT="fab-$ATT"
   _mem_hold
+  case "${_TASKS_MAX:-}" in ''|0|*[!0-9]*) _TM_VAL=infinity;; *) _TM_VAL=$_TASKS_MAX;; esac
+  _TM_EFF=$_TM_VAL
   PA=(); IFS=, read -r -a PL <<< "$PROPS"
-  for P in "${PL[@]}"; do case "$P" in ''|*[!A-Za-z0-9=._%:-]*) ;; *) PA+=(-p "$P");; esac; done
+  for P in "${PL[@]}"; do
+    case "$P" in
+      ''|*[!A-Za-z0-9=._%:-]*) ;;
+      TasksMax=*) _TM_EFF=${P#TasksMax=}; PA+=(-p "$P");;
+      *) PA+=(-p "$P");;
+    esac
+  done
   US="$SLICE"; _own_booked; [ -z "$_OF" ] || PA+=(-p "AllowedCPUs=$_OF")
   if [ -n "$ISO" ] && [ -z "$GATE" ] && [ -z "$_OF" ]; then
     US="$ORD"
@@ -4792,18 +5007,19 @@ if [ -S "${XDG_RUNTIME_DIR}/systemd/private" ] && command -v systemd-run >/dev/n
     exec 9>>"$_LOG/gate-hold.lock"; "$_GH_LOCK" -w 30 9 2>/dev/null || echo "fabd-node: NOTE: gate isolation ran without gate-hold.lock"
     printf '%s\n' "$CORES" > "$_LOG/$ATT.gate"
   fi
+  _CG_EXP="$(_gh_dir "$US")/$UNIT.scope"
   # systemd 258+ expands $VAR / ${VAR} in argv passed after `--` to `systemd-run --scope`
   # (corrupting SANDBOX_SH's ${A[@]}, ${HIDE[@]}, ${KEEP[@]}, ${f##*/} and user commands with `$`).
   # Pass exact NUL-delimited argv through scratch files so systemd-run sees zero `$` in its argv.
   printf '%s\0' "$@" > "$SCRATCH/.fab-argv"
   # Beside the open-files limit: a single file of this job may not exceed the room its scratch has above the floor.
   _ULF=:; [ -n "$_FSCAP" ] && _ULF="trap '' XFSZ; ulimit -f $_FSCAP 2>/dev/null || true"  # ignored, so a write over the limit fails by name ("File too large") and ends no program
-  { printf '%s\n' 'umask 077' '_NFH=$(ulimit -Hn 2>/dev/null || true); _NFS=$(ulimit -Sn 2>/dev/null || true); case "$_NFS" in ""|*[!0-9]*) ;; *) if [ "$_NFS" -lt 65536 ]; then case "$_NFH" in unlimited) ulimit -Sn 65536 2>/dev/null || true;; ""|*[!0-9]*) ;; *) _NFT=65536; [ "$_NFH" -lt "$_NFT" ] && _NFT=$_NFH; [ "$_NFT" -gt "$_NFS" ] && ulimit -Sn "$_NFT" 2>/dev/null || true;; esac; fi;; esac' "$_ULF" 'printf "800\n" > /proc/self/oom_score_adj 2>/dev/null || true'; printf '%s\n' '_A=()' 'while IFS= read -r -d "" _X; do _A+=("$_X"); done < "$1"' 'rm -f -- "$1" "$0" "$2" 2>/dev/null || true' '[ "${#_A[@]}" -gt 0 ] || exit 126' 'exec "${_A[@]}"'; } > "$SCRATCH/.fab-launch"
+  { printf '%s\n' 'umask 077' '_NFH=$(ulimit -Hn 2>/dev/null || true); _NFS=$(ulimit -Sn 2>/dev/null || true); case "$_NFS" in ""|*[!0-9]*) ;; *) if [ "$_NFS" -lt 65536 ]; then case "$_NFH" in unlimited) ulimit -Sn 65536 2>/dev/null || true;; ""|*[!0-9]*) ;; *) _NFT=65536; [ "$_NFH" -lt "$_NFT" ] && _NFT=$_NFH; [ "$_NFT" -gt "$_NFS" ] && ulimit -Sn "$_NFT" 2>/dev/null || true;; esac; fi;; esac' "$_ULF" 'printf "800\n" > /proc/self/oom_score_adj 2>/dev/null || true'; printf '%s\n' '_A=()' 'while IFS= read -r -d "" _X; do _A+=("$_X"); done < "$1"' '_PO="${3:-}"; _CE="${4:-}"' 'rm -f -- "$1" "$0" "$2" 2>/dev/null || true' '[ "${#_A[@]}" -gt 0 ] || exit 126' '"${_A[@]}"' '_RC=$?' 'U=; _CC=; if [ -z "${FAB_CGROUP_ROOT:-}" ]; then while IFS=: read -r _ _ _X; do _C=$_X; done 2>/dev/null < /proc/self/cgroup; _CC="/sys/fs/cgroup$_C/cpu.stat"; fi; [ -r "$_CC" ] || _CC="${4:-}/cpu.stat"; if [ -r "$_CC" ]; then while read -r _K _V; do [ "$_K" != usage_usec ] || U=$V; done 2>/dev/null < "$_CC"; fi; case "$U" in ""|*[!0-9]*) ;; *) [ -n "${5:-}" ] && printf "%s\n" "$U" > "${5:-}" 2>/dev/null;; esac' 'if [ -n "$_PO" ]; then _C=; _PE=; if [ -z "${FAB_CGROUP_ROOT:-}" ]; then while IFS=: read -r _ _ _X; do _C=$_X; done 2>/dev/null < /proc/self/cgroup; [ -n "$_C" ] && [ -r "/sys/fs/cgroup$_C/pids.events" ] && _PE="/sys/fs/cgroup$_C/pids.events"; fi; [ -n "$_PE" ] || { [ -n "$_CE" ] && [ -r "$_CE/pids.events" ] && _PE="$_CE/pids.events"; }; if [ -n "$_PE" ]; then _PM=0; while read -r _K _V; do [ "$_K" != max ] || _PM=$_V; done 2>/dev/null < "$_PE"; case "$_PM" in ""|0|*[!0-9]*) ;; *) printf "%s\n" "$_PM" > "$_PO" 2>/dev/null;; esac; fi; fi' 'exit "$_RC"'; } > "$SCRATCH/.fab-launch"
   : > "$_LOG/$ATT.unstarted"  # the launcher removes it inside the scope, before the job's command
-  _nolease systemd-run --user --scope --quiet --slice="$US" --unit="$UNIT" -p KillMode=control-group -p TimeoutStopSec="$GRACE" -p TasksMax=infinity "${PA[@]}" -- bash "$SCRATCH/.fab-launch" "$SCRATCH/.fab-argv" "$_LOG/$ATT.unstarted" 3<&- 9>&- 2>&1 &
+  _nolease systemd-run --user --scope --quiet --slice="$US" --unit="$UNIT" -p KillMode=control-group -p TimeoutStopSec="$GRACE" -p TasksMax="$_TM_VAL" "${PA[@]}" -- bash "$SCRATCH/.fab-launch" "$SCRATCH/.fab-argv" "$_LOG/$ATT.unstarted" "$_LOG/$ATT.pids" "$_CG_EXP" "$_LOG/$ATT.cgstat" 3<&- 9>&- 2>&1 &
   CPID=$!
   if [ -n "$ISO" ] && [ -n "$GATE" ]; then
-    for _W in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do [ -d "$(_gh_dir "$SLICE")/$UNIT.scope" ] && break; sleep 0.25; done
+    for ((_W = 0; _W < 100; _W++)); do if [ -d "$(_gh_dir "$SLICE")/$UNIT.scope" ] || ! kill -0 "$CPID" 2>/dev/null; then break; fi; _fab_nap 0.05; done
     _gh_hold "" "$ATT"; exec 9>&-
   fi
   { [ -n "$WTFD" ] && exec {WTFD}>&-; [ -n "$DFD" ] && exec {DFD}>&-; [ -n "$OFD" ] && exec {OFD}>&-; _own_watch "$(_gh_dir "$US")/$UNIT.scope" "$CPID"; } 3<&- 9>&- </dev/null >/dev/null 2>&1 &
@@ -4824,7 +5040,7 @@ if [ -S "${XDG_RUNTIME_DIR}/systemd/private" ] && command -v systemd-run >/dev/n
     {
       [ -n "$WTFD" ] && exec {WTFD}>&-
       [ -n "$DFD" ] && exec {DFD}>&-
-      _fab_memjob "$_MG" "$_LOG/$ATT.memjob" "$CPID" "$_MJ_EVERY_MS" "$_LOG/$ATT.tmpuse" "$_TMP_MB"
+      _fab_memjob "$_MG" "$_LOG/$ATT.memjob" "$CPID" "$_MJ_EVERY_MS" "$_LOG/$ATT.tmpuse" "$_TMP_MB" "$_LOG/$ATT.pids"
     } 3<&- 9>&- </dev/null >/dev/null 2>&1 &
     MPID=$!
   fi
@@ -4842,7 +5058,7 @@ WPID=$!
 exec 3<&-
 wait "$CPID"
 RC=$?
-_fab_cost "$_LOG/$ATT.cgroup" "$UNIT" "$_LOG/$ATT.cost"  # first: the scope's cgroup goes as its last process does
+_fab_cost "$_LOG/$ATT.cgroup" "$UNIT" "$_LOG/$ATT.cost" "$_LOG/$ATT.cgstat"  # first: the scope's cgroup goes as its last process does
 if [ -n "$UNIT" ] && [ -e "$_LOG/$ATT.unstarted" ]; then
   # The scope never started: the exit is systemd-run's, the node's fault and no verdict on the job.
   rm -f -- "$_LOG/$ATT.unstarted"
@@ -4852,6 +5068,7 @@ if [ -n "$UNIT" ] && [ -e "$_LOG/$ATT.unstarted" ]; then
 fi
 _own_end
 [ -n "$MPID" ] && { kill "$MPID" 2>/dev/null; wait "$MPID" 2>/dev/null; }
+_fab_pids_end
 _fab_oom_end "$RC"
 _fab_tmp_end "$RC"
 _HOT=; [ "$RC" = 0 ] || _HOT=$(_fab_hot_disk)  # before this job's own files go
@@ -4865,6 +5082,7 @@ if ! _collect_artifacts && [ "$RC" -eq 0 ]; then
   RC="$ART_ERR_EXIT"
 fi
 _fab_links_said
+_cr_end
 _ct_finish
 [ -n "$WTFD" ] && exec {WTFD}>&-  # the lease: free for the next job of this repo
 [ -n "$CUST" ] && [ "${CARGO_TARGET_DIR:-}" = "$SCRATCH/target" ] && rm -rf "$SCRATCH/target" 2>/dev/null
@@ -4872,6 +5090,7 @@ _ct_finish
 printf '%s\n' "$RC" > "$_LOG/$ATT.exit.tmp" && mv -f -- "$_LOG/$ATT.exit.tmp" "$_LOG/$ATT.exit"  # whole when seen (REMOTE_ADOPT_SH)
 [ -n "$UNIT" ] && [ -n "$ISO" ] && [ -n "$GATE" ] && _gh_locked "$ATT" ""
 rm -rf -- "$DURABLE" 2>/dev/null || true
+_fab_spare_checkout
 _fab_room_rm
 _fab_tl_drop
 rmdir "$_NR/claims/$ATT" 2>/dev/null || true
@@ -4968,24 +5187,52 @@ const REMOTE_SNAPSHOT_SH: &str = r#"
 ATT="$1"; WHY="$2"; L="$HOME/fab/logs"; PIDS=""
 G=; [ -r "$L/$ATT.cgroup" ] && read -r G < "$L/$ATT.cgroup" 2>/dev/null
 if [ -n "$G" ] && [ -r "$G/cgroup.procs" ]; then
-  PIDS=$(tr '\n' ' ' < "$G/cgroup.procs" 2>/dev/null)
+  PIDS=$(tr '\n' ' ' 2>/dev/null < "$G/cgroup.procs")
 elif [ -r "$L/$ATT.pid" ]; then
   read -r RPID < "$L/$ATT.pid" 2>/dev/null
   [ -n "$RPID" ] && PIDS=$(cat /proc/[0-9]*/stat 2>/dev/null | awk -v r="$RPID" '{pid=$1;sub(/.*\) /,"");ppid[pid]=$2;seen[pid]=1} END{if(!(r in seen))exit;want[r]=1;ch=1;while(ch){ch=0;for(p in ppid)if((ppid[p] in want)&&!(p in want)){want[p]=1;ch=1}}for(p in want)print p}' | tr '\n' ' ')
 fi
 COUNT=$(printf '%s\n' $PIDS | awk 'NF{c++} END{print c+0}')
+ORDER=$(awk -v L="$PIDS" 'BEGIN{n=split(L,P," ");
+  for(i=1;i<=n;i++){ f="/proc/" P[i] "/stat"; if((getline s < f)>0){ close(f); sub(/.*\) /,"",s); split(s,F," "); ppid[P[i]]=F[2]+0; st[P[i]]=F[20]+0; have[P[i]]=1 } }
+  for(i=1;i<=n;i++){ if(!(P[i] in have))continue; d=0; p=P[i]; while(((ppid[p] in have)) && d<64){ d++; p=ppid[p] } printf "%d %d %d\n", d, st[P[i]], P[i] }
+}' | sort -k1,1nr -k2,2nr | awk '{print $3}' | tr '\n' ' ')
+for P in $PIDS; do case " $ORDER " in *" $P "*) ;; *) ORDER="$ORDER $P";; esac; done
+# The newest processes of the job (at most 3), by stat field 22 (starttime): gdb is held to a few, so a snapshot never
+# pays for hundreds of threads it did not ask for.
+GDBPIDS=$(for PID in $PIDS; do S=$(awk '{sub(/.*\) /,""); print $20}' "/proc/$PID/stat" 2>/dev/null); case "$S" in ''|*[!0-9]*) ;; *) printf '%s %s\n' "$S" "$PID";; esac; done | sort -rn | head -3 | awk '{print $2}' | tr '\n' ' ')
 NOWMS=$(($(date +%s 2>/dev/null || echo 0) * 1000))
 printf 'fab-node: process snapshot of %s processes%s, %sms\n' "$COUNT" "$WHY" "$NOWMS"
-for PID in $PIDS; do
+DEEPEST=
+for PID in $ORDER; do
   if [ ! -r "/proc/$PID/stat" ]; then printf 'pid %s: gone\n' "$PID"; continue; fi
   META=$(awk '{sub(/.*\) /,""); print $1, $2}' "/proc/$PID/stat" 2>/dev/null)
   ST=$(printf '%s' "$META" | awk '{print $1}'); PP=$(printf '%s' "$META" | awk '{print $2}')
-  WC=$(tr -d '\n' < "/proc/$PID/wchan" 2>/dev/null); [ -n "$WC" ] || WC="-"
-  AV=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | sed 's/ *$//'); [ -n "$AV" ] || AV="?"
+  WC=$(tr -d '\n' 2>/dev/null < "/proc/$PID/wchan"); [ -n "$WC" ] || WC="-"
+  # One line, at most 300 bytes: a wrapper's own script used to print hundreds of lines of its command line and eat
+  # the whole cap. The deepest process is named on its own line first, whatever the cap does after it.
+  AV=$(tr '\000\012\015' '   ' 2>/dev/null < "/proc/$PID/cmdline" | awk '{s=""; for(i=1;i<=NF;i++) s=s (i>1?" ":"") $i; if(length(s)>300) s=substr(s,1,300) "..."; print s}'); [ -n "$AV" ] || AV="?"
+  if [ -z "$DEEPEST" ]; then DEEPEST="$PID"; printf 'deepest: pid %s argv %s\n' "$PID" "$AV"; fi
   printf 'pid %s ppid %s state %s wchan %s argv %s\n' "$PID" "${PP:-?}" "${ST:-?}" "$WC" "$AV"
   STK=$(awk 'NF{printf "%s%s", sep, $0; sep=" | "}' "/proc/$PID/stack" 2>/dev/null)
   [ -n "$STK" ] || STK="unreadable"
   printf '  stack: %s\n' "$STK"
+  # Where its threads stand: gdb's user stacks of the newest processes, else each thread's wchan (a box without gdb,
+  # or with ptrace closed there, still reads the kernel side of every thread).
+  GDBRAN=
+  case " $GDBPIDS " in *" $PID "*)
+    if command -v gdb >/dev/null 2>&1; then
+      GOUT=$(timeout 20 gdb -batch -p "$PID" -ex 'thread apply all bt 12' 2>/dev/null)
+      # Only real backtrace frames count: a line whose first character is a hash sign is a frame. gdb's
+      # "Could not attach to process" (ptrace closed there) has none, and reads as no thread names.
+      if printf '%s\n' "$GOUT" | grep -q '^#'; then GDBRAN=1; printf '  threads of %s (gdb, thread apply all bt 12):\n' "$PID"; printf '%s\n' "$GOUT" | sed 's/^/    /'; fi
+    fi
+  ;; esac
+  TW=; for T in /proc/$PID/task/*; do [ -r "$T/wchan" ] || continue; W=$(tr -d '\n' < "$T/wchan" 2>/dev/null); TW="$TW${T##*/}:${W:--} "; done
+  [ -n "$TW" ] && printf '  threads of %s: %s\n' "$PID" "${TW% }"
+  # Where gdb is not on the box or ptrace is closed there, say so in words beside the thread numbers and wchan: a
+  # snapshot that is silent about its own missing thread names reads as if there were none to read.
+  [ -n "$GDBRAN" ] || printf '  no thread names: no gdb on %s\n' "$PID"
 done
 printf 'locks on files under %s: none\n' "$R/hot/jobs/$ATT"
 "#;
@@ -5022,11 +5269,11 @@ if [ ! -e "$L/$KEY.exit" ] && [ -r "$L/$KEY.cgroup" ]; then
   CG=; read -r CG < "$L/$KEY.cgroup" 2>/dev/null || true
   case "$CG" in *..*) CG= ;; /sys/fs/cgroup/*/"$KEY.service"|/sys/fs/cgroup/*/"fab-$KEY.scope") ;; *) CG= ;; esac
   if [ -n "$CG" ] && [ ! -L "$CG" ] && [ -r "$CG/cgroup.procs" ]; then
-    CPIDS=$(tr '\n' ' ' < "$CG/cgroup.procs" 2>/dev/null || true)
+    CPIDS=$(tr '\n' ' ' 2>/dev/null < "$CG/cgroup.procs" || true)
     if [ -n "${CPIDS// /}" ]; then
       STOPPED=1; kill -TERM $CPIDS 2>/dev/null || true; sleep "$GRACE"
       if [ -w "$CG/cgroup.kill" ]; then printf '1\n' > "$CG/cgroup.kill" 2>/dev/null || true
-      else CPIDS=$(tr '\n' ' ' < "$CG/cgroup.procs" 2>/dev/null || true); [ -n "${CPIDS// /}" ] && kill -KILL $CPIDS 2>/dev/null || true; fi
+      else CPIDS=$(tr '\n' ' ' 2>/dev/null < "$CG/cgroup.procs" || true); [ -n "${CPIDS// /}" ] && kill -KILL $CPIDS 2>/dev/null || true; fi
     fi
   fi
 fi
@@ -5064,13 +5311,13 @@ fi
 /// rustflags, config, compile_kind) and the fingerprints of the units it depends on, and fingerprint/<name> holding its
 /// own fingerprint (the u64 in little-endian hex). The sweep keeps:
 ///   - every unit this run wrote or read (mtime or atime at or after the lease start); a run that left no unit in the
-///   slot is no evidence of what is live, and the slot is left whole;
+///     slot is no evidence of what is live, and the slot is left whole;
 ///   - per crate unit (profile, package, target name) its newest node.gc_keep_generations configs, and in each the newest
-///   node.warm_slot_keep_per_crate units by mtime (one per config at the slot cap, before the hard trim);
+///     node.warm_slot_keep_per_crate units by mtime (one per config at the slot cap, before the hard trim);
 ///   - every unit a kept unit depends on, by Cargo's own dependency fingerprints, to closure;
 ///   - a unit with no fingerprint yet or an empty one (incomplete or failed: Cargo rebuilds it anyway), every unit
-///   of a package whose evidence is unknown (a part beside fingerprint/out/run, an unread or unparsed fingerprint),
-///   and every unit of a profile in the older .fingerprint layout.
+///     of a package whose evidence is unknown (a part beside fingerprint/out/run, an unread or unparsed fingerprint),
+///     and every unit of a profile in the older .fingerprint layout.
 ///
 /// Everything else goes, its fingerprint first, so a cut-short removal leaves a unit Cargo rebuilds, never one it trusts.
 /// The census is bounded by job.target_slot_cap_measure_s, and an unread or cut-short census removes nothing.
@@ -5086,10 +5333,7 @@ fi
 /// nothing may go. `_sw_apply SLOT PLAN` removes them, and the names outside build/ Cargo hard-linked their files to
 /// (<profile>/<binary>): it links them again at the next build, and left alone they would hold the bytes.
 const SLOT_SWEEP_SH: &str = r##"
-_SW_AWK='
-function word(w) { return w != "" && w != "." && w != ".." && w !~ /[^A-Za-z0-9._+-]/ }
-function hash16(h) { return length(h) == 16 && h !~ /[^0-9a-f]/ }
-function hexle(d,   x, q, r, i, k, h, o) {
+_SW_HEX='function hexle(d,   x, q, r, i, k, h, o) {
   if (d in HX) return HX[d]
   h = ""; x = d
   while (x != "" && x != "0") {
@@ -5102,6 +5346,10 @@ function hexle(d,   x, q, r, i, k, h, o) {
   if (length(h) == 16) for (i = 15; i >= 1; i -= 2) o = o substr(h, i, 2)
   HX[d] = o; return o
 }
+'
+_SW_AWK="$_SW_HEX"'
+function word(w) { return w != "" && w != "." && w != ".." && w !~ /[^A-Za-z0-9._+-]/ }
+function hash16(h) { return length(h) == 16 && h !~ /[^0-9a-f]/ }
 function jval(s, key,   p, i, n, c, st, d, q) {
   p = index(s, "\"" key "\":"); if (!p) return ""
   i = p + length(key) + 3; n = length(s); c = substr(s, i, 1); st = i
@@ -5266,15 +5514,29 @@ _sw_incremental() {  # a plan of slot $1's incremental folders (<profile>/increm
     awk -F '\t' -v need="$2" 'got < need { got += $2; P[++n] = $3 }
       END { if (!n) exit 1; printf "# %d incremental folders, least recently used first\n", n; for (i = 1; i <= n; i++) print P[i] }' > "$4"
 }
+_sw_edges() {  # "<unit>\t<a unit it was built on>" of slot $1 in either layout, by cargo's own fingerprints, read within $2 s
+  ( cd -- "$1" && timeout "$2" find . -xdev -maxdepth 7 -type d \( -name deps -o -name incremental -o -name examples -o -name out \) -prune -o \
+      -type f -name '*.json' -path '*fingerprint/*' -printf '%P\n' | timeout "$2" awk "$_SW_HEX"'
+    /[^A-Za-z0-9._+\/-]/ { next }
+    { u = $0; sub(/\/[^\/]*$/, "", u); h = $0; sub(/[.]json$/, "", h); sub(/\/fingerprint$/, "", u); t = ln = own = ""
+      while ((getline ln < $0) > 0) t = t ln
+      close($0); getline own < h; close(h); gsub(/[ \t\r]/, "", own)
+      if (own != "") W[own] = (own in W) ? W[own] " " u : u
+      while (match(t, /\[[0-9]+,"[^"]*",(true|false),[0-9]+\]/)) { e = substr(t, RSTART, RLENGTH - 1); t = substr(t, RSTART + RLENGTH); sub(/.*,/, "", e); D[u] = D[u] " " e } }
+    END { for (u in D) { n = split(D[u], d, " "); for (i = 1; i <= n; i++) { h = hexle(d[i]); m = (h in W) ? split(W[h], o, " ") : 0; for (j = 1; j <= m; j++) print u "\t" o[j] } } }' ) 2>/dev/null
+}
 _sw_older() {  # a plan of slot $1's units in the layout of a cargo before 1.100 (<profile>/.fingerprint/<package>-<hash>, deps/*-<hash>*,
   # build/<package>-<hash>), least recently used first, enough to free $2 bytes, read within $3 s, to $4; a unit was last used when its
-  # files were, or when a run of a kind that lists it ended (_ct_used); this run's own last, and none of them without $5; 1 when it has none
+  # files were, when a run of a kind that lists it ended (_ct_used), or when what is built on it was, which goes before it; this run's own last, and none of them without $5; 1 when it has none
   { find "$CTT/.lease" -maxdepth 1 -type f -name ".units.$CTK.*" -printf '%T@ %p\n' 2>/dev/null | while read -r t f; do
       o=0; [ "${f##*.}" != "${CTB:-}" ] || o=1; awk -v t="$t" -v o="$o" '{ print "L", t, o, 0, $0 }' "$f"; done
+    _sw_edges "$1" "$3" | awk -F '\t' '{ print "E", 0, 0, $2, $1 }'
     ( cd -- "$1" && timeout "$3" find . -xdev -mindepth 2 -name incremental -prune -o -printf '%y %T@ %A@ %b %P\n' ) 2>/dev/null
   } | awk -v OFS='\t' '
+    function unit(p,   n, s, i, d) { n = split(p, s, "/"); d = s[1]; for (i = 2; i < n - 1; i++) d = d "/" s[i]; return d "/" hash(s[n]) }
     function hash(w) { sub(/[.].*/, "", w); w = (w ~ /-[0-9a-f]+$/) ? substr(w, length(w) - 16) : ""; return w ~ /^-[0-9a-f]+$/ && length(w) == 17 ? w : "" }
     { p = $5; if (NF != 5 || p ~ /[^A-Za-z0-9._+\/-]/) next
+      if ($1 == "E") { if ($4 ~ /[.]fingerprint/) { U[++e] = unit(p); D[e] = unit($4) }; next }
       n = split(p, s, "/"); d = s[1]
       for (i = 2; i < n && i < 5 && s[i] != ".fingerprint" && s[i] != "deps" && s[i] != "build"; i++) d = d "/" s[i]
       if (i >= n || i > 4 || (s[i] != ".fingerprint" && s[i] != "deps" && s[i] != "build")) next
@@ -5282,12 +5544,15 @@ _sw_older() {  # a plan of slot $1's units in the layout of a cargo before 1.100
       if (h == "") next
       u = d "/" h; t = $2 + 0
       if ($1 == "L") { if (t > L[u]) L[u] = t; if ($3) O[u] = 1; next }
-      if ($1 == "f" && $3 + 0 > t) t = $3 + 0
+      if ($1 == "f" && s[i] != ".fingerprint" && $3 + 0 > t) t = $3 + 0  # _sw_edges reads fingerprints itself
       if (!(u in M)) N++
       if (t > M[u]) M[u] = t
       B[u] += $4 * 512; q = d "/" s[i] "/" s[i + 1]
       if (!(q in Q)) { Q[q] = u; R[q] = (s[i] == ".fingerprint") ? 0 : 1 } }
-    END { for (q in Q) { u = Q[q]; t = (L[u] > M[u]) ? L[u] : M[u]; print (u in O) + 0, sprintf("%.6f", t), u, R[q], B[u], N, q } }' |
+    END { for (u in L) if (L[u] > M[u]) M[u] = L[u]
+      for (more = 1; more && k < 200; k++) { more = 0; for (i = 1; i <= e; i++) { u = U[i]; d = D[i]
+        if (M[d] < M[u] + 0.00001) { M[d] = M[u] + 0.000011; more = 1 }; if ((u in O) && !(d in O)) { O[d] = 1; more = 1 } } }
+      for (q in Q) { u = Q[q]; t = M[u]; print (u in O) + 0, sprintf("%.6f", t), u, R[q], B[u], N, q } }' |
     sort -t "$(printf '\t')" -k1,1n -k2,2n -k3,3 -k4,4n | awk -F '\t' -v need="$2" -v all="$5" '
       stop { next } $3 != u { if (got >= need || ($1 && !all)) { stop = 1; next }; u = $3; got += $5; g++; o += $1; N = $6 } { P[++n] = $7 }
       END { if (!n) exit 1; printf "# %d of %d units in the layout of an older cargo, least recently used first, %d of them of this kind\n", g, N, o; for (i = 1; i <= n; i++) print P[i] }' > "$4"
@@ -5369,7 +5634,7 @@ fn push_nul(out: &mut Vec<u8>, fields: &[&[u8]]) {
 
 /// The env names whose value is fab's word to the node's own scripts, never a submitter's (the engine strips theirs:
 /// JobEngine::execution_request): they lead the frame, and the only ones the run script exports to itself.
-pub(crate) const FAB_WORDS: [&str; 10] = [crate::engine::LINK_SLOTS_ENV, COMPILE_CACHE_ENV, JOB_TMPFS_ENV, JOB_TMP_ON_DISK_ENV, crate::engine::RUSTC_RAM_TEMPS_ENV, crate::incremental::ENV, "FAB_CHECKOUT_MOUNT", "FAB_TARGET_MOUNT", DOCKER_LEAST_CPUS_ENV, crate::job_view::VIEW_ENV];
+pub(crate) const FAB_WORDS: [&str; 12] = [crate::engine::LINK_SLOTS_ENV, COMPILE_CACHE_ENV, JOB_TMPFS_ENV, JOB_TMP_ON_DISK_ENV, crate::engine::RUSTC_RAM_TEMPS_ENV, crate::incremental::ENV, "FAB_CHECKOUT_MOUNT", "FAB_TARGET_MOUNT", DOCKER_LEAST_CPUS_ENV, crate::job_view::VIEW_ENV, SPARE_CHECKOUTS_ENV, crate::cache_ram::ENV];
 
 /// Two runs of NAME, value pairs, each ended by an empty name: fab's words, then the job's env.
 fn encode_remote_env(env: &BTreeMap<String, String>) -> Result<Vec<u8>, FabError> {
@@ -5479,15 +5744,50 @@ fn remote_receive_pack_cmd(wait_out: bool) -> String {
     format!("bash -c {} _", shell_quote(&body))
 }
 
+/// `$4` (SPARE_CHECKOUTS_ENV): with 1 or more, the tree starts as the one an earlier job of the repo left (SPARE_CHECKOUT_SH), and
+/// git writes only the files that differ. Nothing of that job is trusted: every `.git` in it goes, git reads every file's bytes again,
+/// and a file with other rights or a second name goes first. A tree that cannot be made clean goes whole and the checkout is new.
+/// A tree on another file system than the room stays for a job whose room is on its own: moving it would be a copy.
+/// 0: the kept trees go too. Unset: they stay and this job takes none.
 const CHECKOUT_WT_SH: &str = r#"
-ATT="$1"; KEY="$2"; TIP="$3"
+ATT="$1"; KEY="$2"; TIP="$3"; SPARES="${4:-}"
 M="$R/hot/mirrors/$KEY.git"
-WT="$R/hot/jobs/$ATT/wt"
+WT="$R/hot/jobs/$ATT/wt"; SP="$R/hot/spare-checkouts"
+g() { GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git "$@"; }
+made() { g init -q --template= "$WT" && printf '%s/objects\n' "$M" > "$WT/.git/objects/info/alternates"; }
+wipe() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  if [ -L "$1" ]; then rm -f -- "$1" && [ ! -L "$1" ]; return; fi
+  chmod -R u+rwx -- "$1" 2>/dev/null || true
+  rm -rf -- "$1"
+  [ ! -e "$1" ] && [ ! -L "$1" ]
+}
+again() {
+  local u d f x; u=$(umask) && d=$(printf %03o $((0777 & ~u))) && f=$(printf %03o $((0666 & ~u))) && x=$d || return 1
+  find "$WT" -type d ! -perm "$d" -exec chmod "00$d" -- {} \; -o -type f \( -links +1 -o ! -perm "$f" ! -perm "$x" \) -exec rm -f -- {} + &&
+    find "$WT" -name .git -prune -exec rm -rf -- {} + &&  # at any depth: git clean names none below a tracked folder
+    made && g -C "$WT" read-tree "$TIP" && { g -C "$WT" update-index -q --refresh; g -C "$WT" clean -ffdxq; } &&
+    g -C "$WT" checkout -q -f --detach "$TIP" && g -C "$WT" diff-files --quiet
+}
 mkdir -p "$R/hot/jobs/$ATT" || exit 1
-rm -rf -- "$WT"
-GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git init -q --template= "$WT" || exit 1
-printf '%s/objects\n' "$M" > "$WT/.git/objects/info/alternates" || exit 1
-GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$WT" checkout -q --detach "$TIP" || exit 1
+wipe "$WT" || exit 1
+case "$SPARES" in
+  0) [ ! -d "$SP" ] || wipe "$SP";;
+  ''|*[!0-9]*) ;;
+  *) here=$(stat -L -c %d -- "$R/hot/jobs/$ATT")
+    while IFS= read -r S; do
+      # Across file systems (a room on the overflow volume) mv copies, then removes: it can fail with the files already in
+      # $WT, and two jobs can each get a part of one tree. Only a rename takes a tree.
+      [ "$(stat -c %d -- "$S" 2>/dev/null)" = "$here" ] || continue
+      mv -T -- "$S" "$WT" 2>/dev/null || continue  # another job took it
+      if again >/dev/null 2>&1; then : > "$R/hot/jobs/$ATT/checkout-again"; printf '%s\n' "$WT"; exit 0; fi
+      : > "$R/hot/jobs/$ATT/checkout-anew"
+      break
+    done < <(ls -1dt -- "$SP/$KEY"/* 2>/dev/null);;
+esac
+wipe "$WT" || exit 1  # whatever an attempt at a spare left
+made || exit 1
+g -C "$WT" checkout -q --detach "$TIP" || exit 1
 printf '%s\n' "$WT"
 "#;
 
@@ -5546,7 +5846,7 @@ impl SlotSettings {
     }
 
     /// The run script's CT word: `<mode> <repo key> <slots max> <reserve> <slot max GiB> <setting> <wait s> <poll ms>
-    /// <measure s> <floor MB> <keep per crate> <generations> <stamp 1|0> <spill wait s|-> <min held bytes|0> <only a slot that is there 1|0>`, and after it the kind of build or `-` (REMOTE_RUN_SH).
+    /// <measure s> <floor MB> <keep per crate> <generations> <stamp 1|0> <spill wait s|-> <min held bytes|0> <only a slot that is there 1|0>`, and after it the kind of build and the builds like it, `-` for none (REMOTE_RUN_SH).
     /// A key or setting is one plain word (CargoTarget::for_job); `spill` a spilled job's arm (spill_target_word).
     fn run_word(&self, host: &str, target: &CargoTarget, spill: Option<(u64, u64, bool)>) -> String {
         let (mode, key, gb, setting) = match target {
@@ -5623,7 +5923,7 @@ pub struct NodeRunnerExecutor {
     session_wake: Condvar,
     walls: std::sync::OnceLock<WallLookup>,
     results_dir: PathBuf, inputs_dir: PathBuf, timeout_secs: u64, poll: Duration, cfg: NodeRunnerConfig, ssh: Dial,
-    launch_timeout: Duration, ship_tries: u32, ship_link_tries: u32, ship_link_wait: Duration, kill_grace_s: String, adopt_grace_s: String, log_stream_poll_ms: String, resize_min_interval_s: String, test_shard_timeout_s: String, max_argv_bytes: u64, max_artifact_bytes: usize, max_log_bytes: usize, artifact_error_exit: i32, cpu_weight_per_core: u64, cpu_quota_percent_per_core: u64,
+    launch_timeout: Duration, ship_tries: u32, ship_link_tries: u32, ship_link_wait: Duration, kill_grace_s: String, adopt_grace_s: String, log_stream_poll_ms: String, resize_min_interval_s: String, test_shard_timeout_s: String, max_argv_bytes: u64, max_artifact_bytes: usize, max_log_bytes: usize, artifact_error_exit: i32, tasks_max: u64, cpu_quota_percent_per_core: u64,
     cpu_share: CpuShare, io_weight_held: u64, io_weight_elastic: u64,
     gate_isolation: bool, own_cores: crate::own_cores::OwnCores, compute_slice: String, node_reserve: Mutex<HashMap<String, (crate::store::NodeReserve, u64)>>, slots: SlotSettings,
     executor_ids: BTreeSet<String>, per_executor_roots: BTreeMap<String, String>,
@@ -5765,11 +6065,15 @@ impl NodeRunnerExecutor {
                 }
             }
         }
+        executor_ids.insert(crate::lent::EXECUTOR.to_owned());
         if !nr_cfg.ssh_cmd.is_empty() { executor_ids.insert("node-runner".to_owned()); executor_ids.insert("fab-nodes".to_owned()); }
         let compute_slice = nr_cfg.compute_slice.clone();
         let own_dial = dial_argv(config, &nr_cfg.ssh_cmd);
         let control = ssh_control_dir(&config.data_dir);
-        let ssh_shared = shared_dial(&own_dial, control.as_deref(), extra_u64(config, "ssh.persist_s", DEFAULT_SSH_PERSIST_S));
+        let persist_s = extra_u64(config, "ssh.persist_s", DEFAULT_SSH_PERSIST_S);
+        let ssh_shared = shared_dial(&own_dial, control.as_deref(), persist_s);
+        let lent_dial = dial_argv(config, &crate::lent::base_argv());
+        let lent_shared = shared_dial(&lent_dial, control.as_deref(), persist_s);
         let masters = control.and_then(|dir| {
             let generated = format!("ControlPath={}/%C", dir.display());
             if !ssh_shared.iter().any(|a| a == &generated) || own_dial.contains(&generated) { return None; }
@@ -5783,7 +6087,7 @@ impl NodeRunnerExecutor {
             handing_off: AtomicBool::new(false), session_wake: Condvar::new(),
             walls: Default::default(),
             results_dir: config.data_dir.join("results"), inputs_dir: config.data_dir.join("inputs"), timeout_secs: config.default_job_timeout_secs,
-            poll: Duration::from_millis(config.executor_poll_ms), ssh: Dial { argv: own_dial, contact: Arc::clone(&config.node_contact) },
+            poll: Duration::from_millis(config.executor_poll_ms), ssh: Dial { argv: own_dial, lent: lent_dial, contact: Arc::clone(&config.node_contact) },
             launch_timeout: Duration::from_secs(extra_u64(config, "launch.timeout_s", DEFAULT_LAUNCH_TIMEOUT_S).max(1)),
             ship_tries: u32::try_from(extra_u64(config, "node.ship_tries", DEFAULT_SHIP_TRIES).max(1)).unwrap_or(u32::MAX),
             ship_link_tries: u32::try_from(extra_u64(config, "node.ship_link_tries", DEFAULT_SHIP_LINK_TRIES).max(1)).unwrap_or(u32::MAX),
@@ -5808,7 +6112,10 @@ impl NodeRunnerExecutor {
                 snap.settings.get("artifact.error_exit"),
                 config.extra.get("artifact.error_exit"),
             ),
-            cpu_weight_per_core: extra_u64(config, "job.cpu_weight_per_core", DEFAULT_CPU_WEIGHT_PER_CORE).max(1),
+            tasks_max: crate::live_setting(&snap.settings, config, TASKS_MAX)
+                .and_then(Value::as_u64)
+                .filter(|&n| n <= MAX_TASKS_MAX)
+                .unwrap_or(DEFAULT_TASKS_MAX),
             cpu_quota_percent_per_core: extra_u64(config, "job.cpu_quota_percent_per_core", DEFAULT_CPU_QUOTA_PERCENT_PER_CORE),
             cpu_share: CpuShare::read(config),
             io_weight_held: extra_u64(config, "job.io_weight_held", DEFAULT_IO_WEIGHT_HELD).clamp(1, 10_000),
@@ -5821,7 +6128,7 @@ impl NodeRunnerExecutor {
             launching: Mutex::new(BTreeMap::new()), observe_cooldown_until: Mutex::new(HashMap::new()), unanswered_since: Mutex::new(HashMap::new()),
             door_asks: Mutex::new(HashMap::new()), door_taken: Mutex::new(HashMap::new()),
             adopt_probe_retries: u32::try_from(extra_u64(config, "node.adopt_probe_retries", DEFAULT_ADOPT_PROBE_RETRIES)).unwrap_or(u32::MAX).min(10),
-            ssh_shared: Dial { argv: ssh_shared, contact: Arc::clone(&config.node_contact) }, masters,
+            ssh_shared: Dial { argv: ssh_shared, lent: lent_shared, contact: Arc::clone(&config.node_contact) }, masters,
             ship_gates: match crate::live_setting(&snap.settings, config, SHIPS_AT_ONCE).and_then(Value::as_u64).unwrap_or(DEFAULT_SHIPS_AT_ONCE) {
                 0 => None,
                 most => Some((HostGate::new(1), HostGate::new(usize::try_from(most).unwrap_or(usize::MAX)))),
@@ -5853,13 +6160,6 @@ impl NodeRunnerExecutor {
         Some((rc.host.clone(), rc.node_root.clone(), rc.log_path.clone()))
     }
 
-    fn cpu_weight(&self, cores: u32, claim: &CpuClaim) -> u64 {
-        let claimed = match claim.least { Some(least) if self.cpu_share.weight_by_claim => least.min(cores), _ => cores };
-        let w = f64::from(claimed.max(1)) * self.cpu_weight_per_core as f64 * self.cpu_share.factor(&claim.class);
-        // `as` saturates (an infinite weight reads u64::MAX, NaN 0), and the clamp keeps systemd's bounds.
-        (w.round() as u64).clamp(1, 10_000)
-    }
-
     /// The scope's IOWeight: `job.io_weight_held` for a grant held whole, `job.io_weight_elastic` for an elastic one;
     /// None (systemd's 100, the scope before `job.weight_by_claim`) while that switch is false.
     fn io_weight(&self, claim: &CpuClaim) -> Option<u64> {
@@ -5879,28 +6179,29 @@ impl NodeRunnerExecutor {
     }
 
     /// A running attempt's resize (REMOTE_RESIZE_SH): its grant file and CPUWeight at `new_cores`, its CPUQuota as its
-    /// claim's class gives it (`cpu_quota_percent`), or, `held` (`Executor::hold_attempt`), at `new_cores` x
-    /// `hold_percent_per_core` even where the scope would burst by its weight alone. A hold the node did not confirm is an
-    /// error, so the engine never credits use it did not cap; a plain resize stays best effort.
-    fn resize_scope(&self, attempt_id: &str, new_cores: u32, held: bool) -> Result<u32, FabError> {
+    /// claim's class gives it (`cpu_quota_percent`), or, `hold` (`Executor::hold_attempt`), at `new_cores` x
+    /// `hold_percent_per_core` even where the scope would burst by its weight alone, or `cap` (`Executor::cap_attempt`)
+    /// at an explicit CPU count (or `None` to restore exact `cpu_quota_percent`, confirmed). A confirmed move the node
+    /// did not acknowledge is an error; a plain resize stays best effort.
+    fn resize_scope(&self, attempt_id: &str, new_cores: u32, confirm: bool, hold: bool, cap: Option<u32>) -> Result<u32, FabError> {
         let target = self.lock_active()?.get_mut(attempt_id).map(|e| {
             let was = std::mem::replace(&mut e.cores, new_cores);
             (e.host.clone(), e.node_root.clone(), e.claim.clone(), was)
         });
         let Some((host, node_root, claim, was)) = target else {
-            return if held { Err(FabError::new(ErrorCode::Unavailable, format!("attempt {attempt_id} runs on no node this executor follows: nothing held"))) } else { Ok(new_cores) };
+            return if confirm { Err(FabError::new(ErrorCode::Unavailable, format!("attempt {attempt_id} runs on no node this executor follows: nothing held"))) } else { Ok(new_cores) };
         };
-        let (cores_s, weight_s) = (new_cores.max(1).to_string(), self.cpu_weight(new_cores, &claim).to_string());
-        let quota = if held { Some(u64::from(new_cores.max(1)).saturating_mul(self.cpu_quota_percent_per_core.max(100))) } else { self.cpu_quota_percent(new_cores, &claim) };
+        let (cores_s, weight_s) = (new_cores.max(1).to_string(), self.cpu_share.weight(new_cores, &claim).to_string());
+        let quota = if let Some(cap) = cap { Some(u64::from(cap.max(1)) * 100) } else if hold { Some(u64::from(new_cores.max(1)).saturating_mul(self.cpu_quota_percent_per_core.max(100))) } else { self.cpu_quota_percent(new_cores, &claim) };
         let quota_s = quota.map(|q| format!("{q}%")).unwrap_or_default();
         let (iso_s, gate_s, resv_s) = self.gate_args(&host, claim.gate());
         let out = self.ssh_quick(&host, &node_root, &format!("_GH_LOCK={GATE_LOCK_CMD}\n{GATE_HOLD_SH}{REMOTE_RESIZE_SH}"), &[attempt_id, &cores_s, &weight_s, &quota_s, iso_s, gate_s, &resv_s, &self.compute_slice], self.cfg.ssh_timeout);
         if let Err(e) = &out {
             // No answer, or one too late: the caller takes its claim back, and this attempt's cores are what they were.
             if let Some(entry) = self.lock_active()?.get_mut(attempt_id) { entry.cores = was; }
-            if !held { return Err(FabError::new(ErrorCode::Unavailable, format!("{host} did not answer the resize of {attempt_id} to {new_cores} cores: {}", e.message))); }
+            if !confirm { return Err(FabError::new(ErrorCode::Unavailable, format!("{host} did not answer the resize of {attempt_id} to {new_cores} cores: {}", e.message))); }
         }
-        if held {
+        if confirm {
             // The script's status is its last test's (a scope that is no gate ends on a false `[ -n "$GATE" ]`): its line says.
             let confirmed = out.as_ref().is_ok_and(|o| o.stdout.lines().any(|l| l == format!("fabd-node: RESIZED {attempt_id}")));
             if !confirmed {
@@ -5917,8 +6218,8 @@ impl NodeRunnerExecutor {
 
     fn ssh_quick(&self, host: &str, node_root: &str, script: &str, args: &[&str], timeout: Duration) -> Result<SshOutput, FabError> {
         let call = |dial: &Dial| {
-            let cmd = ssh_base_cmd(dial, host, node_root, script, args)?;
-            run_ssh_bounded(cmd, host, None, timeout, ErrorCode::Unavailable)
+            let cmd = ssh_fed_cmd(dial, host, node_root, script, args)?;
+            run_ssh_fed(cmd, host, None, timeout, ErrorCode::Unavailable)
         };
         let Some(masters) = &self.masters else { return call(&self.ssh_shared) };
         {
@@ -5940,7 +6241,7 @@ impl NodeRunnerExecutor {
     fn remote_cancel(&self, host: &str, node_root: &str, key: &str) -> Result<bool, FabError> {
         valid_ssh_host(host)?;
         valid_remote_key(key)?;
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(host) {
             return Err(FabError::new(ErrorCode::Unavailable, "node runner has no ssh command configured"));
         }
         let grace = self.kill_grace_s.parse::<u64>().unwrap_or(DEFAULT_KILL_GRACE_S);
@@ -5969,7 +6270,7 @@ impl NodeRunnerExecutor {
     fn node_attempt(&self, host: &str, node_root: &str, key: &str) -> Result<NodeAttempt, FabError> {
         valid_ssh_host(host)?;
         valid_remote_key(key)?;
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(host) {
             return Err(FabError::new(ErrorCode::Unavailable, "node runner has no ssh command configured"));
         }
         let script = format!("{LIFELINE_SH}{REMOTE_ADOPT_SH}");
@@ -6202,7 +6503,7 @@ impl NodeRunnerExecutor {
             let mut push_cmd = Command::new("git");
             scrub_git_cmd(&mut push_cmd);
             push_cmd
-                .env("GIT_SSH_COMMAND", git_ssh_command(&self.ssh))
+                .env("GIT_SSH_COMMAND", git_ssh_command(&self.ssh.to(&req.host, node_root).0))
                 .arg("--git-dir").arg(bare)
                 // One delta thread, as the store's roll-up (sources.rs compact_store): each thread keeps a window of its own.
                 .args(["-c", "pack.threads=1", "push", "--porcelain", rp_arg.as_str(), remote_spec.as_str(), refspec.as_str()])
@@ -6251,7 +6552,7 @@ impl NodeRunnerExecutor {
             }
         }
 
-        let mut cmd = ssh_base_cmd(&self.ssh, &req.host, node_root, CHECKOUT_WT_SH, &[&req.attempt_id, &mirror_key, &resolved_tip])?;
+        let mut cmd = ssh_base_cmd(&self.ssh, &req.host, node_root, CHECKOUT_WT_SH, &[&req.attempt_id, &mirror_key, &resolved_tip, req.env.get(SPARE_CHECKOUTS_ENV).map_or("", String::as_str)])?;
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None)?;
         let mut ssh_child = cmd.spawn()
@@ -6281,171 +6582,212 @@ impl NodeRunnerExecutor {
         Ok((!wt.is_empty()).then_some(wt))
     }
 
-    fn ssh_send_bytes(&self, req: &ExecutionRequest, node_root: &str, script: &str, args: &[&str], payload: Vec<u8>) -> Result<Option<SshOutput>, FabError> {
-        self.ssh_stream_input(req, node_root, script, args, SHIP_STDOUT_CAP, move |stdin| {
-            if !payload.is_empty() { stdin.write_all(&payload)?; }
-            Ok(())
-        })
-    }
-
     /// Run `script` on the node with `writer` feeding its stdin. A reply past `reply_cap` bytes is an error, never a shorter reply.
     fn ssh_stream_input<F>(&self, req: &ExecutionRequest, node_root: &str, script: &str, args: &[&str], reply_cap: usize, writer: F) -> Result<Option<SshOutput>, FabError>
     where F: FnOnce(&mut std::process::ChildStdin) -> Result<(), FabError> + Send + 'static {
-        let (host, attempt_id) = (req.host.as_str(), req.attempt_id.as_str());
-        let mut cmd = ssh_base_cmd(&self.ssh, host, node_root, script, args)?;
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None)?;
-        let mut ssh_child = cmd.spawn().map_err(|e| FabError::new(ErrorCode::Unavailable, format!("ssh input spawn failed on {host}: {e}")))?;
-        let mut stdin = ssh_child.stdin.take().ok_or_else(|| FabError::internal("ssh input child has no stdin"))?;
-        let (ssh_out, ssh_err) = (drain_capped(ssh_child.stdout.take(), reply_cap), drain_capped(ssh_child.stderr.take(), SHIP_STDERR_CAP));
-        let write_handle = thread::spawn(move || -> Result<(), FabError> { let res = writer(&mut stdin); drop(stdin); res });
-        let deadline = Instant::now() + self.launch_timeout;
-        let mut status = None;
-        let stopped = loop {
-            if let Some(st) = ssh_child.try_wait()? { status = Some(st); break None; }
-            if self.is_launch_cancelled(attempt_id) { break Some("cancelled"); }
-            if Instant::now() >= deadline { break Some("timed out"); }
-            thread::sleep(self.poll.min(Duration::from_millis(50)));
-        };
-        if let Some(why) = stopped {
-            stop_group(&mut ssh_child);
-            let _ = write_handle.join();
-            let _ = joined(ssh_out);
-            let _ = joined(ssh_err);
-            if why == "cancelled" { return Ok(None); }
-            return Err(FabError::new(ErrorCode::Unavailable, format!("ssh input ship {why} on {host} after {:?}", self.launch_timeout)));
-        }
-        let write_res = write_handle.join().map_err(|_| FabError::internal("ssh input writer thread panicked"))?;
-        let stderr = joined(ssh_err);
-        let rc = status.and_then(|s| s.code()).unwrap_or(255);
-        if rc == 0 || matches!(&write_res, Err(e) if matches!(e.code, ErrorCode::BadRequest | ErrorCode::NotFound)) {
-            write_res?;
-        }
-        // A failed script's stdout is only shown; a finished one's is acted on.
-        let stdout = if rc == 0 { whole_reply(ssh_out, host)? } else { joined(ssh_out) };
-        Ok(Some(SshOutput { rc, stdout, stderr: stderr.trim().to_owned(), via_watch: false }))
+        let cmd = ssh_base_cmd(&self.ssh, &req.host, node_root, script, args)?;
+        stream_into(cmd, &req.host, reply_cap, self.launch_timeout, self.poll, &|| self.is_launch_cancelled(&req.attempt_id), writer)
     }
 
-    fn staged_input_candidates(&self, project: &str, digest: &str) -> Result<StagedCandidates, FabError> {
-        let proj = crate::path_segment(project)?.to_owned();
-        let dig = validate_sha256_hex(digest)?.to_owned();
-        let proj_dir = self.inputs_dir.join(&proj);
-        let manifests = [proj_dir.join("manifests").join(format!("{dig}.json")), proj_dir.join(format!("{dig}.manifest"))];
-        let tars = [proj_dir.join("blobs").join(&dig), proj_dir.join(format!("{dig}.tar"))];
-        Ok(StagedCandidates { proj, dig, proj_dir, manifests, tars })
-    }
+}
 
-    fn resolve_staged_input(&self, project: &str, digest: &str) -> Result<StagedInput, FabError> {
-        let c = self.staged_input_candidates(project, digest)?;
-        if let Some(cand) = find_regular_candidate(&c.manifests)? {
-            let raw = read_regular(&cand).map_err(|e| FabError::internal(format!("read input manifest: {e}")))?;
-            let actual = sha256_hex(&raw);
-            if actual != c.dig {
-                return Err(FabError::bad_request(format!("input manifest sha256 mismatch: expected {}, computed {actual}", c.dig)));
+/// Feeds one script of the input layout its stdin, wherever it runs: (script, args, reply cap, writer). None: cancelled.
+type RunThere<'a> = dyn Fn(&str, &[&str], usize, StdinWriter) -> Result<Option<SshOutput>, FabError> + 'a;
+type StdinWriter = Box<dyn FnOnce(&mut std::process::ChildStdin) -> Result<(), FabError> + Send>;
+
+fn send_bytes(run: &RunThere, script: &str, args: &[&str], payload: Vec<u8>) -> Result<Option<SshOutput>, FabError> {
+    run(script, args, SHIP_STDOUT_CAP, Box::new(move |stdin| Ok(stdin.write_all(&payload)?)))
+}
+
+/// Runs `cmd` with `writer` feeding its stdin. A reply past `reply_cap` bytes is an error, never a shorter reply.
+fn stream_into(mut cmd: Command, host: &str, reply_cap: usize, timeout: Duration, poll: Duration, cancelled: &dyn Fn() -> bool,
+    writer: impl FnOnce(&mut std::process::ChildStdin) -> Result<(), FabError> + Send + 'static) -> Result<Option<SshOutput>, FabError> {
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    fleetd_infra::isolation::configure_child_isolation(&mut cmd, &[], None)?;
+    let mut ssh_child = cmd.spawn().map_err(|e| FabError::new(ErrorCode::Unavailable, format!("input spawn failed on {host}: {e}")))?;
+    let mut stdin = ssh_child.stdin.take().ok_or_else(|| FabError::internal("input child has no stdin"))?;
+    let (ssh_out, ssh_err) = (drain_capped(ssh_child.stdout.take(), reply_cap), drain_capped(ssh_child.stderr.take(), SHIP_STDERR_CAP));
+    let write_handle = thread::spawn(move || -> Result<(), FabError> { let res = writer(&mut stdin); drop(stdin); res });
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let stopped = loop {
+        if let Some(st) = ssh_child.try_wait()? { status = Some(st); break None; }
+        if cancelled() { break Some("cancelled"); }
+        if Instant::now() >= deadline { break Some("timed out"); }
+        thread::sleep(poll.min(Duration::from_millis(50)));
+    };
+    if let Some(why) = stopped {
+        stop_group(&mut ssh_child);
+        let _ = write_handle.join();
+        let _ = joined(ssh_out);
+        let _ = joined(ssh_err);
+        if why == "cancelled" { return Ok(None); }
+        return Err(FabError::new(ErrorCode::Unavailable, format!("input ship {why} on {host} after {:?}", timeout)));
+    }
+    let write_res = write_handle.join().map_err(|_| FabError::internal("input writer thread panicked"))?;
+    let stderr = joined(ssh_err);
+    let rc = status.and_then(|s| s.code()).unwrap_or(255);
+    if rc == 0 || matches!(&write_res, Err(e) if matches!(e.code, ErrorCode::BadRequest | ErrorCode::NotFound)) {
+        write_res?;
+    }
+    // A failed script's stdout is only shown; a finished one's is acted on.
+    let stdout = if rc == 0 { whole_reply(ssh_out, host)? } else { joined(ssh_out) };
+    Ok(Some(SshOutput { rc, stdout, stderr: stderr.trim().to_owned(), via_watch: false }))
+}
+
+fn staged_input_candidates(inputs_dir: &Path, project: &str, digest: &str) -> Result<StagedCandidates, FabError> {
+    let proj = crate::path_segment(project)?.to_owned();
+    let dig = validate_sha256_hex(digest)?.to_owned();
+    let proj_dir = inputs_dir.join(&proj);
+    let manifests = [proj_dir.join("manifests").join(format!("{dig}.json")), proj_dir.join(format!("{dig}.manifest"))];
+    let tars = [proj_dir.join("blobs").join(&dig), proj_dir.join(format!("{dig}.tar"))];
+    Ok(StagedCandidates { proj, dig, proj_dir, manifests, tars })
+}
+
+fn resolve_staged_input(inputs_dir: &Path, project: &str, digest: &str) -> Result<StagedInput, FabError> {
+    let c = staged_input_candidates(inputs_dir, project, digest)?;
+    if let Some(cand) = find_regular_candidate(&c.manifests)? {
+        let raw = read_regular(&cand).map_err(|e| FabError::internal(format!("read input manifest: {e}")))?;
+        let actual = sha256_hex(&raw);
+        if actual != c.dig {
+            return Err(FabError::bad_request(format!("input manifest sha256 mismatch: expected {}, computed {actual}", c.dig)));
+        }
+        let entries = parse_manifest_entries(&raw)?;
+        let mut blobs: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+        for entry in &entries {
+            let InputEntryKind::File { ref sha256, size } = entry.kind else { continue };
+            if let Some((_, prev_size)) = blobs.get(sha256) {
+                if *prev_size != size { return Err(FabError::bad_request(format!("manifest lists conflicting sizes for blob {sha256}"))); }
+                continue;
             }
-            let entries = parse_manifest_entries(&raw)?;
-            let mut blobs: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
-            for entry in &entries {
-                let InputEntryKind::File { ref sha256, size } = entry.kind else { continue };
-                if let Some((_, prev_size)) = blobs.get(sha256) {
-                    if *prev_size != size { return Err(FabError::bad_request(format!("manifest lists conflicting sizes for blob {sha256}"))); }
-                    continue;
+            let blob_cands = [c.proj_dir.join("blobs").join(sha256), c.proj_dir.join("blobs").join(&sha256[..2]).join(sha256)];
+            let Some(blob_path) = find_regular_candidate(&blob_cands)? else {
+                return Err(FabError::not_found(format!("input blob '{sha256}' not found in project '{}'", c.proj)));
+            };
+            let meta = fs::symlink_metadata(&blob_path)?;
+            if meta.len() != size {
+                return Err(FabError::bad_request(format!("input blob '{sha256}' size mismatch: expected {size}, found {}", meta.len())));
+            }
+            blobs.insert(sha256.clone(), (blob_path, size));
+        }
+        return Ok(StagedInput::Manifest { digest: c.dig, entries, blobs });
+    }
+    if let Some(cand) = find_regular_candidate(&c.tars)? {
+        let entries = validate_tar_and_digest(&cand, &c.dig)?;
+        return Ok(StagedInput::LegacyTar { digest: c.dig, tar_path: cand, entries });
+    }
+    Err(FabError::not_found(format!("input '{}' not found in project '{}'", c.dig, c.proj)))
+}
+
+fn ship_manifest_input(run: &RunThere, req: &ExecutionRequest, digest: String, entries: Vec<InputManifestEntry>, blobs: BTreeMap<String, (PathBuf, u64)>) -> Result<Option<String>, FabError> {
+    // Lost between the node's word and its use (a clean-up), a blob is asked for and sent again.
+    for tries_left in (0..INPUT_TRIES).rev() {
+        if !send_missing_blobs(run, req, &blobs)? { return Ok(None); }
+        let mat_payload = encode_materialize_records(&digest, &entries);
+        let Some(mat_out) = send_bytes(run, INPUT_MATERIALIZE_SH, &[&req.attempt_id], mat_payload)? else { return Ok(None); };
+        if mat_out.rc == 0 && mat_out.stdout.trim().starts_with("OK ") { break; }
+        let err = input_ssh_error(&req.host, "input-materialize", &mat_out);
+        if tries_left == 0 || mat_out.rc == 255 { return Err(err); }
+        eprintln!("fabd: {} attempt {}: {}; its input is laid out again", req.job_id, req.attempt_id, err.message);
+    }
+    Ok(Some(digest))
+}
+
+/// Sends the node every blob of `blobs` it says it lacks. False: the attempt was cancelled meanwhile.
+fn send_missing_blobs(run: &RunThere, req: &ExecutionRequest, blobs: &BTreeMap<String, (PathBuf, u64)>) -> Result<bool, FabError> {
+    if !blobs.is_empty() {
+        let mut want_payload = Vec::new();
+        for (sha, (_, sz)) in blobs {
+            let sz_s = sz.to_string();
+            push_nul(&mut want_payload, &[sha.as_bytes(), sz_s.as_bytes()]);
+        }
+        // The node names at most every blob asked about, one line each.
+        let want_cap = blobs.keys().map(|sha| sha.len() + 1).sum::<usize>() + SHIP_STDOUT_CAP;
+        let Some(want_out) = run(INPUT_WANT_SH, &[], want_cap, Box::new(move |stdin| Ok(stdin.write_all(&want_payload)?)))? else { return Ok(false); };
+        if want_out.rc != 0 { return Err(input_ssh_error(&req.host, "input-want", &want_out)); }
+        let mut to_send: Vec<(String, PathBuf, u64)> = Vec::new();
+        for line in want_out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Some((path, sz)) = blobs.get(line) else {
+                return Err(FabError::internal(format!("node {} asked for unknown input blob '{line}'", req.host)));
+            };
+            to_send.push((line.to_owned(), path.clone(), *sz));
+        }
+        if !to_send.is_empty() {
+            let Some(put_out) = run(INPUT_BLOBS_SH, &[], SHIP_STDOUT_CAP, Box::new(move |stdin| {
+                for (sha, path, expected_size) in to_send {
+                    let f = open_verified_regular(&path)?;
+                    let mut header = Vec::with_capacity(512);
+                    push_tar_header(&mut header, b'0', sha.as_bytes(), b"", expected_size);
+                    stdin.write_all(&header)?;
+                    stream_verified_file(f, stdin, &sha, Some(expected_size), "blob")?;
+                    let pad = pad_512(expected_size) as usize;
+                    if pad > 0 { stdin.write_all(&[0u8; 512][..pad])?; }
                 }
-                let blob_cands = [c.proj_dir.join("blobs").join(sha256), c.proj_dir.join("blobs").join(&sha256[..2]).join(sha256)];
-                let Some(blob_path) = find_regular_candidate(&blob_cands)? else {
-                    return Err(FabError::not_found(format!("input blob '{sha256}' not found in project '{}'", c.proj)));
-                };
-                let meta = fs::symlink_metadata(&blob_path)?;
-                if meta.len() != size {
-                    return Err(FabError::bad_request(format!("input blob '{sha256}' size mismatch: expected {size}, found {}", meta.len())));
-                }
-                blobs.insert(sha256.clone(), (blob_path, size));
-            }
-            return Ok(StagedInput::Manifest { digest: c.dig, entries, blobs });
+                stdin.write_all(&[0u8; 1024])?;
+                Ok(())
+            }))? else { return Ok(false); };
+            if put_out.rc != 0 || put_out.stdout.trim() != "PUT" { return Err(input_ssh_error(&req.host, "input-blobs", &put_out)); }
         }
-        if let Some(cand) = find_regular_candidate(&c.tars)? {
-            let entries = validate_tar_and_digest(&cand, &c.dig)?;
-            return Ok(StagedInput::LegacyTar { digest: c.dig, tar_path: cand, entries });
-        }
-        Err(FabError::not_found(format!("input '{}' not found in project '{}'", c.dig, c.proj)))
     }
+    Ok(true)
+}
 
-    fn ship_manifest_input(&self, req: &ExecutionRequest, node_root: &str, digest: String, entries: Vec<InputManifestEntry>, blobs: BTreeMap<String, (PathBuf, u64)>) -> Result<Option<String>, FabError> {
-        // Lost between the node's word and its use (a clean-up), a blob is asked for and sent again.
-        for tries_left in (0..INPUT_TRIES).rev() {
-            if !self.send_missing_blobs(req, node_root, &blobs)? { return Ok(None); }
-            let mat_payload = encode_materialize_records(&digest, &entries);
-            let Some(mat_out) = self.ssh_send_bytes(req, node_root, INPUT_MATERIALIZE_SH, &[&req.attempt_id], mat_payload)? else { return Ok(None); };
-            if mat_out.rc == 0 && mat_out.stdout.trim().starts_with("OK ") { break; }
-            let err = input_ssh_error(&req.host, "input-materialize", &mat_out);
-            if tries_left == 0 || mat_out.rc == 255 { return Err(err); }
-            eprintln!("fabd: {} attempt {}: {}; its input is laid out again", req.job_id, req.attempt_id, err.message);
-        }
-        Ok(Some(digest))
+fn ship_tar_input(run: &RunThere, req: &ExecutionRequest, digest: String, tar_path: PathBuf, entries: Vec<String>) -> Result<Option<String>, FabError> {
+    let Some(has_out) = send_bytes(run, HAS_TAR_INPUT_SH, &[&digest], Vec::new())? else { return Ok(None); };
+    if has_out.rc == 255 { return Err(input_ssh_error(&req.host, "input-has-tar", &has_out)); }
+    if !(has_out.rc == 0 && has_out.stdout.trim() == "HELD") {
+        let expected = digest.clone();
+        let Some(put_out) = run(PUT_TAR_INPUT_SH, &[&digest], SHIP_STDOUT_CAP, Box::new(move |stdin| {
+            stream_verified_file(open_verified_regular(&tar_path)?, stdin, &expected, None, "tar")
+        }))? else { return Ok(None); };
+        if put_out.rc != 0 || put_out.stdout.trim() != "PUT" { return Err(input_ssh_error(&req.host, "input-put-tar", &put_out)); }
     }
+    let manifest_bytes = json!({ "format": INPUT_LEGACY_FORMAT, "sha256": &digest, "entries": entries }).to_string().into_bytes();
+    let Some(ext_out) = send_bytes(run, EXTRACT_TAR_INPUT_SH, &[&req.attempt_id, &digest], manifest_bytes)? else { return Ok(None); };
+    if ext_out.rc != 0 || !ext_out.stdout.trim().starts_with("OK ") { return Err(input_ssh_error(&req.host, "input-extract-tar", &ext_out)); }
+    Ok(Some(digest))
+}
 
-    /// Sends the node every blob of `blobs` it says it lacks. False: the attempt was cancelled meanwhile.
-    fn send_missing_blobs(&self, req: &ExecutionRequest, node_root: &str, blobs: &BTreeMap<String, (PathBuf, u64)>) -> Result<bool, FabError> {
-        if !blobs.is_empty() {
-            let mut want_payload = Vec::new();
-            for (sha, (_, sz)) in blobs {
-                let sz_s = sz.to_string();
-                push_nul(&mut want_payload, &[sha.as_bytes(), sz_s.as_bytes()]);
-            }
-            // The node names at most every blob asked about, one line each.
-            let want_cap = blobs.keys().map(|sha| sha.len() + 1).sum::<usize>() + SHIP_STDOUT_CAP;
-            let Some(want_out) = self.ssh_stream_input(req, node_root, INPUT_WANT_SH, &[], want_cap, move |stdin| Ok(stdin.write_all(&want_payload)?))? else { return Ok(false); };
-            if want_out.rc != 0 { return Err(input_ssh_error(&req.host, "input-want", &want_out)); }
-            let mut to_send: Vec<(String, PathBuf, u64)> = Vec::new();
-            for line in want_out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                let Some((path, sz)) = blobs.get(line) else {
-                    return Err(FabError::internal(format!("node {} asked for unknown input blob '{line}'", req.host)));
-                };
-                to_send.push((line.to_owned(), path.clone(), *sz));
-            }
-            if !to_send.is_empty() {
-                let Some(put_out) = self.ssh_stream_input(req, node_root, INPUT_BLOBS_SH, &[], SHIP_STDOUT_CAP, move |stdin| {
-                    for (sha, path, expected_size) in to_send {
-                        let f = open_verified_regular(&path)?;
-                        let mut header = Vec::with_capacity(512);
-                        push_tar_header(&mut header, b'0', sha.as_bytes(), b"", expected_size);
-                        stdin.write_all(&header)?;
-                        stream_verified_file(f, stdin, &sha, Some(expected_size), "blob")?;
-                        let pad = pad_512(expected_size) as usize;
-                        if pad > 0 { stdin.write_all(&[0u8; 512][..pad])?; }
-                    }
-                    stdin.write_all(&[0u8; 1024])?;
-                    Ok(())
-                })? else { return Ok(false); };
-                if put_out.rc != 0 || put_out.stdout.trim() != "PUT" { return Err(input_ssh_error(&req.host, "input-blobs", &put_out)); }
-            }
-        }
-        Ok(true)
-    }
+/// Lays a staged input out where `run`'s scripts have their node root. False: the attempt was cancelled meanwhile.
+fn ship_input(run: &RunThere, req: &ExecutionRequest, staged: StagedInput) -> Result<bool, FabError> {
+    Ok(match staged {
+        StagedInput::Manifest { digest, entries, blobs } => ship_manifest_input(run, req, digest, entries, blobs)?,
+        StagedInput::LegacyTar { digest, tar_path, entries } => ship_tar_input(run, req, digest, tar_path, entries)?,
+    }.is_some())
+}
 
-    fn ship_tar_input(&self, req: &ExecutionRequest, node_root: &str, digest: String, tar_path: PathBuf, entries: Vec<String>) -> Result<Option<String>, FabError> {
-        let Some(has_out) = self.ssh_send_bytes(req, node_root, HAS_TAR_INPUT_SH, &[&digest], Vec::new())? else { return Ok(None); };
-        if has_out.rc == 255 { return Err(input_ssh_error(&req.host, "input-has-tar", &has_out)); }
-        if !(has_out.rc == 0 && has_out.stdout.trim() == "HELD") {
-            let expected = digest.clone();
-            let Some(put_out) = self.ssh_stream_input(req, node_root, PUT_TAR_INPUT_SH, &[&digest], SHIP_STDOUT_CAP, move |stdin| {
-                stream_verified_file(open_verified_regular(&tar_path)?, stdin, &expected, None, "tar")
-            })? else { return Ok(None); };
-            if put_out.rc != 0 || put_out.stdout.trim() != "PUT" { return Err(input_ssh_error(&req.host, "input-put-tar", &put_out)); }
-        }
-        let manifest_bytes = json!({ "format": INPUT_LEGACY_FORMAT, "sha256": &digest, "entries": entries }).to_string().into_bytes();
-        let Some(ext_out) = self.ssh_send_bytes(req, node_root, EXTRACT_TAR_INPUT_SH, &[&req.attempt_id, &digest], manifest_bytes)? else { return Ok(None); };
-        if ext_out.rc != 0 || !ext_out.stdout.trim().starts_with("OK ") { return Err(input_ssh_error(&req.host, "input-extract-tar", &ext_out)); }
-        Ok(Some(digest))
-    }
+/// What a machine without the GNU tools has in their place, for the input scripts run on it: a Mac has shasum, and its
+/// stat, mv and chmod take other words. Where the GNU tool answers, nothing is put in its place.
+const LOCAL_TOOLS_SH: &str = r#"
+BIN="$R/bin"
+mkdir -p "$BIN" || exit 4
+shim() { printf '#!/bin/sh\n%s\n' "$2" >"$BIN/$1" && chmod 0755 "$BIN/$1" || exit 4; }
+command -v sha256sum >/dev/null || shim sha256sum 'exec shasum -a 256 "$@"'
+stat -c %s / >/dev/null 2>&1 || shim stat "[ \"\$1\" != -c ] || { shift 2; exec '$(command -v stat)' -f '%z %N' \"\$@\"; }; exec '$(command -v stat)' \"\$@\""
+mv --version >/dev/null 2>&1 || shim mv "[ \"\$2\" != -t ] || { d=\$3; shift 3; [ \"\$1\" != -- ] || shift; exec '$(command -v mv)' -f -- \"\$@\" \"\$d\"; }; exec '$(command -v mv)' \"\$@\""
+chmod --version >/dev/null 2>&1 || shim chmod "m=\$1; shift; [ \"\$1\" != -- ] || shift; exec '$(command -v chmod)' \"\$m\" \"\$@\""
+PATH="$BIN:$PATH"
+"#;
 
-    fn ship_input_if_needed(&self, req: &ExecutionRequest, node_root: &str) -> Result<Option<String>, FabError> {
-        let Some((ref project, ref digest)) = req.input else { return Ok(None); };
-        match self.resolve_staged_input(project, digest)? {
-            StagedInput::Manifest { digest, entries, blobs } => self.ship_manifest_input(req, node_root, digest, entries, blobs),
-            StagedInput::LegacyTar { digest, tar_path, entries } => self.ship_tar_input(req, node_root, digest, tar_path, entries),
-        }
-    }
+/// The input of a job that runs on this machine, laid out at `scratch`/input by the same scripts a node runs, with
+/// `scratch`/lay as their node root. False: the attempt was cancelled meanwhile.
+// writes: fleet's own
+pub(crate) fn lay_out_input_here(inputs_dir: &Path, req: &ExecutionRequest, scratch: &Path, timeout: Duration, poll: Duration,
+    cancelled: &dyn Fn() -> bool) -> Result<bool, FabError> {
+    let Some((ref project, ref digest)) = req.input else { return Ok(true) };
+    let staged = resolve_staged_input(inputs_dir, project, digest)?;
+    let lay = scratch.join("lay");
+    fs::create_dir_all(&lay)?;
+    let root = shell_quote(&lay.to_string_lossy());
+    let run = |script: &str, args: &[&str], cap: usize, writer: StdinWriter| {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", &format!("R={root}{LOCAL_TOOLS_SH}{script}"), "fabd-input"]).args(args);
+        stream_into(cmd, &req.host, cap, timeout, poll, cancelled, writer)
+    };
+    let sent = ship_input(&run, req, staged)?;
+    if sent { fs::rename(lay.join("hot/jobs").join(&req.attempt_id).join("input"), scratch.join("input"))?; }
+    fs::remove_dir_all(&lay)?;
+    Ok(sent)
 }
 
 const INPUT_MANIFEST_FORMAT: &str = "fabd-input-2";
@@ -6506,7 +6848,7 @@ TMP=$(mktemp -d "$BLOBS/.put.XXXXXX") || exit 4
 trap 'rm -rf -- "$TMP"' EXIT
 tar --no-same-owner -xf - -C "$TMP" || exit 4
 FILES=()
-declare -A BY_PFX=()
+MANY=; declare -A BY_PFX=() 2>/dev/null && MANY=1
 for F in "$TMP"/*; do
   [ -e "$F" ] || [ -L "$F" ] || continue
   NAME=${F##*/}
@@ -6514,7 +6856,7 @@ for F in "$TMP"/*; do
   case "$NAME" in *[!0-9a-f]*) echo "REFUSED $NAME is not a blob" >&2; exit 4;; esac
   [ -f "$F" ] && [ ! -L "$F" ] || { echo "REFUSED $NAME is not a regular file" >&2; exit 4; }
   FILES+=("$F")
-  BY_PFX["${NAME:0:2}"]+="$NAME "
+  [ -z "$MANY" ] || BY_PFX["${NAME:0:2}"]+="$NAME "
 done
 if [ "${#FILES[@]}" -gt 0 ]; then
   printf '%s\0' "${FILES[@]}" | xargs -0 sha256sum -- > "$TMP/.sums" || exit 4
@@ -6530,10 +6872,11 @@ if [ "${#FILES[@]}" -gt 0 ]; then
     COUNT=$((COUNT + 1))
   done < "$TMP/.sums"
   [ "$COUNT" -eq "${#FILES[@]}" ] || exit 4
+  printf '%s\0' "${FILES[@]}" | xargs -0 chmod 0444 -- || exit 4
+  if [ -n "$MANY" ]; then
   SUBS=()
   for PFX in "${!BY_PFX[@]}"; do SUBS+=("$BLOBS/$PFX"); done
   mkdir -p -m 755 -- "${SUBS[@]}" || exit 4
-  printf '%s\0' "${FILES[@]}" | xargs -0 chmod 0444 -- || exit 4
   for PFX in "${!BY_PFX[@]}"; do
     GROUP=()
     for N in ${BY_PFX[$PFX]}; do GROUP+=("$TMP/$N"); done
@@ -6543,6 +6886,12 @@ if [ "${#FILES[@]}" -gt 0 ]; then
       printf '%s\0' "${GROUP[@]}" | xargs -0 mv -f -t "$BLOBS/$PFX" -- || exit 4
     fi
   done
+  else
+    for F in "${FILES[@]}"; do
+      N=${F##*/}
+      mkdir -p -m 755 -- "$BLOBS/${N:0:2}" && mv -f -- "$F" "$BLOBS/${N:0:2}/$N" || exit 4
+    done
+  fi
 fi
 printf 'PUT\n'
 "#;
@@ -6565,21 +6914,22 @@ FP=()
 FEX=()
 FSHA=()
 FSZ=()
-declare -A NEED_DIRS=()
+MANY=; declare -A NEED_DIRS=() 2>/dev/null && MANY=1
+if [ -n "$MANY" ]; then need() { NEED_DIRS["$1"]=1; }; else NEED=(); need() { NEED+=("$1"); }; fi
 while IFS= read -r -d '' KIND; do
   case "$KIND" in
     T) break;; # the records end here; the tar of links follows
     D)
       IFS= read -r -d '' P || exit 4
       IFS= read -r -d '' M || exit 4
-      NEED_DIRS["$DATA/$P"]=1
+      need "$DATA/$P"
       DIRS+=("$DATA/$P")
       DMODES+=("$M")
       ;;
     L)
       IFS= read -r -d '' P || exit 4
       IFS= read -r -d '' T || exit 4
-      case "$P" in */*) NEED_DIRS["$DATA/${P%/*}"]=1;; esac
+      case "$P" in */*) need "$DATA/${P%/*}";; esac
       LP+=("$P")
       LT+=("$T")
       ;;
@@ -6588,7 +6938,7 @@ while IFS= read -r -d '' KIND; do
       IFS= read -r -d '' EX || exit 4
       IFS= read -r -d '' SHA || exit 4
       IFS= read -r -d '' SZ || exit 4
-      case "$P" in */*) NEED_DIRS["$DATA/${P%/*}"]=1;; esac
+      case "$P" in */*) need "$DATA/${P%/*}";; esac
       FP+=("$P")
       FEX+=("$EX")
       FSHA+=("$SHA")
@@ -6605,10 +6955,29 @@ while IFS= read -r -d '' KIND; do
       ;;
   esac
 done
-if [ "${#NEED_DIRS[@]}" -gt 0 ]; then
-  printf '%s\0' "${!NEED_DIRS[@]}" | xargs -0 mkdir -p -- || exit 4
+if [ -n "$MANY" ]; then NEED=("${!NEED_DIRS[@]}"); fi
+if [ "${#NEED[@]}" -gt 0 ]; then
+  printf '%s\0' "${NEED[@]}" | xargs -0 mkdir -p -- || exit 4
 fi
-if [ "${#FP[@]}" -gt 0 ]; then
+if [ "${#FP[@]}" -gt 0 ] && [ -z "$MANY" ]; then
+  # One file at a time, to the same places.
+  FSRC=()
+  FMODE=()
+  for ((i = 0; i < ${#FP[@]}; i++)); do
+    SHA=${FSHA[$i]}
+    B="$BLOBS/${SHA:0:2}/$SHA"
+    [ -f "$B" ] && [ ! -L "$B" ] || { echo "missing blob $SHA" >&2; exit 4; }
+    ACTUAL=$(($(wc -c <"$B")))
+    [ "$ACTUAL" = "${FSZ[$i]}" ] || { echo "blob $SHA size mismatch: $ACTUAL != ${FSZ[$i]}" >&2; exit 4; }
+    MODE=0444
+    if [ "${FEX[$i]}" = 1 ]; then
+      [ -f "$B.x" ] || { cp -- "$B" "$B.x" && chmod 0555 -- "$B.x"; } || exit 4
+      B="$B.x"; MODE=0555
+    fi
+    FSRC+=("$B")
+    FMODE+=("$MODE")
+  done
+elif [ "${#FP[@]}" -gt 0 ]; then
   declare -A UNIQ_B=()
   UNIQ_B_LIST=()
   for ((i = 0; i < ${#FP[@]}; i++)); do
@@ -7315,6 +7684,32 @@ mod whole_reply_tests {
     }
 }
 
+#[cfg(test)]
+mod long_command_tests {
+    use super::*;
+
+    // danger: reached-people: node gc stopped on two nodes, its script and lists being more than one argument holds, and their disks filled.
+    #[test]
+    fn a_script_and_list_past_one_argument_run_with_their_args_stdin_and_exit() {
+        let root = std::env::temp_dir().join(format!("fab-long-command-{}", std::process::id()));
+        // As ssh and sshd do it: the remote command is one argument here and again to the far shell.
+        let ssh = Dial { argv: ["sh", "-c", r#"exec sh -c "$1""#].map(String::from).to_vec(), lent: Vec::new(), contact: Arc::default() };
+        let script = format!("{}printf '%s|' \"$0\" \"$#\" \"$1\" \"${{#2}}\" é; cat; echo said >&2; exit 7", ": a line of a long script\n".repeat(9000));
+        let (first, list) = ("it's\ntwo lines", "x".repeat(200_000));
+        let cmd = ssh_fed_cmd(&ssh, "node-a", root.to_str().unwrap(), &script, &[first, &list]).unwrap();
+        let out = run_ssh_fed(cmd, "node-a", Some(b"payload"), Duration::from_secs(60), ErrorCode::Internal);
+        let _ = fs::remove_dir_all(&root);
+        let out = out.unwrap();
+        assert_eq!((out.rc, out.stdout, out.stderr), (7, format!("fabd-exec|2|{first}|200000|é|payload"), "said".to_owned()));
+        // A run is known alive by the attempt id in its argv: a long script's short args stay there.
+        let script = format!("{}grep -z -Fx -- att_1 /proc/$$/cmdline | tr -d '\\0'", ": a line of a long script\n".repeat(9000));
+        let cmd = ssh_fed_cmd(&ssh, "node-a", root.to_str().unwrap(), &script, &["att_1"]).unwrap();
+        let out = run_ssh_fed(cmd, "node-a", None, Duration::from_secs(60), ErrorCode::Internal).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!((out.rc, out.stdout.as_str()), (0, "att_1"));
+    }
+}
+
 /// Stop a child that has not been reaped: its whole process group first (it leads one, configure_child_isolation),
 /// then the child itself, then reap it.
 fn stop_group(child: &mut Child) {
@@ -7343,10 +7738,12 @@ impl Executor for NodeRunnerExecutor {
 
     fn bind_wall_lookup(&self, lookup: WallLookup) { let _ = self.walls.set(lookup); }
 
+    fn dials_any(&self) -> bool { !self.ssh.is_empty() || self.ssh.contact.any_lent() }
+
     fn sandbox_node_root(&self, host: &str) -> Option<String> { Some(self.node_root_for(host)) }
 
     fn handles_node(&self, node: &NodeRecord) -> bool {
-        if self.ssh.is_empty() { return false; }
+        if !self.ssh.reaches(&node.host) { return false; }
         let Some(exec_id) = node.executor.as_deref() else { return false; };
         if matches!(exec_id, "local" | "local-process") || !self.executor_ids.contains(exec_id) { return false; }
         let node_root = node.extra.get("node_root").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
@@ -7358,7 +7755,7 @@ impl Executor for NodeRunnerExecutor {
     }
 
     fn prepare(&self, req: &ExecutionRequest) -> Result<(), FabError> {
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(&req.host) {
             return Err(FabError::new(ErrorCode::Unavailable, "node runner has no ssh command configured"));
         }
         if req.workdir.is_none() {
@@ -7372,7 +7769,7 @@ impl Executor for NodeRunnerExecutor {
             }
         }
         if let Some((ref project, ref digest)) = req.input {
-            let c = self.staged_input_candidates(project, digest)?;
+            let c = staged_input_candidates(&self.inputs_dir, project, digest)?;
             let has_manifest = find_regular_candidate(&c.manifests)?.is_some();
             let has_tar = find_regular_candidate(&c.tars)?.is_some();
             if !has_manifest && !has_tar {
@@ -7388,8 +7785,14 @@ impl Executor for NodeRunnerExecutor {
         valid_ssh_host(&req.host)?;
         valid_remote_key(&req.attempt_id)?;
         valid_remote_key(&req.job_id)?;
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(&req.host) {
             return Err(FabError::new(ErrorCode::Unavailable, "node runner has no ssh command configured"));
+        }
+        // Placement refused it already (crate::lent::refusal): nothing of another project is shipped to a lent machine.
+        if let Some(row) = self.ssh.contact.lent(&req.host) {
+            if !req.env.get("FAB_PROJECT_ID").is_some_and(|p| row.projects.contains(p)) {
+                return Err(FabError::bad_request(format!("{} was joined for {} only: nothing was sent there", req.host, row.projects.join(", "))));
+            }
         }
         let argv_frame = encode_remote_argv(&req.command, self.max_argv_bytes)?;
         let node_root = self.node_root_for(&req.host);
@@ -7406,7 +7809,14 @@ impl Executor for NodeRunnerExecutor {
             _ => {}
         })?;
         unstarted.armed |= req.tip.is_some() || req.input.is_some();
-        let remote_input = self.ship_input_if_needed(req, &node_root)?;
+        let remote_input = match req.input {
+            Some((ref project, ref digest)) => {
+                let staged = resolve_staged_input(&self.inputs_dir, project, digest)?;
+                let run = |script: &str, args: &[&str], cap: usize, writer: StdinWriter| self.ssh_stream_input(req, &node_root, script, args, cap, writer);
+                ship_input(&run, req, staged)?.then(|| digest.clone())
+            }
+            None => None,
+        };
 
         let job_dir = self.results_dir.join(&req.job_id);
         fs::create_dir_all(&job_dir)?;
@@ -7421,12 +7831,21 @@ impl Executor for NodeRunnerExecutor {
             .and_then(|raw| raw.parse::<i32>().ok())
             .filter(|code| (1..=254).contains(code))
             .unwrap_or(self.artifact_error_exit);
+        let tasks_max = req
+            .env
+            .get(INTERNAL_TASKS_MAX_ENV)
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&n| n <= MAX_TASKS_MAX)
+            .unwrap_or(self.tasks_max);
         let mut forward_env = req.env.clone();
         forward_env.remove(INTERNAL_ARTIFACT_ERROR_EXIT_ENV);
+        forward_env.remove(INTERNAL_TASKS_MAX_ENV);
         forward_env.remove(INTERNAL_SCRATCH_VOLUME_ENV);
+        forward_env.remove(INTERNAL_SCRATCH_ASK_GB_ENV);
         forward_env.remove(INTERNAL_SPILL_TARGET_ENV);
         forward_env.remove(INTERNAL_BUILD_KIND_ENV);
         forward_env.remove(INTERNAL_OWN_CORES_ENV);
+        forward_env.remove("FAB_KEY");
         if !isolated_home {
             forward_env.remove("FAB_HOME_PROFILE");
         }
@@ -7436,13 +7855,13 @@ impl Executor for NodeRunnerExecutor {
         let rkey_s = repo_key_for_env(req);
         let iso_home_s = if isolated_home { "1" } else { "" };
         let sha_s = req.tip.as_deref().unwrap_or("");
-        let mut props = vec![format!("CPUWeight={}", self.cpu_weight(req.cores, &req.cpu_claim))];
+        let mut props = vec![format!("CPUWeight={}", self.cpu_share.weight(req.cores, &req.cpu_claim))];
         props.extend(self.cpu_quota_percent(req.cores, &req.cpu_claim).map(|q| format!("CPUQuota={q}%")));
         props.extend(self.io_weight(&req.cpu_claim).map(|w| format!("IOWeight={w}")));
         props.extend(req.memory_props.iter().cloned());
         let props_s = props.join(",");
         let (iso_s, gate_s, resv_s) = self.gate_args(&req.host, req.cpu_claim.gate());
-        let ct_s = format!("{} {}", self.slots.run_word(&req.host, &req.cargo_target, spill_target_word(req)), req.env.get(INTERNAL_BUILD_KIND_ENV).map_or("-", String::as_str));
+        let ct_s = format!("{} {}", self.slots.run_word(&req.host, &req.cargo_target, spill_target_word(req)), req.env.get(INTERNAL_BUILD_KIND_ENV).map_or("- -", String::as_str));
         if let Some(bad) = req.artifacts.iter().find(|s| s.contains('\n') || s.contains('\0')) {
             return Err(FabError::new(
                 ErrorCode::Invalid,
@@ -7469,11 +7888,12 @@ impl Executor for NodeRunnerExecutor {
             && req.command.get(2).map(String::as_str) == Some(SANDBOX_SH)
             && req.command.get(3).map(String::as_str) == Some("fabd-sandbox");
         let boxed_s = if boxed { "1" } else { "" };
-        let run_script = format!("{own}_GH_LOCK={GATE_LOCK_CMD}\n_BOXED={boxed_s}\n_JOB_ENV_SH={}\n_BROWSERS_DIR={}\n_FAB_MIN_FREE_GB={}\n_MEM_SHARE={mem_share}\n_MEM_RESV={reserve_ram}\n_MEM_RAM={ram}\n_MJ_EVERY_MS={JOB_MEMORY_EVERY_MS}\n_MJ_MIN={JOB_MEMORY_MIN_SAMPLES}\n_CT_CLOSEST_S={}\n_CT_CLOSEST_PCT={}\n_CT_SETTLE_S={}\n{}{GATE_HOLD_SH}{MEM_HOLD_SH}{SLOT_SWEEP_SH}{LIFELINE_SH}{DOOR_SH}{EXIT_COST_SH}{LINK_SLOTS_SH}{JOB_MEM_SH}{OWN_CORES_SH}{ROOM_RM_SH}{REMOTE_RUN_SH}", shell_quote(JOB_ENV_SH), shell_quote(browsers_dir),
-            self.cfg.node_min_free_gb, self.slots.closest_s, self.slots.closest_min_pct, self.slots.settle_s, fab_read_sh!());
-        // It goes as one argument, which holds at most MAX_ARG_STRLEN bytes: its comment lines, an eighth of it, stay here.
+        let scratch_ask_gb = req.env.get(INTERNAL_SCRATCH_ASK_GB_ENV).map(String::as_str).unwrap_or("0");
+        let run_script = format!("{own}_GH_LOCK={GATE_LOCK_CMD}\n_BOXED={boxed_s}\n_TASKS_MAX={tasks_max}\n_JOB_ENV_SH={}\n_BROWSERS_DIR={}\n_FAB_MIN_FREE_GB={}\n_FAB_SCRATCH_ASK_GB={}\n_MEM_SHARE={mem_share}\n_MEM_RESV={reserve_ram}\n_MEM_RAM={ram}\n_MJ_EVERY_MS={JOB_MEMORY_EVERY_MS}\n_MJ_MIN={JOB_MEMORY_MIN_SAMPLES}\n_CT_CLOSEST_S={}\n_CT_CLOSEST_PCT={}\n_CT_SETTLE_S={}\n{}{GATE_HOLD_SH}{MEM_HOLD_SH}{SLOT_SWEEP_SH}{LIFELINE_SH}{DOOR_SH}{EXIT_COST_SH}{LINK_SLOTS_SH}{JOB_MEM_SH}{OWN_CORES_SH}{ROOM_RM_SH}{SPARE_CHECKOUT_SH}{}{REMOTE_RUN_SH}", shell_quote(JOB_ENV_SH), shell_quote(browsers_dir),
+            self.cfg.node_min_free_gb, scratch_ask_gb, self.slots.closest_s, self.slots.closest_min_pct, self.slots.settle_s, fab_read_sh!(), crate::cache_ram::run_sh());
+        // Its comment lines, an eighth of it, stay here: past one argument's bound it goes over stdin (remote_exec_cmd).
         let run_script = run_script.split_inclusive('\n').filter(|l| !l.trim_start().starts_with("# ")).collect::<String>();
-        let mut cmd = ssh_base_cmd(&self.ssh, &req.host, &node_root, &run_script, &args)?;
+        let (mut cmd, mut lead) = ssh_fed_cmd(&self.ssh, &req.host, &node_root, &run_script, &args)?;
         // The lifeline + job pipe: env pairs, the artifact list and the command are written first, then stdin stays open
         // until the attempt ends.
         cmd.stdin(Stdio::piped()).stdout(Stdio::from(log_file)).stderr(Stdio::from(err_file));
@@ -7509,7 +7929,8 @@ impl Executor for NodeRunnerExecutor {
             stdin
         };
         if let Some(ref mut stdin) = lifeline {
-            let _ = stdin.write_all(&stdin_frame);
+            lead.extend_from_slice(&stdin_frame);
+            let _ = stdin.write_all(&lead);
             let _ = stdin.flush();
         }
 
@@ -7637,9 +8058,11 @@ impl Executor for NodeRunnerExecutor {
         self.remote_cancel(host, &node_root, key)
     }
 
-    fn resize_attempt(&self, attempt_id: &str, new_cores: u32) -> Result<u32, FabError> { self.resize_scope(attempt_id, new_cores, false) }
+    fn resize_attempt(&self, attempt_id: &str, new_cores: u32) -> Result<u32, FabError> { self.resize_scope(attempt_id, new_cores, false, false, None) }
 
-    fn hold_attempt(&self, attempt_id: &str, cores: u32) -> Result<u32, FabError> { self.resize_scope(attempt_id, cores, true) }
+    fn hold_attempt(&self, attempt_id: &str, cores: u32) -> Result<u32, FabError> { self.resize_scope(attempt_id, cores, true, true, None) }
+
+    fn cap_attempt(&self, attempt_id: &str, cores: u32, cap: Option<u32>) -> Result<(), FabError> { self.resize_scope(attempt_id, cores, true, false, cap).map(|_| ()) }
 
     fn book_cores(&self, host: &str, key: &str, take: Option<(u32, u64)>) -> Result<String, FabError> {
         valid_ssh_host(host)?;
@@ -7716,7 +8139,7 @@ impl Executor for NodeRunnerExecutor {
     }
 
     fn terminal_resources(&self, host: &str, attempt_id: &str) -> Option<TerminalResources> {
-        if self.ssh.is_empty() || valid_ssh_host(host).is_err() || valid_remote_key(attempt_id).is_err() { return None; }
+        if !self.ssh.reaches(host) || valid_ssh_host(host).is_err() || valid_remote_key(attempt_id).is_err() { return None; }
         let out = self.ssh_quick(host, &self.node_root_for(host), &lookup_sh(), &[attempt_id], self.cfg.ssh_timeout).ok()?;
         if out.rc != 0 { return None; }
         // Its first line is the node's boot id; then one row per key asked.
@@ -7755,7 +8178,7 @@ impl Executor for NodeRunnerExecutor {
         if manifest.len() != 64 || !manifest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             return Err(FabError::bad_request("manifest must be a sha256 in 64 lower-case hex digits"));
         }
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(host) {
             return Ok(false);
         }
         let args: Vec<&str> = match root {
@@ -7776,7 +8199,7 @@ impl Executor for NodeRunnerExecutor {
         attempt_key: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        self.fetch_artifacts_tar_at(host, attempt_key, None, max_bytes)
+        self.fetch_artifacts_tar_at(host, attempt_key, None, None, max_bytes)
     }
 
     fn fetch_artifacts_tar_at(
@@ -7784,9 +8207,10 @@ impl Executor for NodeRunnerExecutor {
         host: &str,
         attempt_key: &str,
         root: Option<&str>,
+        only: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        fetch_artifacts_tar_with(&self.ssh, host, &self.node_root_for(host), attempt_key, root, max_bytes, self.cfg.ssh_timeout)
+        fetch_artifacts_tar_with(&self.ssh, host, &self.node_root_for(host), attempt_key, (root, only), max_bytes, self.cfg.ssh_timeout)
     }
 
     fn read_remote_log(
@@ -7798,7 +8222,7 @@ impl Executor for NodeRunnerExecutor {
     ) -> Result<Option<RemoteLogSlice>, FabError> {
         valid_ssh_host(host)?;
         valid_remote_key(remote_key)?;
-        if self.ssh.is_empty() {
+        if !self.ssh.reaches(host) {
             return Ok(None);
         }
         let effective_limit = limit.min(self.max_log_bytes);
@@ -8031,6 +8455,9 @@ impl CompositeExecutor {
         Self { local, remote, host_is_remote: Mutex::new(HashMap::new()), attempt_is_remote: Mutex::new(HashMap::new()) }
     }
 
+    /// The remote executor while there is a machine it can reach. With no ssh executor in fabd.json and no machine lent
+    /// (crate::lent) an attempt nobody routed is the local one's to answer for, as if there were no other.
+    fn remote(&self) -> Option<&dyn Executor> { self.remote.as_deref().filter(|r| r.dials_any()) }
     fn route_host(&self, host: &str) -> bool { self.host_is_remote.lock().ok().and_then(|m| m.get(host).copied()).unwrap_or(false) }
     fn route_attempt(&self, attempt_id: &str) -> Option<bool> { self.attempt_is_remote.lock().ok().and_then(|m| m.get(attempt_id).copied()) }
     fn set_attempt_route(&self, attempt_id: &str, is_remote: bool) {
@@ -8043,7 +8470,7 @@ impl CompositeExecutor {
 
 impl Executor for CompositeExecutor {
     fn handoff_remote_attempts(&self) {
-        if let Some(remote) = &self.remote { remote.handoff_remote_attempts(); }
+        if let Some(remote) = self.remote() { remote.handoff_remote_attempts(); }
     }
 
     fn bind_wall_lookup(&self, lookup: WallLookup) {
@@ -8051,17 +8478,17 @@ impl Executor for CompositeExecutor {
         self.local.bind_wall_lookup(lookup);
     }
 
-    fn owns_host(&self, host: &str) -> bool { self.local.owns_host(host) || self.remote.as_deref().is_some_and(|r| r.owns_host(host)) }
+    fn owns_host(&self, host: &str) -> bool { self.local.owns_host(host) || self.remote().is_some_and(|r| r.owns_host(host)) }
 
     fn asked_to_wait(&self, host: &str, attempt_id: &str) -> Option<(String, u64)> { self.target(self.route_host(host)).asked_to_wait(host, attempt_id) }
     fn long_wait(&self, host: &str, waited_ms: u64) -> Option<String> { self.target(self.route_host(host)).long_wait(host, waited_ms) }
 
     fn sandbox_node_root(&self, host: &str) -> Option<String> {
-        self.route_host(host).then(|| self.remote.as_deref().and_then(|r| r.sandbox_node_root(host))).flatten()
+        self.route_host(host).then(|| self.remote().and_then(|r| r.sandbox_node_root(host))).flatten()
     }
 
     fn handles_node(&self, node: &NodeRecord) -> bool {
-        let matched = if self.remote.as_deref().is_some_and(|rem| rem.handles_node(node)) { Some(true) }
+        let matched = if self.remote().is_some_and(|rem| rem.handles_node(node)) { Some(true) }
             else if self.local.handles_node(node) { Some(false) } else { None };
         if let Some(is_remote) = matched {
             if let Ok(mut m) = self.host_is_remote.lock() { m.insert(node.host.clone(), is_remote); }
@@ -8086,7 +8513,7 @@ impl Executor for CompositeExecutor {
         match self.route_attempt(attempt_id) {
             Some(is_remote) => self.target(is_remote).cancel_attempt(attempt_id),
             None => {
-                if let Some(ref rem) = self.remote {
+                if let Some(rem) = self.remote() {
                     if rem.cancel_attempt(attempt_id)? { return Ok(true); }
                 }
                 self.local.cancel_attempt(attempt_id)
@@ -8103,7 +8530,7 @@ impl Executor for CompositeExecutor {
         match routed {
             Some(true) => self.target(true).cancel_persisted_attempt(host, key, executor_hint),
             Some(false) if executor_hint.is_none() => self.local.cancel_persisted_attempt(host, key, executor_hint),
-            _ => match self.remote.as_deref() {
+            _ => match self.remote() {
                 Some(rem) => rem.cancel_persisted_attempt(host, key, executor_hint),
                 None => self.local.cancel_persisted_attempt(host, key, executor_hint),
             },
@@ -8116,7 +8543,7 @@ impl Executor for CompositeExecutor {
         }
         match self.host_is_remote.lock().ok().and_then(|m| m.get(host).copied()) {
             Some(false) if executor_hint.is_none() => self.local.probe_persisted_attempt(host, key, executor_hint),
-            _ => match self.remote.as_deref() {
+            _ => match self.remote() {
                 Some(rem) => rem.probe_persisted_attempt(host, key, executor_hint),
                 None => self.local.probe_persisted_attempt(host, key, executor_hint),
             },
@@ -8125,7 +8552,7 @@ impl Executor for CompositeExecutor {
 
     fn adopt_attempt(&self, req: &ExecutionRequest, confirmed: &mut dyn FnMut()) -> Result<ExecutionOutput, FabError> {
         // Only the remote executor keeps an attempt past its process (`probe_persisted_attempt` answers it alone).
-        let is_remote = self.remote.is_some() && self.host_is_remote.lock().ok().and_then(|m| m.get(&req.host).copied()) != Some(false);
+        let is_remote = self.remote().is_some() && self.host_is_remote.lock().ok().and_then(|m| m.get(&req.host).copied()) != Some(false);
         self.set_attempt_route(&req.attempt_id, is_remote);
         self.target(is_remote).adopt_attempt(req, confirmed)
     }
@@ -8136,18 +8563,21 @@ impl Executor for CompositeExecutor {
     fn hold_attempt(&self, attempt_id: &str, cores: u32) -> Result<u32, FabError> {
         self.target(self.route_attempt(attempt_id).unwrap_or(false)).hold_attempt(attempt_id, cores)
     }
+    fn cap_attempt(&self, attempt_id: &str, cores: u32, cap: Option<u32>) -> Result<(), FabError> {
+        self.target(self.route_attempt(attempt_id).unwrap_or(false)).cap_attempt(attempt_id, cores, cap)
+    }
     fn door_ask(&self, attempt_id: &str) -> Option<DoorAsk> {
         match self.route_attempt(attempt_id) {
             Some(r) => self.target(r).door_ask(attempt_id),
             // As observe_attempt: an attempt with no route here (a restart's adoption) is asked of both.
-            None => self.remote.as_deref().and_then(|r| r.door_ask(attempt_id)).or_else(|| self.local.door_ask(attempt_id)),
+            None => self.remote().and_then(|r| r.door_ask(attempt_id)).or_else(|| self.local.door_ask(attempt_id)),
         }
     }
     fn answer_door(&self, attempt_id: &str, ask: &DoorAsk, line: &str) {
         match self.route_attempt(attempt_id) {
             Some(r) => self.target(r).answer_door(attempt_id, ask, line),
             None => {
-                if let Some(r) = self.remote.as_deref() { r.answer_door(attempt_id, ask, line); }
+                if let Some(r) = self.remote() { r.answer_door(attempt_id, ask, line); }
                 self.local.answer_door(attempt_id, ask, line);
             }
         }
@@ -8158,7 +8588,7 @@ impl Executor for CompositeExecutor {
             Some(is_remote) => self.target(is_remote).expect_launch(attempt_id),
             None => {
                 self.local.expect_launch(attempt_id);
-                if let Some(ref rem) = self.remote { rem.expect_launch(attempt_id); }
+                if let Some(rem) = self.remote() { rem.expect_launch(attempt_id); }
             }
         }
     }
@@ -8168,7 +8598,7 @@ impl Executor for CompositeExecutor {
             Some(r) => self.target(r).settled(attempt_id),
             None => {
                 self.local.settled(attempt_id);
-                if let Some(ref rem) = self.remote { rem.settled(attempt_id); }
+                if let Some(rem) = self.remote() { rem.settled(attempt_id); }
             }
         }
     }
@@ -8177,7 +8607,7 @@ impl Executor for CompositeExecutor {
         match self.route_attempt(attempt_id) {
             Some(r) => self.target(r).log_unread(attempt_id),
             None if self.local.is_attempt_alive(attempt_id) == Some(true) => None,
-            None => self.remote.as_deref().and_then(|r| r.log_unread(attempt_id)),
+            None => self.remote().and_then(|r| r.log_unread(attempt_id)),
         }
     }
     fn launch_wait(&self, attempt_id: &str) -> Option<LaunchWait> { self.target(self.route_attempt(attempt_id)?).launch_wait(attempt_id) }
@@ -8185,7 +8615,7 @@ impl Executor for CompositeExecutor {
     fn is_attempt_alive(&self, attempt_id: &str) -> Option<bool> {
         match self.route_attempt(attempt_id) {
             Some(r) => self.target(r).is_attempt_alive(attempt_id),
-            None => self.remote.as_deref().and_then(|r| r.is_attempt_alive(attempt_id)).or_else(|| self.local.is_attempt_alive(attempt_id)),
+            None => self.remote().and_then(|r| r.is_attempt_alive(attempt_id)).or_else(|| self.local.is_attempt_alive(attempt_id)),
         }
     }
 
@@ -8195,7 +8625,7 @@ impl Executor for CompositeExecutor {
             // Unrouted, both executors took its launch (`expect_launch`) and the one that did not run it keeps that until
             // `settled`: a sight of it started wins over the other's launch window.
             None => {
-                let remote = self.remote.as_deref().map_or(AttemptSight::Unread, |r| r.observe_attempt(attempt_id));
+                let remote = self.remote().map_or(AttemptSight::Unread, |r| r.observe_attempt(attempt_id));
                 if matches!(remote, AttemptSight::Seen(_)) { return remote; }
                 match self.local.observe_attempt(attempt_id) { AttemptSight::Unread => remote, local => local }
             }
@@ -8216,7 +8646,7 @@ impl Executor for CompositeExecutor {
     fn capture_attempt_snapshot(&self, attempt_id: &str, cap: usize, why: &str) -> Option<Vec<u8>> {
         match self.route_attempt(attempt_id) {
             Some(r) => self.target(r).capture_attempt_snapshot(attempt_id, cap, why),
-            None => self.remote.as_deref().and_then(|r| r.capture_attempt_snapshot(attempt_id, cap, why)).or_else(|| self.local.capture_attempt_snapshot(attempt_id, cap, why)),
+            None => self.remote().and_then(|r| r.capture_attempt_snapshot(attempt_id, cap, why)).or_else(|| self.local.capture_attempt_snapshot(attempt_id, cap, why)),
         }
     }
 
@@ -8238,8 +8668,8 @@ impl Executor for CompositeExecutor {
         if self.route_host(host) {
             return self.target(true).mark_artifacts_fetched_at(host, attempt_key, root, manifest);
         }
-        match self.remote {
-            Some(ref rem) if !matches!(host, "local" | "local-process") => rem.mark_artifacts_fetched_at(host, attempt_key, root, manifest),
+        match self.remote() {
+            Some(rem) if !matches!(host, "local" | "local-process") => rem.mark_artifacts_fetched_at(host, attempt_key, root, manifest),
             _ => self.local.mark_artifacts_fetched_at(host, attempt_key, root, manifest),
         }
     }
@@ -8250,7 +8680,7 @@ impl Executor for CompositeExecutor {
         attempt_key: &str,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        self.fetch_artifacts_tar_at(host, attempt_key, None, max_bytes)
+        self.fetch_artifacts_tar_at(host, attempt_key, None, None, max_bytes)
     }
 
     fn fetch_artifacts_tar_at(
@@ -8258,17 +8688,18 @@ impl Executor for CompositeExecutor {
         host: &str,
         attempt_key: &str,
         root: Option<&str>,
+        only: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
         if self.route_host(host) {
-            return self.target(true).fetch_artifacts_tar_at(host, attempt_key, root, max_bytes);
+            return self.target(true).fetch_artifacts_tar_at(host, attempt_key, root, only, max_bytes);
         }
-        if let Some(ref rem) = self.remote {
+        if let Some(rem) = self.remote() {
             if !matches!(host, "local" | "local-process") {
-                return rem.fetch_artifacts_tar_at(host, attempt_key, root, max_bytes);
+                return rem.fetch_artifacts_tar_at(host, attempt_key, root, only, max_bytes);
             }
         }
-        self.local.fetch_artifacts_tar_at(host, attempt_key, root, max_bytes)
+        self.local.fetch_artifacts_tar_at(host, attempt_key, root, only, max_bytes)
     }
 
     fn read_remote_log(
@@ -8282,7 +8713,7 @@ impl Executor for CompositeExecutor {
             Some(true) => self.target(true).read_remote_log(host, remote_key, offset, limit),
             Some(false) => self.local.read_remote_log(host, remote_key, offset, limit),
             None => {
-                if let Some(ref rem) = self.remote {
+                if let Some(rem) = self.remote() {
                     if !matches!(host, "local" | "local-process") {
                         return rem.read_remote_log(host, remote_key, offset, limit);
                     }
@@ -8353,8 +8784,8 @@ mod zombie_orphan_audit13_tests {
         let nr = NodeRunnerConfig::from_fab_config(&cfg);
         let exec = NodeRunnerExecutor::from_fab_config(&cfg, nr, &StoreSnapshot::new("nrsat", 1, String::new()));
         assert_eq!(exec.cpu_quota_percent(u32::MAX, &CpuClaim::default()), Some(u64::MAX));
-        assert_eq!(exec.cpu_weight(u32::MAX, &CpuClaim::default()), 10_000);
-        assert_eq!(exec.cpu_weight(u32::MAX, &CpuClaim::of_class("p0")), 10_000);
+        assert_eq!(exec.cpu_share.weight(u32::MAX, &CpuClaim::default()), 10_000);
+        assert_eq!(exec.cpu_share.weight(u32::MAX, &CpuClaim::of_class("p0")), 10_000);
     }
 
     #[cfg(target_os = "linux")]
@@ -9039,11 +9470,12 @@ mod exit_cost_tests {
         for d in [&logs, &cg] { fs::create_dir_all(d).unwrap(); }
         fs::write(logs.join("att.cgroup"), format!("{}\n", cg.display())).unwrap();
         let cost = logs.join("att.cost");
+        let cgstat = logs.join("att.cgstat"); // the launcher's own reading, taken inside the scope before the unit went
         let exit_cost = |unit: &str, shown: &str| {
             let _ = fs::remove_file(&cost);
             let standin = format!("systemctl() {{ [ \"$*\" = '--user show -p CPUUsageNSec --value fab-att.scope' ] && printf '%s\\n' '{shown}'; }}\n");
-            let out = Command::new("bash").args(["-uc", &format!("{standin}{EXIT_COST_SH}_fab_cost \"$1\" \"$2\" \"$3\""), "cost"])
-                .arg(logs.join("att.cgroup")).arg(unit).arg(&cost).output().unwrap();
+            let out = Command::new("bash").args(["-uc", &format!("{standin}{EXIT_COST_SH}_fab_cost \"$1\" \"$2\" \"$3\" \"${{4:-}}\""), "cost"])
+                .arg(logs.join("att.cgroup")).arg(unit).arg(&cost).arg(&cgstat).output().unwrap();
             assert!(out.status.success(), "{out:?}");
             fs::read_to_string(&cost).ok()
         };
@@ -9051,6 +9483,13 @@ mod exit_cost_tests {
         assert_eq!(exit_cost("fab-att", "99000").as_deref(), Some("1234567\n"), "the scope's own counter while it is there");
         fs::remove_dir_all(&cg).unwrap();
         assert_eq!(exit_cost("fab-att", "2500000999").as_deref(), Some("2500000\n"), "the stopped scope's CPUUsageNSec, in usec");
+        fs::write(&cgstat, "usage_usec 7654321\n").unwrap();
+        assert_eq!(exit_cost("fab-att", "[not set]").as_deref(), Some("7654321\n"), "the reading taken inside the scope before the unit went");
+        fs::create_dir_all(&cg).unwrap();
+        fs::write(cg.join("cpu.stat"), "usage_usec 111\n").unwrap();
+        assert_eq!(exit_cost("fab-att", "[not set]").as_deref(), Some("111\n"), "the scope's own counter wins over the launcher's");
+        fs::remove_dir_all(&cg).unwrap();
+        fs::remove_file(&cgstat).unwrap();
         assert_eq!(exit_cost("fab-att", "[not set]"), None, "nothing read writes nothing");
         assert_eq!(exit_cost("", "2500000999"), None, "no scope (no systemd-run) and no child, no read");
         let (cost_at, own_at) = (REMOTE_RUN_SH.find("\n_fab_cost \"$_LOG").unwrap(), REMOTE_RUN_SH.find("\n_own_end\n").unwrap());
@@ -9066,6 +9505,14 @@ mod exit_cost_tests {
             .env("_LOG", &logs).env("ATT", "att").env("UNIT", "fab-att").env("CG", &cg).output().unwrap();
         assert!(out.status.success() && !cg.exists(), "the job's own end ran: {out:?}");
         assert_eq!(fs::read_to_string(&cost).ok().as_deref(), Some("7654321\n"), "a job whose own end takes its cgroup still tells its CPU");
+
+        let _ = fs::remove_dir_all(&cg);
+        let _ = fs::remove_file(&cost);
+        fs::write(&cgstat, "usage_usec 7654321\n").unwrap();
+        let out = Command::new("bash").args(["-uc", &format!("systemctl() {{ echo '[not set]'; }}\n{EXIT_COST_SH}_own_end() {{ :; }}\n{end}")])
+            .env("_LOG", &logs).env("ATT", "att").env("UNIT", "fab-att").env("CG", &cg).output().unwrap();
+        assert!(out.status.success(), "the end ran: {out:?}");
+        assert_eq!(fs::read_to_string(&cost).ok().as_deref(), Some("7654321\n"), "the run script passes the launcher's reading to the end cost");
 
         let lookup = |key: &str| {
             let script = format!("cat() {{ printf 'boot\\n'; }}; {}", lookup_sh());
@@ -9259,11 +9706,11 @@ mod er_disk_io_writes_tests {
     #[test]
     fn a_ram_tmp_holds_room_back_from_the_next_tmp_and_from_no_job() {
         let mut claims = NodeRunnerClaims::new(PlacementMemoryPolicy::default());
-        claims.tmp.insert("job_a".into(), TmpClaim { host: "node-a".into(), hold_bytes: 4 * GIB, used_bytes: GIB });
+        claims.tmp.insert("job_a".into(), TmpClaim { host: "node-a".into(), hold_bytes: 4 * GIB, used_bytes: GIB, cache: None });
         assert_eq!(claims.memory_claimed("node-a", ""), MemoryClaimSummary { rest_bytes: 0, whole_bytes: 0, claimers: 0 });
         assert_eq!(claims.memory_room_bytes("node-a", 30 * GIB, Some(20 * GIB), Some(8 * GIB)), 20 * GIB, "admission reads no tmp");
         // 30 free less the job's 10, the floor's 8 and the 3 job_a's tmp has yet to write; 4 of the slice beside them whole.
-        let room = |host, key, slice| claims.tmp_room_bytes(host, key, 10 * GIB, 30 * GIB, slice, Some(8 * GIB), &crate::job_tmp::Shown::default()) / GIB;
+        let room = |host, key, slice| claims.tmp_room_bytes(host, key, 10 * GIB, 30 * GIB, slice, Some(8 * GIB), &crate::job_tmp::Shown::default()).bytes / GIB;
         assert_eq!([room("node-a", "", None), room("node-b", "", None), room("node-a", "job_a", None)], [9, 12, 12]);
         assert_eq!([room("node-a", "", Some(18 * GIB)), room("node-a", "", Some(12 * GIB))], [4, 0]);
         claims.unplace("job_a");
@@ -9274,16 +9721,40 @@ mod er_disk_io_writes_tests {
         for held in [2, 1] { claims.note_memory_used("job_b", held * GIB); }
         let room = |kind_peak: Option<u64>, slice| {
             let shown = crate::job_tmp::Shown { pct: 200, peaks: kind_peak.map(|p| ("job_b".to_owned(), p * GIB)).into_iter().collect() };
-            (claims.tmp_room_bytes("node-a", "", 10 * GIB, 60 * GIB, slice, None, &shown) + GIB / 2) / GIB
+            (claims.tmp_room_bytes("node-a", "", 10 * GIB, 60 * GIB, slice, None, &shown).bytes + GIB / 2) / GIB
         };
         assert_eq!([room(None, None), room(Some(0), None), room(Some(12), None), room(Some(40), None)], [23, 39, 31, 23], "twice its peak; its kind's when that is more; never over its claim");
         assert_eq!([room(None, Some(32 * GIB)), room(Some(0), Some(32 * GIB))], [2, 18], "and the same of the slice");
         assert_eq!(claims.memory_claimed("node-a", "").whole_bytes, 20 * GIB, "admission counts the whole claim");
+        // Here 40 jobs that claim 6 GiB hold 2, each beside a tmp of 2 not written yet; `young` of them have not run long
+        // enough to show what they take.
+        let crowd = |young: usize, free: u64| {
+            let mut claims = NodeRunnerClaims::new(PlacementMemoryPolicy::default());
+            for i in 0..40 {
+                claims.memory_needs.insert(format!("job_{i}"), MemoryNeedEntry { host: "node-a".into(), need_bytes: 6 * GIB, ask_bytes: 0 });
+                claims.note_memory_used(&format!("job_{i}"), 2 * GIB);
+                claims.tmp.insert(format!("job_{i}"), TmpClaim { host: "node-a".into(), hold_bytes: 2 * GIB, used_bytes: 0, cache: None });
+            }
+            let shown = crate::job_tmp::Shown { pct: 200, peaks: (young..40).map(|i| (format!("job_{i}"), 0)).collect() };
+            claims.tmp_room_bytes("node-a", "", 6 * GIB, free * GIB, Some(219 * GIB), None, &shown).bytes / GIB
+        };
+        for (young, free, room) in [(0, 190, 113), (10, 190, 74), (30, 190, 0), (0, 6, 0)] {
+            assert_eq!(crowd(young, free), room, "{young} still growing, {free} GiB available");
+        }
+        // A project's folder in memory is held back once, for all its jobs there.
+        let mut claims = NodeRunnerClaims::new(PlacementMemoryPolicy::default());
+        for job in ["job_a", "job_b"] {
+            let cache = crate::cache_ram::CacheRam { project: "p".into(), name: "kept".into(), mb: 24 * 1024, room_mb: 0 };
+            claims.tmp.insert(job.into(), TmpClaim { host: "node-a".into(), hold_bytes: 0, used_bytes: 0, cache: Some(cache) });
+        }
+        let none = crate::job_tmp::Shown::default();
+        assert_eq!(claims.tmp_room_bytes("node-a", "", 0, 60 * GIB, None, None, &none).bytes / GIB, 60 - 8 - 24);
     }
 
     /// A RAM tmp that filled is told by the sampler's reading of that tmp, by the job's own failed write when the fill fell
-    /// between two readings, and by neither when it had room, its disk was the full one, or the job's shmem was its build
-    /// output on a node whose hot store is a tmpfs; the lookup reads it back.
+    /// between two readings and the words name this job's tmp, and by neither when it had room, its disk was the full one,
+    /// the job's shmem was its build output on a node whose hot store is a tmpfs, or the words name no tmp of this job;
+    /// the lookup reads it back.
     #[test]
     fn a_full_ram_tmp_is_named_in_the_log_and_read_back_by_the_lookup() {
         let root = std::env::temp_dir().join(format!("fleetd-fab-nr-tmp-full-{}", std::process::id()));
@@ -9301,7 +9772,8 @@ mod er_disk_io_writes_tests {
         for (key, held_mb, shmem_mb, size_mb, rc, log, full) in [
             ("sampled", 62, 62, 64, 0, "ok", true),
             ("hotinram", 8, 69, 64, 101, "test result: FAILED", false),
-            ("burst", 0, 0, 64, 1, "cp: error writing 'x': No space left on device", true),
+            ("burst", 0, 0, 64, 1, "cp: error writing '/tmp/fabd-1000/t-14532/x': No space left on device", true),
+            ("printed", 0, 0, 64, 1, "expected 0, got 1: No space left on device", false),
             ("roomy", 8, 8, 64, 1, "assertion failed", false),
             ("diskfull", 0, 0, 1u64 << 40, 1, "No space left on device", false),
         ] {
@@ -9314,7 +9786,7 @@ mod er_disk_io_writes_tests {
             fs::write(logs.join(format!("{key}.log")), format!("{log}\n")).unwrap();
             fs::write(logs.join(format!("{key}.exit")), format!("{rc}\n")).unwrap();
             let script = format!("{JOB_MEM_SH}\n_fab_nap() {{ exit 0; }}\n{func}\nFABD_PROC_ROOT='{p}'\n\
-                stat() {{ [ \"${{!#}}\" = '{p}/7/root/tmp/t-x' ] && echo $(({size_mb} * 256)) $((({size_mb} - {held_mb}) * 256)) 4096; }}\n_LOG='{l}'; ATT={key}; SCRATCH='{r}'; _TMP_MB={size_mb}\n\
+                stat() {{ [ \"${{!#}}\" = '{p}/7/root/tmp/t-x' ] && echo $(({size_mb} * 256)) $((({size_mb} - {held_mb}) * 256)) 4096; }}\n_LOG='{l}'; ATT={key}; SCRATCH='{r}'; TMPDIR='/tmp/fabd-1000/t-14532'; _TMP_MB={size_mb}\n\
                 (_fab_memjob '{c}' \"$_LOG/$ATT.memjob\" $$ 1000 \"$_LOG/$ATT.tmpuse\" $_TMP_MB)\n_fab_tmp_end {rc}", l = logs.display(), r = root.display(), c = cg.display(), p = proc_.display());
             let out = Command::new("bash").args(["-c", &script]).output().unwrap();
             assert!(out.status.success(), "{key}: {out:?}");
@@ -9344,16 +9816,17 @@ mod er_disk_io_writes_tests {
         // given in blocks big enough that the floor is a real part of it: a floor read in the wrong unit (40 GB taken
         // as 40 MB) shows here, where the old rows of tens of thousands of blocks let it hide — 50000 - 25600 is 24400
         // either way, so the old rows passed whether or not the floor was subtracted at all.
-        for (min_free_gb, avail_blocks, want) in [
-            (40, 104_857_600, "[62914560]"), // 100 GiB free (104857600 blocks) less the 40 GiB floor = 60 GiB
-            (40, 41_943_041, "[33554432]"),  // one block above the floor: the least cap, not one block
-            (40, 40_000_000, "[33554432]"),  // under the floor: the least cap
-            (0, 50_000_000, "[50000000]"),   // no floor: the whole room
+        for (min_free_gb, avail_blocks, scratch_ask_gb, want) in [
+            (40, 104_857_600, 0, "[62914560]"),   // 100 GiB free (104857600 blocks) less the 40 GiB floor = 60 GiB
+            (40, 41_943_041, 0, "[33554432]"),    // one block above the floor: the least cap, not one block
+            (40, 40_000_000, 0, "[33554432]"),    // under the floor: the least cap
+            (0, 50_000_000, 0, "[50000000]"),     // no floor: the whole room
+            (40, 40_894_464, 150, "[157286400]"), // 39 GiB free (40894464 blocks) less the 40 GiB floor → least cap; ask 150 GiB raises it to 150 GiB (157286400 blocks)
         ] {
             let script = format!(
                 "df() {{ printf 'Filesystem 1024-blocks Used Available Mounted\\nstore 900000 1000 {avail} /\\n'; }}\n\
-                 {func}\n_FAB_MIN_FREE_GB={min_free_gb}; SCRATCH=/nowhere\n_fab_scratch_cap; printf '[%s]' \"$_FSCAP\"",
-                avail = avail_blocks, min_free_gb = min_free_gb, func = func,
+                 {func}\n_FAB_MIN_FREE_GB={min_free_gb}; _FAB_SCRATCH_ASK_GB={scratch_ask_gb}; SCRATCH=/nowhere\n_fab_scratch_cap; printf '[%s]' \"$_FSCAP\"",
+                avail = avail_blocks, min_free_gb = min_free_gb, scratch_ask_gb = scratch_ask_gb, func = func,
             );
             let out = Command::new("bash").args(["-c", &script]).output().unwrap();
             assert!(out.status.success(), "min_free_gb={min_free_gb}: {out:?}");
@@ -9639,6 +10112,9 @@ mod er_disk_io_writes_tests {
         lease_pair(&tip, &low);
         let out = lease("", "0; CTB=k2", 2);
         assert!(out.contains(&format!("LEASED {}/repo|", hot.display())) && out.contains("no record yet") && out.contains("0 files from it"), "no list of this kind: {out}");
+        lease_pair(&tip, &low);
+        let out = lease("", "0; CTB=k2; CTY=k1", 2);
+        assert!(out.contains(&format!("LEASED {}/repo.1|", hot.display())) && out.contains("2 of the 2 units a build like this one"), "a new kind takes the list of a build like it: {out}");
         fs::remove_dir_all(hot.join("repo")).unwrap();
         fs::remove_dir_all(hot.join("repo.1")).unwrap();
         free();

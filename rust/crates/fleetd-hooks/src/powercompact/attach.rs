@@ -1,7 +1,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -42,41 +42,78 @@ fn parse_epoch_str(ts: &str) -> Option<f64> { UtcTimestamp::parse_rfc3339(ts).or
 fn write_pyjson_line(path: &Path, val: &Value, indent: Option<usize>) { write_text(path, &(fleetd_infra::pyjson::dumps_value(val, indent, true) + "\n")); }
 fn join_blocks<'a>(parts: impl IntoIterator<Item = &'a str>) -> String { parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n\n") }
 
-type ResumeStoreStamp = (u64, u64, u64, i64, i64, i64, i64);
-type ResumeStoreEntry = (PathBuf, ResumeStoreStamp, Arc<Value>);
+const RESUMETURN_CACHE_CAP: usize = 16;
+
+struct ResumeStoreEntry {
+    stamp: FileStamp,
+    self_written: bool,
+    doc: Arc<Value>,
+    approx_bytes: u64,
+}
+
+static RESUMETURN_CACHE: OnceLock<Mutex<Vec<(PathBuf, ResumeStoreEntry)>>> = OnceLock::new();
+
+fn resumeturn_cache() -> &'static Mutex<Vec<(PathBuf, ResumeStoreEntry)>> {
+    RESUMETURN_CACHE.get_or_init(Default::default)
+}
+
+fn evict_resumeturn_cache(path: &Path) {
+    if let Some(cache) = RESUMETURN_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
+}
+
+pub(super) fn census() -> Vec<Reading> {
+    let base = Reading::new(
+        "hooks.powercompact.resumeturn",
+        "powercompact/attach.rs:RESUMETURN_CACHE",
+        "RESUMETURN_CACHE_CAP (16) stat-keyed resumeturn.json document caches",
+    )
+    .bound(RESUMETURN_CACHE_CAP);
+    match RESUMETURN_CACHE.get() {
+        Some(m) => vec![base.read(m, |r, held| {
+            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
+            r.entries(held.len()).bytes(bytes)
+        })],
+        None => vec![base.entries(0).bytes(0)],
+    }
+}
 
 pub(super) fn cached_resumeturn(global_dir: &Path) -> Option<Arc<Value>> {
-    static CACHE: OnceLock<Mutex<Vec<ResumeStoreEntry>>> = OnceLock::new();
     let path = global_dir.join(".state").join("resumeturn.json");
-    let meta = match fs::metadata(&path) {
-        Ok(m) if m.is_file() => m,
-        _ => return None,
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            evict_resumeturn_cache(&path);
+            return None;
+        }
     };
-    let stamp = (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec());
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    let settled = fleetd_infra::time::unix_now_ns().is_some_and(|now_ns| now_ns - mtime_ns.max(ctime_ns) >= 2_000_000_000);
-    let cache = CACHE.get_or_init(Default::default);
-    if settled {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
-            let doc = Arc::clone(&held[pos].2);
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+    let stamp = FileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    {
+        let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held
+            .iter()
+            .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || settled))
+        {
+            let doc = Arc::clone(&held[pos].1.doc);
+            fleetd_infra::filecache::touch(&mut held, pos);
             return Some(doc);
         }
     }
     let bytes = read_regular(&path).ok()?;
+    let approx_bytes = (path.as_os_str().len() as u64)
+        .saturating_add((bytes.len() as u64).saturating_mul(2))
+        .saturating_add(128);
     let doc = Arc::new(fleetd_infra::json::decode::<Value>(&bytes).ok()?);
-    if settled {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(p, _, _)| p != &path);
-        while held.len() >= 16 {
-            held.remove(0);
-        }
-        held.push((path, stamp, Arc::clone(&doc)));
+    if settled && fs::symlink_metadata(&path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
+        let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
+        fleetd_infra::filecache::hold_newest(
+            &mut held,
+            RESUMETURN_CACHE_CAP,
+            (path, ResumeStoreEntry { stamp, self_written: false, doc: Arc::clone(&doc), approx_bytes }),
+            |a, b| a.0 == b.0,
+        );
     }
     Some(doc)
 }
@@ -410,13 +447,40 @@ fn note_precompact(global_dir: &Path, key: &str, rec: Value) -> bool {
     let Ok(_held) = LockGuard::exclusive_until(&global_dir.join(".state").join("resumeturn.json.lock"), Instant::now() + PRECOMPACT_WAIT, Duration::from_millis(5)) else {
         return false;
     };
-    let mut store = match read_regular(&path) {
-        Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) {
-            Ok(Value::Object(m)) => m,
-            _ => return false,
+    let cached_map = fs::symlink_metadata(&path)
+        .ok()
+        .filter(|m| m.file_type().is_file())
+        .and_then(|meta| {
+            let stamp = FileStamp::from_meta(&meta);
+            let settled = stamp.settled();
+            let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let pos = held
+                .iter()
+                .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || settled))?;
+            let map = held[pos].1.doc.as_object().cloned()?;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            Some(map)
+        });
+    let mut store = match cached_map {
+        Some(m) => m,
+        None => match read_regular(&path) {
+            Ok(bytes) => match fleetd_infra::json::decode::<Value>(&bytes) {
+                Ok(Value::Object(m)) => m,
+                _ => {
+                    evict_resumeturn_cache(&path);
+                    owners::evict_typed_injection_digests(&path);
+                    crate::settle::owner_provenance::evict_resumeturn_injections(&path);
+                    return false;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
+            Err(_) => {
+                evict_resumeturn_cache(&path);
+                owners::evict_typed_injection_digests(&path);
+                crate::settle::owner_provenance::evict_resumeturn_injections(&path);
+                return false;
+            }
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Map::new(),
-        Err(_) => return false,
     };
     let entry = store.entry(key.to_string()).or_insert_with(|| json!({}));
     if !entry.is_object() {
@@ -426,8 +490,39 @@ fn note_precompact(global_dir: &Path, key: &str, rec: Value) -> bool {
     // Keep the latest helper breadcrumb without replacing either reader's witness.
     let slot = if rec.get("agent").is_some_and(|agent| !agent.is_null()) { "precompact_subagent" } else { "precompact" };
     entry[slot] = rec;
-    let body = fleetd_infra::pyjson::dumps_value(&Value::Object(store), None, false);
-    replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o600 }).is_ok()
+    let doc = Value::Object(store);
+    let body = fleetd_infra::pyjson::dumps_value(&doc, None, false);
+    if replace_atomic(&path, body.as_bytes(), ReplaceOptions { mode: 0o600 }).is_err() {
+        evict_resumeturn_cache(&path);
+        owners::evict_typed_injection_digests(&path);
+        crate::settle::owner_provenance::evict_resumeturn_injections(&path);
+        return false;
+    }
+    if let Ok(post) = fs::symlink_metadata(&path) {
+        if post.file_type().is_file() {
+            let post_stamp = FileStamp::from_meta(&post);
+            let digests = doc.as_object().and_then(owners::extract_typed_injection_digests);
+            let approx_bytes = (path.as_os_str().len() as u64)
+                .saturating_add((body.len() as u64).saturating_mul(2))
+                .saturating_add(128);
+            {
+                let mut held = resumeturn_cache().lock().unwrap_or_else(|e| e.into_inner());
+                fleetd_infra::filecache::hold_newest(
+                    &mut held,
+                    RESUMETURN_CACHE_CAP,
+                    (path.clone(), ResumeStoreEntry { stamp: post_stamp, self_written: true, doc: Arc::new(doc), approx_bytes }),
+                    |a, b| a.0 == b.0,
+                );
+            }
+            owners::seed_typed_injection_digests(&path, post_stamp, digests.clone());
+            crate::settle::owner_provenance::seed_resumeturn_injections(&path, post_stamp, digests);
+            return true;
+        }
+    }
+    evict_resumeturn_cache(&path);
+    owners::evict_typed_injection_digests(&path);
+    crate::settle::owner_provenance::evict_resumeturn_injections(&path);
+    true
 }
 
 /// Extracts assistant text and condensed tool calls (command + outcome hint) from one non-sidechain transcript record,
@@ -734,8 +829,59 @@ struct Since {
     newer_tail: Vec<Value>,
 }
 
+/// Hard raw byte safety ceiling for streaming `since()` when skipping `file-history-snapshot` lines,
+/// so a pathological multi-GB jump still bounds I/O.
+const STALE_SCAN_RAW_CEILING_BYTES: u64 = 128 * 1024 * 1024;
+const STALE_SCAN_RAW_MULTIPLIER: u64 = 8;
+const STALE_SCAN_BUF_BYTES: usize = 64 * 1024;
+const SNAPSHOT_TYPE_EDGE_BYTES: usize = 4096;
+
+fn has_unescaped_marker(slice: &[u8], needle: &[u8]) -> bool {
+    let mut off = 0;
+    while off + needle.len() <= slice.len() {
+        let Some(rel) = slice[off..].windows(needle.len()).position(|w| w == needle) else {
+            break;
+        };
+        let pos = off + rel;
+        if pos == 0 || slice[pos - 1] != b'\\' {
+            return true;
+        }
+        off = pos + 1;
+    }
+    false
+}
+
+fn edge_has_marker(raw: &[u8], needles: &[&[u8]]) -> bool {
+    let n = raw.len();
+    if n <= SNAPSHOT_TYPE_EDGE_BYTES * 2 {
+        return needles.iter().any(|needle| has_unescaped_marker(raw, needle));
+    }
+    let head = &raw[..SNAPSHOT_TYPE_EDGE_BYTES];
+    let tail = &raw[n - SNAPSHOT_TYPE_EDGE_BYTES..];
+    needles.iter().any(|needle| has_unescaped_marker(head, needle) || has_unescaped_marker(tail, needle))
+}
+
+/// True for Claude Code `file-history-snapshot` JSONL records (carrying no owner words, boundaries, or tail items).
+/// Checks unescaped `"type":"file-history-snapshot"` / `"type": "file-history-snapshot"` at the head or tail (covering
+/// both Claude Code's native field order and sorted-key JSON), while never matching quoted text in user/assistant turns.
+fn is_file_history_snapshot(raw: &[u8]) -> bool {
+    const SNAPSHOT_MARKERS: [&[u8]; 2] = [
+        b"\"type\":\"file-history-snapshot\"",
+        b"\"type\": \"file-history-snapshot\"",
+    ];
+    const NON_SNAPSHOT_TYPES: [&[u8]; 6] = [
+        b"\"type\":\"user\"",
+        b"\"type\": \"user\"",
+        b"\"type\":\"assistant\"",
+        b"\"type\": \"assistant\"",
+        b"\"type\":\"system\"",
+        b"\"type\": \"system\"",
+    ];
+    edge_has_marker(raw, &SNAPSHOT_MARKERS) && !edge_has_marker(raw, &NON_SNAPSHOT_TYPES)
+}
+
 /// `_since`: the transcript past `manifest`'s capture, its owner words and their replies brought into `words` (oldest first); None when the manifest is not bound to this transcript (no cursor,
-/// another file, a rewritten cut) or more was appended than one answer-path read takes.
+/// another file, a rewritten cut) or more non-snapshot bytes were appended than one answer-path read takes.
 fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now: f64, words: &mut Vec<OwnerWord>) -> Option<Since> {
     let msize = map_u64(manifest, "transcript_size")?;
     let cursor = manifest.get("transcript_cursor")?.as_object()?;
@@ -743,6 +889,9 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
     if offset > msize { return None; }
     let start = fleetd_infra::transcript::manifest_cut_start(msize, offset);
     let max_scan = knobs.scan_bytes(STALE_SCAN_SETTING, DEFAULT_STALE_SCAN_BYTES);
+    let raw_ceiling = max_scan
+        .saturating_mul(STALE_SCAN_RAW_MULTIPLIER)
+        .min(STALE_SCAN_RAW_CEILING_BYTES.max(max_scan));
 
     // Prefer the warm bounded transcript_tail cache (0 B settled / small overlap probe / delta)
     // before opening and re-reading up to 16 MiB cold on SessionStart(compact).
@@ -773,35 +922,7 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
         None
     };
 
-    let observed_buf: Vec<u8>;
-    let (file_len, observed): (u64, &[u8]) = if let Some(ref tail) = tail_hit {
-        let slice_off = (start - tail.file_start) as usize;
-        (tail.size, &tail.as_slice()[slice_off..])
-    } else {
-        let mut fh = open_transcript(transcript).ok()?;
-        let meta = fh.metadata().ok().filter(fs::Metadata::is_file)?;
-        if (meta.dev(), meta.ino()) != (dev, ino) || meta.len() < msize { return None; }
-        let length = meta.len() - start;
-        if length > max_scan { return None; }
-        let mut buf = vec![0u8; length as usize];
-        fh.seek(SeekFrom::Start(start)).ok()?;
-        fh.read_exact(&mut buf).ok()?;
-        observed_buf = buf;
-        (meta.len(), &observed_buf)
-    };
-    let aged = file_len > msize && map_f64(manifest, "captured_at").is_some_and(|at| now - at > knobs.stale_manifest_s());
-    let anchor = &observed[..(msize - start) as usize];
-    if !fleetd_infra::transcript::manifest_cut_matches(start, offset, anchor, cursor.get("anchor").and_then(Value::as_str)) {
-        return None;
-    }
-    let mut out = Since { aged, boundaries: 0, boundary_at: Vec::new(), newer_tail: Vec::new() };
-    if file_len == msize {
-        out.aged = false;
-        return Some(out);
-    }
     let session = manifest.get("session_id").and_then(Value::as_str).unwrap_or("");
-    let end = observed.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
-    let from = (offset - start) as usize;
     let mut reader: Option<OwnerReader> = None;
     let mut tool_uses: HashMap<String, (usize, String)> = manifest
         .get("pending_tool_uses")
@@ -813,19 +934,31 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
         })
         .unwrap_or_default();
     let mut next_tool_seq = 1usize;
-    for raw in observed[from.min(end)..end].split(|b| *b == b'\n') {
+
+    let process_line = |raw: &[u8],
+                        out: &mut Since,
+                        words: &mut Vec<OwnerWord>,
+                        reader: &mut Option<OwnerReader>,
+                        tool_uses: &mut HashMap<String, (usize, String)>,
+                        next_tool_seq: &mut usize|
+     -> bool {
+        if is_file_history_snapshot(raw) {
+            return false;
+        }
         let line = String::from_utf8_lossy(raw);
         if !SINCE_NEEDLES.iter().any(|n| line.contains(n)) {
-            continue;
+            return false;
         }
-        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else { continue };
+        let Ok(Value::Object(rec)) = fleetd_infra::json::decode::<Value>(line.trim().as_bytes()) else {
+            return true;
+        };
         if let Some(at) = compact_boundary(&rec) {
             out.boundaries += 1;
             out.boundary_at.push(at);
-            continue;
+            return true;
         }
         if session.is_empty() || rec.get("sessionId").and_then(Value::as_str) != Some(session) {
-            continue;
+            return true;
         }
         let reader = reader.get_or_insert_with(|| OwnerReader::new(knobs.global_dir));
         // A reply past a compaction boundary did not come before it.
@@ -834,12 +967,112 @@ fn since(knobs: &Knobs<'_>, manifest: &Map<String, Value>, transcript: &str, now
         } else {
             words.extend(reader.word(&line));
         }
-        let ts = ["timestamp", "ts", "created_at"].iter().find_map(|k| rec.get(*k).filter(|v| truthy(v))).map(|v| py_str(Some(v), "")).unwrap_or_default();
+        let ts = ["timestamp", "ts", "created_at"]
+            .iter()
+            .find_map(|k| rec.get(*k).filter(|v| truthy(v)))
+            .map(|v| py_str(Some(v), ""))
+            .unwrap_or_default();
         let mut asst = Vec::new();
         let mut tools = Vec::new();
-        collect_tail_from_record(&rec, &ts, &mut tool_uses, &mut next_tool_seq, &mut asst, &mut tools);
+        collect_tail_from_record(&rec, &ts, tool_uses, next_tool_seq, &mut asst, &mut tools);
         out.newer_tail.extend(asst);
         out.newer_tail.extend(tools);
+        true
+    };
+
+    let observed_buf: Vec<u8>;
+    let (file_len, observed): (u64, &[u8]) = if let Some(ref tail) = tail_hit {
+        let slice_off = (start - tail.file_start) as usize;
+        (tail.size, &tail.as_slice()[slice_off..])
+    } else {
+        let mut fh = open_transcript(transcript).ok()?;
+        let meta = fh.metadata().ok().filter(fs::Metadata::is_file)?;
+        if (meta.dev(), meta.ino()) != (dev, ino) || meta.len() < msize { return None; }
+        let file_len = meta.len();
+        let length = file_len - start;
+        if length > raw_ceiling { return None; }
+        if length > max_scan {
+            // Delta exceeds max_scan raw bytes: stream bounded lines so bulky file-history-snapshot
+            // records are skipped without counting toward max_scan.
+            if file_len == msize {
+                return None;
+            }
+            let prefix_len = offset - start;
+            if prefix_len > max_scan {
+                return None;
+            }
+            let anchor_len = (msize - start) as usize;
+            let mut anchor = vec![0u8; anchor_len];
+            fh.seek(SeekFrom::Start(start)).ok()?;
+            fh.read_exact(&mut anchor).ok()?;
+            if !fleetd_infra::transcript::manifest_cut_matches(start, offset, &anchor, cursor.get("anchor").and_then(Value::as_str)) {
+                return None;
+            }
+            drop(anchor);
+            let aged = map_f64(manifest, "captured_at").is_some_and(|at| now - at > knobs.stale_manifest_s());
+            let mut out = Since { aged, boundaries: 0, boundary_at: Vec::new(), newer_tail: Vec::new() };
+            fh.seek(SeekFrom::Start(offset)).ok()?;
+            let mut stream = BufReader::with_capacity(STALE_SCAN_BUF_BYTES, Read::by_ref(&mut fh).take(file_len - offset));
+            let mut charged = prefix_len;
+            let mut line_buf = Vec::new();
+            let mut refusal_buf = Vec::new();
+            let mut saw_refusal = false;
+            loop {
+                line_buf.clear();
+                let n = stream.read_until(b'\n', &mut line_buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                if is_file_history_snapshot(&line_buf) {
+                    if line_buf.capacity() > 256 * 1024 {
+                        line_buf = Vec::new();
+                    }
+                    continue;
+                }
+                charged = charged.saturating_add(n as u64);
+                if charged > max_scan {
+                    return None;
+                }
+                if !line_buf.ends_with(b"\n") {
+                    break;
+                }
+                let raw = &line_buf[..line_buf.len() - 1];
+                if process_line(raw, &mut out, words, &mut reader, &mut tool_uses, &mut next_tool_seq) {
+                    if raw.windows(b"PROVIDER-REFUSAL".len()).any(|w| w == b"PROVIDER-REFUSAL") {
+                        saw_refusal = true;
+                    }
+                    refusal_buf.extend_from_slice(raw);
+                    refusal_buf.push(b'\n');
+                }
+                if line_buf.capacity() > 256 * 1024 {
+                    line_buf = Vec::new();
+                }
+            }
+            if saw_refusal {
+                withhold_refused(&String::from_utf8_lossy(&refusal_buf), &mut out.newer_tail);
+            }
+            return Some(out);
+        }
+        let mut buf = vec![0u8; length as usize];
+        fh.seek(SeekFrom::Start(start)).ok()?;
+        fh.read_exact(&mut buf).ok()?;
+        observed_buf = buf;
+        (file_len, &observed_buf)
+    };
+    let aged = file_len > msize && map_f64(manifest, "captured_at").is_some_and(|at| now - at > knobs.stale_manifest_s());
+    let anchor = &observed[..(msize - start) as usize];
+    if !fleetd_infra::transcript::manifest_cut_matches(start, offset, anchor, cursor.get("anchor").and_then(Value::as_str)) {
+        return None;
+    }
+    let mut out = Since { aged, boundaries: 0, boundary_at: Vec::new(), newer_tail: Vec::new() };
+    if file_len == msize {
+        out.aged = false;
+        return Some(out);
+    }
+    let end = observed.iter().rposition(|b| *b == b'\n').map_or(0, |p| p + 1);
+    let from = (offset - start) as usize;
+    for raw in observed[from.min(end)..end].split(|b| *b == b'\n') {
+        let _ = process_line(raw, &mut out, words, &mut reader, &mut tool_uses, &mut next_tool_seq);
     }
     withhold_refused(&String::from_utf8_lossy(&observed[from.min(end)..end]), &mut out.newer_tail);
     Some(out)
@@ -2447,7 +2680,7 @@ mod hardening_w3_tests {
         let cap = 2600_usize;
         let mut settings = BTreeMap::new();
         settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demodc"]));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demofc"]));
         settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
         settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
@@ -2464,7 +2697,7 @@ mod hardening_w3_tests {
         });
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demodc"), checkpoint, 0)
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demofc"), checkpoint, 0)
             .expect("agy_checkpoint_carry must return a carry block");
         assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
         assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -2582,5 +2815,71 @@ mod hardening_w3_tests {
         assert!(got.text.contains("used before compaction: build") && got.text.contains("named by owner: fix"), "got: {}", got.text);
         // Single progressive scan reads 1 MiB + ~3 MiB (~4 MiB); double scan reads ~8 MiB+.
         assert!(delta < 5_800_000, "fold_carry scanned transcript twice in skills::carry_line: read {delta} B (expected < 5.8 MB)");
+    }
+
+    /// danger: stuck: rapid PreCompact bursts rewrite resumeturn.json within 2 s, poisoning cached_resumeturn,
+    /// OwnerReader, and owner_provenance Ledgers into re-reading ~834 KiB per call and stalling hook settlement.
+    #[test]
+    fn note_precompact_reuses_self_written_resumeturn_without_reread() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-resumeturn-selfwrite-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let path = dir.join(".state/resumeturn.json");
+
+        let mut root = Map::new();
+        for i in 0..160usize {
+            let text = format!("resume-injection-{i:04}-{}", "z".repeat(2200));
+            let digest = sha256_hex(text.as_bytes());
+            root.insert(
+                format!("seat-{i:03}"),
+                json!({"typed_injections": {format!("gen-{i}"): {"generation": format!("gen-{i}"), "text": text, "digest": digest}}}),
+            );
+        }
+        let target = format!("resume-injection-0005-{}", "z".repeat(2200));
+        let seed_bytes = serde_json::to_vec(&Value::Object(root.clone())).unwrap();
+        assert!(seed_bytes.len() > 350_000);
+        fs::write(&path, &seed_bytes).unwrap();
+
+        let settings = BTreeMap::new();
+        let mk_rec = |i: usize| {
+            json!({"session": "s-devin", "trigger": "auto", "agent": null, "at": 1_798_215_000.0 + i as f64, "carry_attempt": format!("att-{i}")})
+        };
+        assert!(note_precompact(&dir, "seat-devin", mk_rec(0)));
+        assert_eq!(OwnerReader::new(&dir).fleet_typed(&target), Some(true));
+        let _ = crate::settle::owner_provenance::Ledgers::new(&dir, &settings)
+            .fleet_typed_words(&target, None, Some("s-devin"));
+
+        // 9 rapid PreCompact + reader cycles inside the 2 s racy window must not re-read ~350 KiB resumeturn.json.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for i in 1..=9usize {
+            assert!(note_precompact(&dir, "seat-devin", mk_rec(i)));
+            let doc = cached_resumeturn(&dir).expect("cached resumeturn");
+            assert_eq!(doc["seat-devin"]["precompact"]["carry_attempt"], json!(format!("att-{i}")));
+            let reader = OwnerReader::new(&dir);
+            assert_eq!(reader.fleet_typed(&target), Some(true));
+            assert_eq!(reader.fleet_typed("genuine owner prompt"), Some(false));
+            assert_eq!(
+                crate::settle::owner_provenance::Ledgers::new(&dir, &settings)
+                    .fleet_typed_words(&target, None, Some("s-devin")),
+                Some(true)
+            );
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(warm_rchar < 256 * 1024, "9 rapid cycles read {warm_rchar} B (expected < 256 KiB)");
+
+        // External atomic replacement inside the 2 s window must invalidate all three caches immediately.
+        let fresh = "external-fresh-injection-payload";
+        root.insert(
+            "seat-ext".into(),
+            json!({"typed_injections": {"gen-ext": {"generation": "gen-ext", "text": fresh, "digest": sha256_hex(fresh.as_bytes())}}}),
+        );
+        replace_atomic(&path, &serde_json::to_vec(&Value::Object(root)).unwrap(), ReplaceOptions { mode: 0o600 }).unwrap();
+        assert!(cached_resumeturn(&dir).and_then(|d| d.get("seat-ext").cloned()).is_some());
+        assert_eq!(OwnerReader::new(&dir).fleet_typed(fresh), Some(true));
+        assert_eq!(
+            crate::settle::owner_provenance::Ledgers::new(&dir, &settings).fleet_typed_words(fresh, None, Some("s-devin")),
+            Some(true)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

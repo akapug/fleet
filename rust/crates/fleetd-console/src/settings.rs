@@ -21,7 +21,7 @@ pub const DEFAULT_READONLY_LEDGERS: &[&str] = &[];
 /// Default owner mood stickers used by the owner door.
 pub const DEFAULT_MOOD_STICKERS: &[&str] = &["star", "rocket", "bullseye", "fire", "heart"];
 
-pub const DEFAULT_MEMO_KEPT_PREFIXES: &[&str] = &["chat:"];
+pub const DEFAULT_MEMO_KEPT_PREFIXES: &[&str] = &["chat:", "home", "seats", "landed"];
 
 /// Per-page weight and speed budgets (`fleetd/defaults.d/console.json` `console.page_budget_*`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -137,6 +137,9 @@ settings_struct! {
         tls_outside_port: u16 = 0,
         window_ttl_s: u64 = 43_200,
         window_request_s: u64 = 120,
+        /// The program that speaks a phone call, as a list of words; empty (as shipped): no calls.
+        call_program: Vec<String> = Vec::new(),
+        call_port: u16 = 5070,
         write_routes: BTreeSet<String> = crate::registry::default_write_routes().clone(),
         chat_reacts: Vec<String> = owned(DEFAULT_CHAT_REACTS),
         notice: String = String::new(),
@@ -322,7 +325,12 @@ fn ov_text(map: &Map<String, Value>, key: &str, dst: &mut String) {
 }
 
 fn ov_words(map: &Map<String, Value>, key: &str, dst: &mut Vec<String>) {
-    let Some(arr) = map.get(key).and_then(Value::as_array) else { return };
+    let Some(raw) = map.get(key) else { return };
+    if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(dst, raw) {
+        *dst = merged;
+        return;
+    }
+    let Some(arr) = raw.as_array() else { return };
     if arr.iter().all(|v| v.as_str().is_some()) {
         *dst = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
     }
@@ -472,16 +480,25 @@ impl ConsoleSettings {
         if let Some(arr) = map.get("console.tailnet_peers").and_then(Value::as_array) {
             self.tailnet_peers = arr.iter().filter_map(parse_tailnet_peer).collect();
         }
-        if let Some(arr) = map.get("console.owner_logins").and_then(Value::as_array) {
-            self.owner_logins = arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        if let Some(raw) = map.get("console.owner_logins") {
+            if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&self.owner_logins, raw) {
+                self.owner_logins = merged.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
+            } else if let Some(arr) = raw.as_array() {
+                self.owner_logins = arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+            }
         }
         ov_bool(map, "console.tls", &mut self.tls);
         if let Some(v) = map.get("console.tls_cert").and_then(Value::as_str) { self.tls_cert = v.trim().to_owned(); }
         if let Some(v) = map.get("console.tls_key").and_then(Value::as_str) { self.tls_key = v.trim().to_owned(); }
         ov_u16(map, "console.tls_port", &mut self.tls_port);
         ov_u16(map, "console.tls_outside_port", &mut self.tls_outside_port);
-        if let Some(arr) = map.get("console.write_routes").and_then(Value::as_array) {
-            self.write_routes = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+        if let Some(raw) = map.get("console.write_routes") {
+            let base: Vec<String> = self.write_routes.iter().cloned().collect();
+            if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, raw) {
+                self.write_routes = merged.into_iter().collect();
+            } else if let Some(arr) = raw.as_array() {
+                self.write_routes = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            }
         }
         if let Some(v) = map.get("console.health_hook_p95_ms").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0) {
             self.health_hook_p95_ms = v;
@@ -563,6 +580,8 @@ impl ConsoleSettings {
         // 0 is "until I sign out"; a value out of range or of another kind leaves what stood.
         ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
         ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
+        ov_words(map, "console.call_program", &mut self.call_program);
+        ov_u16(map, "console.call_port", &mut self.call_port);
         ov_usize_between(map, "console.tray_max", 1, 64, &mut self.tray_max);
         ov_f64_between(map, "console.vitals_ttl_s", 0.0, 3_600.0, &mut self.vitals_ttl_s);
         ov_usize_between(map, "console.work_rows_shown", 1, 10_000, &mut self.work_rows_shown);

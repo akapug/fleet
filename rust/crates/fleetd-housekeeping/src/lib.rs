@@ -13,6 +13,7 @@ pub mod config_read;
 pub mod doctor;
 pub mod doctor_estate;
 pub mod doctor_store;
+mod devin_clean;
 pub mod devin_stores;
 pub mod disk_fill;
 pub mod gc_disk;
@@ -25,6 +26,7 @@ pub mod gc_rooms;
 pub mod gc_trash;
 mod gc_witness;
 pub mod gc_work;
+pub mod his_asks;
 pub mod incidents;
 pub mod incidents_dark;
 pub mod incidents_probes;
@@ -310,6 +312,13 @@ impl HousekeepingDuty {
     /// Bind the owner push callback used by `fleet tmp-quota run` (duty 14's `owner_push`).
     pub fn with_owner_pager(mut self, pager: OwnerPager) -> Self {
         self.owner_pager = Some(pager);
+        self
+    }
+
+    /// Bind what the gc loop's his-asks and devin-stores steps are handed: the front's reader and its notifier.
+    pub fn with_gc_doors(mut self, ask: std::sync::Arc<his_asks::AskRouteFn>, push: devin_stores::OwnerPushDoor) -> Self {
+        self.gc.home.ask_route = Some(ask);
+        self.gc.home.owner_push = Some(push);
         self
     }
 

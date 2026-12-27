@@ -1,8 +1,9 @@
-//! It lands nothing and holds no checkout: the repo it reads is `fire.repo`, read only.
+//! It holds no checkout: the repo it reads is `fire.repo`. It lands nothing; what of a proven patch may go in by itself, cure_land.rs says.
 
 use crate::fire::{FireConfig, FireHome, StepAnswer};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -102,6 +103,28 @@ pub struct TryAsk<'a> {
     pub wait: Duration,
 }
 
+/// A commit of the loop's own that is handed in on a lane of its own, in the name of the seat whose change it is.
+pub struct EnterAsk<'a> {
+    pub project: &'a str,
+    pub from: &'a Path,
+    pub commit: &'a str,
+    pub branch: &'a str,
+    /// Whose right to land there is asked, and whom the engine tells of what comes after.
+    pub by: &'a str,
+    pub wait: Duration,
+}
+
+/// The door's answer, and the seat that keeps the door: it reads what went in by itself.
+#[derive(Clone, Debug, Default)]
+pub struct Entered {
+    pub landed: bool,
+    pub lines: Vec<String>,
+    pub reader: Option<String>,
+}
+
+/// Hands a commit in; Err is why there is no answer.
+pub type Enter = std::sync::Arc<dyn Fn(&EnterAsk<'_>) -> Result<Entered, String> + Send + Sync>;
+
 /// Asks the landing engine for a try; Err is why it has no answer.
 pub type TryOut = std::sync::Arc<dyn Fn(&TryAsk<'_>) -> Result<fleetd_land::words::Tried, String> + Send + Sync>;
 
@@ -117,13 +140,21 @@ pub trait Fab: Send + Sync {
     fn try_out(&self, _ask: &TryAsk<'_>) -> Result<fleetd_land::words::Tried, String> {
         Err("no landing engine is asked here".into())
     }
+    /// Hands a commit in at the door, as its author does with fleet land enter.
+    fn enter(&self, _ask: &EnterAsk<'_>) -> Result<Entered, String> {
+        Err("no landing engine is asked here".into())
+    }
 }
 
 /// The `fab` on PATH, the client every seat runs.
 pub struct FabCli;
 
 /// The same, and the landing engine beside it.
-pub struct WithEngine(pub TryOut);
+#[derive(Clone)]
+pub struct WithEngine {
+    pub try_out: TryOut,
+    pub enter: Enter,
+}
 
 impl Fab for WithEngine {
     fn job(&self, job: &str) -> Option<Value> {
@@ -136,7 +167,10 @@ impl Fab for WithEngine {
         FabCli.prove(ask)
     }
     fn try_out(&self, ask: &TryAsk<'_>) -> Result<fleetd_land::words::Tried, String> {
-        (self.0)(ask)
+        (self.try_out)(ask)
+    }
+    fn enter(&self, ask: &EnterAsk<'_>) -> Result<Entered, String> {
+        (self.enter)(ask)
     }
 }
 
@@ -144,6 +178,9 @@ impl Fab for WithEngine {
 pub const TOO_LATE: &str = "this red was over before this cure came to an end, so it came too late";
 /// What a red's author is promised: from the first request, a patch or a no within this.
 pub const ANSWER_S: u64 = 420;
+/// How much longer a proof may run whose patch is written in time. Its author hears at the time he was given that
+/// the patch is there and unproven, and hears the end.
+pub const LATE_S: u64 = 600;
 /// What of it is kept for the proof: of the last five, the slowest but one took 132 s.
 const PROOF_S: u64 = 140;
 /// The least a request is sent for.
@@ -152,8 +189,10 @@ const LAST_S: u64 = 90;
 /// The last ask. The looks a cure has.
 const LOOKS: usize = 2;
 const NO_LOOK: &str = "\n\nNo look is left. From what you saw, answer now with the diff, or with NO: and the cause you found, naming the file and line.";
-/// How long a proof may run: past its answer's time nobody waits for it.
-const REDS_WALL_MIN: u64 = ANSWER_S / 60;
+/// How long a proof may run, the same for each: the ask under one key must be one ask. With the minutes left in it
+/// the second ask of a proof, after the front began anew or a red proof, was refused as another payload and a
+/// written patch went unproven. Who waits no longer ends the job by hand.
+const REDS_WALL_MIN: u64 = (ANSWER_S + LATE_S) / 60;
 
 fn run_bounded(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration, cap: usize) -> Result<fleetd_infra::child::Bounded, String> {
     if stdin.is_none() {
@@ -193,7 +232,16 @@ pub fn job_exit(job: &Value) -> (String, Option<i32>) {
     (state, exit)
 }
 
+/// The longest log that is read.
+const LOG_BYTES: usize = 64 << 20;
+
 impl FabCli {
+    /// A job's whole log through `fab`, or a stub in tests.
+    pub fn log_with(&self, fab: &std::ffi::OsStr, job: &str) -> Option<String> {
+        let got = run_bounded(Command::new(fab).args(["job", "log", job]), None, Duration::from_secs(120), LOG_BYTES).ok()?;
+        got.ok().then(|| got.out_text())
+    }
+
     fn job_with(&self, fab: &std::ffi::OsStr, job: &str) -> Option<Value> {
         let got = run_bounded(Command::new(fab).args(["job", "get", job]), None, Duration::from_secs(60), 4 << 20).ok()?;
         if !got.ok() {
@@ -211,9 +259,8 @@ impl FabCli {
             return Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
         }
         let until = std::time::Instant::now() + ask.wait;
-        let wall_min = ask.wait.as_secs().div_ceil(60).clamp(1, REDS_WALL_MIN);
         let mut cmd = Command::new(fab);
-        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &ask.key, "--detach", "--compiler-use", "rust", "--wall-min", &wall_min.to_string()]);
+        cmd.arg("test").arg("--repo").arg(ask.repo).args(["--ref", ask.tip, "--key", &ask.key, "--detach", "--compiler-use", "rust", "--wall-min", &REDS_WALL_MIN.to_string()]);
         cmd.args(asks_of(ask));
         if let Some(patch) = ask.patch {
             cmd.arg("--patch").arg(patch);
@@ -262,8 +309,7 @@ impl Fab for FabCli {
         if Path::new(job).is_absolute() {
             return fleetd_infra::fs::read_regular(Path::new(job)).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
         }
-        let got = run_bounded(Command::new("fab").args(["job", "log", job]), None, Duration::from_secs(120), 8 << 20).ok()?;
-        got.ok().then(|| got.out_text())
+        self.log_with(std::ffi::OsStr::new("fab"), job)
     }
 
     fn prove(&self, ask: &ProofAsk<'_>) -> Proved {
@@ -316,7 +362,7 @@ fn last_line(text: &str) -> String {
 }
 
 /// git in `repo`, its files and names left alone, with no global config (the fleet's rule), bounded.
-fn git(repo: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
+pub(crate) fn git(repo: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(args).env("GIT_CONFIG_GLOBAL", "/dev/null").env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in env {
@@ -334,6 +380,7 @@ fn git(repo: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String, Stri
 /// About five thousand tokens at the 3.2 characters a token the first live cures measured.
 const CONTEXT_CHARS: usize = 15_000;
 const FAILURE_CHARS: usize = 4000;
+const OTHER_CHARS: usize = 500;
 /// The least room the lane's diff gets, however long the rest is; it takes all that CONTEXT_CHARS leaves.
 const DIFF_CHARS: usize = 3500;
 const WINDOWS_CHARS: usize = 4000;
@@ -348,7 +395,7 @@ const ERRORS_CHARS: usize = 24_000;
 /// The most files shown a window of, each its share of WINDOWS_CHARS.
 const WINDOWS: usize = 4;
 
-fn cap(text: &str, n: usize) -> String {
+pub(crate) fn cap(text: &str, n: usize) -> String {
     if text.len() <= n {
         return text.to_owned();
     }
@@ -508,6 +555,42 @@ struct Failure {
     text: String,
 }
 
+/// Each Go test that failed, with what it said: that stands between its RUN line and the line that says it failed,
+/// and the landing engine sets "| " before each line of a batch.
+fn go_failures(lines: &[&str], tests: &[&str]) -> Vec<Failure> {
+    let bare = |l: &str| l.strip_prefix("| ").unwrap_or(l).to_owned();
+    let failed: Vec<(usize, String)> = lines.iter().enumerate().filter_map(|(k, l)| Some((k, bare(l).strip_prefix("--- FAIL: ")?.split(' ').next()?.to_owned()))).collect();
+    let red = |name: &str| tests.contains(&name);
+    let mut out = Vec::new();
+    for (k, test) in &failed {
+        // The parts of a red test are told with it.
+        if test.match_indices('/').any(|(at, _)| red(&test[..at])) {
+            continue;
+        }
+        let begins = |l: &str| bare(l).strip_prefix("=== RUN").is_some_and(|l| l.trim() == test);
+        let from = lines[..*k].iter().rposition(|l| begins(l)).unwrap_or(k.saturating_sub(12)) + 1;
+        let to = (k + 1..lines.len()).find(|&n| !bare(lines[n]).starts_with(' ')).unwrap_or(lines.len());
+        let said = || lines[from..*k].iter().chain(&lines[k + 1..to]).map(|l| bare(l)).filter(|l| !l.trim().is_empty() && !l.starts_with("=== ") && !l.trim_start().starts_with("--- PASS"));
+        // What a test says by its own hand is set in; the rest is what it printed.
+        let own: Vec<String> = said().filter(|l| l.starts_with("    ")).collect();
+        let said = if own.is_empty() { said().collect() } else { own }.join("\n");
+        // A Go test says the first fault first, a script of another language its cause at the end.
+        let said = if test.contains('/') { said[(said.len().saturating_sub(2000)..=said.len()).find(|&i| said.is_char_boundary(i)).unwrap_or(0)..].to_owned() } else { cap(&said, 2000) };
+        out.push(Failure { rank: u8::from(!red(test)), text: format!("{}\n{said}", bare(lines[*k])) });
+    }
+    out
+}
+
+/// Where a test stands: libtest and Go ids name it last.
+fn test_place(repo: &Path, tip: &str, id: &str) -> Option<(String, usize)> {
+    let name = id.rsplit("::").next().filter(|n| n.len() >= 3 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))?;
+    // fail-open-allow: a test that is not found is not shown
+    let hits = git(repo, &["grep", "-n", "-E", &format!("(fn|func) {name}\\b"), tip, "--", "*.rs", "*.go"], &[]).ok()?;
+    // <tip>:<path>:<line>:<text>
+    let mut f = hits.lines().next()?.splitn(4, ':').skip(1);
+    Some((f.next()?.to_owned(), f.next()?.parse().ok()?))
+}
+
 /// What the log says failed, the red's own message first. A failure is a test's `---- <name> stdout ----` block from
 /// just before its panic, a check's or a gate's FAIL line with its findings, a panic outside a block, a compile error, or
 /// a bare FAILED line; it is the red's own when it names the test, the file (never a runner every crate has) or the
@@ -531,7 +614,7 @@ fn failures(log: &str, ids: &[String]) -> Vec<Failure> {
         let t = l.trim_start();
         if passing(l) {
             None
-        } else if block(l).is_some() || t.starts_with("FAIL ") || t.starts_with("--- FAIL") {
+        } else if block(l).is_some() || t.starts_with("FAIL ") {
             Some(1)
         } else if l.contains("panicked at") {
             Some(2)
@@ -543,7 +626,7 @@ fn failures(log: &str, ids: &[String]) -> Vec<Failure> {
             (l.starts_with("error[") || l.starts_with("error:")).then_some(1)
         }
     };
-    let mut out = Vec::new();
+    let mut out = go_failures(&lines, &tests);
     // The landing engine's runs print a failed test's beginning apart from the output's end, so one test can stand there twice.
     let mut told: Vec<String> = Vec::new();
     let mut i = 0;
@@ -597,7 +680,9 @@ fn shown(found: &[Failure], log: &str) -> String {
     }
     let own = found.iter().filter(|f| f.rank == 0).count().max(1);
     let each = (FAILURE_CHARS / own).clamp(600, 2000);
-    cap(&found.iter().map(|f| cap(&f.text, each)).collect::<Vec<_>>().join("\n...\n"), FAILURE_CHARS)
+    // Beside the red's own message another one is a hint: a sister test at times says the cause in words, but it is not what is asked.
+    let room = |f: &Failure| if f.rank > 0 && found[0].rank == 0 { OTHER_CHARS } else { each };
+    cap(&found.iter().map(|f| cap(&f.text, room(f))).collect::<Vec<_>>().join("\n...\n"), FAILURE_CHARS)
 }
 
 /// The red's own message; with no red itemized, the failure that says the most.
@@ -747,8 +832,11 @@ four looks (a file, a range of its lines, or the lines git grep finds for a basi
 Look as often as the cure needs: never answer NO because something was not shown, look at it. ";
 
 /// The system words of an ask.
-fn system(last: bool) -> String {
-    if last { SYSTEM.replace(LOOK_FORM, "").replace("one of three forms", "one of two forms").replace("3) A line", "2) A line") } else { SYSTEM.to_owned() }
+fn system(last: bool, by_edits: bool) -> String {
+    let form = SYSTEM.find("1) ").zip(SYSTEM.find("2) ")).map(|(a, b)| &SYSTEM[a..b]).filter(|_| by_edits).unwrap_or_default();
+    let copy = "Copy the diff's context lines from what was shown, without the line numbers. ";
+    let said = if form.is_empty() { SYSTEM.to_owned() } else { SYSTEM.replace(copy, "").replace(form, crate::cure_edits::FORM) };
+    if last { said.replace(LOOK_FORM, "").replace("one of three forms", "one of two forms").replace("3) A line", "2) A line") } else { said }
 }
 
 /// Build the request's prompt for one red (2 to 5 thousand tokens): the red, the failing job's failure lines, the
@@ -773,6 +861,15 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
     let said = message(&found, log);
     let mut named = named_paths(&ids, &said, &changed, &at_tip);
     ctx.names = names_in(&said);
+    let sources: Vec<(&String, (String, usize))> = red.ids.iter().filter(|i| i.contains("::")).take(3).filter_map(|id| Some((id, test_place(repo, &red.tip, id)?))).collect();
+    // Go names the line that failed by its file alone, which stands beside its test.
+    for (_, (path, _)) in sources.iter().filter(|(_, (path, _))| path.ends_with(".go")) {
+        let file = format!("{}:", path.rsplit('/').next().unwrap_or(path));
+        let line = said.split(&file).nth(1).and_then(|l| l.split(':').next()?.parse::<usize>().ok());
+        if line.is_some() && !named.iter().any(|(p, l)| p == path && *l == line) {
+            named.push((path.clone(), line));
+        }
+    }
     // Beside a script's test stand the files it walks: the first line there with a name of the message is where the red is.
     if let Some((test, folder)) = red.ids.iter().find_map(|i| i.split_once("::TestSuites/")).and_then(|(_, test)| Some((test, test.rsplit_once('/')?.0))) {
         for name in &ctx.names {
@@ -814,21 +911,10 @@ pub fn build_context(red: &LandRed, repo: &Path, log: Option<&str>) -> Context {
     }
     // The red test's own source: a libtest or go id names the test last (`target:file::mod::name`, `go:pkg::TestName`).
     let mut tests = String::new();
-    for id in red.ids.iter().filter(|i| i.contains("::")).take(3) {
-        let name = id.rsplit("::").next().unwrap_or_default();
-        if name.len() < 3 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            continue;
-        }
-        let pat = format!("(fn|func) {name}\\b");
-        let Ok(hits) = git(repo, &["grep", "-n", "-E", &pat, &red.tip, "--", "*.rs", "*.go"], &[]) else { continue };
-        let Some(hit) = hits.lines().next() else { continue };
-        // <tip>:<path>:<line>:<text>
-        let mut f = hit.splitn(4, ':');
-        let _ = f.next();
-        let path = f.next().unwrap_or_default();
-        let line = f.next().and_then(|l| l.parse::<usize>().ok());
+    for (id, (path, line)) in &sources {
         if let Ok(text) = git(repo, &["show", &format!("{}:{path}", red.tip)], &[]) {
-            tests.push_str(&format!("--- the red test {name}, {path} at the tip ---\n{}\n", window(&text, line.map(|l| l + 28), 32)));
+            let name = id.rsplit("::").next().unwrap_or_default();
+            tests.push_str(&format!("--- the red test {name}, {path} at the tip ---\n{}\n", window(&text, Some(line + 28), 32)));
         }
     }
     let tests = cap(&tests, TEST_CHARS);
@@ -942,6 +1028,12 @@ pub fn parse_answer(text: &str) -> Answer {
     }
 }
 
+fn until_prose(text: &str) -> String {
+    let heads = ["diff --git ", "index ", "new file mode ", "deleted file mode ", "old mode ", "new mode ", "similarity index ", "rename "];
+    let patch: Vec<&str> = text.lines().take_while(|l| l.is_empty() || l.starts_with([' ', '+', '-', '@', '\\']) || heads.iter().any(|h| l.starts_with(h))).collect();
+    patch.join("\n").trim_end_matches('\n').to_owned() + "\n"
+}
+
 fn read_answer(text: &str) -> Answer {
     for word in ["diff", "patch"] {
         let fence = format!("{FENCE}{word}");
@@ -949,21 +1041,19 @@ fn read_answer(text: &str) -> Answer {
         while let Some(rel) = text[from..].find(&fence) {
             let after = from + rel + fence.len();
             let Some((_, body)) = text[after..].split_once('\n') else { break };
-            let end = body.find(&format!("\n{FENCE}")).map(|e| e + 1).unwrap_or(body.len());
-            let patch = body[..end].to_owned();
+            let closed = body.find(&format!("\n{FENCE}")).map(|e| e + 1);
+            let end = closed.unwrap_or(body.len());
+            let patch = if closed.is_some() { body[..end].to_owned() } else { until_prose(body) };
             if patch.contains("@@") {
                 return Answer::Patch(patch);
             }
             from = text.len() - body.len() + end;
         }
     }
-    // No fence, or not even git's own first line. It ends where prose begins, for no line of a diff starts with a
-    // letter but its heads: the word on the cause often stands right under it.
-    let heads = ["diff --git ", "index ", "new file mode ", "deleted file mode ", "old mode ", "new mode ", "similarity index ", "rename "];
+    // No fence, or not even git's own first line.
     let starts = |word: &str| text.match_indices(word).map(|(a, _)| a).find(|a| *a == 0 || text[..*a].ends_with('\n'));
     if let Some(at) = starts("diff --git ").or_else(|| starts("--- a/").filter(|a| text[*a..].contains("\n+++ b/"))) {
-        let patch: Vec<&str> = text[at..].lines().take_while(|l| l.is_empty() || l.starts_with([' ', '+', '-', '@', '\\']) || heads.iter().any(|h| l.starts_with(h))).collect();
-        let patch = patch.join("\n").trim_end_matches('\n').to_owned() + "\n";
+        let patch = until_prose(&text[at..]);
         if patch.contains("@@") {
             return Answer::Patch(patch);
         }
@@ -983,6 +1073,7 @@ fn read_answer(text: &str) -> Answer {
 
 /// What the model said beside its diff, told with a no: a right cause saves its author the search though the patch failed.
 fn prose(text: &str) -> String {
+    let text = &crate::cure_edits::beside(text);
     let of_diff = |l: &&str| l.starts_with([' ', '+', '-', '@', '\\']) || ["diff", "index "].iter().any(|h| l.starts_with(h));
     let bare = text.contains("\n@@ ");
     let said: String = text.split(FENCE).step_by(2).flat_map(str::lines).filter(|l| !(bare && of_diff(l))).collect::<Vec<_>>().join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1529,6 +1620,75 @@ fn strays(asked: &str, out: &str) -> Option<(String, usize)> {
         .map(|(path, at, _)| (path.to_owned(), at))
 }
 
+fn placed(patch: &str, read: &dyn Fn(&str) -> Option<String>) -> Option<Vec<(String, String)>> {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for crate::cure_edits::Hunk { path, lines: hunk, .. } in crate::cure_edits::hunks(patch) {
+        let text = match files.iter().find(|(p, _)| p == path) { Some((_, text)) => text.clone(), None => read(path)? };
+        let lines: Vec<&str> = text.split('\n').collect();
+        let old: Vec<&str> = hunk.iter().filter(|l| l.starts_with([' ', '-'])).map(|l| l[1..].trim_end()).filter(|l| !l.is_empty()).collect();
+        let gone = hunk.iter().any(|l| l.starts_with('-') && !l[1..].trim().is_empty());
+        // Where each old line stands when the first of them stands here.
+        let fits = |from: usize| -> Option<Vec<usize>> {
+            let mut next = (from..lines.len()).filter(|&n| !lines[n].trim().is_empty());
+            old.iter().map(|o| next.next().filter(|&n| lines[n].trim_end() == *o)).collect()
+        };
+        let mut there = (0..lines.len()).filter(|&n| gone && lines[n].trim_end() == *old.first().unwrap_or(&"")).filter_map(fits);
+        let (at, None) = (there.next()?, there.next()) else { return None };
+        let mut out: Vec<&str> = lines[..at[0]].to_vec();
+        let (mut nth, mut took) = (0, false);
+        for l in &hunk {
+            let (sign, rest) = l.split_at_checked(1).unwrap_or((" ", ""));
+            match sign {
+                "+" => out.push(rest),
+                " " | "-" if !rest.trim().is_empty() => {
+                    let from = if nth == 0 { at[0] } else { at[nth - 1] + 1 };
+                    // An empty line goes with the lines around it, and stays beside one that stays.
+                    if !(took && sign == "-") {
+                        out.extend(&lines[from..at[nth]]);
+                    }
+                    took = sign == "-";
+                    if !took {
+                        out.push(lines[at[nth]]);
+                    }
+                    nth += 1;
+                }
+                _ => {}
+            }
+        }
+        out.extend(&lines[at.last()? + 1..]);
+        let text = out.join("\n");
+        match files.iter_mut().find(|(p, _)| p == path) { Some((_, had)) => *had = text, None => files.push((path.to_owned(), text)) }
+    }
+    (!files.is_empty()).then_some(files)
+}
+
+/// The index as the tip's tree with these files in it.
+fn with_files(repo: &Path, tip: &str, files: &[(String, String)], dir: &Path, index: &Path) -> Result<String, String> {
+    let env = [("GIT_INDEX_FILE", index)];
+    git(repo, &["read-tree", tip], &env)?;
+    for (k, (path, text)) in files.iter().enumerate() {
+        let part = dir.join(format!("placed-{k}.txt"));
+        crate::atomic_write(&part, text.as_bytes(), true).map_err(|e| format!("the patch did not write: {e}"))?;
+        let blob = git(repo, &["hash-object", "-w", "--no-filters", &part.to_string_lossy()], &[])?;
+        let _ = std::fs::remove_file(&part);
+        let mode = git(repo, &["ls-tree", "--format=%(objectmode)", tip, "--", path], &[])?;
+        git(repo, &["update-index", "--cacheinfo", &format!("{},{},{path}", mode.trim(), blob.trim())], &env)?;
+    }
+    Ok(String::new())
+}
+
+/// An answer in edits as git's own diff of the tip. None: it holds no edit.
+fn of_edits(repo: &Path, tip: &str, answer: &str, dir: &Path) -> Option<Result<String, String>> {
+    let files = crate::cure_edits::made(answer, &|path| text_at(repo, tip, path))?;
+    let index = dir.join("cure.index");
+    let diff = files.and_then(|files| {
+        with_files(repo, tip, &files, dir, &index)?;
+        git(repo, &["diff", "--cached", "--full-index", "--no-renames", tip], &[("GIT_INDEX_FILE", index.as_path())])
+    });
+    let _ = std::fs::remove_file(&index);
+    Some(diff.map_err(|why| format!("the patch does not apply to the tip: {why}")))
+}
+
 /// The patch as git makes it: the model's diff applied to the tip's tree in a scratch index (its hunk counts
 /// recounted), and git's own diff of the tip against that tree. Err is git's words when it does not apply.
 pub fn canonical_patch(repo: &Path, tip: &str, patch: &str, dir: &Path) -> Result<String, String> {
@@ -1550,6 +1710,12 @@ pub fn canonical_patch(repo: &Path, tip: &str, patch: &str, dir: &Path) -> Resul
             if removes { git(repo, &[&strict[..], &["--ignore-whitespace", "-C1", &answer_s]].concat(), &env).map_err(|_| why) } else { Err(why) }
         })
     });
+    let mut by_lines = false;
+    let applied = applied.or_else(|why| {
+        let files = placed(patch, &|path| text_at(repo, tip, path)).ok_or(why)?;
+        by_lines = true;
+        with_files(repo, tip, &files, dir, &index)
+    });
     let tree = applied.and_then(|_| git(repo, &["write-tree"], &env));
     let _ = std::fs::remove_file(&index);
     let tree = tree.map_err(|why| format!("the patch does not apply to the tip: {why}"))?;
@@ -1566,7 +1732,7 @@ pub fn canonical_patch(repo: &Path, tip: &str, patch: &str, dir: &Path) -> Resul
     if out.trim().is_empty() {
         return Err("the patch changes nothing".into());
     }
-    if let Some((path, at)) = (loose || !removes).then(|| strays(patch, &out)).flatten() {
+    if let Some((path, at)) = (!by_lines && (loose || !removes)).then(|| strays(patch, &out)).flatten() {
         return Err(format!("the patch does not apply to the tip: the lines beside its change in {path} are not the tip's where it says; they are only like those near line {at}"));
     }
     if out.lines().any(|l| l.starts_with("Binary files ") && l.ends_with(" differ")) {
@@ -1610,8 +1776,25 @@ pub struct CureEnv<'a> {
     pub main: &'a dyn Fn() -> Option<(PathBuf, String)>,
     /// Tells the red's author that a cure is tried and answers when its end is due, in epoch seconds; told once, however often asked.
     pub begin: &'a dyn Fn() -> u64,
+    /// Tells him at that time that his patch is written and its proof still runs; told once, however often asked.
+    pub late: &'a (dyn Fn() + Sync),
     /// Whether main's red is over by now: no proof is spent on it then.
     pub over: &'a dyn Fn() -> bool,
+}
+
+/// Does the work, and says so once it takes longer than this.
+fn or_late<T>(within: u64, late: &(dyn Fn() + Sync), work: impl FnOnce() -> T) -> T {
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            if ended.recv_timeout(Duration::from_secs(within)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                late();
+            }
+        });
+        let got = work();
+        drop(done);
+        got
+    })
 }
 
 fn note(home: &FireHome, id: &str, kind: &str, payload: Value) {
@@ -1775,7 +1958,7 @@ fn lines_of(text: &str, from: usize, to: usize, most: usize) -> String {
 const PROOF_SAYS_CHARS: usize = 12_000;
 
 /// The tree of the tip with `patch` in: a proof's red counts its lines there.
-fn patched(repo: &Path, tip: &str, patch: &Path, dir: &Path) -> Result<String, String> {
+pub(crate) fn patched(repo: &Path, tip: &str, patch: &Path, dir: &Path) -> Result<String, String> {
     let index = dir.join("proof.index");
     let _ = std::fs::remove_file(&index);
     let env = [("GIT_INDEX_FILE", index.as_path())];
@@ -1788,14 +1971,19 @@ fn patched(repo: &Path, tip: &str, patch: &Path, dir: &Path) -> Result<String, S
 
 /// A commit under no name, so no lane has it. The same tree on the same parent is the same commit, and a proof of it the same job.
 fn made(repo: &Path, tree: &str, parent: &str) -> Result<String, String> {
-    let at = Path::new("2026-01-01T00:00:00Z");
-    let args = ["-c", "user.name=cure-a-red", "-c", "user.email=cure-a-red@localhost", "commit-tree", tree, "-p", parent, "-m", "a patch that is tried and lands nothing"];
-    git(repo, &args, &[("GIT_AUTHOR_DATE", at), ("GIT_COMMITTER_DATE", at)]).map(|c| c.trim().to_owned())
+    made_as(repo, tree, parent, 1_767_225_600, "a patch that is tried and lands nothing")
+}
+
+/// The same with its own words, at a time that does not change when it is made again.
+pub(crate) fn made_as(repo: &Path, tree: &str, parent: &str, at: i64, words: &str) -> Result<String, String> {
+    let at = format!("@{at} +0000");
+    let args = ["-c", "user.name=cure-a-red", "-c", "user.email=cure-a-red@localhost", "commit-tree", tree, "-p", parent, "-m", words];
+    git(repo, &args, &[("GIT_AUTHOR_DATE", Path::new(&at)), ("GIT_COMMITTER_DATE", Path::new(&at))]).map(|c| c.trim().to_owned())
 }
 
 /// Main as it is now with the red's change and the patch in: what the door will judge. Ok(None): main is not known
 /// here. Err: main no longer takes it, and why.
-fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Option<(PathBuf, String)>) -> Result<Option<(String, String)>, String> {
+fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Option<(PathBuf, String)>, program: &OsStr) -> Result<Option<(String, String)>, String> {
     let Some((store, head)) = main else { return Ok(None) };
     let in_main = red.lane.starts_with(crate::resident::MAIN) && !red.lane.starts_with(crate::resident::OUT);
     // What the change is measured from: nothing for one that main has, main before it for one the engine merged there.
@@ -1809,17 +1997,7 @@ fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Opti
     let merged = |commit: &str| {
         brought(repo, &head, std::slice::from_ref(&store)).then_some(())?;
         let base = if base.is_empty() { git(repo, &["merge-base", &head, commit], &[]).ok()?.trim().to_owned() } else { base.clone() };
-        let mut cmd = Command::new("git");
-        cmd.arg("-C").arg(repo).args(["merge-tree", "--write-tree", "--name-only", "--no-messages", &format!("--merge-base={base}"), &head, commit]).env("GIT_CONFIG_GLOBAL", "/dev/null");
-        let got = run_bounded(&mut cmd, None, Duration::from_secs(60), 1 << 20).ok()?;
-        let text = got.out_text();
-        let mut lines = text.lines().map(str::to_owned);
-        let tree = lines.next()?;
-        match got.code() {
-            Some(0) => Some(Ok(tree)),
-            Some(1) => Some(Err(lines.filter(|l| !l.is_empty()).take(5).collect::<Vec<_>>().join(", "))),
-            _ => None,
-        }
+        merge_over_base(repo, program, &head, commit, &base)
     };
     let on = format!("main at {}", head.chars().take(12).collect::<String>());
     match merged(patch) {
@@ -1830,9 +2008,29 @@ fn on_main(red: &LandRed, judged: bool, (repo, patch): (&Path, &str), main: Opti
     }
 }
 
+/// `head` and `commit` merged as main would take them, over `base`: the tree, or the files that clash.
+fn merge_over_base(repo: &Path, program: &OsStr, head: &str, commit: &str, base: &str) -> Option<Result<String, String>> {
+    let side = |of: &str| -> Option<String> {
+        let tree = git(repo, &["rev-parse", "--verify", &format!("{of}^{{tree}}")], &[]).ok()?.trim().to_owned();
+        made(repo, &tree, base).ok()
+    };
+    let (left, right) = (side(head)?, side(commit)?);
+    let mut cmd = Command::new(program);
+    cmd.arg("-C").arg(repo).args(["merge-tree", "--write-tree", "--name-only", "--no-messages", &left, &right]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let got = run_bounded(&mut cmd, None, Duration::from_secs(60), 1 << 20).ok()?;
+    let text = got.out_text();
+    let mut lines = text.lines().map(str::to_owned);
+    let tree = lines.next()?;
+    match got.code() {
+        Some(0) => Some(Ok(tree)),
+        Some(1) => Some(Err(lines.filter(|l| !l.is_empty()).take(5).collect::<Vec<_>>().join(", "))),
+        _ => None,
+    }
+}
+
 /// Whether this patch, proven before the change behind the red was named, still goes onto main with that change.
-pub(crate) fn still_fits(red: &LandRed, repo: &Path, patch: &Path, dir: &Path, main: Option<(PathBuf, String)>) -> bool {
-    patched(repo, &red.tip, patch, dir).and_then(|tree| made(repo, &tree, &red.tip)).is_ok_and(|commit| on_main(red, false, (repo, &commit), main).is_ok())
+pub(crate) fn still_fits(red: &LandRed, repo: &Path, patch: &Path, dir: &Path, main: Option<(PathBuf, String)>, program: &OsStr) -> bool {
+    patched(repo, &red.tip, patch, dir).and_then(|tree| made(repo, &tree, &red.tip)).is_ok_and(|commit| on_main(red, false, (repo, &commit), main, program).is_ok())
 }
 
 /// How long the landing engine is waited for: a room to spare within 20 s, then nine of ten type checks there took 93 s or less.
@@ -2047,12 +2245,13 @@ fn compiled_alone(red: &LandRed, log: &str, patch: &str) -> Option<Vec<String>> 
     reds_alone(&LandRed { ids: parts.iter().map(|p| format!("types:rust/crates/{p}")).collect(), ..red.clone() })
 }
 
-/// Runs named tests of one package's test binary; each must have run and passed, so a renamed, ignored or removed test is red.
+/// Runs named tests of one package's test binary; each must have run and passed, so a renamed, ignored or removed
+/// test is red.
 const RED_TESTS: &str = "red_tests() { local p=$1 of=$2 out n; shift 2; out=$(mktemp)
   (cd rust && cargo test --locked -p \"$p\" $of -- --test-threads=1 --exact \"$@\") 2>&1 | tee \"$out\"
   [ \"${PIPESTATUS[0]}\" = 0 ] || { rm -f \"$out\"; return 1; }
-  for n in \"$@\"; do grep -Eq \"^test $n( - should panic)? \\.\\.\\. ok$\" \"$out\" || { echo \"the red test did not pass: $n\"; rm -f \"$out\"; return 1; }; done
-  rm -f \"$out\"; }
+  n=$(grep -Eo 'test result: ok\\. [0-9]+ passed; 0 failed' \"$out\" | tail -n 1 | tr -dc '0-9 ' | awk '{print $1}'); rm -f \"$out\"
+  [ \"$n\" = $# ] || { echo \"$# red tests were asked and ${n:-none} passed: $*\"; return 1; }; }
 ";
 
 /// The red on the tree the engine judged: the change merged onto main, which is not the lane's tip. The engine's
@@ -2169,6 +2368,8 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
     // 60 to 130 s each, and the proof of a right patch ran out of time; at "none" it was right in 59 s.
     let mut effort = usize::from(ctx.many);
     let mut refused = false;
+    // The form asked for: a diff, or edits once a diff did not apply.
+    let mut by_edits = false;
     let mut longest = if ctx.many { LONG_ANSWER_TOKENS } else { MAX_ANSWER_TOKENS };
     let mut last = false;
     let mut looked = 0;
@@ -2201,7 +2402,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 let why = first.unwrap_or_else(|| "a restart cut it".into());
                 return Verdict::No(format!("no patch in the time this cure has. Its last word: {why}"));
             }
-            let answered = match step(&bridge, door, (&system(last), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
+            let answered = match step(&bridge, door, (&system(last, by_edits), &prompt), (most, within.max(10)), EFFORTS[effort_now], id) {
                 Ok(a) => a,
                 Err(why) => {
                     note(home, id, "step", json!({"failure": why}));
@@ -2246,7 +2447,12 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 first = Some("its answer was longer than one may be".into());
                 continue;
             }
-            match parse_answer(&text) {
+            let (answer, unfit) = match of_edits(&repo, &red.tip, &text, &files) {
+                Some(Ok(p)) => (Answer::Patch(p), None),
+                Some(Err(why)) => (Answer::Patch(String::new()), Some(why)),
+                None => (parse_answer(&text), None),
+            };
+            match answer {
                 Answer::Patch(p) => {
                     let reason = prose(&text);
                     if let Some(why) = weakens_a_test(&p) {
@@ -2260,16 +2466,20 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                         first = Some(why);
                         continue;
                     }
-                    match canonical_patch(&repo, &red.tip, &p, &files).and_then(|p| broken_json(&repo, &red.tip, &p, &files).map_or(Ok(p), Err)) {
+                    let whole = unfit.map_or_else(|| canonical_patch(&repo, &red.tip, &p, &files), Err);
+                    match whole.and_then(|p| broken_json(&repo, &red.tip, &p, &files).map_or(Ok(p), Err)) {
                         Ok(p) => break (p, reason),
-                        // Git's own words go back to the model once more, while there is time for an answer.
+                        // Git's own words go back to the model once more, while there is time for an answer, with the lines it meant.
                         Err(why) => {
                             let why = format!("{why}. {reason}");
                             if refused || left(proof_s.get()) < LAST_S {
                                 return Verdict::No(why);
                             }
                             refused = true;
-                            prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not proven: {why}\nLook at the exact lines with need_files: if you must, then answer with a diff whose context lines are the tip's own."));
+                            let there = crate::cure_edits::true_lines(&p, &|path| text_at(&repo, &red.tip, path));
+                            let ask = crate::cure_edits::ASK;
+                            prompt.push_str(&format!("\n\nYour last answer was:\n{text}\nIt was not proven: {why}\nThe tip has these lines there (the number before each is no part of it):\n{there}{ask}"));
+                            by_edits = true;
                             round += 1;
                             first = Some(why);
                         }
@@ -2331,9 +2541,11 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         if let Some(why) = weakens_a_test(&patch) {
             return Verdict::No(format!("the model's patch is refused: {why}"));
         }
-        let wait = || Duration::from_secs(left(5));
+        // A written patch is worth more time than its answer had.
+        let wait = || Duration::from_secs(promised.get_or_init(|| (env.begin)()).saturating_add(LATE_S - 5).saturating_sub(crate::now_secs()));
+        let prove = |ask: &ProofAsk<'_>| or_late(left(0), env.late, || env.fab.prove(ask));
         let patch = match with_lock(patch, &files, |patch, key, argv| {
-            let lock_wait = wait();
+            let lock_wait = Duration::from_secs(left(5));
             if lock_wait.is_zero() {
                 return Err("its cure's time is over before cargo could update Cargo.lock".into());
             }
@@ -2362,7 +2574,7 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
             Ok(commit) => commit,
             Err(why) => return Verdict::Unready(format!("the patch made no commit: {why}")),
         };
-        let (stands, on) = match on_main(red, judged.is_some(), (&repo, &on_tip), (env.main)()) {
+        let (stands, on) = match on_main(red, judged.is_some(), (&repo, &on_tip), (env.main)(), OsStr::new("git")) {
             Ok(Some(there)) => there,
             Ok(None) => (on_tip, String::new()),
             Err(why) => return Verdict::No(format!("main moved: {why}. The patch fits the tip it was made on and is UNPROVEN: {}. {reason}", patch_file.display())),
@@ -2373,9 +2585,13 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         let sure = types && says(short_error);
         let beyond = types && !sure && says(|l| l.trim_start().starts_with("Finished `"));
         let argv = log.as_deref().filter(|_| sure).and_then(|log| compiled_alone(red, log, &patch)).unwrap_or_else(|| argv.clone());
+        // What the change itself is for: its own tests run beside the reds, and a patch that takes that back turns them.
+        let own = if small && !types { crate::cure_beside::own_tests(&repo, red, &patch) } else { Vec::new() };
+        let with_own = |ids: Vec<String>| reds_alone(&LandRed { ids, ..red.clone() }).filter(|_| !own.is_empty());
+        let argv_cured = with_own([&red.ids[..], &own].concat()).unwrap_or_else(|| argv.clone());
         let sha = fleetd_infra::crypto::sha256_hex(patch.as_bytes());
         // A key names one payload for ever, so it holds what is run: a cure begun again by a newer release asks another thing.
-        let asked = fleetd_infra::crypto::sha256_hex(format!("{}\n{}", red.tip, argv.join("\n")).as_bytes());
+        let asked = fleetd_infra::crypto::sha256_hex(format!("{}\n{}", red.tip, argv_cured.join("\n")).as_bytes());
         let key = |what: &str| format!("fire-{id}-{what}-{}", &asked[..8]);
         let begun = crate::now_secs();
         let room = |commit: &str| {
@@ -2394,12 +2610,12 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
         let alone = ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key("red"), argv: &argv, since: red.at, small, wait: proof_wait };
         // With main known the commit holds the patch, and is in the proof's name; else Fab lays the patch on the tip.
         let named = if on.is_empty() { &sha[..12] } else { &stands[..12] };
-        let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv, since: red.at, small, wait: proof_wait };
-        let (red_run, cure_run) = if roomed.is_none() && proof_wait.is_zero() {
+        let cured = ProofAsk { repo: &repo, tip: if on.is_empty() { &red.tip } else { &stands }, patch: on.is_empty().then_some(patch_file.as_path()), key: key(&format!("cure-{named}")), argv: &argv_cured, since: red.at, small, wait: proof_wait };
+        let (red_run, mut cure_run) = if roomed.is_none() && proof_wait.is_zero() {
             let expired = || Proved { said: "its cure's time is over before the proof started".into(), ..Proved::default() };
             (expired(), expired())
         } else {
-            std::thread::scope(|s| {
+            or_late(left(0), env.late, || std::thread::scope(|s| {
                 let a = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-alone", || match (red.there, sure || beyond) {
                     (true, _) => Proved { job: red.job.clone(), exit: Some(1), said: "the landing engine's own runs of this head".into() },
                     _ if alone_there.is_some() => alone_there.clone().map(|r| r.unwrap_or_else(|why| unproven(Some(&why)))).unwrap_or_default(),
@@ -2408,9 +2624,33 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 }));
                 let b = s.spawn(|| fleetd_infra::dutyio::fold("fire-cure-prove-cured", || roomed.clone().unwrap_or_else(|| env.fab.prove(&cured))));
                 (a.join().unwrap_or_default(), b.join().unwrap_or_default())
-            })
+            }))
         };
+        // Only tests of the change are red with the patch: it is the patch's doing where they are green without it.
+        let (mut lost, mut all): (Vec<String>, String) = Default::default();
+        if !own.is_empty() && cure_run.exit.is_some_and(|c| c != 0) {
+            let log = env.fab.log(&cure_run.job).unwrap_or_default(); // fail-open-allow: with no red named the run stands as it is, red
+            let red_now = crate::cure_beside::failed_in(&log);
+            let of = |ids: &[String]| ids.iter().filter(|id| red_now.contains(crate::cure_beside::name_of(id))).cloned().collect::<Vec<_>>();
+            lost = if of(&red.ids).is_empty() { of(&own) } else { Vec::new() };
+            if let Some(theirs) = with_own(lost.clone()).filter(|_| !lost.is_empty() && !wait().is_zero()) {
+                let tells = |run: &Proved| run.exit.is_some();
+                let before = prove(&ProofAsk { repo: &repo, tip: &red.tip, patch: None, key: key(&format!("own-{}", &fleetd_infra::crypto::sha256_hex(theirs.join("\n").as_bytes())[..8])), argv: &theirs, since: red.at, small, wait: wait() });
+                let log = env.fab.log(&before.job).unwrap_or_default(); // fail-open-allow: as above
+                let had = crate::cure_beside::failed_in(&log);
+                lost.retain(|id| tells(&before) && !had.contains(crate::cure_beside::name_of(id)));
+                // All of it was red before: then the reds are asked alone, and that run's own exit is the answer. That a red is not
+                // among the failed names says nothing: its crate may not compile with the patch, or the run ended before its list.
+                if lost.is_empty() && tells(&before) && !wait().is_zero() {
+                    all = std::mem::take(&mut cure_run.job);
+                    cure_run = prove(&ProofAsk { argv: &argv, key: key(&format!("reds-{named}")), wait: wait(), ..cured });
+                }
+            } else {
+                lost.clear();
+            }
+        }
         note(home, id, "proof", json!({
+            "beside": own, "lost": lost, "all": all,
             "on": on,
             "tip_alone": {"job": red_run.job, "exit": red_run.exit, "said": red_run.said},
             "with_patch": {"job": cure_run.job, "exit": cure_run.exit, "said": cure_run.said},
@@ -2424,14 +2664,15 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 let _ = crate::atomic_write(&files.join("patch-1.diff"), patch.as_bytes(), true);
                 let says = proof_says(red, &repo, &ctx, (&patch, &stands), &log);
                 prompt.push_str(&format!(
-                    "\n\nYour patch, on the tip:\n{FENCE}diff\n{patch}{FENCE}\nThe reds ran on {with}, and they are still red. That run says:\n{says}\n\
-                 If the first cause is gone and this is the next one, keep your patch and add what is missing. Answer now with the whole diff against the tip, which does not hold your patch, or with NO: and the reason."
+                    "\n\nYour patch, on the tip:\n{FENCE}diff\n{patch}{FENCE}\n{} That run says:\n{says}\n\
+                 If the first cause is gone and this is the next one, keep your patch and add what is missing. Answer now with the whole diff against the tip, which does not hold your patch, or with NO: and the reason.",
+                    if lost.is_empty() { format!("The reds ran on {with}, and they are still red.") } else { format!("On {with} these are red now, which the change behind the red brought or edited: {}. The patch takes back what the change is for: cure the red and leave that.", lost.join(", ")) }
                 ));
                 note(home, id, AGAIN, json!({"job": cure_run.job, "chars": prompt.len() + SYSTEM.len()}));
                 round += 1;
                 let _ = crate::atomic_write(&files.join(format!("context-{round}.txt")), prompt.as_bytes(), true);
                 first = Some(format!("its patch left the reds red ({}). {reason}", run_name(&cure_run.job)));
-                (refused, last, given, looked, longest) = (false, true, false, LOOKS, LONG_ANSWER_TOKENS);
+                (refused, by_edits, last, given, looked, longest) = (false, false, true, false, LOOKS, LONG_ANSWER_TOKENS);
                 continue;
             }
         }
@@ -2452,6 +2693,10 @@ pub fn cure(red: &LandRed, id: &str, env: &CureEnv<'_>) -> Verdict {
                 red_job: red_run.job,
                 on,
             },
+            (_, Some(_)) if !lost.is_empty() => Verdict::No(format!(
+                "the model's patch takes back what the change behind it is for: {} went red on {with} ({}), and is green without the patch. {reason}",
+                lost.join(", "), run_name(&cure_run.job)
+            )),
             (_, Some(exit)) => Verdict::No(format!(
                 "the model's patch did not turn the red green: {what} exits {exit} on {with} ({}; the tip alone was red in {}).{} {reason}",
                 run_name(&cure_run.job),
@@ -2475,6 +2720,11 @@ fn for_red(red: &LandRed) -> String {
 /// The first word to a red's author, before the model is asked. It holds nobody: the author's own cure comes in as ever.
 pub(crate) fn begun_text(red: &LandRed, by: u64) -> String {
     format!("[FYI] cure-a-red: a cure is being tried for {}. Its answer, a patch or a no, comes by {}. Do other work until then; if you see the cure yourself, make it now, nothing waits for this one.", for_red(red), clock_of(by))
+}
+
+/// The word to its author at the time his answer was due, where the patch is written and its proof still runs.
+pub(crate) fn late_text(red: &LandRed, patch_path: &Path, by: u64) -> String {
+    format!("[FYI] cure-a-red: a patch for {} is written, and its proof still runs: {}. It is UNPROVEN until you hear its end, by {} at the latest. If you have your own cure by now, enter that.", for_red(red), patch_path.display(), clock_of(by))
 }
 
 /// A time as its reader's clock shows it.
@@ -2610,12 +2860,38 @@ mod tests {
         let tip = commit("a.txt", "answer=41\n", "");
         let patch = commit("a.txt", "answer=42\n", &tip);
         let red = LandRed { lane: "main: broken by lane/x".into(), tip: tip.clone(), ids: vec!["t".into()], ..Default::default() };
-        let on = |head: &str| on_main(&red, false, (&dir, &patch), Some((dir.clone(), head.to_owned())));
+        let on = |head: &str| on_main(&red, false, (&dir, &patch), Some((dir.clone(), head.to_owned())), OsStr::new("git"));
         let (stands, at) = on(&commit("b.txt", "beside\n", &tip)).unwrap().unwrap();
         assert!(["a.txt", "b.txt"].iter().all(|f| git(&dir, &["show", &format!("{stands}:{f}")], &[]).is_ok_and(|t| t == "answer=42\n" || t == "beside\n")) && at.starts_with("main at "));
         let why = on(&commit("a.txt", "answer=40\n", &tip)).unwrap_err();
         assert!(why.contains("no longer takes the patch") && why.contains("(a.txt)"), "{why}");
         assert_eq!(on(&"0".repeat(40)), Ok(None), "a main that is not here says nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn still_fits_on_a_git_that_refuses_the_merge_base_flag() {
+        let dir = std::env::temp_dir().join(format!("fc_oldgit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"], &[]).unwrap();
+        let commit = |from: &str, file: &str, body: &str| {
+            if !from.is_empty() { git(&repo, &["checkout", "-q", "--detach", from], &[]).unwrap(); }
+            std::fs::write(repo.join(file), body).unwrap();
+            git(&repo, &["add", "-A"], &[]).unwrap();
+            git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"], &[]).unwrap();
+            git(&repo, &["rev-parse", "HEAD"], &[]).unwrap().trim().to_owned()
+        };
+        let base = commit("", "a.txt", "answer=41\n");
+        let base = commit(&base, "b.txt", "keep\n");
+        let tip = commit(&base, "a.txt", "answer=42\n");
+        let head = commit(&base, "b.txt", "main\n");
+        let stale = dir.join("stale.diff");
+        std::fs::write(&stale, "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n-keep\n+keep2\n").unwrap();
+        let red = LandRed { lane: "lane/x".into(), tip, base, ..Default::default() };
+        let fake = crate::oldgit::refusing(&dir, &["merge-base"]);
+        assert!(!still_fits(&red, &repo, &stale, &dir, Some((repo.clone(), head)), fake.as_os_str()), "a stale patch does not fit on the old git");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

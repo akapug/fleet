@@ -4,7 +4,9 @@ use crate::store::{JobRecord, NodeRecord, StoreSnapshot};
 
 impl JobEngine {
     /// The cores kept on `host` for landing work now (a live config.set, else what fabd started with).
-    pub(super) fn land_reserve_on(&self, snap: &StoreSnapshot, host: &str) -> u32 { self.config.land_reserve_cores_for(&snap.settings, host) }
+    pub(super) fn land_reserve_on(&self, snap: &StoreSnapshot, host: &str) -> u32 {
+        if self.keeps_none(snap) { 0 } else { self.config.land_reserve_cores_for(&snap.settings, host) }
+    }
 
     /// (what `host`'s land reserve holds past what its owners already use of it, the cores that work holds there),
     /// `exclude` aside. A reserve holds only what its owner does not use, as a project's floor does: the owner's claims are
@@ -25,6 +27,17 @@ impl JobEngine {
         Self::node_reserve_threads(node).saturating_add(sched)
     }
 
+    /// The node's threads its own work keeps now: the scheduler's plus the part of the inventory's disk-load guard
+    /// (`reserve.threads`) not lent while the node's I/O stall reads calm (same rule as admission and `reserve_yield_round`).
+    pub(super) fn own_threads_held(&self, snap: &StoreSnapshot, node: &NodeRecord, policy: &crate::reserves::Policy) -> u32 {
+        let sched = if self.config.effective_scheduler_host() == Some(node.host.as_str()) { self.config.effective_scheduler_reserve().min(node.total_cores) } else { 0 };
+        let node_reserve = Self::node_reserve_threads(node).min(node.total_cores);
+        let stall_bar = self.stall_bar(snap);
+        let disk_calm = node.io_pressure_full_pct.is_some_and(|p| p.is_finite() && p <= stall_bar);
+        let threads_lent = if disk_calm { crate::reserves::lendable(node_reserve, 0.0, policy.share(crate::reserves::Kind::Threads)) } else { 0 };
+        node_reserve.saturating_sub(threads_lent).saturating_add(sched).min(node.total_cores)
+    }
+
     /// Claim capacity after inventory, scheduler and land reserves (`land`: what the land reserve holds there against work
     /// that is not its owner's), before bookings and running jobs. The cores of the job's own booking come before the land
     /// reserve, as in admission.
@@ -33,7 +46,8 @@ impl JobEngine {
             let own: u64 = snap.bookings.holding(&node.host, crate::now_ms()).filter(|b| job_draws_booking(b, job)).filter_map(crate::store::NodeBooking::booked_cores).sum();
             land.min(node.total_cores.saturating_sub(u32::try_from(own).unwrap_or(u32::MAX)))
         };
-        node.total_cores.saturating_sub(self.own_threads(node).max(land))
+        let policy = self.reserves_policy(snap);
+        node.total_cores.saturating_sub(self.own_threads_held(snap, node, &policy).max(land))
     }
 
     /// Refuses a booking of `cores` for fab's own jobs that the cores kept for landing work leave no room for.

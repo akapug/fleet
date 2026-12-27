@@ -24,7 +24,7 @@ const FRICTION_CACHE_MAX: usize = 64;
 /// Only persist on-disk checkpoints for friction files at least this large (avoids tiny test churn).
 const FRICTION_CKPT_MIN_BYTES: u64 = 64 << 10;
 const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v2";
-pub(super) const FRICTION_FOLD_VERSION: u8 = 2;
+pub(super) const FRICTION_FOLD_VERSION: u8 = 3;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct CensusAgg {
@@ -3031,7 +3031,7 @@ mod tests {
             "id": "r1",
             "ts": "2026-12-05T18:03:00Z",
             "guard": "argv-guard",
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:hub-cost",
             "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
@@ -3040,7 +3040,7 @@ mod tests {
             "id": "r2",
             "ts": "2026-12-05T18:04:00Z",
             "guard": "push-guard",
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:push",
             "facts": {"tool_use_id": "toolu_real_2"},

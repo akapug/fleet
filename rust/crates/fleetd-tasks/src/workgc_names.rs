@@ -11,12 +11,21 @@
 //! names it. Commits only its reflog names (an amend, a reset) are pinned under `work.gc_rescue_namespace` first, as a
 //! room's are, since the reflog goes with the name. Each deletion names the tip it was judged at, so a name that moved in
 //! between stays: `update-ref` compares it here, `--force-with-lease` on the remote. An answer that does not read keeps all.
+//!
+//! Before a push, one merge-base of the tip with the trunk answers it (the cached reader of
+//! `fleetd_infra::revlist_cache::merge_base_oid`, batched for free across lanes): with no common commit the push is
+//! not attempted, the lane is KEPT and said once — one line and one row per tip, recorded in
+//! `<common>/fleet-work-gc-orphan-said.json`, the rotation cursor's own file (preview reads, never writes; applying
+//! writes). Every other lane is pushed as today, and nothing is deleted.
 
 use super::{admin_branch, batch_unreached, cache, check_reflog_backend, idle_seconds_fast, is_oid, made_here, read_head_reflog, resolve_room_gitdirs, GcGit, Room, Verdict, STANDING_S};
 use crate::custody::{Book, Grants};
 use crate::settings::Settings;
+use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Most names one pass takes, here and on the remote each: one bounded transaction and one bounded push.
@@ -24,6 +33,71 @@ const PER_PASS: usize = 200;
 
 /// Most lanes one pass pushes, each by its own `git push` so one the push hook refuses holds back no other.
 const PUSHES_PER_PASS: usize = 16;
+
+/// The said-once file of orphan tips, under the common git dir beside the rotation cursor
+/// (`workgc_rotation::ROTATION_FILE`). A preview reads it and never writes it; an applying pass writes it.
+const ORPHAN_SAID_FILE: &str = "fleet-work-gc-orphan-said.json";
+/// Maximum byte length accepted for the said-once file (16 MiB, as the rotation cursor's).
+const ORPHAN_SAID_LIMIT: u64 = 16 << 20;
+/// Most tips the said-once file holds: one bounded read and one bounded write per pass.
+const ORPHAN_SAID_CAP: usize = 4096;
+
+/// The tips a pass has said are a history of their own, tip -> `{at, branch, seat}`, oldest first. The file's shape is
+/// the rotation cursor's: a v1 object, read without following a link, written atomically at mode 0o600.
+#[derive(Default)]
+struct OrphanSaid {
+    tips: BTreeMap<String, Value>,
+}
+
+impl OrphanSaid {
+    /// Read the file. A missing or unreadable one reads empty (the pass says what it finds); a file that holds
+    /// something else is refused, and its pass names why.
+    fn read(path: &Path) -> Result<Self, String> {
+        let shown = path.display();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        let file = match open_no_follow(path, &mut options, true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("the work-gc orphan-said file {shown} could not be read: {e}")),
+        };
+        if !file.metadata().map_err(|e| format!("the work-gc orphan-said file {shown} stat failed: {e}"))?.is_file() {
+            return Err(format!("the work-gc orphan-said file {shown} is not a regular file"));
+        }
+        let mut raw = Vec::new();
+        file.take(ORPHAN_SAID_LIMIT + 1).read_to_end(&mut raw)
+            .map_err(|e| format!("the work-gc orphan-said file {shown} read failed: {e}"))?;
+        if raw.len() as u64 > ORPHAN_SAID_LIMIT {
+            return Err(format!("the work-gc orphan-said file {shown} exceeds its read limit"));
+        }
+        let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("the work-gc orphan-said file {shown} does not read: {e}"))?;
+        let obj = doc.as_object().filter(|o| o.get("v").and_then(Value::as_i64) == Some(1) && o.get("tips").map(Value::as_object).is_some())
+            .ok_or_else(|| format!("the work-gc orphan-said file {shown} is not a v1 snapshot"))?;
+        let tips: BTreeMap<String, Value> = obj.get("tips").and_then(Value::as_object).cloned().unwrap_or_default().into_iter().collect();
+        if tips.len() > ORPHAN_SAID_CAP {
+            return Err(format!("the work-gc orphan-said file {shown} holds {} tips, past its cap of {ORPHAN_SAID_CAP}", tips.len()));
+        }
+        Ok(Self { tips })
+    }
+
+    /// Atomically persist the snapshot with mode `0o600`, as the rotation cursor's write does.
+    /// Trims the oldest entries if over `ORPHAN_SAID_CAP` so a write never produces a file `read()` refuses.
+    fn write(&mut self, path: &Path) -> Result<(), String> {
+        while self.tips.len() > ORPHAN_SAID_CAP {
+            let Some(oldest) = self.tips.iter()
+                .min_by_key(|(k, v)| (v.get("at").and_then(Value::as_i64).unwrap_or(i64::MIN), *k))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.tips.remove(&oldest);
+        }
+        let payload = json!({"v": 1, "tips": self.tips});
+        let raw = serde_json::to_vec(&payload).map_err(|e| format!("serialize the work-gc orphan-said file: {e}"))?;
+        replace_atomic(path, &raw, ReplaceOptions { mode: 0o600 })
+            .map_err(|e| format!("write the work-gc orphan-said file {}: {e}", path.display()))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Pushed {
@@ -79,11 +153,75 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
             return out;
         }
     };
+    // The tips a pass has already said are a history of their own (the said-once file, read for a preview too).
+    // A file that does not read keeps every lane pushed as today and is never overwritten.
+    let said_path = common.join(ORPHAN_SAID_FILE);
+    let (mut said, said_readable) = match OrphanSaid::read(&said_path) {
+        Ok(s) => (s, true),
+        Err(why) => {
+            out.failed.push(format!("the orphan-said record did not read: {why}"));
+            (OrphanSaid::default(), false)
+        }
+    };
+    // One merge-base of each tip with the trunk, out of the cached reader (batched for free across lanes).
+    // Ok(None) is the orphan answer (git exits 1 with no common commit); Err keeps the lane pushed as today.
+    let trunk_sha = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, trunk);
+    let mut orphans: BTreeSet<&str> = BTreeSet::new();
+    for t in ready.iter() {
+        let tip = t.2.as_str();
+        if orphans.contains(tip) { continue; }
+        // Ok(None) is the orphan answer (git exits 1 with no common commit); an Err or an unread trunk
+        // keeps the lane pushed as today: nothing the orphan look answers may hold one back.
+        let orphan = match trunk_sha.as_deref() {
+            Some(trunk_sha) => match fleetd_infra::revlist_cache::merge_base_oid(common, tip, trunk_sha, || -> Result<Option<String>, ()> {
+                let ran = gc.call(common, &["merge-base", "--end-of-options", tip, trunk_sha], None);
+                if ran.ok() {
+                    Ok(ran.out.lines().find(|l| is_oid(l.trim())).map(str::trim).map(str::to_owned))
+                } else if ran.code == 1 && ran.err.trim().is_empty() {
+                    Ok(None) // git's own answer for two histories that share no commit
+                } else {
+                    Err(())
+                }
+            }) {
+                Ok(None) => true,
+                _ => false,
+            },
+            None => false,
+        };
+        if orphan { orphans.insert(tip); }
+    }
+    let seat_of = |tip: &str| -> String {
+        let seat = gc.call(root, &["log", "-1", "--format=%(trailers:key=Fleet-Seat,valueonly)", tip], None);
+        seat.out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned()
+    };
+    let mut said_new = false;
+    let mut said_tips: BTreeSet<&str> = BTreeSet::new();
+    let mut pushed_count = 0usize;
     for (r, branch, tip, _) in ready.into_iter().filter(|t| {
         occupancy.why(&t.0.path.to_string_lossy()).is_none()
             && panes.at(&t.0.path).is_empty()
             && !crate::retire::runs_from(&t.0.path)
-    }).take(PUSHES_PER_PASS) {
+    }) {
+        // A tip that shares no commit with the trunk is not pushed: the shared-history rung would refuse it,
+        // and every pass would refuse it again. It is KEPT, and said once per tip — the file says which tips
+        // were said, so a later pass says nothing for a tip it has already said. Orphans never consume the
+        // PUSHES_PER_PASS budget of normal lanes.
+        if orphans.contains(tip.as_str()) {
+            if said_tips.insert(tip.as_str()) && !said.tips.contains_key(tip) {
+                out.lines.push(format!("  KEPT    {branch}  {}: a history of its own, never pushed; its room stays", r.path.display()));
+                if apply {
+                    let seat = seat_of(tip);
+                    out.rows.push(json!({"branch": branch, "path": r.path.display().to_string(), "seat": seat, "orphan": true}));
+                    said.tips.insert(tip.to_owned(), json!({"at": now_s, "branch": branch, "seat": seat}));
+                    said_new = true;
+                }
+            }
+            continue;
+        }
+        if pushed_count >= PUSHES_PER_PASS {
+            continue;
+        }
+        pushed_count += 1;
         if !apply {
             out.lines.push(format!("  PUSH    {branch}  {}: its commits would go to {remote}/{branch}", r.path.display()));
             continue;
@@ -94,10 +232,23 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
             out.failed.push(format!("{branch} is not pushed to {remote}: {}", ran.err.lines().last().unwrap_or("the push named no reason")));
             continue;
         }
-        let seat = gc.call(root, &["log", "-1", "--format=%(trailers:key=Fleet-Seat,valueonly)", tip], None);
-        let seat = seat.out.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().to_owned();
+        let seat = seat_of(tip);
         out.lines.push(format!("  PUSH    {branch}  {}: its commits are on {remote}/{branch} now", r.path.display()));
         out.rows.push(json!({"branch": branch, "path": r.path.display().to_string(), "seat": seat}));
+        // The push holds: what the remote holds of this tip is no longer a question for the orphan look.
+        if said.tips.remove(tip).is_some() {
+            said_new = true;
+        }
+    }
+    // The file is written only by an applying pass when the existing file read cleanly (never clobber corrupt state).
+    if apply && said_readable && said_new {
+        let lock_os = format!("{}.lock", said_path.display());
+        let lock_path = PathBuf::from(lock_os);
+        if let Err(e) = fleetd_infra::fs::LockGuard::exclusive_until(&lock_path, std::time::Instant::now() + std::time::Duration::from_secs(30), std::time::Duration::from_millis(10)) {
+            out.failed.push(format!("the work-gc orphan-said lock {} failed: {e}", lock_path.display()));
+        } else if let Err(e) = said.write(&said_path) {
+            out.failed.push(e);
+        }
     }
     out
 }
@@ -171,10 +322,11 @@ impl Busy {
     }
 }
 
-/// Take the landed names (see the module's rules). `ended` are the `lane/*` branches whose rooms this pass removed.
+/// Take the landed names (see the module's rules). `ended` are the `lane/*` branches whose rooms this pass removed; in a dry
+/// pass those whose rooms it would remove, with the leases that would end with them (`ending`), so it names what would go.
 #[allow(clippy::too_many_arguments)] // the pass's own readings
 pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trunk: Option<&str>, settings: &Settings, gc: &GcGit,
-                     ended: &BTreeSet<String>, now_s: i64, apply: bool) -> Names {
+                     ended: &BTreeSet<String>, ending: &BTreeSet<String>, now_s: i64, apply: bool) -> Names {
     let mut out = Names::default();
     let raw = settings.gc_names_since.as_str();
     if raw.is_empty() { return out; }
@@ -186,7 +338,14 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         keep(&mut out, &format!("work.gc_names_since wants an ISO time, not {raw:?}"));
         return out;
     };
-    let look = || Busy::read(state_root, root, settings, gc);
+    let look = || {
+        let mut busy = Busy::read(state_root, root, settings, gc)?;
+        if !apply {
+            busy.used.retain(|name| !name.strip_prefix("refs/heads/").is_some_and(|lane| ended.contains(lane)));
+            busy.grants.rows.retain(|res, _| !ending.contains(res));
+        }
+        Some(busy)
+    };
     let (Some(common), Some(trunk), Some(busy)) = (common, trunk, look()) else {
         keep(&mut out, "the common store, the trunk, the lease book or the worktrees did not read");
         return out;
@@ -230,24 +389,68 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         there.retain(|(lane, _)| busy.free(lane));
     }
     // The remote first: a name still here is judged again next pass, so a push that fails is asked again.
+    // A tracking ref is this checkout's stale memory of a remote (workgc_remote_truth): a name already gone there reads
+    // stale here, and its lease then refuses the WHOLE batch — one `stale info` line spoils every other name with it.
+    // So the remote is asked what it holds, in ONE `ls-remote` (the room path's own remote, read-only, never a fetch):
+    // a name the remote does not hold is already gone and retires with no push; one it holds at another tip stays (a
+    // moved name is somebody's version); one it holds at the tip judged is deleted at that tip. A remote that does not
+    // read keeps every name UNKNOWN, as the room path does.
     let mut stay: BTreeSet<&str> = BTreeSet::new();
     if apply && !there.is_empty() {
-        let mut args = vec!["push".to_owned(), "--porcelain".to_owned()];
-        args.extend(there.iter().map(|(l, tip)| format!("--force-with-lease=refs/heads/{l}:{tip}")));
-        args.push(remote.to_owned());
-        args.extend(there.iter().map(|(l, _)| format!(":refs/heads/{l}")));
-        let words: Vec<&str> = args.iter().map(String::as_str).collect();
-        let ran = gc.git.run_remote(root, &words);
-        for (lane, _) in &there {
-            // One `-\t:refs/heads/<lane>\t[deleted]` line for each name the remote took away.
-            if ran.out.lines().any(|l| l.starts_with('-') && l.split('\t').nth(1) == Some(&format!(":refs/heads/{lane}"))) {
-                out.retired.push(format!("{remote}/{lane}"));
+        let asked = crate::work::on_remote(gc.git, root, remote, &there.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>());
+        let mut stale_local: Vec<&(String, String)> = Vec::new();
+        let mut held_at_tip: Vec<&(String, String)> = Vec::new();
+        for item in &there {
+            let (lane, tip) = item;
+            match asked.get(lane.as_str()) {
+                Some(a) if matches!(a.state, crate::work::OnRemote::No) => {
+                    // The remote answered and names no such branch: it is already gone, so prune its stale tracking ref locally.
+                    stale_local.push(item);
+                }
+                Some(a) if matches!(a.state, crate::work::OnRemote::Yes) && a.oid.as_deref() == Some(tip.as_str()) => {
+                    held_at_tip.push(item);
+                }
+                // Yes at another tip (moved: somebody's version) or Unknown (the remote did not read): it stays.
+                _ => {
+                    stay.insert(lane);
+                }
+            }
+        }
+        if !stale_local.is_empty() {
+            let mut tx = String::from("start\n");
+            for (lane, tip) in &stale_local {
+                tx.push_str(&format!("option no-deref\ndelete {tracked}{lane} {tip}\n"));
+            }
+            tx.push_str("prepare\ncommit\n");
+            let ran = gc.call(root, &["update-ref", "--stdin"], Some(tx.as_bytes()));
+            if ran.ok() {
+                for (lane, _) in &stale_local {
+                    out.retired.push(format!("{remote}/{lane}"));
+                }
             } else {
-                stay.insert(lane);
+                for (lane, _) in &stale_local {
+                    stay.insert(lane);
+                }
+            }
+        }
+        if !held_at_tip.is_empty() {
+            let mut args = vec!["push".to_owned(), "--porcelain".to_owned()];
+            args.extend(held_at_tip.iter().map(|(l, tip)| format!("--force-with-lease=refs/heads/{l}:{tip}")));
+            args.push(remote.to_owned());
+            args.extend(held_at_tip.iter().map(|(l, _)| format!(":refs/heads/{l}")));
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let ran = gc.git.run_remote(root, &words);
+            for (lane, _) in &held_at_tip {
+                // One `-\t:refs/heads/<lane>\t[deleted]` line for each name the remote took away.
+                if ran.out.lines().any(|l| l.starts_with('-') && l.split('\t').nth(1) == Some(&format!(":refs/heads/{lane}"))) {
+                    out.retired.push(format!("{remote}/{lane}"));
+                } else {
+                    stay.insert(lane);
+                }
             }
         }
         if !stay.is_empty() {
-            let why = format!("{} landed name(s) stay on {remote}: {}", stay.len(), ran.err.lines().last().unwrap_or("the push named no reason"));
+            let why = format!("{} landed name(s) stay on {remote}", stay.len());
             out.lines.push(format!("fab work gc: {why}"));
             out.failed.push(why);
         }
@@ -261,10 +464,11 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         for (lane, _) in &there { out.lines.push(format!("  NAME    {remote}/{lane}  landed, no room and no lease: its remote name would go")); }
         return out;
     }
-    if going.is_empty() { return out; }
-    match take_local(root, common, trunk, settings, gc, going, &look) {
-        Ok(gone) => out.retired.extend(gone),
-        Err(why) => keep(&mut out, &why),
+    if !going.is_empty() {
+        match take_local(root, common, trunk, settings, gc, going, &look) {
+            Ok(gone) => out.retired.extend(gone),
+            Err(why) => keep(&mut out, &why),
+        }
     }
     if !out.retired.is_empty() {
         out.lines.push(format!("fab work gc: {} landed name(s) retired: {}", out.retired.len(), out.retired.join(", ")));
@@ -308,4 +512,195 @@ fn take_local(root: &Path, common: &Path, trunk: &str, settings: &Settings, gc: 
     tx.push_str("prepare\ncommit\n");
     let ran = gc.call(root, &["update-ref", "--stdin"], Some(tx.as_bytes()));
     if ran.ok() { Ok(going.iter().map(|(l, _)| l.clone()).collect()) } else { Err(format!("the deletion did not commit ({})", ran.err)) }
+}
+
+
+/// The sweep is its own step of the pass, not a gate of `work.gc_names_since`: the switch decides which NAMES end, and
+/// the dead sections are left by names that ended earlier, so the switch being empty does not keep the sweep from
+/// running. A read that does not answer keeps every section: whether a name is gone is UNKNOWN, and an UNKNOWN stays.
+pub(super) fn sweep_config(root: &Path, common: &Path, gc: &GcGit, apply: bool) -> Names {
+    let mut out = Names::default();
+    let path = common.join("config");
+    // Hold git's lock across the snapshot and census, not only the final write.
+    struct Cleanup<'a>(Option<&'a Path>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.0 { let _ = std::fs::remove_file(path); }
+        }
+    }
+    let lock = common.join("config.lock");
+    let mut cleanup = Cleanup(None);
+    let file = if apply {
+        match create_private(&lock) {
+            Ok(f) => { cleanup.0 = Some(&lock); Some(f) }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                out.lines.push(format!("fab work gc: the config lock {} is held: the dead-section sweep waits for the next pass", lock.display()));
+                return out;
+            }
+            Err(e) => { out.failed.push(format!("the config sweep kept every section: the lock {} could not be made ({e})", lock.display())); return out; }
+        }
+    } else { None };
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return out, // no config, nothing to sweep
+        Err(e) => { out.failed.push(format!("the config sweep kept every section: {} did not read ({e})", path.display())); return out; }
+    };
+    if !meta.is_file() || meta.len() > CONFIG_LIMIT {
+        out.failed.push(format!("the config sweep kept every section: {} is not a regular file or past its read limit", path.display()));
+        return out;
+    }
+    let raw = match crate::retire::read_small(&path, CONFIG_LIMIT, true) {
+        Ok(b) => b,
+        Err(e) => { out.failed.push(format!("the config sweep kept every section: {} did not read ({e})", path.display())); return out; }
+    };
+    let text = match std::str::from_utf8(&raw) {
+        Ok(t) => t,
+        Err(_) => { out.failed.push(format!("the config sweep kept every section: {} is not UTF-8", path.display())); return out; }
+    };
+    // The `[branch "X"]` sections of the file, in order.
+    let sections = branch_sections(text);
+    if sections.is_empty() { return out; }
+    // The names that exist: every local branch, and every branch a worktree has checked out.
+    let mut alive: BTreeSet<String> = BTreeSet::new();
+    let heads = gc.call(root, &["for-each-ref", "--format=%(refname)", "refs/heads/"], None);
+    if !heads.ok() || !heads.err.is_empty() {
+        out.failed.push("the config sweep kept every section: the local names did not read".into());
+        return out;
+    }
+    alive.extend(heads.out.lines().filter_map(|l| l.strip_prefix("refs/heads/").map(str::to_owned)));
+    let wts = gc.call(root, &["worktree", "list", "--porcelain"], None);
+    if !wts.ok() || !wts.err.is_empty() {
+        out.failed.push("the config sweep kept every section: the worktrees did not read".into());
+        return out;
+    }
+    alive.extend(wts.out.lines().filter_map(|l| l.strip_prefix("branch refs/heads/").map(str::to_owned)));
+    // The sections whose name no longer exists, here or in a worktree.
+    let dead: Vec<&BranchSection> = sections.iter()
+        .filter(|s| !alive.contains(&s.name))
+        .collect();
+    if dead.is_empty() { return out; }
+    let names: Vec<String> = dead.iter().map(|s| s.name.clone()).collect();
+    let Some(file) = file else {
+        out.lines.push(format!("fab work gc: {} dead branch section(s) would go from {}: {}", names.len(), path.display(), names.join(", ")));
+        return out;
+    };
+    // ONE rewrite: the old bytes minus the dead sections, under git's own lock.
+    let mut kept = Vec::with_capacity(raw.len());
+    let mut from = 0usize;
+    for s in &dead {
+        kept.extend_from_slice(&raw[from..s.start]);
+        from = s.end;
+    }
+    kept.extend_from_slice(&raw[from..]);
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(meta.permissions().mode() & 0o7777);
+    let backup = common.join(format!("config.gc-backup-{}", std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()));
+    let finish = (|| -> Result<(), String> {
+        write_backup(&backup, &raw)?;
+        let mut file = file;
+        file.write_all(&kept).map_err(|e| format!("the config rewrite {} could not be written ({e})", lock.display()))?;
+        file.sync_all().map_err(|e| format!("the config rewrite {} could not be synced ({e})", lock.display()))?;
+        file.set_permissions(mode).map_err(|e| format!("the config rewrite {} could not take the old file's mode ({e})", lock.display()))?;
+        drop(file);
+        std::fs::rename(&lock, &path).map_err(|e| format!("the config rewrite could not be renamed over {} ({e})", path.display()))?;
+        cleanup.0 = None; // After rename, config.lock may already belong to another git.
+        Ok(())
+    })();
+    if let Err(why) = finish {
+        out.failed.push(why);
+        return out;
+    }
+    // The copies older than a day go: a copy beside a config is for a day, not forever.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
+    if let Ok(entries) = std::fs::read_dir(common) {
+        for e in entries.flatten() {
+            let Some(secs) = e.file_name().to_string_lossy().strip_prefix("config.gc-backup-").and_then(|s| s.parse::<u64>().ok()) else { continue };
+            if now.saturating_sub(secs) > CONFIG_BACKUP_KEEP_S {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    out.retired.extend(names);
+    out.lines.push(format!("fab work gc: {} dead branch section(s) went from {}: {}", out.retired.len(), path.display(), out.retired.join(", ")));
+    out
+}
+
+/// Most bytes accepted for `<common>/config` (16 MiB, as the orphan-said file's): a config past it is not swept.
+const CONFIG_LIMIT: u64 = 16 << 20;
+
+/// How long the pre-rewrite copy of a config stays beside it: a day.
+const CONFIG_BACKUP_KEEP_S: u64 = 86_400;
+
+/// One `[branch "X"]` section of a config file: the name it names, and the byte span it covers — the header line and
+/// every line up to the next section header or the end of the file.
+struct BranchSection {
+    name: String,
+    start: usize,
+    end: usize,
+}
+
+/// Even an unknown or indented header ends the preceding section. Keep the whole file if a
+/// continuation could make a value look like a header.
+fn branch_sections(text: &str) -> Vec<BranchSection> {
+    let bytes = text.as_bytes();
+    let mut headers: Vec<usize> = Vec::new();
+    let mut offset = 0usize;
+    for line in text.split_inclusive('\n') {
+        if line.ends_with("\\\n") || line.ends_with("\\\r\n") { return Vec::new(); }
+        if line.trim_start().starts_with('[') {
+            headers.push(offset);
+        }
+        offset += line.len();
+    }
+    let mut out = Vec::new();
+    for (i, &start) in headers.iter().enumerate() {
+        let end = headers.get(i + 1).copied().unwrap_or(bytes.len());
+        let header = &text[start..end];
+        let first = header.lines().next().unwrap_or("");
+        let Some(name) = branch_header_name(first.trim_start()) else { continue };
+        out.push(BranchSection { name, start, end });
+    }
+    out
+}
+
+/// The name a `[branch "X"]` header names, in git's own quoting: the section is `branch` and the subsection is a
+/// quoted string. None when the header is not a `[branch ...]` one or does not read.
+fn branch_header_name(line: &str) -> Option<String> {
+    let inner = line.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let (name, rest) = inner.split_once(|c: char| c.is_whitespace())?;
+    if name != "branch" { return None; }
+    let rest = rest.trim();
+    if !rest.starts_with('"') || !rest.ends_with('"') || rest.len() < 2 { return None; }
+    // git's C-style unquoting of a subsection: `\"` and `\\` are the escapes a branch name can hold; any other
+    // escape, or an unescaped quote inside, does not read and keeps the section.
+    let quoted = &rest[1..rest.len() - 1];
+    let mut chars = quoted.chars();
+    let mut name = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return None,
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\') => name.push(escaped),
+                _ => return None,
+            },
+            c => name.push(c),
+        }
+    }
+    Some(name)
+}
+
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    open_no_follow(path, &mut options, false)
+}
+
+/// The copy of the old config beside the rewrite: written before the rename, mode 0o600, so a rewrite that corrupts
+/// nothing still has what was there to come back to.
+fn write_backup(path: &Path, raw: &[u8]) -> Result<(), String> {
+    let mut file = create_private(path)
+        .map_err(|e| format!("the config backup {} could not be made ({e})", path.display()))?;
+    file.write_all(raw).map_err(|e| format!("the config backup {} could not be written ({e})", path.display()))?;
+    file.sync_all().map_err(|e| format!("the config backup {} could not be synced ({e})", path.display()))?;
+    Ok(())
 }

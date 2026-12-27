@@ -207,15 +207,22 @@ func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 	repo := byNameRepo(t)
 	for _, tc := range []struct {
 		command string
+		words   []string
 		refused bool
 	}{
-		{"--test suite -- a_row_is_refused", true},
-		{"-- suite", true},
-		{"sh -c true", false},
-		{"./run.sh", false},
-		{"/usr/bin/env true", false},
+		{"--test suite -- a_row_is_refused", nil, true},
+		{"-- suite", nil, true},
+		{"sh -c true", nil, false},
+		{"./run.sh", nil, false},
+		{"/usr/bin/env true", nil, false},
+		{"cd rust && cargo test -p x", []string{"cd rust && cargo test -p x"}, true},
+		{"sh -c 'cd rust && cargo test -p x'", nil, false},
 	} {
-		if got := unrunnable(repo, "HEAD", strings.Fields(tc.command)); (got != "") != tc.refused {
+		words := tc.words
+		if words == nil {
+			words = strings.Fields(tc.command)
+		}
+		if got := unrunnable(repo, "HEAD", words); (got != "") != tc.refused {
 			t.Errorf("%s: %q", tc.command, got)
 		}
 	}
@@ -223,6 +230,9 @@ func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 
 func TestARefusalNamesTheTestInAReadyLine(t *testing.T) {
 	repo := byNameRepo(t)
+	if got := unrunnable(repo, "HEAD", []string{"cd rust && cargo test -p X"}); !strings.Contains(got, "fab test -- sh -c") || strings.Contains(got, "fab test cd rust") {
+		t.Errorf("a blank-holding command line must name the shell form: %q", got)
+	}
 	const ready = "fab test a_row_is_refused"
 	for _, command := range []string{"--test suite -- a_row_is_refused", "a_row_is_refused"} {
 		if got := unrunnable(repo, "HEAD", strings.Fields(command)); !strings.Contains(got, ready) {

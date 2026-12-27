@@ -20,6 +20,8 @@ ready().catch((err) => console.error("push worker:", err));
 
 const box = document.getElementById("push"), key = document.body.dataset.key;
 if (!box || !key) return;
+// The worker cannot read the page: leave it the key its "shown" is sent with.
+globalThis.caches?.open("fleet-push").then((c) => c.put("/push-page-key", new Response(key))).catch(() => {});
 const button = box.querySelector("button"), status = box.querySelector("[role=status]");
 const say = (text) => { status.textContent = text; };
 if (!("PushManager" in window) || !("Notification" in window)) {

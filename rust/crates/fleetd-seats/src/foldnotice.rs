@@ -87,6 +87,8 @@ pub struct Inputs {
     /// Set when the fold read a tail window of an over-bound source (foldprocess::fold_source); none folds the whole source.
     #[serde(default)]
     pub source_window: Option<SourceWindow>,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 pub fn notice(input: &Inputs) -> String {
@@ -108,7 +110,7 @@ pub fn notice(input: &Inputs) -> String {
         body.push(carried.to_owned());
         body.push(String::new());
     }
-    body.push(legacy_body(input));
+    body.push(if input.fresh { fresh_body(input) } else { legacy_body(input) });
     let mut rows: Vec<(&String, &[i64; 3])> = input.stats.iter().collect();
     rows.sort_by_key(|(_, v)| std::cmp::Reverse(v[1].saturating_sub(v[2])));
     for (kind, v) in rows {
@@ -164,6 +166,13 @@ fn legacy_body(input: &Inputs) -> String {
         )
     };
     format!("{prefix}{body}")
+}
+
+fn fresh_body(input: &Inputs) -> String {
+    format!(
+        "This session is a fresh-eyes fold of {} (a read-only copy; the source stays in the store). It keeps byte for byte: every human message, every mid-turn message, the newest compaction summary when the source has one, every earlier fold notice and mement record, every owned goal-evidence record, and the armed one-shot cron carries; then one record lists the typed obligations still open at fold time. Every assistant reply, tool call and tool result was left out on purpose — the seat re-reads what people said and what it still owes, not its own narration. The source session {} keeps everything (cv cat {} <id>).",
+        input.src, input.src, input.src
+    )
 }
 
 fn size_line(input: &Inputs) -> String {

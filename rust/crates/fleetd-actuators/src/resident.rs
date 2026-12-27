@@ -31,11 +31,12 @@ pub type Rooms = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 pub type PathOf = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
 pub type InboxState = Arc<dyn Fn(&str) -> Result<PathBuf, String> + Send + Sync>;
 
-fn num(setting: &Setting, key: &str, default: f64) -> f64 {
+fn num(setting: &Setting, key: &str) -> f64 {
+    let default = || fleetd_infra::settings_read::fleet_default_f64(key);
     match setting(key) {
-        Value::Number(n) => n.as_f64().unwrap_or(default),
-        Value::String(s) => s.trim().parse().unwrap_or(default),
-        _ => default,
+        Value::Number(n) => n.as_f64().unwrap_or_else(default),
+        Value::String(s) => s.trim().parse().unwrap_or_else(|_| default()),
+        _ => default(),
     }
 }
 
@@ -324,7 +325,7 @@ impl Feedback {
     }
 
     pub fn query(&self, setting: &Setting, now: f64) -> Vec<String> {
-        let window = num(setting, "feedback.window_s", 604800.0);
+        let window = num(setting, "feedback.window_s");
         let rows = self.rank(now, window);
         let mut out = vec![format!(
             "agent feedback: {} pain slug(s) inside {}s (feedback.window_s), {} kudos kept",
@@ -447,7 +448,7 @@ impl Body for KudosSub {
             return Outcome::Unchanged;
         }
         let now = secs(ctx.now);
-        let fresh = num(&self.setting, "feedback.kudos_tell_s", 86400.0);
+        let fresh = num(&self.setting, "feedback.kudos_tell_s");
         let mut due: Vec<Kudos> = hold(&self.state)
             .kudos
             .iter()
@@ -1024,6 +1025,8 @@ fn reds_in_since(
             Event::Answered(Proof { check: Check::Test(t), answer: Answer::Failed, place, job, .. }) => {
                 failed.entry(t).or_default().push((job, &place.commit, e.at_ms));
             }
+            // The change its author handed in has had its cure, and he has its patch.
+            Event::Refused { change, .. } if change.0.starts_with(crate::cure_land::LANES) => {}
             Event::Refused { change, author, why: Refusal::Red(proof) } => {
                 let (Check::Types(parts), Some(c)) = (&proof.check, asked.get(change)) else { continue };
                 reds.push((
@@ -1186,27 +1189,30 @@ fn before_the_name(red: &LandRed, home: &FireHome) -> Option<String> {
 
 /// Whether that cure is on its way still. One that a restart cut is not begun again, for its red has another name now.
 fn still_runs(home: &FireHome, id: &str) -> bool {
-    let young = |r: crate::fire::TrajectoryRecord| r.created_ts + crate::fire_cure::ANSWER_S + 60 > crate::now_secs();
+    let young = |r: crate::fire::TrajectoryRecord| r.created_ts + crate::fire_cure::ANSWER_S + crate::fire_cure::LATE_S + 60 > crate::now_secs();
     cure_due(home, id) && home.read_record(id).ok().flatten().is_some_and(young)
 }
 
-/// Its patch, for the author of the change that is named now: written where this red's own would be, with the main it was proven
-/// on. None where it had none, or main no longer takes it: this red has its own cure then.
+/// The kind of the row that says a cure begins with the patch of the one before its change was named.
+const HANDED: &str = "handed_on";
+
 // writes: fleet's own
-fn handed_on(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, main: Option<(PathBuf, String)>) -> Option<crate::fire_cure::Verdict> {
-    let from = before_the_name(red, home)?;
-    let events = home.log_ledger(&from).verify_and_read().ok()?;
-    let had = &events.iter().rev().find(|e| e.kind == "cure_red")?.payload;
-    let word = |key: &str| had[key].as_str().unwrap_or_default().to_owned();
-    let (patch, dir) = (word("patch"), home.traj_dir(id).join("files"));
-    std::fs::create_dir_all(&dir).ok()?;
-    crate::atomic_write(&dir.join("patch.diff"), patch.as_bytes(), true).ok()?;
-    if !crate::fire_cure::still_fits(red, &PathBuf::from(text_setting(setting, "fire.repo")), &dir.join("patch.diff"), &dir, main) {
-        return None;
+fn hand_on(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, main: Option<(PathBuf, String)>) {
+    let events = |id: &str| home.log_ledger(id).verify_and_read().unwrap_or_default(); // fail-open-allow: a record that does not read hands nothing on
+    let Some(from) = before_the_name(red, home).filter(|_| !events(id).iter().any(|e| e.kind == HANDED)) else { return };
+    let Some(patch) = events(&from).iter().rev().find(|e| e.kind == "cure_red").and_then(|e| e.payload["patch"].as_str().map(str::to_owned)) else { return };
+    let (dir, had) = (home.traj_dir(id).join("files"), home.traj_dir(&from).join("files"));
+    let (new, there) = (dir.join("handed.diff"), dir.join("patch.diff"));
+    if std::fs::create_dir_all(&dir).is_err() || crate::atomic_write(&new, patch.as_bytes(), true).is_err() {
+        return;
     }
-    let (job, red_job, on) = (word("job"), word("red_job"), word("on"));
-    home.record_event(id, "cure_red", json!({"note": "proven before its change was named", "of": from, "patch": patch, "job": job, "red_job": red_job, "on": on}), crate::now_secs()).ok()?;
-    Some(crate::fire_cure::Verdict::Patch { patch, job, red_job, on })
+    if !crate::fire_cure::still_fits(red, &PathBuf::from(text_setting(setting, "fire.repo")), &new, &dir, main, std::ffi::OsStr::new("git")) {
+        return;
+    }
+    let _ = std::fs::copy(had.join("reason.txt"), dir.join("reason.txt")); // fail-open-allow: a patch without its reason is proven all the same
+    if std::fs::rename(&new, &there).is_ok() {
+        let _ = home.record_event(id, HANDED, json!({"of": from}), crate::now_secs());
+    }
 }
 
 /// Who hears of a proven patch before a change is named.
@@ -1282,8 +1288,8 @@ pub fn land_red_goal(red: &LandRed, model: &str) -> String {
         "cure-a-red: the landing engine says red of lane {} at tip {} ({reds}; run {job}). \
          Ask the local Qwen4 (model {model}) with the failing job's failure lines, the lane's diff and the files the \
          reds name, and the looks it asks for; a patch is offered to its author only when a Fab job reruns the reds green on the \
-         tip plus the patch and red on the tip alone. No patch may weaken or skip a test. This cure lands nothing and \
-         holds no checkout.",
+         tip plus the patch and red on the tip alone. No patch may weaken or skip a test. This cure lands nothing but what \
+         fire.land_classes opens, and holds no checkout.",
         red.lane, red.tip
     )
 }
@@ -1303,7 +1309,7 @@ pub fn cure_bridge(setting: &Setting, fire_root: &Path) -> Result<PathBuf, Strin
     crate::fire_cure::bridge_path(&named, fire_root)
 }
 
-fn text_setting(setting: &Setting, key: &str) -> String {
+pub(crate) fn text_setting(setting: &Setting, key: &str) -> String {
     match setting(key) {
         Value::String(s) => s.trim().to_owned(),
         _ => String::new(),
@@ -1317,6 +1323,9 @@ pub const CURE_FRESH_S: i64 = 1800;
 /// How many cures run at once beside the clock: each is one model step and two Fab jobs, and a burst of reds queues
 /// behind these rather than all asking the local model and Fab together.
 pub const CURES_IN_FLIGHT: usize = 3;
+
+/// The ledger kind of the row that says a cure's time is over and its proof still runs.
+const LATE: &str = "late";
 
 /// The ledger kind of the first word to a red's author: `by` is when the answer is due.
 const BEGUN: &str = "begun";
@@ -1491,9 +1500,23 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         let _ = home.record_event(id, BEGUN, json!({"by": by, "seat": red.seat, "ok": told.is_ok(), "error": told.err()}), now);
         by
     });
-    let verdict = match kept.or_else(|| if over() { None } else { handed_on(red, id, home, setting, main()) }) {
+    let late = || {
+        if home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == LATE) { // fail-open-allow: told twice is better than not at all
+            return;
+        }
+        let (now, path) = (crate::now_secs(), home.traj_dir(id).join("files/patch.diff"));
+        let by = promised().unwrap_or(now) + crate::fire_cure::LATE_S;
+        leave_word(red, id, home, setting, &format!("a patch is written and UNPROVEN, its proof still runs: {}", path.display()));
+        // Before a name nobody was promised anything.
+        let told = if early(red) || red.seat.is_empty() { Ok(()) } else { tell(&red.seat, &crate::fire_cure::late_text(red, &path, by), &format!("{id}-late")) };
+        let _ = home.record_event(id, LATE, json!({"by": by, "ok": told.is_ok(), "error": told.err()}), now);
+    };
+    let verdict = match kept {
         Some(v) => v,
         None => {
+            if !over() {
+                hand_on(red, id, home, setting, main());
+            }
             let env = crate::fire_cure::CureEnv {
                 repo: text_setting(setting, "fire.repo"),
                 // The fire home sits under fleet's own folder, and the seats' records beside it.
@@ -1518,6 +1541,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                 main: &main,
                 begin: &begin,
                 over: &over,
+                late: &late,
             };
             let mut verdict = crate::fire_cure::cure(red, id, &env);
             if let crate::fire_cure::Verdict::Patch { job, .. } = &verdict {
@@ -1540,7 +1564,7 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
                 crate::fire_cure::Verdict::Patch { patch, job, red_job, on } => {
                     home.record_event(id, "cure_red", json!({"note": "a proven patch", "patch": patch, "job": job, "red_job": red_job, "on": on}), ts)
                 }
-                crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why}), ts),
+                crate::fire_cure::Verdict::No(why) => home.record_event(id, "cure_no", json!({"why": why, "open": crate::cure_land::opened(setting)}), ts),
                 crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => {
                     home.record_event(id, "cure_unready", json!({"why": why}), ts)
                 }
@@ -1562,7 +1586,20 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         return Some(Err(format!("{id}: {why}")));
     }
     let patch_path = home.traj_dir(id).join("files/patch.diff");
+    // What its class lets in goes in here, before anybody is told of it.
+    let went = match &verdict {
+        crate::fire_cure::Verdict::Patch { patch, job, .. } if !over() => crate::cure_land::by_itself(&crate::cure_land::Case { red, id, home, setting, fab, logs: &logs }, patch, job),
+        _ => None,
+    };
+    if let Some((reader, text)) = went.as_ref().and_then(|w| w.reader.as_ref()) {
+        let _ = tell(reader, text, &format!("{id}-landed"));
+    }
+    let in_main = went.as_ref().and_then(|w| w.in_main.as_ref());
     match &verdict {
+        _ if in_main.is_some() => {
+            let (lane, main) = in_main.cloned().unwrap_or_default();
+            leave_word(red, id, home, setting, &format!("it is on main as {lane} at {main}, with a cure for what did not compile: do not enter it again"));
+        }
         crate::fire_cure::Verdict::Patch { job, .. } => leave_word(red, id, home, setting, &format!("a proven patch for this red: {}, proof {job}", patch_path.display())),
         crate::fire_cure::Verdict::No(why) => leave_word(red, id, home, setting, &format!("no patch for this red: {why}")),
         _ => {}
@@ -1591,8 +1628,14 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
         read_first = crate::fire_cure::read_first(patch, &|path| crate::fire_cure::text_at(&repo, at, path));
         text.push_str(&likely);
         text.push_str(&crate::fire_cure::reading(read_first.as_deref()));
+        match (in_main, &went) {
+            (Some(there), went) => text = crate::cure_land::landed_text(red, there, patch) + went.as_ref().map_or("", |w| &w.line),
+            (None, Some(went)) => text.push_str(&went.line),
+            _ => {}
+        }
     }
     let said = match &verdict {
+        crate::fire_cure::Verdict::Patch { job, .. } if in_main.is_some() => format!("patch proven by {job}, and it is on main"),
         crate::fire_cure::Verdict::Patch { job, .. } => format!("patch proven by {job}"),
         crate::fire_cure::Verdict::No(why) => format!("no: {why}"),
         crate::fire_cure::Verdict::Unready(why) | crate::fire_cure::Verdict::Held(why) => why.clone(),
@@ -1760,7 +1803,10 @@ impl LandRedSubBody {
         let mut started = 0;
         for id in key.split_whitespace() {
             let mut inflight = hold(&self.inflight);
-            if inflight.len() >= CURES_IN_FLIGHT {
+            // One whose proof runs on asks no model, and holds no place that a new red needs; it has an end by itself.
+            let waits = |id: &&String| self.home.log_ledger(id).verify_and_read().unwrap_or_default().iter().any(|e| e.kind == LATE); // fail-open-allow: one that does not read holds its place
+            let busy = inflight.iter().filter(|id| !waits(id)).count();
+            if busy >= CURES_IN_FLIGHT {
                 break;
             }
             if inflight.contains(id) {
@@ -1768,7 +1814,7 @@ impl LandRedSubBody {
             }
             let Some(mut red) = reds.iter().rev().find(|r| cure_id(r) == id).cloned() else { continue };
             // One place stays free for what has a name or stands at the door.
-            if early(&red) && inflight.len() + 1 >= CURES_IN_FLIGHT {
+            if early(&red) && busy + 1 >= CURES_IN_FLIGHT {
                 continue;
             }
             if let Err(e) = start_cure_record(&red, id, &self.home, &self.setting) {
@@ -2067,6 +2113,56 @@ impl Body for InboxQuery {
     }
 }
 
+struct StepinsQuery {
+    path: PathBuf,
+    setting: Setting,
+}
+
+impl Body for StepinsQuery {
+    fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
+        Outcome::Unchanged
+    }
+
+    fn answer(&self, args: &[String]) -> Option<Result<Vec<String>, String>> {
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            return Some(Ok(vec![
+                "usage: fleet q stepins [--json]".into(),
+                "  Per-day and last-7-day counts of the owner's messages, corrections, repeats, already-agreed, and 3 newest record ids from .state/second-time.jsonl (no words).".into(),
+            ]));
+        }
+        let mut as_json = false;
+        for arg in args {
+            if arg == "--json" {
+                as_json = true;
+            } else {
+                return Some(Err(format!("unknown argument {arg}; usage: fleet q stepins [--json]")));
+            }
+        }
+        let bytes = match fleetd_infra::filecache::read_bounded(&self.path, fleetd_infra::stepins::MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Some(Ok(if as_json {
+                    vec![json!({"state": "absent", "note": fleetd_infra::stepins::JUDGE_NOTE}).to_string()]
+                } else {
+                    vec![
+                        format!("step-ins: no record yet ({} absent)", fleetd_infra::stepins::LEDGER_REL),
+                        format!("note: {}", fleetd_infra::stepins::JUDGE_NOTE),
+                    ]
+                }));
+            }
+            Err(e) => return Some(Err(format!("second-time.jsonl does not read: {e}"))),
+        };
+        let zone_setting = (self.setting)("clock.zone");
+        let (zone_name, zone) = fleetd_infra::stepins::owner_zone(zone_setting.as_str());
+        let report = fleetd_infra::stepins::fold(&bytes, &zone_name, &zone, secs(now_system_time()));
+        Some(Ok(if as_json {
+            vec![report.to_json().to_string()]
+        } else {
+            report.format_lines()
+        }))
+    }
+}
+
 
 pub const EXPERT_EXPIRE_JOB: &str = "timer:pass:expert-expire";
 
@@ -2084,8 +2180,8 @@ impl ExpertExpire {
 
     fn expire_idle(&self, now: f64) -> Result<(Vec<Value>, bool), String> {
         let expiry = fleetd_seats::experts::Expiry {
-            idle_s: num(&self.setting, "experts.idle_expire_s", 3600.0).trunc(),
-            lock_wait_s: num(&self.setting, "handoff.experts_lock_wait_s", 2.0),
+            idle_s: num(&self.setting, "experts.idle_expire_s").trunc(),
+            lock_wait_s: num(&self.setting, "handoff.experts_lock_wait_s"),
             // `_setting_bool`: Python truthiness of the value; absent reads the default (False).
             bg_host: py_truthy(&(self.setting)("experts.claude_bg_host")),
         };
@@ -2097,7 +2193,7 @@ impl ExpertExpire {
 
 impl Body for ExpertExpire {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = num(&self.setting, "experts.expire_every_s", 300.0).max(1.0);
+        let every = num(&self.setting, "experts.expire_every_s").max(1.0);
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
         let now = secs(ctx.now);
         // Awake experts past their window first: a stop that fails is the pass's failure, said, and tried next time.
@@ -2132,8 +2228,8 @@ pub struct Resident {
     pub path_of: PathOf,
     /// A served seat's inbox state dir.
     pub inbox_state: InboxState,
-    /// Asks the landing engine whether a patched commit builds. None: this front signs no such order.
-    pub try_out: Option<crate::fire_cure::TryOut>,
+    /// Asks the landing engine whether a patched commit builds, and hands a cure in there. None: this front signs no such order.
+    pub engine: Option<crate::fire_cure::WithEngine>,
     /// The seat that hears of a cured red of main where no change is named and no landing shares a file with the patch.
     pub keeper: Keeper,
     pub experts_dir: PathBuf,
@@ -2258,7 +2354,7 @@ pub fn report_unmounted(bones: &fleetd_bones::Bones, kind: InstallKind) -> Vec<S
 /// Mount every duty-14 resident body owned by `fleetd-actuators`. `timer:pass:friction` is mounted by `fleetd-front`
 /// (`frictionpass::mount`) because it binds `fleetd-hooks` and `fleetd-tasks`.
 pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
-    let poll = fleetd_infra::time::safe_duration_secs(num(&r.setting, "bones.poll_s", 60.0).max(1.0));
+    let poll = fleetd_infra::time::safe_duration_secs(num(&r.setting, "bones.poll_s").max(1.0));
     let add = |job: &str, label: &str, inputs: Vec<Input>, due_in: Option<Duration>, doc: &str, body: Box<dyn Body>| {
         bones
             .mount(job, Mount { inputs, due_in, at_start: true, doc: doc.into(), body })
@@ -2329,6 +2425,15 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         "rows sorted for the seats fire.inbox_seats names; the record is `fleet fire inbox`",
         Box::new(InboxQuery { fold: Arc::clone(&inbox) }),
     )?;
+    proj(
+        "stepins",
+        "stepins projection",
+        "how often the owner stepped in and said something again, per day and last 7 days, from .state/second-time.jsonl (last row per id; no words)",
+        Box::new(StepinsQuery {
+            path: fleetd_infra::stepins::ledger_path(bones.state_root()),
+            setting: Arc::clone(&r.setting),
+        }),
+    )?;
 
     let fire_root = r.experts_dir.join("fire");
     let fire_home = Arc::new(FireHome::open(&fire_root).map_err(|e| format!("duty 14 fire home: {e}"))?);
@@ -2357,7 +2462,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
             home: Arc::clone(&fire_home),
             setting: Arc::clone(&r.setting),
             poll,
-            fab: r.try_out.clone().map_or_else(|| Arc::new(crate::fire_cure::FabCli) as Arc<dyn Fab>, |ask| Arc::new(crate::fire_cure::WithEngine(ask))),
+            fab: r.engine.clone().map_or_else(|| Arc::new(crate::fire_cure::FabCli) as Arc<dyn Fab>, |engine| Arc::new(engine)),
             tell: Arc::clone(&r.tell),
             keeper: Arc::clone(&r.keeper),
             inflight: Arc::new(Mutex::new(HashSet::new())),
@@ -2370,7 +2475,7 @@ pub fn mount(bones: &fleetd_bones::Bones, r: &Resident) -> Result<(), String> {
         EXPERT_EXPIRE_JOB,
         "expert-expire",
         vec![Input::File(r.experts_dir.join("session-experts.json"))],
-        Some(fleetd_infra::time::safe_duration_secs(num(&r.setting, "experts.expire_every_s", 300.0).max(1.0))),
+        Some(fleetd_infra::time::safe_duration_secs(num(&r.setting, "experts.expire_every_s").max(1.0))),
         "awake experts past their window stopped, warm ones idle past experts.idle_expire_s archived, every experts.expire_every_s",
         Box::new(ExpertExpire::new(
             Arc::clone(&r.setting),
@@ -2433,7 +2538,7 @@ mod red_over_cache_tests {
             nth: 0,
             since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demodc".into(),
+            seat: "fleet-demofc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -2467,27 +2572,11 @@ mod red_over_cache_tests {
             let landed = Entry::new(
                 30_001,
                 1_700_000_060_000,
-                Event::Landed(Landed {
-                    change: ChangeId("lane/example-fix".into()),
-                    author: "fleet-demodc".into(),
-                    place: fleetd_land::kinds::Place {
+                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demofc".into(), fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
                         parent: Oid::try_from("c".repeat(40)).unwrap(),
-                    },
-                    touched: fleetd_land::kinds::Touched {
-                        paths: Default::default(),
-                        parts: Default::default(),
-                        dangers: Default::default(),
-                        unnamed: 0,
-                    },
-                    chosen: Vec::new(),
-                    asked_at_ms: 1_700_000_055_000,
-                    waited: Vec::new(),
-                    undoes: None,
-                    unread: false,
-                    none_owed: None,
-                }),
+                    }, 1_700_000_055_000)),
             );
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
             writeln!(f, "{}", serde_json::to_string(&landed).unwrap()).unwrap();
@@ -2550,7 +2639,7 @@ mod red_over_cache_tests {
         let test = |name: &str| TestId::try_from(["fleetd-toy", "suite", name].map(String::from)).unwrap();
         let mut at = 1_000_000;
         let mut add = |event: Event| { at += 1000; log.append(at, event).unwrap(); };
-        let landed = |c, p| Event::Landed(Landed { change: ChangeId(format!("lane/{c}")), author: "seat-a".into(), place: place(c, p), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None });
+        let landed = |c, p| Event::Landed(Landed::plain(ChangeId(format!("lane/{c}")), "seat-a".into(), place(c, p), 1));
         let ran = |name: &str, c, p, answer| Event::Answered(Proof { check: Check::Test(test(name)), place: place(c, p), answer, inputs: None, runner: "box".into(), job: format!("job_{c}"), started_ms: 1, ended_ms: 1, core_ms: 1 });
         let reds = || { let t = told(&path, None).unwrap().unwrap(); reds_in(t.open, &t.rows, &mut |_, a| a.to_owned()) };
         let said = |r: &LandRed| (r.lane.clone(), r.tip.chars().next().unwrap(), r.ids.len(), early(r));
@@ -2605,23 +2694,7 @@ mod red_over_cache_tests {
             Entry::new(
                 seq,
                 at_ms,
-                Event::Landed(Landed {
-                    change: ChangeId("lane/relanded-fix".into()),
-                    author: "author-a".into(),
-                    place: place.clone(),
-                    touched: fleetd_land::kinds::Touched {
-                        paths: Default::default(),
-                        parts: Default::default(),
-                        dangers: Default::default(),
-                        unnamed: 0,
-                    },
-                    chosen: Vec::new(),
-                    asked_at_ms: at_ms.saturating_sub(1000),
-                    waited: Vec::new(),
-                    undoes: None,
-                    unread: false,
-                    none_owed: None,
-                }),
+                Event::Landed(Landed::plain(ChangeId("lane/relanded-fix".into()), "author-a".into(), place.clone(), at_ms.saturating_sub(1000))),
             )
         };
         let test_id = TestId::try_from(["toy-crate", "suite", "calc::t"].map(String::from)).unwrap();

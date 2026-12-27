@@ -23,6 +23,7 @@ use crate::probes::{
 };
 use crate::{dispatch, CommandOutput, DoorCommand, ReleaseError, ReleaseSettings, RouteCommand};
 use fleetd_infra::argv::{self, Arity, FlagSpec, Grammar, NextValue, Positionals, Repeat, Terminator, UnknownOption, ValueForm};
+use fleetd_infra::breakglass::Proof;
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -72,8 +73,8 @@ pub fn estate_root_for_global(global: &Path) -> PathBuf {
 type ExportCheck = fn(&Path, &[String], std::time::Duration) -> Value;
 
 /// The follower's own words (`--break-glass`, its status), answered with its settings, which the front reads: the parsed
-/// command and the proved caller's name.
-pub type FollowerWords = fn(&Path, &ParsedReleaseCommand, Option<&str>, u64) -> CliAnswer;
+/// command and the caller the front proved, never a flag's word.
+pub type FollowerWords = fn(&Path, &ParsedReleaseCommand, Option<&Proof>, u64) -> CliAnswer;
 
 /// The follower's channel word as these settings' fleet names it.
 fn follower_channel(settings: &ReleaseSettings) -> String {
@@ -200,9 +201,15 @@ impl Duty for ReleaseDuty {
         }
         if let (Some(run), Ok(cmd @ (ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus))) = (self.follower, parse_release_argv_for(&release[1..], &follower_channel(&self.settings))) {
             let global = self.settings.global_root.as_deref().unwrap_or(&self.settings.estate_root);
-            return Ok(run(global, &cmd, caller_name(call.caller), now_secs).to_value());
+            // The front attests its caller; one it cannot name is an unproved caller, never a reason to prove the front's
+            // own key in the caller's place — the empty context admits nothing.
+            let proof = Proof::of_call(call.caller).unwrap_or_else(|| Proof {
+                caller: fleetd_infra::breakglass::CallerContext { name: String::new(), principal_id: None, seated: false, public_key_hex: None },
+                by: "front".to_owned(),
+            });
+            return Ok(run(global, &cmd, Some(&proof), now_secs).to_value());
         }
-        Ok(serve_release_argv_as(&self.settings, release, now_secs, caller_name(call.caller)).to_value())
+        Ok(serve_release_argv_as(&self.settings, release, now_secs, Proof::of_call(call.caller).as_ref()).to_value())
     }
 }
 
@@ -236,13 +243,8 @@ pub fn serve_release_argv(settings: &ReleaseSettings, words: &[String], now_secs
     serve_release_argv_as(settings, words, now_secs, None)
 }
 
-/// The proved caller's name, which a seat pin's record and journal row carry as its actor.
-fn caller_name(caller: Option<&Value>) -> Option<&str> {
-    caller.and_then(|c| c.get("name")).and_then(Value::as_str).filter(|n| !n.is_empty())
-}
-
-/// [`serve_release_argv`] for an attested caller: a seat pin's actor is the caller the front proved, never a flag.
-pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_secs: u64, attested: Option<&str>) -> CliAnswer {
+/// [`serve_release_argv`] for a proved caller, who is the actor of what it writes, never a flag's word: a seat pin's, a break glass's (which asks for the integrator or the owner, and refuses with no proof) and a hand rollback's.
+pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_secs: u64, attested: Option<&Proof>) -> CliAnswer {
     let tail = match words.first().map(String::as_str) {
         Some("fab") if words.get(1).map(String::as_str) == Some("release") => &words[2..],
         Some("release") => &words[1..],
@@ -253,9 +255,21 @@ pub fn serve_release_argv_as(settings: &ReleaseSettings, words: &[String], now_s
         Ok(cmd) => cmd,
         Err(err) => return error_to_cli_answer(&err),
     };
-    if let (Some(who), ParsedReleaseCommand::DoorSeatPin { actor, .. } | ParsedReleaseCommand::DoorSeatUnpin { actor, .. }) = (attested, &mut parsed) {
-        *actor = Some(who.to_owned());
-    }
+    let named = match (attested, &mut parsed) {
+        (Some(who), ParsedReleaseCommand::DoorSeatPin { actor, .. } | ParsedReleaseCommand::DoorSeatUnpin { actor, .. }) => {
+            *actor = Some(who.caller.name.clone());
+            Ok(())
+        }
+        (who, ParsedReleaseCommand::FollowBreakGlass(req)) => {
+            let global = Path::new(&settings.door.fleet_settings_path).parent().unwrap_or(Path::new(""));
+            crate::follow::admit_break_glass(global, req, who)
+        }
+        (Some(who), ParsedReleaseCommand::FollowHandRollback { actor, proof, .. } | ParsedReleaseCommand::DoorHandRollback { actor, proof, .. }) => {
+            who.name_for(actor).map(|name| (*actor, *proof) = (name, who.by.clone()))
+        }
+        _ => Ok(()),
+    };
+    if let Err(why) = named { return error_to_cli_answer(&ReleaseError::Blocked(why)); }
     let global = settings.global_root.as_deref().unwrap_or(&settings.estate_root);
     match parsed {
         ParsedReleaseCommand::ExportNameCounts { sha, repo, names_file } => {
@@ -503,8 +517,8 @@ fn execute_parsed_release(
         ParsedReleaseCommand::FollowBreakGlass(_) | ParsedReleaseCommand::FollowStatus | ParsedReleaseCommand::FollowerStatus => {
             return Err(ReleaseError::Blocked("nothing recorded: the running front answers for the release follower, and this process is not it".to_owned()));
         }
-        ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason } => {
-            RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason })
+        ParsedReleaseCommand::FollowHandRollback { target_sha, actor, reason, proof } => {
+            RouteCommand::FabReleaseFollow(FollowAction::HandRollback { target_sha, actor, reason, proof })
         }
         ParsedReleaseCommand::Proofs | ParsedReleaseCommand::ProofsAsk { .. } | ParsedReleaseCommand::ExportTree { .. }
         | ParsedReleaseCommand::ExportNameCounts { .. } | ParsedReleaseCommand::Daily => {
@@ -620,7 +634,7 @@ fn execute_parsed_release(
                         match crate::door::run_follower_gc(&root, estate, mode, &snapshot, &settings.door, now_secs)? {
                             crate::door::FollowerGc::Busy(why) => format!("follower gc skipped: {why}"),
                             crate::door::FollowerGc::Ran(report) => {
-                                let line = format!("follower gc {}", report.summary());
+                                let line = format!("follower gc {}", report.text());
                                 let value = serde_json::to_value(&report)?;
                                 out.payload = Some(match out.payload.take() {
                                     Some(Value::Object(mut prod)) => {
@@ -660,8 +674,8 @@ fn execute_parsed_release(
                 RouteCommand::Door(DoorCommand::RestartResidentsPaced { units, live_jobs, batch_size })
             }
         }
-        ParsedReleaseCommand::DoorHandRollback { channel, target_sha, actor, reason } => {
-            RouteCommand::Door(DoorCommand::HandRollback { channel, target_sha, actor, reason })
+        ParsedReleaseCommand::DoorHandRollback { channel, target_sha, actor, reason, proof } => {
+            RouteCommand::Door(DoorCommand::HandRollback { channel, target_sha, actor, reason, proof })
         }
         ParsedReleaseCommand::DoorRollbackHold { channel, target_sha, reason, expires_at, clear } => {
             RouteCommand::Door(DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear })
@@ -893,7 +907,7 @@ mod tests {
         // An ask by name is the follower's, with `--channel` and without it: the door's estate, which would flip with no
         // trial, never sees it.
         let told: FollowerWords = |_, cmd, who, _| match cmd {
-            ParsedReleaseCommand::FollowBreakGlass(r) => CliAnswer::out(0, vec![format!("{} for {}", r.sha, who.unwrap_or("nobody"))]),
+            ParsedReleaseCommand::FollowBreakGlass(r) => CliAnswer::out(0, vec![format!("{} for {}", r.sha, who.map(|p| p.caller.name.as_str()).unwrap_or("nobody"))]),
             _ => CliAnswer::out(0, vec!["status".to_owned()]),
         };
         let ask = |duty: &ReleaseDuty, words: &[&str]| {

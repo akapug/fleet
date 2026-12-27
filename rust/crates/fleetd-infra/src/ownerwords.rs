@@ -66,6 +66,8 @@ pub enum SentFrom {
     Device,
     /// The hub's own address: no device is known there.
     Hub,
+    /// A call from his phone: he spoke it and typed nothing.
+    Phone,
 }
 
 /// Where a console message was sent from, with his network's name for the device: shown to him beside his words, never proof.
@@ -89,6 +91,7 @@ impl SentFrom {
         match self {
             Self::Device => "device",
             Self::Hub => "hub",
+            Self::Phone => "phone",
         }
     }
 }
@@ -107,6 +110,7 @@ pub fn attributed(row: &serde_json::Map<String, serde_json::Value>) -> Result<st
             None => Err("a device the record does not name"),
             Some(d) if d == SentFrom::Device.word() || d == "listed" => Ok(word("text").into()),
             Some(d) if d == SentFrom::Hub.word() => Err("the hub's own address, where no device is known"),
+            Some(d) if d == SentFrom::Phone.word() => Err("a call by phone, where nothing was typed"),
             Some(_) => Err("a device the record does not name"),
         };
     }

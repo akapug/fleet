@@ -12,31 +12,49 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub const RACY_S: f64 = 2.0;
 
-/// The racy window in seconds: `fleetd.stat_racy_s`, else `RACY_S`.
+/// The racy window in seconds: `fleetd.stat_racy_s`, else shipped default (read from the store's one cached catalog
+/// parse so hot-path lens walks never trigger a second `serde_json` parse of `shipped_fleet.json`).
 pub fn racy_s(state_root: &Path) -> f64 {
     crate::settings::products::host_setting(state_root, "fleetd.stat_racy_s")
         .and_then(|v| v.as_f64())
         .filter(|s| s.is_finite() && *s >= 0.0)
-        .unwrap_or(RACY_S)
+        .unwrap_or_else(|| {
+            crate::settings::catalog::Catalog::shipped_fleet_arc()
+                .default_of("fleetd.stat_racy_s")
+                .and_then(crate::settings::val::as_f64)
+                .unwrap_or(0.0)
+        })
 }
 /// Named default for `store.held_lenses`: the most lanes held at once (LRU eviction past it).
 pub const DEFAULT_HELD_LENSES: usize = 8;
 
-/// The most lanes held at once: `store.held_lenses`, else `DEFAULT_HELD_LENSES`.
+/// The most lanes held at once: `store.held_lenses`, else shipped default.
 pub fn held_lenses(state_root: &Path) -> usize {
     crate::settings::products::host_setting_usize(state_root, "store.held_lenses")
         .filter(|n| (1..=64).contains(n))
-        .unwrap_or(DEFAULT_HELD_LENSES)
+        .unwrap_or_else(|| {
+            crate::settings::catalog::Catalog::shipped_fleet_arc()
+                .default_of("store.held_lenses")
+                .and_then(crate::settings::val::as_i64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+        })
 }
 pub const DEFAULT_RESOLVE_CAP: usize = 4;
 
-/// Prompt resolution result cap: `store.resolve_prompt_cap`, else the catalog default 4.
+/// Prompt resolution result cap: `store.resolve_prompt_cap`, else the catalog default.
 pub fn resolve_prompt_cap(state_root: &Path) -> usize {
     crate::settings::products::host_setting(state_root, "store.resolve_prompt_cap")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .filter(|n| *n >= 1 && *n <= 64)
-        .unwrap_or(DEFAULT_RESOLVE_CAP)
+        .unwrap_or_else(|| {
+            crate::settings::catalog::Catalog::shipped_fleet_arc()
+                .default_of("store.resolve_prompt_cap")
+                .and_then(crate::settings::val::as_i64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+        })
 }
 
 /// Left as its own stamp on purpose: `exact_key` compares `mode` too, so a `chmod` on an unchanged file

@@ -69,10 +69,12 @@ pub fn lookup_from_product(fleet: &Product, key: &str) -> LookupResult {
         return LookupResult::Qualified(default_val, "default (override refused: malformed timed override)".into());
     }
     if let Some(raw) = seen.value {
-        if let Some(why) = catalog::value_error(canon, &raw, entry, Some(&fleet.state_root)) {
+        let resolved = catalog::resolve_words_override(entry, &default_val, &raw)
+            .map_or(raw, |(v, _)| v);
+        if let Some(why) = catalog::value_error(canon, &resolved, entry, Some(&fleet.state_root)) {
             return LookupResult::Qualified(default_val, format!("default (override refused: {why})"));
         }
-        return LookupResult::Qualified(raw, seen.until.map_or_else(|| "override".into(), |u| format!("override until {u}")));
+        return LookupResult::Qualified(resolved, seen.until.map_or_else(|| "override".into(), |u| format!("override until {u}")));
     }
     fleet.lookup(canon, None).map_or(LookupResult::Unavailable, |(v, s)| LookupResult::Qualified(v, s))
 }

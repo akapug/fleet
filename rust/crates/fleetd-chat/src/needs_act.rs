@@ -79,9 +79,12 @@ pub fn stamp_resolved(row: &Row) -> bool {
 /// An approved console tab can send chat, but cannot supply an owner authorization.
 pub const WINDOW_ORIGIN: &str = "approved-window";
 
+/// What he said on the phone. It wakes and is delivered like a message of his, and is never his typed word.
+pub const PHONE_ORIGIN: &str = "phone";
+
 /// Delivery only. Use `owner_rail` for decisions that require full owner authority.
 pub fn owner_message_origin(origin: &str) -> bool {
-    origin == WINDOW_ORIGIN || crate::owneraway::OWNER_RAILS.contains(&origin)
+    origin == WINDOW_ORIGIN || origin == PHONE_ORIGIN || crate::owneraway::OWNER_RAILS.contains(&origin)
 }
 
 pub(crate) fn owner_message_parts(origin: &str, foreign: bool, from: &str, names: &[String]) -> bool {
@@ -100,10 +103,21 @@ pub fn owner_message_with_names(row: &Row, names: &[String]) -> bool {
     )
 }
 
+/// The row bears the owner's name, proven or not: it is read FIRST. For the order of reading only, never for authority.
+pub fn bears_owner_name(row: &Row, names: &[String]) -> bool {
+    let from = row.get("from").and_then(Value::as_str).unwrap_or_default().to_lowercase();
+    !row.get("foreign").is_some_and(|v| !v.is_null()) && names.iter().any(|n| n.to_lowercase() == from)
+}
+
 /// A local owner message, including one sent from an approved window.
 pub fn owner_message(row: &Row, settings: &Settings) -> bool {
     row.get("origin").and_then(Value::as_str).is_some_and(owner_message_origin)
         && owner_message_with_names(row, &owner_names(settings))
+}
+
+/// A message he said on the phone.
+pub fn by_phone(row: &Row, settings: &Settings) -> bool {
+    row.get("origin").and_then(Value::as_str) == Some(PHONE_ORIGIN) && owner_message(row, settings)
 }
 
 /// Full owner authority only. Never use the broader message origins here.
@@ -385,6 +399,19 @@ const CLEAR_ASKS: [&str; 16] = [
     "let me know", "lmk", "asap", "tell me", "asked you", "to me", "yours to", // an answer is wanted
 ];
 
+pub(crate) fn has_question_or_ask(text: &str) -> bool {
+    let clean = strip_code_spans(text);
+    if clean
+        .split_whitespace()
+        .any(|w| !(w.starts_with("http://") || w.starts_with("https://")) && w.contains('?'))
+    {
+        return true;
+    }
+    clean
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|tok| tok == "ASK" || tok.eq_ignore_ascii_case("asking"))
+}
+
 /// Does the row plainly ask: a "?", a [CLEAR_ASKS] phrase, or an imperative of `chat.dm_ask_words` (its `^` entries) opening
 /// what follows this seat's own name? A pair room's row that does not name the seat speaks to it from the start. Words that
 /// do not read answer `true`.
@@ -396,7 +423,7 @@ fn clear_ask(settings: &Settings, text: &str, names: &[String]) -> bool {
     ) else {
         return true;
     };
-    if text.contains('?') || phrases.loose_hit(&text.to_lowercase()) { return true; }
+    if has_question_or_ask(text) || phrases.loose_hit(&text.to_lowercase()) { return true; }
     let opens_with_verb = |mut rest: &str| {
         loop {
             rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '@' && c != '[');
@@ -609,6 +636,10 @@ mod tests {
         msg.insert("from".into(), json!(format!("{}-peer", law.owners[0])));
         assert!(!owner_message(&msg, &s));
         assert!(!law.needs_act(&msg, &names()));
+        // What he said by phone, the same: delivered, and no authority.
+        let spoken = row(json!({"from":law.owners[0], "origin":PHONE_ORIGIN, "text":"[FYI] the build is green"}));
+        assert!(law.owner_message(&spoken) && law.needs_act(&spoken, &names()) && by_phone(&spoken, &s));
+        assert!(!owner_rail(&spoken, &s) && !crate::owneraway::is_owner_rail(PHONE_ORIGIN, crate::owneraway::PROMPT_DOOR_PREFIX));
     }
 
     #[test]

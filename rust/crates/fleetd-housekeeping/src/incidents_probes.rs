@@ -122,7 +122,7 @@ use fleetd_infra::fs::{read_no_follow, read_regular};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::Value;
 
-use crate::incidents::{HogCandidate, LeadSample, PressureReading, ProbeReading, QuotaRoom, RepairResult, Status};
+use crate::incidents::{HogCandidate, LeadSample, PressureReading, ProbeReading, ProjectGrowth, QuotaRoom, RepairResult, Status};
 
 const MIB: u64 = 1 << 20;
 
@@ -564,8 +564,7 @@ fn baseload_log_cache() -> &'static Mutex<Vec<CachedBaseloadLog>> {
 }
 
 /// Bounded tail probe for `baseload-switch-log` (`<state>/<autoswitch.log_file>`).
-/// Caches the parsed tail verdict by file stat and recomputes age against live `now`.
-pub fn probe_baseload_switch_log(path: &Path, max_age_s: f64, tail_bytes: u64, now: f64) -> ProbeReading {
+pub fn probe_baseload_switch_log(path: &Path, tail_bytes: u64) -> ProbeReading {
     const BAD_NEEDLES: [&str; 4] = [
         "nothing was switched",
         "NO TARGET",
@@ -588,13 +587,6 @@ pub fn probe_baseload_switch_log(path: &Path, max_age_s: f64, tail_bytes: u64, n
         }
         Err(e) => return ProbeReading::unknown(format!("cannot stat {}: {e}", path.display())),
     };
-    let mtime_s = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    let age_s = (now - mtime_s).max(0.0);
     let tail_cap = tail_bytes.clamp(256, MIB);
     let pre_stamp = FileStamp::from_meta(&md);
 
@@ -639,13 +631,7 @@ pub fn probe_baseload_switch_log(path: &Path, max_age_s: f64, tail_bytes: u64, n
     if let Some((needle, last_line)) = flagged {
         return ProbeReading::red(format!("autoswitch log flagged {needle:?}: {last_line}"));
     }
-    if max_age_s > 0.0 && mtime_s > 0.0 && age_s > max_age_s {
-        return ProbeReading::red(format!(
-            "autoswitch log stale ({:.0}s > {:.0}s)",
-            age_s, max_age_s
-        ));
-    }
-    ProbeReading::green(format!("autoswitch log fresh ({:.0}s old)", age_s))
+    ProbeReading::green("autoswitch log clean")
 }
 
 /// Probe `/sys/class/power_supply/*/uevent` (or a scratch fixture dir) for AC loss / under-wattage USB-PD.
@@ -1310,80 +1296,6 @@ pub fn read_slice_oom_kills(_slice: &str) -> Result<Option<u64>, String> {
     Err("no cgroups on this system".into())
 }
 
-/// The end of the ledger a day's rows fit in many times over (about 270 KB a day at 300 starts).
-const START_HISTORY_TAIL_BYTES: u64 = 2 * 1024 * 1024;
-
-/// `start-history-silent` over the ledger fleetd-hooks `history.rs` keeps: RED when `min_starts` builders and fixers
-/// started inside `window_s` and none was told of earlier work. Every reading carries the one number that shows whether
-/// the search is worth its cost: started, told, and used what it was told, each a count of helpers over 24 hours.
-pub fn probe_start_history(ledger: &Path, window_s: f64, min_starts: usize, now: f64) -> ProbeReading {
-    let tail = || -> std::io::Result<(Vec<u8>, bool)> {
-        use std::io::{Read, Seek, SeekFrom};
-        let mut file = std::fs::File::open(ledger)?; // fail-open-allow: the error is carried out as an UNKNOWN reading
-        let start = file.metadata()?.len().saturating_sub(START_HISTORY_TAIL_BYTES);
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = Vec::new();
-        file.take(START_HISTORY_TAIL_BYTES).read_to_end(&mut bytes)?;
-        Ok((bytes, start > 0))
-    };
-    let (bytes, cut) = match tail() {
-        Ok(read) => read,
-        Err(e) => return ProbeReading::unknown(format!("not read: {}: {e}", ledger.display())),
-    };
-    // fail-open-allow: a line cut by the tail's start, or half written, is no row
-    let rows: Vec<Value> = bytes.split(|b| *b == b'\n').filter_map(|l| serde_json::from_slice(l).ok()).collect();
-    let at = |row: &Value| row["ts"].as_f64().unwrap_or(0.0);
-    let helpers = |event: &str, since: f64| -> BTreeSet<String> {
-        let these = rows.iter().filter(|r| r["event"] == event && at(r) >= since);
-        these.filter_map(|r| r["who"].as_str()).map(str::to_owned).collect()
-    };
-    let count = |since: f64| {
-        let started = helpers("started", since);
-        let of_them = |event: &str| helpers(event, since).intersection(&started).count();
-        (started.len(), of_them("told"), of_them("used"))
-    };
-    let (started, told, used) = count(now - 86_400.0);
-    let day = format!("24 h: {started} builders and fixers started, {told} were told of earlier work, {used} used it");
-    let (recent, recent_told, _) = count(now - window_s);
-    let watched = cut || rows.iter().map(at).fold(f64::INFINITY, f64::min) <= now - window_s;
-    let hours = window_s / 3600.0;
-    let last = rows.iter().rev().find(|r| r["event"] == "started");
-    if last.is_some_and(|r| r["no_cv"] == true) {
-        return ProbeReading::green(format!("off: {}. {day}", fleetd_infra::cv::NO_CV_HERE));
-    }
-    if watched && recent >= min_starts && recent_told == 0 {
-        let off = last.is_some_and(|r| r["on"] == false);
-        let why = if off { "assistant.start_history is off" } else { "tools/start-history and tools/start-history --nothing say why" };
-        return ProbeReading::red(format!("silent: {recent} started in {hours} h and none was told of earlier work: {why}. {day}"));
-    }
-    ProbeReading::green(day)
-}
-
-/// `edit-clippy-blind` over the record fleetd-hooks `editcheck.rs` keeps, for EITHER check that runs after an edit:
-/// Clippy (`clippy`) and the seat's own command (`command`, `edit_check.command`). RED when `min_runs` or more runs of
-/// one kind ended inside `window_s` and not one of them gave a verdict. A check that is on, runs and answers nothing
-/// looks healthy by its run counts alone, so both kinds are read: an edit check that answers nothing pages within the
-/// hour whichever of them is blind.
-pub fn probe_edit_clippy(counters: &Path, window_s: f64, min_runs: usize, now: f64) -> ProbeReading {
-    let doc: Value = match fleetd_infra::fs::read_regular(counters).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
-        Ok(doc) => doc,
-        Err(e) => return ProbeReading::unknown(format!("not read: {}: {e}", counters.display())),
-    };
-    let since = now - window_s;
-    let hours = window_s / 3600.0;
-    let mut green = 0;
-    for (kind, said) in [("clippy", "edit_check.clippy"), ("command", "edit_check.command")] {
-        let row = &doc[kind];
-        let runs = row["unsettled"].as_array().map_or(0, |at| at.iter().filter_map(Value::as_f64).filter(|t| *t >= since).count());
-        if runs >= min_runs && row["settled_at"].as_f64().is_none_or(|t| t < since) {
-            let first = row["first"].as_str().unwrap_or("not recorded");
-            return ProbeReading::red(format!("edit-check {said} is blind: {runs} runs in {hours} h and none gave a verdict. First: {first}"));
-        }
-        green += runs;
-    }
-    ProbeReading::green(format!("{green} edit-check runs since the last verdict, inside the window"))
-}
-
 /// Probe `dead-lead`: the lead seats that do not answer. It judges none itself; seat-health's last look says each one's why.
 /// A lead that look did not read leaves the probe UNKNOWN when no other lead is dead.
 pub fn probe_dead_lead(leads: &[LeadSample]) -> ProbeReading {
@@ -1394,7 +1306,7 @@ pub fn probe_dead_lead(leads: &[LeadSample]) -> ProbeReading {
         let why = lead.why_no_answer.as_ref().filter(|why| !why.is_empty())?;
         let action = match &lead.rewind_path {
             Some(p) => format!("fold relaunch from {}", p.display()),
-            None => format!("fleet seat eclo {} --dry-run", lead.seat),
+            None => format!("fleet seat fold {} --switch --dry-run", lead.seat),
         };
         Some(format!("{} ({}) -> {action}", lead.seat, why.join(", ")))
     }).collect();
@@ -1407,6 +1319,34 @@ pub fn probe_dead_lead(leads: &[LeadSample]) -> ProbeReading {
     } else {
         ProbeReading::unknown(format!("not read by seat-health yet: {}", unread.join(", ")))
     }
+}
+
+/// It goes quiet by itself: the reading is recomputed every pass from the live count, so a project that ends what it
+/// opened reads GREEN and its episode closes on `incidents.clear_after_s` with no hand on it.
+pub fn probe_tasks_growing(growth: &[ProjectGrowth], window_s: f64, bar: usize) -> ProbeReading {
+    if growth.is_empty() {
+        return ProbeReading::unknown("not read: no project's task-list count was read");
+    }
+    let hours = window_s / 3600.0;
+    let findings: Vec<String> = growth
+        .iter()
+        .filter(|g| g.opened > g.ended && (g.opened - g.ended) as usize > bar)
+        .map(|g| {
+            let lead = g.lead.as_deref().unwrap_or("no lead named");
+            format!(
+                "{}: opened {} and ended {} over {:.0} h (list grew by {}, {} open now), lead {}",
+                g.project, g.opened, g.ended, hours, g.opened - g.ended, g.open, lead
+            )
+        })
+        .collect();
+    if !findings.is_empty() {
+        return ProbeReading::red(format!("{} project task list(s) growing: {}", findings.len(), findings.join("; ")));
+    }
+    ProbeReading::green(format!(
+        "every project's task list ended what it opened over {:.0} h ({} project(s) read)",
+        hours,
+        growth.len()
+    ))
 }
 
 /// Report-only probe for `hog-tool-child` (auto-kill explicitly disabled).

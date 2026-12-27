@@ -65,6 +65,16 @@ pub(crate) fn last_write(row: &Row) -> Option<f64> {
     first_stamp(row, &["last_updated"])
 }
 
+/// When a routed row was filed.
+pub(crate) fn filed(row: &Row) -> Option<f64> {
+    first_stamp(row, &["created", "ts"])
+}
+
+/// When a closed routed row closed: its own stamp, else its last write.
+pub(crate) fn ended(row: &Row) -> Option<f64> {
+    first_stamp(row, &["closed_at", "last_updated"])
+}
+
 fn stamp_of(v: &Value) -> Option<f64> {
     v.as_f64().filter(|n| n.is_finite()).or_else(|| v.as_str().and_then(crate::clock::parse_stamp))
 }
@@ -158,6 +168,7 @@ pub(crate) struct Write {
     proof: Option<Value>,
     /// The message a held close answers with, and the position a repeated comment's text already holds.
     held: Option<String>,
+    pub(crate) not_closed: bool,
     found: Option<usize>,
     claimed_by_you: Option<String>,
     /// `update`'s ask: the rank, the project the row moves to, or label edits, and the reason; the move's target once written.
@@ -180,6 +191,7 @@ pub(crate) struct Write {
     pub(crate) observed_rank: &'static str,
     /// The lead's close ends a pending proposal, which is the check a hold asks for (`close::Decision::confirms`).
     pub(crate) confirms: bool,
+    pub(crate) helper: Option<String>,
     /// What a close on the project lead's word over a row that names no path is proved on: the one honest line, kept
     /// on the row as `closed_on_word` and said in the answer. Set inside the write, which is where the row's own
     /// scope reads; None for every other write.
@@ -212,7 +224,8 @@ impl Write {
         if end && note.trim().is_empty() {
             return Err("--end needs the reason the hold ended".to_owned());
         }
-        if verb != "claim" && note.trim().is_empty() {
+        let ends_alone = verb == "standdown" && !end && flag(&got.opts, "ends").map(str::trim).filter(|t| !t.is_empty()).is_some();
+        if verb != "claim" && note.trim().is_empty() && !(ends_alone) {
             return Err(format!("a {verb} needs nonempty {}", if verb == "observed" { "evidence" } else { "text" }));
         }
         Ok(Write {
@@ -244,6 +257,8 @@ impl Write {
             was: None,
             observed_rank: "told",
             confirms: false,
+            helper: None,
+            not_closed: false,
         })
     }
 
@@ -296,7 +311,11 @@ impl Write {
             if self.found.is_some() {
                 return Ok(None);
             }
-            comments.push(json!({"by": by, "text": self.note, "ts": now, "door": null}));
+            let mut entry = json!({"by": by, "text": self.note, "ts": now, "door": null});
+            if let Some(helper) = self.helper.as_deref() {
+                entry.as_object_mut().unwrap().insert("helper".into(), Value::String(helper.to_owned()));
+            }
+            comments.push(entry);
             let mut row = derived(prev, now);
             row.insert("comments".into(), Value::Array(comments));
             return Ok(Some(row));
@@ -314,6 +333,9 @@ impl Write {
                 self.was = Some(crate::update::was_held(hold));
                 crate::update::end_hold(&mut row, &by, &self.note, now)?;
                 return Ok(Some(row));
+            }
+            if self.note.trim().is_empty() && crate::update::hold_of(prev).is_none() {
+                return Err(format!("{id} is not stood down; a stand-down needs a reason or a row already stood down"));
             }
             let until = self.until_asked.as_deref().map(str::trim).filter(|t| !t.is_empty())
                 .map(|word| crate::update::until_of(word, now)).transpose()?;
@@ -360,6 +382,7 @@ impl Write {
         let mut labels: Vec<Value> = prev.get("labels").and_then(Value::as_array).cloned().unwrap_or_default();
         let held = (self.verb == "close" && !self.qa.is_empty()).then(|| hold_why(prev, &note, self.fold.as_ref(), self.proof.is_some() || self.confirms)).flatten();
         if let Some(why) = held {
+            self.not_closed = true;
             let asked = prev.get("qa_close").filter(|q| q.is_object());
             if labels.iter().any(|l| l.as_str() == Some(self.qa.as_str())) && asked.and_then(|a| a.get("reason")).and_then(Value::as_str) == Some(note.as_str()) {
                 return Ok(None);

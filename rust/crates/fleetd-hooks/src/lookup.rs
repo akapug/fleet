@@ -58,6 +58,11 @@ pub(crate) fn typed(text: &str) -> Option<String> {
 /// of marks and row ids. None when nothing is left to ask, or the row is a bare ack or a stop hook's line.
 pub(crate) fn row_words(text: &str) -> Option<String> {
     let mut text = text.replace('\0', "");
+    if let Some(rest) = text.trim_start().strip_prefix(fleetd_chat::names::PHONE_MARK) {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            text = rest.trim_start().to_owned();
+        }
+    }
     for header in [fleetd_chat::names::PEER_HEADER, fleetd_chat::names::SERVICE_HEADER] {
         text = text.replace(header, "");
     }

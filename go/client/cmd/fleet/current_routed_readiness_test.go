@@ -23,7 +23,7 @@ func TestCurrentRoutedReadiness(t *testing.T) {
 		stderr                   string
 		minTime, maxTime         time.Duration
 	}{
-		{name: "down refused", bound: 2000, code: 2, stderr: "connection refused", maxTime: 5 * time.Second},
+		{name: "down refused", bound: 2000, code: 2, stderr: "fleet's server does not run", maxTime: 5 * time.Second},
 		{name: "start then one write", bound: 1500, steps: []string{"reset", "reset", "ok", "ok"}, connects: 4, requests: 1, minTime: 80 * time.Millisecond},
 		{name: "launch prepares once", launch: "launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},
 		{name: "seat launch prepares once", launch: "seat launch", bound: 1500, steps: []string{"reset", "ok", "ok"}, connects: 3, requests: 1},

@@ -1,10 +1,10 @@
 # Contributing
 
-Thanks for helping. Keep a change small and about one problem, and include a test or the command and output that shows the change works.
+Thanks for helping. Keep a change small and about one problem, and show the command and output (or Fab job numbers) that prove the change works.
 
 ## Before you start
 
-You need Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel), git, a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). Not tried on Linux ARM64 or an Intel Mac. The [README](README.md#quickstart) and [docs/install.md](docs/install.md) cover using a built release; this page is for building from a checkout.
+You need Linux (x86-64 or ARM64) or macOS (Apple silicon or Intel), Git 2.41 or newer, Python 3, a C compiler, a stable Rust toolchain (tested with 1.100) and Go 1.23 or later (tested with 1.27). Not tried on Linux ARM64 or an Intel Mac. The [README](README.md#quickstart) and [docs/install.md](docs/install.md) cover using a built release; this page is for building from a checkout.
 
 ## Build and install from a checkout
 
@@ -64,7 +64,7 @@ flowchart LR
 | `docs/` | guides for people who use Fleet |
 | `go/kept-client/routes.json`, `go/kept-client/routes-client.json` | the route table: one entry per `fleet` and `fab` command, and the client's projection of it |
 | `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
-| `checks/` | the budgets and settings the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
+| `checks/` | the push scan the Git hooks run (`checks --pushed`), its policy in `settings.json`, and the budgets the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |
 | `scripts/` | the install, release-packing and staging scripts the guides run: `install`, `package-release`, `stage-fleetd` |
 
@@ -106,7 +106,7 @@ Then run your change and note the result in the pull request. `go/README.md` des
 
 - Open a pull request against the default branch, one problem per pull request.
 - Say what was wrong, what you changed and how you tested it. Paste the command you ran and its result.
-- Add a test that fails without your change when that is practical. If you cannot write one, name the command and the output that show the fix.
+- Show the failure before your change and the pass after (with `fab test --patch FILE` inside Fleet, or the command and output outside it). Commit a new test only for money, logins, secrets, lost data, refusals, reverts, releases, or a fault that reached people.
 - Do not commit keys, tokens, personal data or anything under `~/.fleet` or `~/.fab`; those folders belong to one machine.
 - Keep the public guides (`README.md`, `AGENTS.md`, `CONTRIBUTING.md` and the pages in `docs/`) true: if you rename a command or a script, update the page that names it.
 

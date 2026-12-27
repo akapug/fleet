@@ -2,11 +2,13 @@
 //! branch of the project's own remote and nothing else: no folder, no other remote, no option.
 
 use super::{caller_gone, clip, id_of, run_of, Gate, Reply, Run};
-use fleetd_infra::fs::{read_regular, LockGuard};
+use fleetd_infra::fs::{read_regular, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::text::web_links;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The first fetch of a project brings all of it.
@@ -15,6 +17,24 @@ const PLACE: Duration = Duration::from_secs(150);
 const WAIT_MAX_S: u64 = 1500;
 /// `fab job wait --timeout` says with it that the job still runs.
 const STILL_RUNS: i32 = 124;
+/// The end of a log the first red is looked for in.
+const LOG_LINES: &str = "20000";
+const WISH_CHARS: usize = 200;
+const WISHES_A_DAY: usize = 3;
+const DAY_S: i64 = 86_400;
+
+/// Whether every address the owner's page would link in `line` names `host` and nothing else (a port aside): none with a
+/// sign-in, a backslash or anything else before its path. The addresses are the page's own ([web_links]), read in lower case
+/// so that one written in capitals is judged too.
+fn links_name_only(line: &str, host: Option<&str>) -> bool {
+    let low = line.to_ascii_lowercase();
+    web_links(&low).into_iter().all(|link| {
+        let rest = low[link].split_once("//").map_or("", |(_, rest)| rest);
+        let named = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let (name, port) = named.split_once(':').unwrap_or((named, ""));
+        port.bytes().all(|b| b.is_ascii_digit()) && host.is_some_and(|host| name.eq_ignore_ascii_case(host))
+    })
+}
 
 /// A branch name that can be no option, no path out of refs/heads and no refspec.
 pub(super) fn branch(word: &str) -> Result<&str, String> {
@@ -26,6 +46,51 @@ pub(super) fn branch(word: &str) -> Result<&str, String> {
 
 fn job_id(word: &str) -> bool {
     word.strip_prefix("job_").is_some_and(|hex| hex.len() == 24 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+pub(super) fn says_ready(message: &str) -> bool {
+    let mut last: Vec<&str> = Vec::new();
+    for line in message.lines() {
+        if line.trim().is_empty() {
+            last.clear();
+        } else {
+            last.push(line);
+        }
+    }
+    last.iter().any(|line| line.trim() == "Ready: yes")
+}
+
+pub(super) const IDENTITY_SETTING: &str = "identity_guard.allowed_identities";
+
+/// The identity as the push check keys it (checks/pushed_words.go identKey): the name with its spaces collapsed, then
+/// ` <address>`, lowercased, so two spellings that differ only in case or spacing read as one.
+fn ident_key(name: &str, address: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() + &format!(" <{address}>")
+}
+
+/// The declared identities of a project: the project's own settings list, then the host's (`_global`), read the way the push check reads it (checks/pushed_words.go declaredIdentities: `identity_guard.allowed_identities`).
+pub(super) fn declared_identities(global: &Path, project: &str) -> (BTreeSet<String>, Vec<String>) {
+    let layers: Vec<PathBuf> = vec![
+        global.join(".fab").join(project).join("settings.json"),
+        global.join(".fab").join("_global").join("settings.json"),
+    ];
+    for path in layers {
+        let Ok(bytes) = read_regular(&path) else { continue }; // fail-open-allow: no list here, the next layer reads
+        let Ok(doc) = fleetd_infra::json::decode_strict(&bytes) else { continue };
+        let Some(list) = doc.get(IDENTITY_SETTING).and_then(Value::as_array) else { continue };
+        let originals: Vec<String> = list.iter().filter_map(Value::as_str).filter(|w| !w.trim().is_empty()).map(|s| s.trim().to_owned()).collect();
+        let set: BTreeSet<String> = originals.iter()
+            .map(|who| {
+                let (name, rest) = who.split_once('<').unwrap_or((who, ""));
+                let address = rest.split('>').next().unwrap_or("");
+                ident_key(name.trim(), address.trim())
+            })
+            .collect();
+        if !set.is_empty() {
+            return (set, originals);
+        }
+    }
+    (BTreeSet::new(), Vec::new())
 }
 
 impl Gate {
@@ -100,7 +165,7 @@ impl Gate {
         let mut file = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.base.with_extension("jobs")) // fail-open-allow: an append, never a read
             .map_err(|e| format!("{job} runs, and was not noted as yours ({e})"))?;
         file.write_all(format!("{job} {name} {commit}\n").as_bytes()).map_err(|e| format!("{job} runs, and was not noted as yours ({e})"))?;
-        Ok(Reply::said(0, format!("{job}  {name} at {commit}\njob wait {job}: stays to its end. job log {job}: what it printed.\n")))
+        Ok(Reply::said(0, format!("{job}  {name} at {commit}\njob wait {job}: stays to its end. job log {job}: what it printed. job stop {job}: ends it.\n")))
     }
 
     fn own_job<'a>(&self, job: &'a str) -> Result<&'a str, String> {
@@ -113,19 +178,73 @@ impl Gate {
         let run = |argv: &[&str]| self.run(&run_of(argv)).map(|(code, out, err)| Reply { err, ..Reply::said(code, out) });
         match words {
             ["status", job] => run(&["fab", "job", "state", self.own_job(job)?]),
+            ["stop", job] => self.job_stop(job),
             ["log", job] => run(&["fab", "log", self.own_job(job)?, "-n", "200"]),
             ["log", job, n] if n.parse::<u16>().is_ok_and(|n| (1..=2000).contains(&n)) => run(&["fab", "log", self.own_job(job)?, "-n", n]),
-            ["wait", job] => self.job_wait(self.own_job(job)?, WAIT_MAX_S),
-            ["wait", job, secs] => {
-                let secs = secs.parse::<u64>().ok().filter(|s| (1..=WAIT_MAX_S).contains(s)).ok_or(format!("SECS is 1 to {WAIT_MAX_S}"))?;
-                self.job_wait(self.own_job(job)?, secs)
+            ["wait", job, more @ ..] if more.len() <= 1 || matches!(more, [_, "--full"]) => {
+                let full = more.last() == Some(&"--full");
+                let secs = match &more[..more.len() - usize::from(full)] {
+                    [] => WAIT_MAX_S,
+                    [secs, ..] => secs.parse::<u64>().ok().filter(|s| (1..=WAIT_MAX_S).contains(s)).ok_or(format!("SECS is 1 to {WAIT_MAX_S}"))?,
+                };
+                self.job_wait(self.own_job(job)?, secs, full)
             }
-            _ => Err("job status JOB | job wait JOB [SECS] | job log JOB [LINES, at most 2000]".into()),
+            _ => Err("job status JOB | job wait JOB [SECS] [--full] | job log JOB [LINES, at most 2000] | job stop JOB".into()),
         }
     }
 
+    /// `job stop JOB`: only a job this door noted for this seat as it submitted it, and whose record in fab names this seat too.
+    /// Both were written here (the gate's own note, and the seat name fab got from the gate), so no word of the caller counts. The
+    /// note alone is not enough: fab may answer a `test` with an earlier green job of another seat, and that id is noted too.
+    fn job_stop(&self, job: &str) -> Result<Reply, String> {
+        let nobody_elses = |why: String| format!("{why}; a seat stops only what it started itself, and any other job is stopped by who started it or by who runs this fleet");
+        let job = self.own_job(job).map_err(nobody_elses)?;
+        let (code, out, err) = self.run(&run_of(&["fab", "job", "get", job]))?;
+        let record: Value = serde_json::from_str(&out).unwrap_or_default();
+        if code != 0 || record["job_id"] != job {
+            return Ok(Reply { err: format!("{err}\n{job} was not stopped: its record did not read\n"), ..Reply::said(code.max(1), String::new()) });
+        }
+        if record["serves"]["seat"] != self.seat.as_str() {
+            return Err(nobody_elses(format!("{job} is no job this seat started")));
+        }
+        if record["terminal"] == true {
+            return Ok(Reply::said(0, format!("nothing to stop, it has ended: {}", self.job_line(job, &record))));
+        }
+        let (code, out, err) = self.run(&run_of(&["fab", "job", "cancel", job, "--reason", &format!("{} stopped its own job", self.seat)]))?;
+        Ok(match out.trim() {
+            _ if code != 0 => Reply { err, ..Reply::said(code, String::new()) },
+            "CANCELLED" => Reply::said(0, format!("{job} is stopped\n")),
+            "CANCEL_REQUESTED" => Reply::said(0, format!("{job} is being stopped; job wait {job} says when it has ended\n")),
+            state => Reply::said(0, format!("nothing to stop, {job} had just ended: {state}\n")),
+        })
+    }
+
+    /// The end of a job in one line: its result, its seconds, the first test it names as failed, and where the rest is.
+    fn job_line(&self, job: &str, record: &Value) -> String {
+        let state = record["state"].as_str().unwrap_or("UNKNOWN");
+        let mut line = format!("{job} {state}");
+        if let Some(exit) = record["exit_code"].as_i64().filter(|exit| *exit > 0) {
+            line += &format!(" (exit {exit})");
+        }
+        let began = record["attempts"].as_array().and_then(|all| all.last()).and_then(|last| last["started_ms"].as_u64()).or(record["created_ms"].as_u64());
+        if let (Some(began), Some(ended)) = (began, record["finished_ms"].as_u64()) {
+            line += &format!(" in {} s", ended.saturating_sub(began).div_ceil(1000));
+        }
+        let red = if state == "SUCCEEDED" { None } else { self.first_red(job) };
+        let why = red.map(|name| format!("first red: {name}")).or_else(|| record["reason"].as_str().filter(|why| !why.is_empty()).map(str::to_owned));
+        for more in [record["test_summary"].as_str().map(str::to_owned), why].into_iter().flatten() {
+            line += &format!("; {}", more.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>());
+        }
+        format!("{line}; its log: job log {job}; its record: job wait {job} --full\n")
+    }
+
+    fn first_red(&self, job: &str) -> Option<String> {
+        let (_, log, _) = self.run(&run_of(&["fab", "log", job, "-n", LOG_LINES])).ok()?;
+        log.lines().find_map(|line| fleetd_infra::text::failed_test(line.trim())).map(str::to_owned)
+    }
+
     /// Asked in short waits, so it ends soon after its caller does or when the guest is let out.
-    fn job_wait(&self, job: &str, secs: u64) -> Result<Reply, String> {
+    fn job_wait(&self, job: &str, secs: u64, full: bool) -> Result<Reply, String> {
         let start = Instant::now();
         let gate = self.base.with_extension("json");
         loop {
@@ -137,10 +256,83 @@ impl Gate {
             if !gate.is_file() {
                 return Err("this seat is not let in here".into());
             }
-            if code != STILL_RUNS || left <= 20 || caller_gone() {
-                return Ok(Reply { err, ..Reply::said(code, out) });
+            if code == STILL_RUNS {
+                if left <= 20 || caller_gone() {
+                    return Ok(Reply { err: format!("{job} still runs; job wait {job} goes on, job stop {job} ends it\n"), ..Reply::said(code, String::new()) });
+                }
+                continue;
             }
+            // An answer that is no record says why, and goes out as it is.
+            let record = serde_json::from_str::<Value>(&out).ok().filter(|record| !full && record["job_id"] == job);
+            return Ok(match record {
+                Some(record) => Reply::said(code, self.job_line(job, &record)),
+                None => Reply { err, ..Reply::said(code, out) },
+            });
         }
+    }
+
+    /// `wish`: one line of the member's words becomes an ordinary ask on the owner's page, filed as this seat. What to do, where,
+    /// and what follows if nothing is done are the door's words, never the member's. An ask wakes no agent and sends no phone push.
+    /// Three a day a seat, counted beside the gate file.
+    pub(super) fn wish(&self, stdin: &mut dyn std::io::Read) -> Result<Reply, String> {
+        let body = super::text(stdin)?;
+        let line = super::undashed(&body)?;
+        if line.chars().any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+            return Err("a wish is one line of plain text, with no control character".into());
+        }
+        if line.chars().count() > WISH_CHARS {
+            return Err(format!("a wish is at most {WISH_CHARS} characters ({} given)", line.chars().count()));
+        }
+        // The computer the fleet keeps for this seat, by the gate file: the only host a link may name, and the card's place.
+        let node = crate::duty::gate_node(&self.global, &[&self.seat]).ok().flatten(); // fail-open-allow: unread names no computer, so no link passes
+        if !links_name_only(line, node.as_deref()) {
+            return Err(match &node {
+                Some(node) => format!("the only link a wish may hold is one to your own computer, http://{node}/... or https://{node}/..."),
+                None => "a wish holds no link: the fleet keeps no name for your computer".into(),
+            });
+        }
+        let path = self.base.with_extension("wishes");
+        let _held = LockGuard::exclusive_until(&self.base.with_extension("wishes.lock"), Instant::now() + super::LIMIT, Duration::from_millis(50))
+            .map_err(|e| self.count_unread(format!("the count of wishes did not lock ({e})")))?;
+        let had = match read_regular(&path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(self.count_unread(format!("{} did not read ({e})", path.display()))),
+        };
+        let now = fleetd_infra::time::now_epoch() as i64;
+        let mut today: Vec<i64> = had.split_whitespace().filter_map(|at| at.parse().ok()).filter(|at| now - at < DAY_S).collect();
+        if today.len() >= WISHES_A_DAY {
+            let again = today.iter().min().map_or(now, |first| first + DAY_S);
+            return Err(format!("{WISHES_A_DAY} wishes a day, and yours are used; you may ask again at {}", fleetd_infra::time::epoch_ts(again)));
+        }
+        today.push(now);
+        let count = |times: &str| {
+            replace_atomic(&path, times.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| self.count_unread(format!("{} was not kept ({e})", path.display())))
+        };
+        // Counted before it is filed: a count that cannot be kept files nothing.
+        count(&today.iter().map(|at| format!("{at}\n")).collect::<String>())?;
+        let place = node.as_deref().unwrap_or("another computer");
+        let (code, out, err) = self.run(&run_of(&["fleet", "asks", "add", line, "--needs", "your own look", "--do", "look at it",
+            "--where", place, "--takes", "a minute", "--if-not", "nothing happens", "--source", &self.seat]))?;
+        // Fleet's other words here quote what the owner said before: none of them leaves this computer but a refusal's.
+        let Some(id) = out.lines().find_map(|l| l.strip_prefix("ask ")?.split_once(" open: ").map(|(id, _)| id)).filter(|_| code == 0) else {
+            count(&had)?;
+            // Fleet's own refusal names rows and ways of this computer; the one a wish can meet is a command to be typed.
+            let why = if err.contains("fleet asks: REFUSED") { "a wish asks him to look, never to run a command: say it in plain words" } else { "ask who runs this fleet" };
+            return Err(format!("the wish was not filed; {why}"));
+        };
+        Ok(Reply::said(0, format!("on the owner's page as ask {id}; {} more today\n", WISHES_A_DAY - today.len())))
+    }
+
+    /// The far computer is told only that its count failed; why, with this computer's paths, goes into the call log here.
+    fn count_unread(&self, why: String) -> String {
+        let line = serde_json::json!({"at": fleetd_infra::time::now_epoch() as i64, "call": ["wish"], "exit": super::REFUSED, "why": why});
+        let noted = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(self.base.with_extension("log")) // fail-open-allow: an append, never a read
+            .and_then(|mut log| log.write_all(format!("{line}\n").as_bytes()));
+        if noted.is_err() {
+            return "your count of today's wishes is not readable, and why was not noted; ask who runs this fleet".into();
+        }
+        "your count of today's wishes is not readable; ask who runs this fleet".into()
     }
 
     /// `land BRANCH`: asks the project's lead to take the branch in, in one row of the project's room. Nothing is merged or pushed here.
@@ -158,8 +350,9 @@ impl Gate {
             None => crate::duty::project_lead(&self.global, &self.project)?.ok_or_else(|| format!("{} has no lead to ask; who runs this fleet names one", self.project))?,
         };
         let (clone, commit) = self.fetched(name)?;
+        self.authors_of(&clone, &commit)?;
         let (_, words) = self.git(&clone, &["log", "-1", "--format=%B", &commit], super::LIMIT)?;
-        if words.lines().rfind(|l| !l.trim().is_empty()).map(str::trim) != Some("Ready: yes") {
+        if !says_ready(&words) {
             return Err(format!("the last commit of {name} ({commit}) does not end with the line \"Ready: yes\"; add it when the branch is ready"));
         }
         if let Some(asked) = self.asked(&commit) {
@@ -184,5 +377,44 @@ impl Gate {
         String::from_utf8_lossy(&rows).lines().filter(|l| l.contains(commit)).filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .find(|row| row["from"].as_str() == Some(&self.seat) && row["text"].as_str().is_some_and(|t| t.contains(" is ready to go in ")))
             .map(|row| id_of(&row).to_owned())
+    }
+
+    fn authors_of(&self, clone: &std::path::Path, commit: &str) -> Result<(), String> {
+        let (keys, originals) = declared_identities(&self.global, &self.project);
+        if keys.is_empty() {
+            return Ok(()); // fail-open-allow: a project that declares no identity is not judged on one
+        }
+        let trunk = match self.trunk_of(clone) {
+            Ok(trunk) => trunk,
+            Err(_) => return Ok(()), // fail-open-allow: no trunk to read against, the check leaves the branch out
+        };
+        let (_, said) = self.git(clone, &["log", "--format=%an%x00%ae", &format!("{trunk}..{commit}")], super::LIMIT)?;
+        for line in said.lines() {
+            let (name, address) = line.split_once('\0').unwrap_or((line, ""));
+            if !keys.contains(&ident_key(name, address)) {
+                // The two lines carry the project's own declared identity in its original spelling, never the offender's.
+                let (declared_name, declared_address) = originals.first().map(|who| who.split_once('<').unwrap_or((who, "")))
+                    .map(|(name, rest)| (name.trim().to_owned(), rest.trim_end_matches('>').trim().to_owned()))
+                    .unwrap_or_default();
+                return Err(format!("the commit {commit} was made by {} <{address}>, which {} does not declare; make the commit again under the identity the project declares (the last one with git commit --amend --reset-author):\ngit config user.name {declared_name}\ngit config user.email {declared_address}", name.trim(), self.project));
+            }
+        }
+        Ok(())
+    }
+
+    /// The project's trunk in the clone: fetched from its own remote, as [pull](super::pull::Gate::pull) reads it.
+    fn trunk_of(&self, clone: &std::path::Path) -> Result<String, String> {
+        let name = match self.git(self.cwd.as_ref(), &["config", "--get", "fab.trunkRef"], super::LIMIT)?.1.strip_prefix("refs/heads/") {
+            Some(name) => Some(name.to_owned()),
+            None => {
+                let said = self.git(clone, &["ls-remote", "--symref", "origin", "HEAD"], super::LIMIT)?.1;
+                said.lines().find_map(|l| l.strip_prefix("ref: refs/heads/")?.strip_suffix("\tHEAD")).map(str::to_owned)
+            },
+        };
+        let name = branch(name.as_deref().ok_or("the project's remote names no trunk; name a branch")?)?.to_owned();
+        if self.git(clone, &["fetch", "-q", "--no-tags", "--no-recurse-submodules", "origin", &format!("+refs/heads/{name}:refs/remotes/origin/{name}")], FETCH)?.0 != 0 {
+            return Err(format!("no trunk {name} came from the project's remote"));
+        }
+        Ok(format!("refs/remotes/origin/{name}"))
     }
 }

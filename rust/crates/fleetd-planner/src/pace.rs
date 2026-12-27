@@ -684,9 +684,16 @@ impl Census {
     }
 }
 
+/// Cached death scan state for one builder transcript. A replacement can preserve size and mtime.
+struct SeenLane {
+    stamp: fleetd_infra::filecache::FileStamp,
+    probe: Option<fleetd_infra::filecache::AppendProbe>,
+    died: Option<(f64, u64)>, // time and first byte of the error record
+}
+
 #[derive(Default)]
 struct Lanes {
-    seen: std::collections::HashMap<PathBuf, (i128, u64, Option<f64>)>,
+    seen: std::collections::HashMap<PathBuf, SeenLane>,
 }
 
 impl Lanes {
@@ -727,23 +734,20 @@ impl Lanes {
                 if now - mtime >= age_cap {
                     continue;
                 }
-                let stamp = (i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec()), st.size());
+                let stamp = fleetd_infra::filecache::FileStamp::from_meta(&st);
                 kept.insert(path.clone());
                 let died = match self.seen.get(&path) {
-                    Some(held) if (held.0, held.1) == stamp => held.2,
-                    _ => {
-                        let read = std::fs::canonicalize(&path).and_then(|real| fleetd_infra::fs::read_no_follow(&real, k.tail_bytes, true));
-                        let Ok((bytes, cut)) = read else {
+                    Some(held) if held.stamp == stamp => held.died,
+                    prev => {
+                        let Ok(seen) = read_lane_death(&path, stamp, prev, k) else {
                             return (None, Vec::new());
                         };
-                        let text = String::from_utf8_lossy(&bytes);
-                        let lines: Vec<&str> = text.split('\n').skip(usize::from(cut)).collect();
-                        let died = death(&lines, &k.death_marks);
-                        self.seen.insert(path, (stamp.0, stamp.1, died));
+                        let died = seen.died;
+                        self.seen.insert(path, seen);
                         died
                     }
                 };
-                deaths.extend(died);
+                deaths.extend(died.map(|(at, _)| at));
             }
         }
         self.seen.retain(|p, _| !p.starts_with(&base) || kept.contains(p));
@@ -751,14 +755,57 @@ impl Lanes {
     }
 }
 
-fn death(lines: &[&str], marks: &[String]) -> Option<f64> {
-    let last = lines
-        .iter()
-        .rev()
-        .filter_map(|l| fleetd_infra::json::decode::<Value>(l.as_bytes()).ok())
-        .find(|r| matches!(r.get("type").and_then(Value::as_str), Some("assistant" | "user")))?;
+fn read_lane_death(
+    path: &Path,
+    stamp: fleetd_infra::filecache::FileStamp,
+    prev: Option<&SeenLane>,
+    k: &Knobs,
+) -> std::io::Result<SeenLane> {
+    use fleetd_infra::filecache::{AppendProbe, FileStamp};
+    let real = std::fs::canonicalize(path)?;
+    let mut file = fleetd_infra::fs::open_no_follow(&real, std::fs::OpenOptions::new().read(true), true)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let post_stamp = FileStamp::from_meta(&meta);
+    let len = post_stamp.len;
+
+    let begin = len.saturating_sub(k.tail_bytes);
+    // A cold scan skips the line touching a nonzero cut, even at a line boundary.
+    let visible = |offset| begin == 0 || offset > begin;
+    let append = prev.and_then(|held| {
+        let probe = held.probe.as_ref()?;
+        (visible(probe.read_to) && probe.prefix_matches(&mut file, post_stamp))
+            .then_some((probe.read_to, held.died.filter(|&(_, start)| visible(start))))
+    });
+    let (start, previous) = append.unwrap_or((begin, None));
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    (&mut file).take(len - start).read_to_end(&mut bytes)?;
+    let died = death_verdict(&bytes, start, &k.death_marks).unwrap_or(previous)
+        .filter(|&(_, offset)| visible(offset));
+    // A partial last row can change its verdict when completed. Never carry it forward as settled.
+    let probe = if bytes.last() == Some(&b'\n') && bytes.len() as u64 == len - start {
+        AppendProbe::capture(&mut file, post_stamp, len).ok()
+    } else {
+        None
+    };
+    Ok(SeenLane { stamp, probe, died })
+}
+
+/// The newest assistant or user record supersedes any previous verdict. Count bytes, not
+/// decoded characters, to keep the record's offset comparable with the next tail cut.
+fn death_verdict(bytes: &[u8], start: u64, marks: &[String]) -> Option<Option<(f64, u64)>> {
+    let mut offset = start + bytes.len() as u64;
+    let (last, offset) = bytes.rsplit(|&b| b == b'\n').find_map(|line| {
+        let at = offset - line.len() as u64;
+        offset = at.saturating_sub(1);
+        let row = fleetd_infra::json::decode::<Value>(String::from_utf8_lossy(line).as_bytes()).ok()?;
+        matches!(row.get("type").and_then(Value::as_str), Some("assistant" | "user")).then_some((row, at))
+    })?;
     if last["type"] != "assistant" || !truthy(last.get("isApiErrorMessage")) {
-        return None;
+        return Some(None);
     }
     let content = &last["message"]["content"];
     let text = match content {
@@ -766,9 +813,10 @@ fn death(lines: &[&str], marks: &[String]) -> Option<f64> {
         other => py_str(other),
     };
     if !marks.iter().any(|m| text.contains(m.as_str())) {
-        return None;
+        return Some(None);
     }
-    last.get("timestamp").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64)
+    Some(last.get("timestamp").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc)
+        .map(|ts| (ts.as_unix_f64(), offset)))
 }
 
 /// What a round reads besides the shelf: the register's records by seat, or why the register did not read.
@@ -1642,5 +1690,78 @@ mod tests {
         let delta = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
         assert!(delta < 4096, "20 warm Census::fresh calls on settled 16 KiB memo must hit filecache (< 4 KiB), read {delta} B");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: Lanes::read re-reads subagent_cap.tail_bytes (64+ KiB) of every active subagent transcript on
+    /// every planner-resident round whenever a single line appends (1.44 MiB/round = 0.13 MiB/s steady live).
+    #[test]
+    fn lanes_read_appends_incrementally_without_rereading_tail_bytes() {
+        use std::io::Write as _;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-pace-lanes-inc-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sess_dir = dir.join("sess-1");
+        let sub_dir = sess_dir.join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let main_transcript = dir.join("sess-1.jsonl");
+        std::fs::write(&main_transcript, "{}\n").unwrap();
+        let sub = sub_dir.join("agent-sub1.jsonl");
+        let pad = "a".repeat(1000);
+        {
+            let mut body = String::new();
+            for i in 0..160 {
+                body.push_str(&json!({"type": "assistant", "timestamp": "2026-12-25T00:00:00Z", "message": {"content": format!("ok {i} {pad}")}}).to_string());
+                body.push('\n');
+            }
+            std::fs::write(&sub, body).unwrap();
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() + 5.0;
+        let mut k = Knobs::of(&dir, &Settings::empty());
+        k.death_marks = vec!["rate limit reached".into()];
+        let mut lanes = Lanes::default();
+        let main_s = main_transcript.to_str().unwrap();
+
+        let (r0, d0) = lanes.read(Some(1), Some(main_s), now, &k);
+        assert_eq!(r0, Some(1));
+        assert!(d0.is_empty());
+
+        let append_row = |row: Value| {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.append(true);
+            let mut f = fleetd_infra::fs::open_no_follow(&sub, &mut opts, false).unwrap();
+            writeln!(f, "{row}").unwrap();
+        };
+
+        // Append 1 normal assistant line (~120 B): must read incrementally (< 8 KiB, not 64 KiB tail_bytes).
+        append_row(json!({"type": "assistant", "timestamp": "2026-12-25T00:01:00Z", "message": {"content": "still working"}}));
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let (r1, d1) = lanes.read(Some(1), Some(main_s), now, &k);
+        let delta1 = fleetd_infra::proc::thread_read_delta(mark).expect("/proc/thread-self/io rchar");
+        assert_eq!(r1, Some(1));
+        assert!(d1.is_empty());
+
+        // Append a rate-limit death record: must still detect death incrementally.
+        append_row(json!({"type": "assistant", "isApiErrorMessage": true, "timestamp": "2026-12-25T00:02:00Z", "message": {"content": "rate limit reached"}}));
+        let mark2 = fleetd_infra::proc::thread_read_mark();
+        let (_, d2) = lanes.read(Some(1), Some(main_s), now, &k);
+        let delta2 = fleetd_infra::proc::thread_read_delta(mark2).expect("/proc/thread-self/io rchar");
+        assert_eq!(d2.len(), 1, "appended rate-limit death must be detected");
+
+        // Append a non-assistant/user progress line: must preserve previous death verdict.
+        append_row(json!({"type": "progress", "timestamp": "2026-12-25T00:02:01Z"}));
+        let (_, d3) = lanes.read(Some(1), Some(main_s), now, &k);
+        assert_eq!(d3.len(), 1, "progress record must not clear death verdict");
+
+        // No single append fills the window, but together they push the error out of it.
+        for _ in 0..2 {
+            append_row(json!({"type": "progress", "text": "x".repeat(k.tail_bytes as usize / 2)}));
+            let warm = lanes.read(Some(1), Some(main_s), now, &k);
+            let cold = Lanes::default().read(Some(1), Some(main_s), now, &k);
+            assert_eq!(warm, cold, "a cached error cannot outlive the transcript tail");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(delta1 < 8 * 1024, "append to 170 KiB subagent transcript read {delta1} B (expected < 8 KiB)");
+        assert!(delta2 < 8 * 1024, "death append read {delta2} B (expected < 8 KiB)");
     }
 }

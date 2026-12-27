@@ -196,6 +196,29 @@ const tailSectionOf = (text: string) => {
   return (end >= 0 ? text.slice(start + 1, end) : text.slice(start + 1)).trimEnd()
 }
 
+/** A working-tail item with its event's id (powercompact render.rs `mark_tail`): only a seat whose profile sizes the list has them. */
+const MARKED_ITEM = /^  - \[(\S+) (\S+) (\S+)\]: /
+const CLIPPED = /\n\.\.\. \[clipped \d+ bytes\]$/
+
+/**
+ * `text` without the working-tail items whose event stands whole in `kept`, the turns core keeps beside the carry: a call's
+ * result by its id, the seat's own words by the words. What does not stand there stays, and so does all that has no id.
+ */
+export const unrepeated = (text: string, kept: readonly SessionMessage[]) => {
+  const tail = tailSectionOf(text)
+  const [head = '', ...items] = tail.split(/\n(?=  - \[\S+ \S+(?: \S+)?\]: )/)
+  if (!items.some((item) => MARKED_ITEM.test(item))) return text
+  const ids = new Set(kept.flatMap((m) => (m.toolResults ?? []).map((r) => r.tool_use_id)))
+  const said = kept.filter((m) => m.role === 'assistant').map((m) => m.text)
+  const left = items.filter((item) => {
+    const match = MARKED_ITEM.exec(item)
+    if (!match) return true
+    const words = item.replace(MARKED_ITEM, '').replace(CLIPPED, '').trim()
+    return !ids.has(match[3]!) && !(item.startsWith('  - [assistant ') && said.some((s) => s.trim() === words || (words.length > 40 && s.includes(words))))
+  }).map((item) => item.replace(MARKED_ITEM, '  - [$1 $2]: '))
+  return text.replace(`\n${tail}`, () => (left.length ? `\n${[head, ...left].join('\n')}` : ''))
+}
+
 /** An owner word's reply mark (powercompact replies.rs), after its id and time. */
 const REPLY_MARK = /^(  - \[\S+ [^\]\n]*\]) \[(?:answered [^\]\n]*|no reply seen|reply unknown)\]/
 
@@ -436,7 +459,7 @@ async function carried(
   let miss: string | undefined
   try {
     const raw = await $.fs.read(path)
-    const text = typeof raw === 'string' ? raw.trimEnd() : ''
+    const text = typeof raw === 'string' ? unrepeated(raw.trimEnd(), result.messages) : ''
     if (text === '') miss = 'empty carry file'
     else if (carryBudget < 1000) miss = `no room: ${room} tokens past ${FREE_PCT}% of ${limit.tokens} free and core's ${coreAfter}`
     else {

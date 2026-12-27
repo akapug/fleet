@@ -14,12 +14,6 @@ const SHIPPED_BRACKETS: &str = include_str!("tuning_brackets.json");
 const NO_READING_RC: i32 = 3;
 const STRICT: &str = "strict";
 const LOOSE: &str = "loose";
-const DEFAULT_OVERLAY: &str = "tuning-brackets.json";
-const DEFAULT_INCIDENT_FILE: &str = "{global}/incident-status.json";
-const DEFAULT_MAX_AGE_S: f64 = 3600.0;
-const DEFAULT_WINDOW_S: f64 = 21600.0;
-const DEFAULT_OVER: i64 = 5;
-const DEFAULT_RETAIN_DAYS: i64 = 29;
 
 pub const USAGE: &str = concat!(
     "usage: fleet tuning [--json] [--dry]\n",
@@ -206,21 +200,27 @@ struct PassReport {
 
 fn load_settings(fleet: &Product) -> SettingsCfg {
     let get = |k: &str| fleet.lookup(k, None).map(|(v, _)| v);
-    let str_k = |k: &str, def: &str| {
+    let str_k = |k: &str| {
         get(k)
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| def.to_string())
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text(k))
     };
-    let num_k = |k: &str, def: f64| get(k).and_then(|v| py_to_num(&v)).map_or(def, Num::as_f64);
-    let retain = num_k("friction.retain_days", DEFAULT_RETAIN_DAYS as f64) as i64;
+    let num_k = |k: &str| {
+        get(k)
+            .and_then(|v| py_to_num(&v))
+            .map_or_else(|| fleetd_infra::settings_read::fleet_default_f64(k), Num::as_f64)
+    };
+    let retain = num_k("friction.retain_days") as i64;
     SettingsCfg {
-        enabled: get("tuning.enabled").and_then(|v| sval::as_bool(&v)).unwrap_or(true),
-        overlay_file: str_k("tuning.overlay_file", DEFAULT_OVERLAY),
-        incident_state_file: str_k("tuning.incident_state_file", DEFAULT_INCIDENT_FILE),
-        sensor_max_age_s: num_k("tuning.sensor_max_age_s", DEFAULT_MAX_AGE_S),
-        sensor_window_s: num_k("tuning.sensor_window_s", DEFAULT_WINDOW_S),
-        sensor_over: num_k("tuning.sensor_over", DEFAULT_OVER as f64) as i64,
-        retain_days: if retain > 0 { retain } else { DEFAULT_RETAIN_DAYS },
+        enabled: get("tuning.enabled")
+            .and_then(|v| sval::as_bool(&v))
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("tuning.enabled")),
+        overlay_file: str_k("tuning.overlay_file"),
+        incident_state_file: str_k("tuning.incident_state_file"),
+        sensor_max_age_s: num_k("tuning.sensor_max_age_s"),
+        sensor_window_s: num_k("tuning.sensor_window_s"),
+        sensor_over: num_k("tuning.sensor_over") as i64,
+        retain_days: if retain > 0 { retain } else { fleetd_infra::settings_read::fleet_default_i64("friction.retain_days") },
     }
 }
 

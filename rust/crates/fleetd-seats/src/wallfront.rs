@@ -9,12 +9,14 @@ use crate::lifecycle::{read_freeze, FreezeRecord, FREEZE_RECORD_DIR};
 use crate::record::enter_custody;
 use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::json::{decode, encode};
+use fleetd_infra::release_estate;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -68,12 +70,17 @@ impl FrontSpec {
             Some(v) => v.as_f64().filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         }
     }
+    fn follow_deadline(&self, now: Instant) -> Option<Instant> {
+        let every = self.follow_s();
+        if every <= 0.0 { return None; }
+        now.checked_add(safe_duration_secs(every, 0.0, MAX_DURATION_S))
+    }
     fn follow_spread_s(&self) -> f64 { self.s_f64("proxy.freeze_front_follow_spread_s", 600.0) }
-    fn artifact_root(&self) -> Option<PathBuf> {
-        let raw = self.settings.get(crate::seathooks::ARTIFACT_ROOT_KEY).and_then(Value::as_str)?.trim();
-        if raw.is_empty() { return None; }
-        let p = if raw.starts_with('/') { PathBuf::from(raw) } else { self.global_dir().join(raw) };
-        Some(p)
+    fn estate_root(&self) -> PathBuf {
+        let global = self.global_dir();
+        let file = crate::duty::read_settings_cached(&global).unwrap_or_default();
+        let word = crate::duty::fleet_setting(&file, release_estate::ESTATE_ROOT_KEY, &global).unwrap_or_default();
+        release_estate::expand(word.as_str().unwrap_or_default(), &global)
     }
     pub fn freeze_record_dir(&self) -> String { self.s_str("proxy.freeze_record_dir", FREEZE_RECORD_DIR) }
     pub fn knobs(&self) -> crate::freezer::Knobs {
@@ -447,29 +454,60 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Run every front's follow check once, recording the first decision it makes.
-fn look_follow(fronts: &[Arc<Front>], flag: &Mutex<Option<String>>) {
+/// Accept is fenced, but the kernel still admits connects. Check the whole backlog after the slow
+/// release reads, and close here rather than leaving the sockets open until CLI shutdown.
+fn close_if_quiet(sockets: &mut [MutexGuard<'_, Option<TcpListener>>]) -> bool {
+    // An accept loop that already exited has no backlog. Its active handlers still count in idle().
+    let fds: Vec<_> = sockets.iter().filter_map(|s| s.as_ref().map(AsRawFd::as_raw_fd)).collect();
+    if !matches!(fleetd_infra::wait::readable(&fds, Some(Duration::ZERO)), Ok(ready) if ready.is_empty()) { return false; }
+    for socket in sockets { socket.take(); }
+    true
+}
+
+#[derive(Default)]
+struct Follow {
+    checking: Mutex<()>,
+    pending: std::sync::OnceLock<String>,
+}
+
+/// A concurrent tick must see the decision, not just the next deadline stamped before drift reads.
+/// Only other checks wait here. Accept and registration continue until the final membership check.
+fn look_follow(fronts: &[Arc<Front>], listeners: &Mutex<BTreeMap<PathBuf, ListenerEntry>>, follow: &Follow) {
+    let _check = lock_unpoison(&follow.checking);
+    if follow.pending.get().is_some() { return; }
+    let mut candidate = None;
     for f in fronts {
         let looked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f.follow_check()));
         match looked {
-            Ok(Some(live)) => { *lock_unpoison(flag) = Some(live); break; }
-            Ok(None) => {}
+            Ok(Some(live)) if candidate.is_none() => candidate = Some((f, live)),
+            Ok(_) => {}
             Err(_) => eprintln!("wallfront: a follow check failed; this front stays on its release"),
         }
     }
+    let Some((f, live)) = candidate else { return; };
+    let current = lock_unpoison(listeners);
+    if !current.get(&f.spec.route).is_some_and(|e| Arc::ptr_eq(&e.front, f)) { return; }
+    // Follow replaces the whole process. Fence nonblocking accept + count through the last idle
+    // check and stop, including listeners added since the tick took its snapshot.
+    let mut sockets: Vec<_> = current.values().map(|e| lock_unpoison(&e.listener)).collect();
+    let now = f.clock.monotonic();
+    if !current.values().all(|e| e.front.first_follow.is_some_and(|at| now >= at) && e.front.idle()) { return; }
+    if !close_if_quiet(&mut sockets) { return; }
+    for e in current.values() {
+        e.stop.store(true, Ordering::Release);
+        e.front.gate.1.notify_all();
+    }
+    let _ = follow.pending.set(live);
 }
 
-fn drift(artifact_root: &Path, here: &Path) -> Option<String> {
-    let real_here = fs::canonicalize(here).unwrap_or_else(|_| here.to_path_buf());
-    let real_root = fs::canonicalize(artifact_root).unwrap_or_else(|_| artifact_root.to_path_buf());
-    // This code must run from a release directly under `<root>/releases` (the door's live link names one).
-    let releases = real_root.join("releases");
-    let real_releases = fs::canonicalize(&releases).unwrap_or_else(|_| releases.clone());
-    if real_here.parent()? != real_releases.as_path() { return None; }
-    // The live link is `<root>/front`; resolve it and take the release name it names.
-    let link = real_root.join("front");
-    let resolved = fs::canonicalize(&link).ok()?;
-    if resolved.parent()? != real_releases.as_path() { return None; }
+fn drift(estate_root: &Path, here: &Path) -> Option<String> {
+    let real_here = fs::canonicalize(here).ok()?;
+    let real_estate = fs::canonicalize(estate_root).ok()?;
+    // This code must run from a release directly under `<estate>/releases` (the door's live link names one).
+    let releases = real_estate.join(release_estate::RELEASES_DIR);
+    if releases.is_dir() && real_here.parent()? != releases.as_path() { return None; }
+    let resolved = fs::canonicalize(real_estate.join(release_estate::LIVE_LINK)).ok()?;
+    if resolved.is_dir() && resolved.parent()? != releases.as_path() { return None; }
     let live = resolved.file_name()?.to_string_lossy().to_string();
     let here_name = real_here.file_name()?.to_string_lossy().to_string();
     (live != here_name).then_some(live)
@@ -712,7 +750,9 @@ struct Front {
     owing: Mutex<crate::walldoor::Owing>,
     stop: Arc<AtomicBool>,
     connections: Arc<AtomicIsize>,
-    /// When this front may next run its follow check, as a monotonic instant.
+    /// Maintenance runs beside accept, not on it. Give every new listener a full interval before
+    /// even a sibling's check can retire it. None is off or an unrepresentable deadline.
+    first_follow: Option<Instant>,
     follow_at: Mutex<Option<Instant>>,
 }
 
@@ -756,7 +796,8 @@ impl Front {
                 forget_owed(&owed_path);
             }
         }
-        Ok(Self { spec, hold_path, owed_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop, connections: Arc::new(AtomicIsize::new(0)), follow_at: Mutex::new(None) })
+        let first_follow = spec.follow_deadline(clock.monotonic());
+        Ok(Self { spec, hold_path, owed_path, clock, freezer, headroom, waker, pager, gate: (Mutex::new(state), Condvar::new()), custody: Mutex::new(()), owing: Mutex::new(owing), stop, connections: Arc::new(AtomicIsize::new(0)), first_follow, follow_at: Mutex::new(first_follow) })
     }
 
     fn owe_wall(&self, reset_at: f64, now: f64) {
@@ -1079,25 +1120,20 @@ impl Front {
         self.gate.1.notify_all();
     }
 
-    /// Returns the live release's name when the front should follow (and stops its listener); the CLI loop observes it
-    /// and leaves with [`FOLLOW_EXIT`]. A decision is a value, not an exit, so a test reads it without killing itself.
+    /// A candidate only: the manager checks all listeners again after the link reads.
     fn follow_check(&self) -> Option<String> {
-        let every = self.spec.follow_s();
-        if every <= 0.0 { return None; }
-        let now = Instant::now();
+        let now = self.clock.monotonic();
         {
+            // Stamp the next due time before checking idle: even a busy check costs one interval.
             let mut at = lock_unpoison(&self.follow_at);
-            if at.is_some_and(|last| now < last) { return None; }
-            *at = Some(now + Duration::from_secs_f64(every)); // duration-secs-f64-allow: floats proxy.freeze_front_follow_s
+            if now < (*at)? { return None; }
+            *at = self.spec.follow_deadline(now);
         }
         if !self.idle() { return None; }
-        let artifact_root = self.spec.artifact_root()?;
+        let estate_root = self.spec.estate_root();
         let here = self.running_root()?;
-        let live = drift(&artifact_root, &here)?;
+        let live = drift(&estate_root, &here)?;
         if !self.settled() { return None; }
-        // Stop this front's listener so the manager restarts it on the release live then.
-        self.stop.store(true, Ordering::Release);
-        self.gate.1.notify_all();
         Some(live)
     }
 
@@ -1112,8 +1148,7 @@ impl Front {
     }
 
     fn settled(&self) -> bool {
-        let Some(artifact_root) = self.spec.artifact_root() else { return false };
-        let link = artifact_root.join("front");
+        let link = self.spec.estate_root().join(release_estate::LIVE_LINK);
         let changed = match fs::symlink_metadata(&link) {
             Ok(md) => md.modified().ok().map(|t| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(f64::NAN)).unwrap_or(f64::NAN),
             Err(_) => return false,
@@ -1130,6 +1165,7 @@ impl Front {
 // -------------------------------------------------------------------------------------------------
 
 struct ListenerEntry {
+    listener: Arc<Mutex<Option<TcpListener>>>,
     spec: FrontSpec,
     port: u16,
     front: Arc<Front>,
@@ -1154,9 +1190,8 @@ pub struct WallfrontManager {
     pager: Option<Arc<dyn LeadPager>>,
     listeners: Arc<Mutex<BTreeMap<PathBuf, ListenerEntry>>>,
     stop_all: Arc<AtomicBool>,
-    /// Set when a front's follow check decides the relay should leave with [`FOLLOW_EXIT`] onto the release live then.
-    /// The maint thread sets it; the CLI loop observes it and exits, so the decision is a value a test can read.
-    follow: Arc<Mutex<Option<String>>>,
+    /// The maintenance thread records the chosen release after all listeners close quietly.
+    follow: Arc<Follow>,
     maint_thread: Mutex<Option<JoinHandle<()>>>,
     sweep_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1166,7 +1201,7 @@ impl WallfrontManager {
 
     pub fn with_headroom(clock: SharedClock, freezer: Arc<dyn Freezer>, headroom: Arc<dyn HeadroomProbe>) -> Self {
         let (listeners, stop_all) = (Arc::new(Mutex::new(BTreeMap::<PathBuf, ListenerEntry>::new())), Arc::new(AtomicBool::new(false)));
-        let follow = Arc::new(Mutex::new(None));
+        let follow = Arc::new(Follow::default());
         let (l_bg, s_bg, f_bg) = (Arc::clone(&listeners), Arc::clone(&stop_all), Arc::clone(&follow));
         let maint = thread::spawn(move || while !s_bg.load(Ordering::Acquire) {
             let fronts: Vec<Arc<Front>> = lock_unpoison(&l_bg).values().map(|e| Arc::clone(&e.front)).collect();
@@ -1175,11 +1210,7 @@ impl WallfrontManager {
                 f.tick();
                 closed |= f.is_closed();
             }
-            // A front's follow check decides the relay should leave onto the release live then: record it so the CLI loop
-            // exits with FOLLOW_EXIT. The front already stopped its own listener.
-            // One front's follow check must never take this thread: the manager's health, follow and tick loop for
-            // EVERY listener runs here, so a panic in one front's check used to stop every other front answering too.
-            if lock_unpoison(&f_bg).is_none() { look_follow(&fronts, &f_bg); }
+            look_follow(&fronts, &l_bg, &f_bg);
             thread::sleep(Duration::from_millis(if closed { 10 } else { 50 }));
         });
         // The sweep has its own thread: a thaw the kernel is slow to settle waits up to proxy.freeze_verify_s, and the
@@ -1213,17 +1244,29 @@ impl WallfrontManager {
         let key = spec.route.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let front = Arc::new(Front::new(spec.clone(), Arc::clone(&self.clock), Arc::clone(&self.freezer), Arc::clone(&self.headroom), self.waker.clone(), self.pager.clone(), Arc::clone(&stop))?);
+        // Serialize bind and registration with the final follow decision, never with the drift reads.
+        let mut guard = lock_unpoison(&self.listeners);
+        if self.follow.pending.get().is_some() { return Err("wallfront is following the live release".into()); }
         let listener = TcpListener::bind(("127.0.0.1", spec.port)).map_err(|e| format!("bind 127.0.0.1:{} for {}: {e}", spec.port, spec.seat))?;
         let bound_port = listener.local_addr().map_err(|e| format!("local_addr: {e}"))?.port();
         listener.set_nonblocking(true).map_err(|e| format!("nonblocking: {e}"))?;
+        let listener = Arc::new(Mutex::new(Some(listener)));
+        let socket = Arc::clone(&listener);
         let (front_bg, stop_bg) = (Arc::clone(&front), Arc::clone(&stop));
         let accept_thread = thread::spawn(move || {
             let mut last_emfile_log: Option<std::time::Instant> = None;
             while !stop_bg.load(Ordering::Acquire) {
-                match listener.accept() {
+                let accepted = {
+                    let guard = lock_unpoison(&socket);
+                    let Some(listener) = guard.as_ref() else { break; };
+                    if stop_bg.load(Ordering::Acquire) { break; }
+                    let result = listener.accept();
+                    if result.is_ok() { front_bg.connections.fetch_add(1, Ordering::AcqRel); }
+                    result
+                };
+                match accepted {
                     Ok((stream, _)) => {
                         last_emfile_log = None;
-                        front_bg.connections.fetch_add(1, Ordering::AcqRel);
                         let f = Arc::clone(&front_bg);
                         thread::spawn(move || {
                             f.handle_connection(stream);
@@ -1242,11 +1285,10 @@ impl WallfrontManager {
                     Err(_) => break,
                 }
             }
-            drop(listener);
+            lock_unpoison(&socket).take();
         });
-        let mut guard = lock_unpoison(&self.listeners);
         if let Some(mut old) = guard.remove(&key) { old.stop_and_join(); }
-        guard.insert(key, ListenerEntry { spec, port: bound_port, front, stop, accept_thread: Some(accept_thread) });
+        guard.insert(key, ListenerEntry { listener, spec, port: bound_port, front, stop, accept_thread: Some(accept_thread) });
         Ok(bound_port)
     }
 
@@ -1290,10 +1332,10 @@ impl WallfrontManager {
         for f in &fronts { f.tick(); }
         // The follow check runs once per `proxy.freeze_front_follow_s` inside `tick`'s cadence; `tick_all` calls it too
         // so a test's explicit tick observes the decision without waiting on the maint thread.
-        look_follow(&fronts, &self.follow);
+        look_follow(&fronts, &self.listeners, &self.follow);
     }
 
-    pub fn follow_pending(&self) -> Option<String> { lock_unpoison(&self.follow).clone() }
+    pub fn follow_pending(&self) -> Option<String> { self.follow.pending.get().cloned() }
 
     pub fn health_all(&self) -> Vec<HealthDoc> {
         lock_unpoison(&self.listeners).values().map(|e| e.front.health()).collect()
@@ -1454,10 +1496,71 @@ pub mod cli {
     const USAGE: &str = "usage: fleetd wallfront [--check] (--spec PATH... | --seats-dir DIR) [--reload-s SECONDS]";
 
     pub fn run(args: &[String], pager: Option<Arc<dyn LeadPager>>) -> i32 {
-        run_with_io(args, &mut io::stdout().lock(), &mut io::stderr().lock(), pager)
+        let (mut out, mut err) = (io::stdout().lock(), io::stderr().lock());
+        // Preflight and help never have authority to replace the process.
+        if args.iter().any(|arg| matches!(arg.as_str(), "--check" | "--help" | "-h")) {
+            return run_with_io(args, &mut out, &mut err, pager);
+        }
+        serve(args, &mut out, &mut err, pager, true)
     }
 
     pub fn run_with_io(args: &[String], out: &mut dyn Write, err: &mut dyn Write, pager: Option<Arc<dyn LeadPager>>) -> i32 {
+        serve(args, out, err, pager, false)
+    }
+
+    // The spec can request a follow, never choose an executable. Reconstruct the installed
+    // launch from the process itself; only the live link may redirect within this estate.
+    fn follow_command(live: &str, args: &[String]) -> io::Result<std::process::Command> {
+        use std::env;
+        use std::os::unix::process::CommandExt;
+
+        let here = env::current_dir()?;
+        let exe = env::current_exe()?;
+        let releases = here.parent().ok_or_else(|| io::Error::other("no releases directory"))?;
+        let estate = releases.parent().ok_or_else(|| io::Error::other("no release estate"))?;
+        let link = estate.join(release_estate::LIVE_LINK);
+        let launcher = link.join("bin/fleetd");
+        let full_sha = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        if releases != estate.join(release_estate::RELEASES_DIR)
+            || !here.file_name().and_then(|s| s.to_str()).is_some_and(full_sha)
+            || exe != here.join("bin/fleetd") || exe.canonicalize()? != exe
+        {
+            return Err(io::Error::other("not running from an installed fleetd release"));
+        }
+        // Compare the original bytes too: process_args drops argv[0] and decodes lossily.
+        use std::os::unix::ffi::OsStrExt;
+        let mut expected = launcher.as_os_str().as_bytes().to_vec();
+        expected.extend_from_slice(b"\0wallfront\0");
+        for arg in args {
+            expected.extend_from_slice(arg.as_bytes());
+            expected.push(0);
+        }
+        let (argv, _) = fleetd_infra::fs::read_no_follow(Path::new("/proc/self/cmdline"), expected.len() as u64, false)?;
+        if argv != expected {
+            return Err(io::Error::other("not the installed live wallfront invocation"));
+        }
+        // After parsing, every serving option has one value. Check even superseded directories.
+        let (options, rest) = args.as_chunks::<2>();
+        if !rest.is_empty() || options.iter().any(|[flag, value]| flag != "--reload-s" && !Path::new(value).is_absolute()) {
+            return Err(io::Error::other("relative wallfront path would change with the release"));
+        }
+        if !full_sha(live) || here == releases.join(live) {
+            return Err(io::Error::other("follow requires a different full release SHA"));
+        }
+        let target = releases.join(live);
+        let program = target.join("bin/fleetd");
+        if program.canonicalize()? != program || !program.is_file() || link.canonicalize()? != target {
+            return Err(io::Error::other("live release changed or fleetd escapes its release"));
+        }
+        // Pin the checked program, not the moving link. Keep argv[0] for the next flip.
+        let mut cmd = std::process::Command::new(program);
+        cmd.arg0(launcher).arg("wallfront").args(args).current_dir(target)
+            .envs(fleetd_infra::alloc::own_words().iter().map(|(k, v)| (*k, v)))
+            .env_remove("FLEET_RELEASE_ROOT");
+        Ok(cmd)
+    }
+
+    fn serve(args: &[String], out: &mut dyn Write, err: &mut dyn Write, pager: Option<Arc<dyn LeadPager>>, installed_cli: bool) -> i32 {
         let (mut specs, mut seats_dir, mut reload_s, mut check_only, mut i) = (Vec::new(), None, 5.0f64, false, 0usize);
         while i < args.len() {
             match args[i].as_str() {
@@ -1511,35 +1614,47 @@ pub mod cli {
                 }
             })
         });
-        // A follow decision (a front at rest onto a settled live release) ends the relay with FOLLOW_EXIT for the
-        // manager to restart it there; a signal is the only other thing that wakes this loop, so wait in bounded slices
-        // and check the follow flag between them.
-        loop {
+        let follow = loop {
             let signal = match sigs.wait_timeout(Duration::from_millis(250)) {
                 Ok(s) => s,
-                Err(e) => { let _ = writeln!(err, "wallfront: signals: {e}; stopping"); ControlSignal::Terminate },
+                Err(e) => { let _ = writeln!(err, "wallfront: signals: {e}; stopping"); break None; }
             };
-            if let Some(live) = mgr.follow_pending() {
-                let _ = writeln!(err, "wall-hold front: release {} is live; exiting {} for the manager to restart it there",
-                    live.chars().take(12).collect::<String>(), FOLLOW_EXIT);
-                stop_reload.store(true, Ordering::Release);
-                mgr.shutdown();
-                if let Some(h) = reload_handle { let _ = h.join(); }
-                return FOLLOW_EXIT;
+            if matches!(signal, ControlSignal::Terminate) { break None; }
+            if let Some(live) = mgr.follow_pending() { break Some(live); }
+            if matches!(signal, ControlSignal::Reload) {
+                for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: reload {}: {why}", p.display()); }
+                mgr.tick_all();
             }
-            match signal {
-                ControlSignal::Terminate => break,
-                ControlSignal::Reload => {
-                    for (p, why) in &mgr.reload_specs(&collect(&specs, &seats_dir)).errors { let _ = writeln!(err, "wallfront: reload {}: {why}", p.display()); }
-                    mgr.tick_all();
-                }
-                ControlSignal::Timeout => {}
-            }
-        }
+        };
         stop_reload.store(true, Ordering::Release);
         mgr.shutdown();
         if let Some(h) = reload_handle { let _ = h.join(); }
-        0
+        let Some(live) = follow else { return 0; };
+        // A planned follow must not spend the unit's crash backoff. No sockets cross exec.
+        let next = installed_cli.then(|| follow_command(&live, args));
+        // A stop may have arrived while joining workers. Ignore queued reloads on the way out.
+        loop {
+            match sigs.wait_timeout(Duration::ZERO) {
+                Ok(ControlSignal::Terminate) => return 0,
+                Ok(ControlSignal::Reload) => continue,
+                Ok(ControlSignal::Timeout) => break,
+                Err(e) => { let _ = writeln!(err, "wallfront: signals: {e}; stopping"); return 0; }
+            }
+        }
+        if let Some(command) = next {
+            use std::os::unix::process::CommandExt;
+            let why = match command {
+                Ok(mut cmd) => {
+                    let _ = writeln!(err, "wallfront: following release {} in place", live.chars().take(12).collect::<String>());
+                    cmd.exec()
+                }
+                Err(e) => e,
+            };
+            let _ = writeln!(err, "wallfront: cannot exec live release: {why}");
+        }
+        let _ = writeln!(err, "wall-hold front: release {} is live; exiting {} for the manager to restart it there",
+            live.chars().take(12).collect::<String>(), FOLLOW_EXIT);
+        FOLLOW_EXIT
     }
 }
 
@@ -1575,6 +1690,29 @@ mod hardening_tests {
         };
         let timeout_s = spec.upstream_timeout_s();
         assert!(Duration::try_from_secs_f64(timeout_s).is_ok(), "upstream_timeout_s must fit Duration: {timeout_s}");
+    }
+
+    // danger: release: closing an apparently idle relay resets a request queued during the release check
+    #[test]
+    fn follow_preserves_a_request_queued_after_an_empty_accept() {
+        let idle = Mutex::new(Some(TcpListener::bind(("127.0.0.1", 0)).unwrap()));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.write_all(b"POST").unwrap();
+        let queued = Mutex::new(Some(listener));
+        let exited = Mutex::new(None);
+        let mut sockets = [lock_unpoison(&idle), lock_unpoison(&queued), lock_unpoison(&exited)];
+        assert!(!close_if_quiet(&mut sockets));
+        assert!(sockets[0].is_some(), "the idle sibling must stay open too");
+        let (mut accepted, _) = sockets[1].as_ref().unwrap().accept().unwrap();
+        let mut body = [0; 4];
+        accepted.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"POST");
+        drop(accepted);
+        assert!(close_if_quiet(&mut sockets));
+        assert!(sockets.iter().all(|socket| socket.is_none()));
     }
 
     struct EintrOnceReader {

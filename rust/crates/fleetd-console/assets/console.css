@@ -95,9 +95,9 @@ span.face{display:inline;padding:0;background:none;border:0;border-radius:0}
 .cards{display:grid;gap:10px}.card .ctx{white-space:pre-wrap;overflow-wrap:anywhere;margin:8px 0}.card ul{margin:6px 0;padding-left:18px}.card li .sub{margin:0 0 6px}.card label input{max-width:100%}
 .said{margin:6px 0 0;font-size:var(--t-sm);color:var(--mut)}.said.bad{color:var(--bad)}
 /* Who reads the page: the one card before sign-in, the one line after it. A hub window has one line and its button. */
-.signin.window,.signin.compact{max-width:none;padding:6px 14px;border-color:var(--line2);font-size:var(--t-sm)}.signin.compact{margin:0 0 10px;border-radius:8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.compact p{margin:0;max-width:none}.signin.compact details{margin:0}.signin.compact summary{font-weight:400;color:var(--mut)}.signin.compact details[open]{flex-basis:100%}.window .windows,#approved-window{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.window p,#approved-window :is(p,button,details){margin:0}:is(.window,#approved-window) summary{font-weight:400;color:var(--mut)}:is(.window,#approved-window) details[open]{flex-basis:100%}#approved-window{max-width:none}#approved-window button{padding:4px 12px}.signin.window button{margin:0;padding:6px 12px}
+.signin.window,.signin.compact{max-width:none;padding:6px 14px;border-color:var(--line2);font-size:var(--t-sm)}.signin.compact{margin:0 0 10px;border-radius:8px;display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.compact p{margin:0;max-width:none}.signin.compact details{margin:0}.signin.compact summary{font-weight:400;color:var(--mut)}.signin.compact details[open]{flex-basis:100%}.window .windows,#approved-window{display:flex;flex-wrap:wrap;align-items:center;gap:4px 12px}.signin.window p,#approved-window :is(p,button,details){margin:0}:is(.window,#approved-window) summary{font-weight:400;color:var(--mut)}:is(.window,#approved-window) details[open]{flex-basis:100%}#approved-window{max-width:none}#approved-window button{padding:4px 12px}#hub-window button{margin:0;padding:8px 12px}
 @media (max-width:760px){.signin.window{font-size:var(--t-xs)}}
-main div.sheet.again h1{font-size:0}.sheet.again h1>*{font-size:var(--t-sm)}
+main div.sheet.again h1{font-size:0}.sheet.again h1>*{font-size:var(--t-sm)}.sheet.again h1>*+*{margin-left:8px}
 .signin,.me{max-width:46rem}.signin{padding:18px 20px;margin:0 0 20px;background:var(--card);border:1px solid var(--accent);border-radius:12px}body>.signin{margin:16px clamp(14px,2.2vw,40px) 0}
 .signin a{color:var(--accent);overflow-wrap:anywhere}.signin h2{margin:0 0 12px}.signin p{margin:0 0 12px}.signin>p:last-child,.signin details{margin:0}
 #device-windows{margin:0 0 16px;max-width:46rem}#device-windows summary{cursor:pointer;color:var(--accent)}.windows{overflow-wrap:anywhere}.windows button,#copy-door{margin:4px 8px 4px 0;padding:8px 12px;font:inherit;color:var(--accent);background:var(--card);border:1px solid;border-radius:8px;cursor:pointer}.windows button:disabled{opacity:.6}.windows p:empty{margin:0}
@@ -108,7 +108,6 @@ main .me{margin:0 0 16px;font-size:var(--t-sm);color:var(--mut)}.me b{color:var(
 .nodes+.tiles,.tiles+.nodes{margin-top:10px}
 .spark{display:block;overflow:visible}.spark polyline{fill:none;stroke:var(--accent);stroke-width:1.5}.spark circle{fill:var(--accent)}.spark .cap{stroke:var(--line2);stroke-dasharray:2 3}
 .burndown{display:block;width:100%;height:160px;overflow:visible}.burndown .count{fill:none;stroke:var(--accent);stroke-width:2}.burndown .mark{stroke:var(--warn,var(--line2));stroke-width:1;stroke-dasharray:4 3}.burndown .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.burndown rect.opened{fill:var(--accent);opacity:.55}.burndown rect.closed{fill:var(--ok,var(--accent));opacity:.35}
-.trend{display:block;max-width:100%;height:auto;overflow:visible}.trend .grid{stroke:var(--line);stroke-width:1}.trend .axis{stroke:var(--line2);fill:var(--mut);font-size:var(--t-xs)}.trend rect.sat,.trend circle.sat{fill:var(--ok)}.trend rect.mix{fill:var(--warn)}.trend rect.fru,.trend circle.fru{fill:var(--bad)}.trend rect.unk{fill:var(--mut);opacity:.5}.trend .sat-line{fill:none;stroke:var(--ok);stroke-width:2}.trend .fru-line{fill:none;stroke:var(--bad);stroke-width:2}.tkey{margin:4px 0 6px;font-size:var(--t-sm);color:var(--mut)}.tkey i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 10px;vertical-align:-1px}.tkey i:first-child{margin-left:0}.tkey i.sat{background:var(--ok)}.tkey i.mix{background:var(--warn)}.tkey i.fru{background:var(--bad)}.tkey i.unk{background:var(--mut);opacity:.5}
 .seatcard{padding:10px 14px;background:var(--card);border:1px solid var(--line);border-radius:9px;min-width:0}.seatcard ul{margin:6px 0 0;padding-left:18px}.seatcard li{overflow-wrap:anywhere}.seatcard details{margin:8px 0 0}
 body.basic .cli{display:none}
 /* The one rule for hidden: a display rule on the same element would otherwise win over it. */
@@ -150,7 +149,7 @@ table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:nor
 .tabs .pill:hover{color:var(--fg);border-color:var(--line2)}
 .tabs .pill.ok{color:var(--fg);font-weight:650;border-color:var(--accent)}
 .tabs .pill:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-@media (max-width:760px){.tabs .pill{padding:7px 8px;font-size:var(--t-sm)}}
+@media (max-width:760px){.tabs{gap:0 2px}.tabs .pill{padding:7px 6px;font-size:var(--t-sm)}}
 /* One screen's frame, on every page: the shell's line about the connection steps back, so the page starts higher. */
 body>.sub{margin:0 clamp(14px,2.2vw,40px) 16px;font-size:var(--t-xs)}body>.sub summary{font-weight:400}
 main{padding-top:10px}
@@ -162,7 +161,7 @@ main{padding-top:10px}
 .lines details{margin:2px 0}.lines summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
 /* A finger's target on a phone and a tablet: a chip, a button drawn as one, or a fold is 24 px tall or more. */
 @media (max-width:960px){main :is(a,button).pill:not([hidden]){display:inline-flex;align-items:center;min-height:24px}main summary{min-height:24px}}
-@media (max-width:760px){td[data-l]:empty{display:none}}
+@media (max-width:760px){td[data-l]:empty{display:none!important}}
 .find input:not([type=hidden]){width:16rem;max-width:100%;padding:7px 10px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 table.cols.keys td:first-child{width:46%}
 @media (max-width:760px){.sheet{padding:10px 12px}table.cols.keys td:first-child{width:auto}}

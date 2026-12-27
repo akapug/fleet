@@ -219,6 +219,7 @@ func runProjectMap(args []string) { os.Exit(projectmap.Run(args, os.Stdout, os.S
 // a hung one spends this. timeout bounds the call itself.
 func runHook(path string, timeout, hello time.Duration, eventOverride string, tail []string) {
 	began := time.Now()
+	sock.PlainDials = true
 	// NO REFUSAL IS SILENT: every row this call writes says how long it had waited (waited_ms), and every way it can
 	// end without an answer writes one.
 	hookcount.Begin(began)
@@ -1303,6 +1304,40 @@ func runSettings(args []string) {
 	if commandUsage("fleet settings", argv) {
 		return
 	}
+	if op == "settings.cli_read" && len(argv) >= 3 && argv[0] == "get" {
+		flagged := false
+		for _, a := range argv[1:] {
+			if strings.HasPrefix(a, "-") {
+				flagged = true
+				break
+			}
+		}
+		if !flagged {
+			resp, err := callOp(sockPath, keyFile, timeout,
+				proto.Request{Op: "settings.get_many", Fields: map[string]any{
+					"product": "fleet", "keys": argv[1:]}})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "fleetc:", err)
+				os.Exit(2)
+			}
+			if !resp.OK {
+				// The detail names the unknown key, so it is printed beside the code.
+				fmt.Fprintln(os.Stderr, "fleetc:", resp.Text())
+				os.Exit(2)
+			}
+			var data struct {
+				Out []string `json:"out"`
+			}
+			if err := json.Unmarshal(resp.Data, &data); err != nil {
+				fmt.Fprintln(os.Stderr, "fleetc: settings answer:", err)
+				os.Exit(2)
+			}
+			for _, line := range data.Out {
+				fmt.Println(line)
+			}
+			os.Exit(0)
+		}
+	}
 	resp, err := callOp(sockPath, keyFile, timeout,
 		proto.Request{Op: op, Fields: map[string]any{
 			"product": "fleet", "argv": argv}})
@@ -1521,7 +1556,11 @@ func parseChatReadArgs(args []string) (fields map[string]any, sock string, timeo
 			if name == "grep" || name == "search" || name == "find" {
 				return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: unknown flag --%s; to search a room's text use `fleet chat search PATTERN --room ROOM`", name)
 			}
-			return nil, "", 0, "", false, fmt.Sprintf("fleetc: chat read: unknown flag --%s", name)
+			known := chatFlags{"dm": false, "caught-up": false, "full": false, "short": false, "deliver": false}
+			for flagName := range valued {
+				known[flagName] = true
+			}
+			return nil, "", 0, "", false, chatUnknownFlagLine("fleet chat read", word, known)
 		}
 		if !hasValue {
 			if i+1 >= len(args) {
@@ -1669,6 +1708,7 @@ func runChatPending(args []string) {
 	seat := fs.String("seat", "", "the sender whose outbound rows to list (default: the key's seat)")
 	withdraw := fs.String("withdraw", "", "withdraw one of your own outbound pending rows by id (appends a withdrawn record; keeps the row)")
 	expireOlder := fs.String("expire-older", "", "withdraw all of your own outbound pending rows older than DUR (e.g. 30m, 24h, 4d)")
+	chatRefuseUnknownFlag("fleet chat pending", transportFlags().with(chatFlags{"seat": true, "withdraw": true, "expire-older": true}), args)
 	fs.Parse(args)
 	noPositional(fs, "usage: fleetc chat pending [--seat SEAT] [--withdraw ID | --expire-older DUR] [--sock PATH] [--timeout MS] [--key-file PATH]")
 	fields := map[string]any{}
@@ -1693,6 +1733,7 @@ func runChatRooms(args []string) {
 	fs := flag.NewFlagSet("chat rooms", flag.ExitOnError)
 	sockPath, timeoutMs, keyFile := domainFlags(fs)
 	showLast := fs.Bool("show-last", false, "also show each room's last row (default: rooms only)")
+	chatRefuseUnknownFlag("fleet chat rooms", transportFlags().with(chatFlags{"show-last": false}), args)
 	fs.Parse(args)
 	noPositional(fs, "usage: fleetc chat rooms [--show-last] [--sock PATH] [--timeout MS] [--key-file PATH]")
 	fields := map[string]any{}
@@ -2480,6 +2521,10 @@ func runChatWait(args []string) {
 		fmt.Fprintln(os.Stderr, folded)
 		os.Exit(2)
 	}
+	chatRefuseUnknownFlag("fleet chat wait", transportFlags().with(chatFlags{
+		"timeout": true, "hold-ms": true, "room": true, "seat": true, "waiter": true,
+		"ambient": false, "follow": false, "once": false, "replace": false, "down": false, "caught-up": false,
+	}), args)
 	fs.Parse(args)
 	noPositional(fs, "usage: fleet chat wait [--seat S] [--room R] [--ambient] [--timeout SECONDS] [--follow [--once]] [--replace] [--down [--waiter PID:START]]")
 	if refusal := chatWaitRefusal(setFlags(fs), *seat, *waiter); refusal != "" {
@@ -2661,7 +2706,7 @@ func runChatWait(args []string) {
 			os.Exit(2)
 		}
 		if data.Superseded {
-			fmt.Fprintln(os.Stderr, "fleet chat wait: a newer wait of this seat took over; this one exits with its rows still waiting")
+			fmt.Fprintln(os.Stderr, "fleet chat wait: nothing to do. A newer wait of this seat is armed and gets the rows; do not start another.")
 			return
 		}
 		if data.Moved != "" {
@@ -2698,7 +2743,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demotb-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demovb-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {

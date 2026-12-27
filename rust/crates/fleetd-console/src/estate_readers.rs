@@ -19,7 +19,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 fn sv<'a>(v: &'a Value, k: &str) -> &'a str { v.get(k).and_then(Value::as_str).unwrap_or("") }
 fn sv2<'a>(v: &'a Value, a: &str, b: &str) -> &'a str { let s = sv(v, a); if s.is_empty() { sv(v, b) } else { s } }
@@ -2496,7 +2498,8 @@ fn read_configs(store: &BackingStore, primary: PathBuf) -> PageData {
     struct SkillRow { name: String, disabled: bool, home: String, path: String, real: String, hash: Option<String>, has_manifest: bool }
     doc_or(store, "configs", primary, |p| {
         let lim = store.limits();
-        let settings = opt_doc(store, &store.global_path("settings.json")).ok().flatten().map(|(v, _)| v);
+        // Merged, not raw: a list kept as `{add, drop}` is no array, and read raw it was the built-in homes without a word.
+        let settings = EstateSettings::read(store).ok().and_then(|s| s.doc);
         let user_home = estate_user_home(store);
         let (fleet_home, uh_str) = (user_home.as_ref().map(|h| h.join(".fleet")), user_home.as_ref().map(|u| u.to_string_lossy().into_owned()));
         let (mut bad, mut src, mut rows) = (Vec::new(), None::<PathBuf>, Vec::<SkillRow>::new());
@@ -2882,12 +2885,17 @@ fn land_error(path: &Path, err: ReadError) -> SourceReport {
 
 /// The shipped fleet catalog (fleetd-store's shipped_fleet.json), parsed once: a key's default where the estate's
 /// settings.json does not set it. As in fleetd-seats::duty::settings, read without a store dependency.
+fn shipped_fleet_raw() -> &'static str {
+    fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json"))
+}
+
 static SHIPPED_FLEET: std::sync::LazyLock<&'static Value> = std::sync::LazyLock::new(|| {
-    fleetd_infra::json::compiled_in(fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fleet.json")))
+    fleetd_infra::json::compiled_in(shipped_fleet_raw())
 });
 
 /// This estate's fleet settings at one instant: the host's settings.json (an override past its `until` reads as unset,
-/// fleetd_infra::settings_until), else the shipped default. Scoped to the estate, never the console process's HOME.
+/// fleetd_infra::settings_until, and `{add, drop}` / keyed words resolve over shipped defaults), else the shipped
+/// default. Scoped to the estate, never the console process's HOME.
 pub(crate) struct EstateSettings {
     doc: Option<Value>,
     now: f64,
@@ -2896,8 +2904,16 @@ pub(crate) struct EstateSettings {
 impl EstateSettings {
     pub(crate) fn read(store: &BackingStore) -> Result<Self, SourceReport> {
         let path = store.global_dir().join("settings.json");
-        let doc = opt_doc(store, &path).map_err(|e| land_error(&path, e))?.map(|(doc, _)| doc);
-        Ok(Self { doc, now: now_unix_f64() })
+        let now = now_unix_f64();
+        let doc = opt_doc(store, &path).map_err(|e| land_error(&path, e))?.map(|(mut doc, _)| {
+            if let Value::Object(map) = &mut doc {
+                let mut resolved = fleetd_infra::settings_until::until_view(map, now);
+                fleetd_infra::settings_keyed::merge_shipped(&mut resolved, shipped_fleet_raw());
+                *map = resolved;
+            }
+            doc
+        });
+        Ok(Self { doc, now })
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
@@ -2963,10 +2979,28 @@ fn read_engine_lands(store: &BackingStore, ledger: &mut LandLedger) -> Result<u6
     roots.sort_by_key(|r| (is_secondary_trunk_root(r), r.len(), r.clone()));
     roots.dedup();
     let mut turn = 0;
+    let mut root_ids: BTreeMap<&str, String> = BTreeMap::new();
     for project in projects {
         turn += project.turn;
         let url = fleetd_land::project::named(&project.name, &rows).ok().map(|p| fleetd_infra::routeread::normalize_remote(&p.url));
-        let root = url.and_then(|url| roots.iter().find(|r| Path::new(r).is_dir() && fleetd_infra::routeread::project_identity(Path::new(r)) == url)).cloned().unwrap_or_default();
+        let root = url
+            .and_then(|url| {
+                roots.iter().find(|r| {
+                    let key = r.as_str();
+                    if let Some(id) = root_ids.get(key) {
+                        return id == &url;
+                    }
+                    if !Path::new(key).is_dir() {
+                        return false;
+                    }
+                    let id = fleetd_infra::routeread::project_identity(Path::new(key));
+                    let matched = id == url;
+                    root_ids.insert(key, id);
+                    matched
+                })
+            })
+            .cloned()
+            .unwrap_or_default();
         let repo = trunk_repo_name(&root, &project.name).to_owned();
         for land in &project.said.landed {
             let sha = land.commit.to_string();
@@ -3196,11 +3230,18 @@ fn read_landed(store: &BackingStore, primary: PathBuf) -> PageData {
     // Only the displayed heads need receipts. Legacy-only homes already carry their labels.
     let refs: Vec<_> = entries.iter().filter(|e| e.legacy.is_none()).map(|e| (e.root.as_str(), e.sha.as_str())).collect();
     let mut verdicts = landed_notary_labels(store, &refs).into_iter();
+    // Each land's own words, one git read per checkout.
+    let mut by_common: BTreeMap<PathBuf, Vec<&str>> = BTreeMap::new();
+    for (root, sha) in &refs {
+        if let Some(common) = resolve_landed_common_dir(root) { by_common.entry(common).or_default().push(sha); }
+    }
+    let subjects: BTreeMap<String, String> = by_common.iter().flat_map(|(common, shas)| commit_subjects(common, shas)).collect();
+    drop(refs);
     let rows: Vec<Value> = entries.into_iter().map(|e| {
         if let Some(row) = e.legacy { return row; }
         let ts = e.at.and_then(|at| UtcTimestamp::from_unix_parts(at, 0)).map(UtcTimestamp::format_utc_seconds);
         let lane = if e.undone { format!("{} (undone)", e.lane) } else { e.lane };
-        json!({"ts": ts, "sha": e.sha, "project": e.repo, "repo": e.repo, "land_project": e.land_project, "lane": lane, "author": e.author, "undone": e.undone, "notary": verdicts.next()})
+        json!({"ts": ts, "subject": subjects.get(&e.sha), "sha": e.sha, "project": e.repo, "repo": e.repo, "land_project": e.land_project, "lane": lane, "author": e.author, "undone": e.undone, "notary": verdicts.next()})
     }).collect();
     let silent = !rows.iter().any(|r| says_something(sv(r, "notary")));
     let mut facts = Map::from_iter([("rows".into(), Value::Array(rows))]);
@@ -3227,6 +3268,10 @@ fn land_failure(report: SourceReport) -> String {
 }
 
 const LAND_SUMMARY_CACHE_MAX: usize = 32;
+/// The oldest held summary a waiting draw is given while it is folded anew behind.
+const LAND_SUMMARY_HELD: Duration = Duration::from_secs(600);
+/// One fold behind the page at a time.
+static LAND_SUMMARY_FOLDING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, PartialEq, Eq)]
 struct LandSummaryStamps {
@@ -3243,6 +3288,8 @@ struct LandSummaryStamps {
 struct LandSummaryCacheEntry {
     tick: u64,
     stamps: LandSummaryStamps,
+    /// When the ledgers last stood as this entry was folded from.
+    current: std::time::Instant,
     repos: usize,
     dated: Vec<(i64, String)>,
     stopped: Option<String>,
@@ -3286,7 +3333,7 @@ impl LandSummaryCache {
         self.bytes = self.bytes.saturating_add(approx_bytes);
         self.entries.insert(
             key,
-            LandSummaryCacheEntry { tick: self.tick, stamps, repos, dated, stopped, approx_bytes },
+            LandSummaryCacheEntry { tick: self.tick, stamps, current: std::time::Instant::now(), repos, dated, stopped, approx_bytes },
         );
     }
 }
@@ -3392,12 +3439,23 @@ fn with_land_summary_cache<R>(
         })
     };
     let before = stamps(engine_lands(store).map_err(land_failure)?.iter().map(|p| p.turn).sum());
-    if let (Some(before), Ok(mut c)) = (&before, land_summary_cache().lock()) {
+    if let Ok(mut c) = land_summary_cache().lock() {
         c.tick = c.tick.wrapping_add(1);
         let tick = c.tick;
-        if let Some(e) = c.entries.get_mut(&global).filter(|e| e.stamps == *before) {
-            e.tick = tick;
-            return Ok(fold(e.repos, &e.dated, &e.stopped));
+        if let Some(e) = c.entries.get_mut(&global) {
+            let same = before.as_ref() == Some(&e.stamps);
+            if same {
+                e.current = std::time::Instant::now();
+            }
+            let age = e.current.elapsed();
+            if same || (crate::engine_lands::waited() && age <= LAND_SUMMARY_HELD) {
+                if !same {
+                    fold_land_summary_behind(store);
+                    crate::engine_lands::given_from(age);
+                }
+                e.tick = tick;
+                return Ok(fold(e.repos, &e.dated, &e.stopped));
+            }
         }
     }
     let LandRead { entries, engine_turn, stopped, .. } = match land_entries(store, Some(&legacy_path)) {
@@ -3418,6 +3476,21 @@ fn with_land_summary_cache<R>(
         }
     }
     Ok(out)
+}
+
+fn fold_land_summary_behind(store: &BackingStore) {
+    struct Over;
+    impl Drop for Over { fn drop(&mut self) { LAND_SUMMARY_FOLDING.store(false, Ordering::Release); } }
+    if LAND_SUMMARY_FOLDING.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let (over, store) = (Over, store.clone());
+    // A thread that does not start drops `over`, and the next draw tries again.
+    let _ = std::thread::Builder::new().name("land-summary".into()).spawn(move || {
+        let _over = over;
+        // A ledger that does not read empties the entry, so the next draw reads it and says why.
+        let _ = fleetd_infra::dutyio::fold("land-summary", || with_land_summary_cache(&store, |_, _, _| ()));
+    });
 }
 
 /// The landings of the last day, of the same ledgers Landed reads.
@@ -3449,27 +3522,38 @@ pub(crate) fn newest_land_by_repo(store: &BackingStore) -> Result<BTreeMap<Strin
     })
 }
 
-/// Each commit's own subject line, in one git read; a bare merge ("Merge remote-tracking branch ..."), which names no
-/// change, is said by the newest change it brought in. A commit this checkout does not hold is left out, and so is every
-/// one when git does not answer: the caller then names the land by its lane.
+/// Each commit's own subject line, in one git read; a land or a bare merge ("land lane/x", "Merge remote-tracking branch
+/// ..."), which names no change, is said by the newest change of the side it brought in. A commit this checkout does not
+/// hold is left out, and so is every one when git does not answer: the caller then names the land by its lane.
 fn commit_subjects(common: &Path, shas: &[&str]) -> Vec<(String, String)> {
     let shas: Vec<&str> = shas.iter().copied().filter(|sha| fleetd_infra::notary_receipt::is_sha(sha)).collect();
     // With no commit named, git would answer for HEAD.
     if shas.is_empty() { return Vec::new(); }
-    let log = |how: &[&str], what: &[&str]| {
-        let mut git = std::process::Command::new("git");
-        git.args(fleetd_infra::child::QUIET_GIT).arg("--git-dir").arg(common)
-            .args(["log", "--no-show-signature", "--format=%H%x09%s"]).args(how).args(what)
-            .env("GIT_TERMINAL_PROMPT", "0");
-        match fleetd_infra::child::capped(&mut git, None, std::time::Duration::from_secs(5), 1 << 20) {
-            Ok(done) if done.ok() => done.out_text(),
-            _ => String::new(),
-        }
+    let mut git = std::process::Command::new("git");
+    git.args(fleetd_infra::child::QUIET_GIT).arg("--git-dir").arg(common)
+        .args(["log", "--no-show-signature", "--format=%H%x09%P%x09%s", "--date-order", "--ignore-missing", "-n", "3000"]).args(&shas)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = match fleetd_infra::child::capped(&mut git, None, std::time::Duration::from_secs(5), 1 << 20) {
+        Ok(done) if done.ok() => done.out_text(),
+        _ => return Vec::new(),
     };
-    log(&["--no-walk=unsorted", "--ignore-missing"], &shas).lines().filter_map(|l| l.split_once('\t')).map(|(sha, said)| {
-        let bare = said.strip_prefix("land ").unwrap_or(said).starts_with("Merge remote-tracking branch");
-        let brought = if bare { log(&["--no-merges", "-1"], &[&format!("{sha}^1..{sha}")]) } else { String::new() };
-        (sha.to_owned(), brought.lines().next().and_then(|l| l.split_once('\t')).map_or(said, |(_, s)| s).to_owned())
+    let read: std::collections::HashMap<&str, (Vec<&str>, &str)> = out.lines().filter_map(|l| {
+        let mut parts = l.splitn(3, '\t');
+        Some((parts.next()?, (parts.next()?.split(' ').collect(), parts.next()?)))
+    }).collect();
+    let names_none = |said: &str| { let own = said.strip_prefix("land ").unwrap_or(said); own.starts_with("Merge ") || said.starts_with("land lane/") };
+    shas.iter().filter_map(|&sha| {
+        let (parents, said) = read.get(sha)?;
+        let mut said = *said;
+        if names_none(said) {
+            // Down the brought side's own line, past its merges of main, to its newest change.
+            let mut at = parents.get(1);
+            while let Some((up, its)) = at.and_then(|c| read.get(c)) {
+                if up.len() < 2 { said = its; break; }
+                at = up.first();
+            }
+        }
+        Some((sha.to_owned(), said.to_owned()))
     }).collect()
 }
 

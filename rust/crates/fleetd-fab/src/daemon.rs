@@ -21,6 +21,8 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_SOCKET_REL: &str = "run/fabd.sock";
 /// Setting key controlling `fabd`'s own soft `RLIMIT_NOFILE` raise at start (0 disables; children restore inherited).
 pub const NOFILE_KEY: &str = "fabd.nofile";
+/// The capability probes fabd ships (as `fabd_node.rs` ships its disk policy, `diskdefaults.json`).
+const CAPABILITY_BASE: &str = include_str!("capabilitydefaults.json");
 pub const DEFAULT_BRIDGE_REL: &str = "run/bridge.sock";
 /// Readiness poll step for the accept thread binding `fabd.sock`, and the cap it waits (`DEFAULT_STARTUP_WAIT_MS`
 /// in the crate root, a named default rather than the 5 s literal that a loaded node outran).
@@ -369,6 +371,7 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "job.silence_s" => { cfg.job_silence_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
             "job.silence_busy_cpu_s" => { cfg.job_silence_busy_cpu_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
             "job.silence_declared_max_s" => { cfg.job_silence_declared_max_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
+            "job.service_idle_held_s" => { cfg.job_service_idle_held_s = value_u64(v).ok_or_else(|| format!("policy.{k} must be a non-negative integer"))?; }
             "job.silent_snapshot_bytes" => { cfg.job_silent_snapshot_bytes = value_usize(v).filter(|n| *n >= 1024).ok_or_else(|| format!("policy.{k} must be an integer >= 1024"))?; }
             "wait.max_ms" | "job_wait_max_ms" => {
                 if let Some(n) = value_u64(v).filter(|n| *n > 0) {
@@ -849,8 +852,8 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
-            crate::engine::OVERFLOW_MAX_FSYNC_MS | crate::engine::OVERFLOW_MAX_IO_FULL_PCT => {
-                // The overflow volume's health bars (engine overflow_health): a number, the I/O stall a percent.
+            crate::engine::OVERFLOW_MAX_FSYNC_MS | crate::engine::DISK_STALL_FSYNC_MS | crate::engine::OVERFLOW_MAX_IO_FULL_PCT => {
+                // The overflow volume's health bars (engine overflow_health) and the hot disk's (one_jobs_stall): a number, the I/O stall a percent.
                 let f = v.as_f64().filter(|f| f.is_finite() && *f >= 0.0 && (k != crate::engine::OVERFLOW_MAX_IO_FULL_PCT || *f <= crate::engine::MAX_IO_FULL_PCT))
                     .ok_or_else(|| format!("policy.{k} must be a number of at least 0 (a percent for the I/O stall)"))?;
                 cfg.extra.insert(k.to_owned(), Value::from(f));
@@ -909,17 +912,21 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "job.disk_full_requeue" | "disk_full_requeue" => { cfg.disk_full_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?; }
             "job.restart_requeue" => { cfg.restart_requeue = v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; }
+            crate::engine::SPILL_FINISH_GAIN => { crate::engine::spill_finish_gain(v).ok_or_else(|| format!("policy.{k} must be a share from 0 to 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.cpu_burst" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::CAP_IDLE_FLOOR_PCT => { v.as_f64().filter(|p| (0.0..=100.0).contains(p)).ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.weight_by_claim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::job_tmp_on reads them live (snap.settings, else cfg.extra).
             crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S | crate::job_tmp::SHOWN_S | crate::job_tmp::SHOWN_PCT => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::start_use::LEARNED | crate::start_use::PCT | crate::start_use::RUNS | crate::start_use::KEPT | crate::start_use::QUIET_PCT => { crate::start_use::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::unplaceable_cores reads them live (snap.settings, else cfg.extra).
             crate::engine::UNASKED_MAX_CORES => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::LOCAL_MAX_CORES => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number (0: no bound)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::REFUSE_UNPLACEABLE | crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::incremental::SETTING => { crate::incremental::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::fabtest_trial::SETTING => { crate::fabtest_trial::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::RUSTC_RAM_TEMPS => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of GiB (0: off)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::engine::SPARE_CHECKOUTS => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of checkouts (0: off)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "job.io_weight_held" | "job.io_weight_elastic" => {
                 v.as_u64().filter(|n| (1..=10_000).contains(n)).ok_or_else(|| format!("policy.{k} must be a whole number 1 to 10000"))?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -970,6 +977,10 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
             crate::node_gc::GC_CAP_FROM_SLOTS | crate::node_gc::GC_OPEN_HOMES | "node.gc_docker" | "node.gc_docker_reclaim" => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            k if crate::node_gc::MIRROR_GC.iter().any(|(key, _)| *key == k) => {
+                v.as_u64().filter(|n| *n <= crate::node_gc::MIRROR_GC_MAX).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {}", crate::node_gc::MIRROR_GC_MAX))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             crate::node_gc::GC_CACHE_HOLD => { crate::node_gc::parse_cache_hold(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             "node.gc_docker_reclaim_image" => {
                 v.as_str().filter(|s| crate::node_gc::reclaim_image_ok(s))
@@ -985,6 +996,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // DEFAULT_SHIP_LINK_TRIES, DEFAULT_SHIP_LINK_WAIT_MS).
             "node.adopt_probe_retries" => { v.as_u64().filter(|n| *n <= 10).ok_or_else(|| format!("policy.{k} must be a whole number from 0 to 10"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::node_runner::SHIPS_AT_ONCE | crate::node_runner::DOCKER_LEAST_CPUS | "node.ship_link_wait_ms" => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number >= 0"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::node_runner::TASKS_MAX | crate::node_runner::TASKS_PER_CORE => {
+                v.as_u64().filter(|n| *n <= crate::node_runner::MAX_TASKS_MAX)
+                    .ok_or_else(|| format!("policy.{k} must be a whole number from 0 to {} (0: no bound)", crate::node_runner::MAX_TASKS_MAX))?;
+                cfg.extra.insert(k.to_owned(), v.clone());
+            }
             NOFILE_KEY => {
                 v.as_u64()
                     .filter(|n| *n <= fleetd_infra::nofile::MAX_TARGET)
@@ -1124,10 +1140,10 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.disk_claims_written" => json!(d.disk_policy.disk_claims_written),
         nr::CACHE_CREDIT_PRESSURE => json!(nr::DEFAULT_CACHE_CREDIT_PRESSURE_MAX_PCT), crate::node_gc::GC_CACHE_HOLD => json!([]),
         "node.pin_patience_s" => json!(d.pin_patience_ms() / 1000), "client.lost_grace_s" => json!(d.client_lost_grace_s),
-        "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), "job.disk_full_requeue" => json!(d.disk_full_requeue),
+        "artifact.error_exit" => json!(crate::DEFAULT_ARTIFACT_ERROR_EXIT), nr::TASKS_MAX => json!(nr::DEFAULT_TASKS_MAX), nr::TASKS_PER_CORE => json!(nr::DEFAULT_TASKS_PER_CORE), "job.disk_full_requeue" => json!(d.disk_full_requeue),
         "job.sandbox" => json!(d.job_sandbox), "job.sandbox_network" => json!(d.job_sandbox_network),
         "job.silence_s" => json!(d.job_silence_s), "job.silence_busy_cpu_s" => json!(d.job_silence_busy_cpu_s),
-        "job.silence_declared_max_s" => json!(d.job_silence_declared_max_s), "job.silent_snapshot_bytes" => json!(d.job_silent_snapshot_bytes),
+        "job.silence_declared_max_s" => json!(d.job_silence_declared_max_s), "job.service_idle_held_s" => json!(d.job_service_idle_held_s), "job.silent_snapshot_bytes" => json!(d.job_silent_snapshot_bytes),
         "disk.work_path" => json!(d.disk_work_path), "disk.work_warn_pct" => json!(d.disk_work_warn_pct), "disk.work_refuse_pct" => json!(d.disk_work_refuse_pct),
         "read.waits_window_s" => json!(d.read_waits_window_s), "read.waits_window_max_s" => json!(d.read_waits_window_max_s),
         "placement.gate_keeps_width" => json!(g.gate_keeps_width), "job.grant_release_reserve" => json!(g.grant_release_reserve),
@@ -1138,7 +1154,7 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.learned_claim_fresh_s" => json!(g.learned_claim_fresh_s),
         gr::POLICY_KEY_HUB_PORT_PLACE_WAIT_S | gr::DOOR_SETTING_HUB_PORT_PLACE_WAIT_S => json!(g.hub_port_place_wait_s),
         "placement.p0_is_gate_class" => json!(c.p0_is_gate_class), gc::RUNQ_KEY => json!(c.gate_max_runq_per_core),
-        "placement.timing_patience_s" => json!(c.timing_patience_s), "placement.gate_io_pressure_max_pct" => json!(c.gate_io_pressure_max_pct),
+        "placement.timing_patience_s" => json!(c.timing_patience_s), gc::TIMING_LOAD_KEY => json!(c.timing_max_load_per_thread), "placement.gate_io_pressure_max_pct" => json!(c.gate_io_pressure_max_pct),
         gc::CALM_HOLD_KEY => json!(c.gate_calm_hold), gc::RECLAIM_LENT_KEY => json!(c.gate_reclaim_lent), gc::RECLAIM_MAX_KEY => json!(c.gate_reclaim_max_cores),
         "placement_health.enabled" => json!(h.enabled), "placement_health.interval_s" => json!(h.interval_s),
         "placement_health.cure_enabled" => json!(h.cure_enabled), "placement_health.idle_fast_max_load_pct" => json!(h.idle_fast_max_load_pct),
@@ -1217,6 +1233,9 @@ pub fn load_fab_config(
     cfg.socket_path = socket_override
         .map(Path::to_path_buf)
         .unwrap_or_else(|| state_root.join(DEFAULT_SOCKET_REL));
+    // What fabd ships, laid down first so a site's own fabd.json and settings override win over it key by key.
+    let shipped: Value = serde_json::from_str(CAPABILITY_BASE).map_err(|e| format!("fabd: parse capabilitydefaults.json: {e}"))?;
+    apply_policy_map_checked(&mut cfg, shipped.as_object().ok_or("capabilitydefaults.json must hold one object")?)?;
     let fabd_json = state_root.join(DEFAULT_CONFIG_FILE_NAME);
     match fleetd_infra::fs::read_regular(&fabd_json) {
         Ok(raw) => {
@@ -1235,6 +1254,10 @@ pub fn load_fab_config(
             .map_err(|e| format!("fabd: parse {}: {e}", settings_path.display()))?;
         apply_settings_doc(&mut cfg, &doc)
             .map_err(|e| format!("fabd: {}: {e}", settings_path.display()))?;
+    }
+    let key = crate::requirements::CAPABILITY_PROBES_SETTING;
+    if let (Some(Value::Object(site)), Some(Value::Object(ours))) = (cfg.extra.get_mut(key), shipped.get(key)) {
+        for (name, probe) in ours { site.entry(name.clone()).or_insert_with(|| probe.clone()); }
     }
     if cfg.socket_path.as_os_str().is_empty() {
         cfg.socket_path = state_root.join(DEFAULT_SOCKET_FILE_NAME);
@@ -1373,7 +1396,8 @@ struct InventoryNodeSpec {
     host: String,
     executor: String,
     node_root: Option<String>,
-    total_cores: u32,
+    /// The stated thread count; None when the inventory states none (or zero).
+    threads: Option<u32>,
     catalog_speed_milli: Option<u32>,
     ram_gb: Option<u64>,
     disk_free_gb: Option<u64>,
@@ -1386,9 +1410,11 @@ struct InventoryNodeSpec {
 }
 
 /// Which nodes fabd may dial from here on: the rows just read. Files that name no box at all say nothing of any.
+/// The lent machines (crate::lent) are no inventory's: their own rows say how they are dialed.
 fn learn_contact(cfg: &FabConfig, (specs, read): &Inventory) {
-    cfg.node_contact.learn(read.values().any(|names_any| *names_any)
-        .then(|| specs.iter().map(|s| (s.host.clone(), s.login.clone())).collect()));
+    crate::lent::learn(cfg);
+    cfg.node_contact.learn(read.iter().any(|(executor, names_any)| *names_any && executor != crate::lent::EXECUTOR)
+        .then(|| specs.iter().filter(|s| s.executor != crate::lent::EXECUTOR).map(|s| (s.host.clone(), s.login.clone())).collect()));
 }
 
 /// The boxes the inventory files name for work, and for each executor whose file was read, whether that file names any box
@@ -1475,8 +1501,7 @@ fn load_inventory_nodes(
                 .and_then(|c| c.get("threads").or_else(|| c.get("cores")))
                 .and_then(toml::Value::as_integer)
                 .and_then(|n| u32::try_from(n).ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(1);
+                .filter(|n| *n > 0);
             let catalog_speed_milli = caps
                 .and_then(|c| c.get("core_speed"))
                 .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
@@ -1523,7 +1548,7 @@ fn load_inventory_nodes(
                 host: host.to_owned(),
                 executor: exec_id.clone(),
                 node_root: node_root.clone(),
-                total_cores: threads,
+                threads,
                 catalog_speed_milli,
                 ram_gb,
                 disk_free_gb,
@@ -1536,6 +1561,15 @@ fn load_inventory_nodes(
                     .map(|l| crate::node_contact::StatedLogin { user: l.get("user").and_then(toml::Value::as_str).map(str::to_owned) }),
             });
         }
+    }
+    // The machines lent for a time, each from the row its join wrote: what they measured is refreshed as an inventory's is.
+    let lent = crate::lent::rows(cfg);
+    if !lent.is_empty() { read.insert(crate::lent::EXECUTOR.to_owned(), true); }
+    for (host, row) in lent {
+        by_host.entry(host.clone()).or_insert_with(|| InventoryNodeSpec {
+            host, executor: crate::lent::EXECUTOR.to_owned(), node_root: Some(row.root), threads: Some(row.cores), catalog_speed_milli: None, ram_gb: Some(row.ram_gb),
+            disk_free_gb: Some(row.disk_free_gb), tmp_tmpfs_mb: None, reserve: Default::default(), hot_dir: None, capabilities: None, volumes: None, login: None,
+        });
     }
     Ok((by_host.into_values().collect(), read))
 }
@@ -1613,7 +1647,7 @@ pub fn ensure_inventory_nodes(
         }
         let mut req = json!({
             "host": spec.host,
-            "total_cores": spec.total_cores,
+            "total_cores": spec.threads.unwrap_or(1),
             "executor": spec.executor,
         });
         if let Some(m) = req.as_object_mut() {
@@ -1728,12 +1762,9 @@ fn inventory_reserve(reserve: Option<&toml::Table>, now_s: f64) -> Result<crate:
 /// The inventory's facts for a node fabd already holds.
 fn refresh_from_inventory(node: &mut crate::store::NodeRecord, spec: &InventoryNodeSpec) -> bool {
     let before = node.clone();
-    if node.total_cores == 0 {
-        node.total_cores = spec.total_cores;
-    }
-    if node.catalog_speed_milli.is_none() {
-        node.catalog_speed_milli = spec.catalog_speed_milli;
-    }
+    // A record with no count and an inventory that states none reads 1, as at registration.
+    node.total_cores = spec.threads.unwrap_or(node.total_cores.max(1));
+    node.catalog_speed_milli = spec.catalog_speed_milli.or(node.catalog_speed_milli);
     if let Some(gb) = spec.ram_gb.filter(|gb| *gb > 0) {
         node.memory_total_bytes = gb.saturating_mul(crate::BYTES_PER_GIB);
     }
@@ -2006,6 +2037,7 @@ fn cmd_serve(
     }
     spawn_inventory_reload(root, &svc, nodes_file_override.as_deref(), INVENTORY_RELOAD_EVERY)
         .map_err(|e| format!("fabd: spawn inventory reload thread: {e}"))?;
+    crate::lent::spawn(&svc).map_err(|e| format!("fabd: spawn the lent machines' thread: {e}"))?;
     let epoch = svc.writer_epoch().map_err(|e| format!("fabd: epoch: {e}"))?;
 
     let gateway_daemon = if let Some(gcfg) = gw_cfg {
@@ -2793,7 +2825,7 @@ mod capability_probe_inventory_tests {
 
     fn spec(capabilities: Value) -> InventoryNodeSpec {
         InventoryNodeSpec {
-            host: "box".into(), executor: "nodes".into(), node_root: None, total_cores: 8, catalog_speed_milli: None,
+            host: "box".into(), executor: "nodes".into(), node_root: None, threads: Some(8), catalog_speed_milli: None,
             ram_gb: None, disk_free_gb: None, tmp_tmpfs_mb: None, reserve: Default::default(), hot_dir: None,
             capabilities: Some(capabilities), volumes: None, login: None,
         }

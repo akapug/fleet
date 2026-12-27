@@ -9,7 +9,7 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const OPTS: [Opt; 16] = [
+pub(crate) const OPTS: [Opt; 20] = [
     Opt("--priority", "priority", true, false),
     Opt("--project", "project", true, false),
     Opt("--due", "due", true, false),
@@ -23,11 +23,16 @@ pub(crate) const OPTS: [Opt; 16] = [
     Opt("--where", "where", true, false),
     Opt("--takes", "takes", true, false),
     Opt("--if-not", "if_not", true, false),
+    Opt("--tried", "tried", true, false),
+    // What is different this time, owed by a card that changes on a row he has answered (`fleet decide file`'s name for it).
+    Opt("--asked-before", "asked_before", true, false),
     Opt("--ref", "ref", true, false),
     // What done is, ADDED to the row (never replaced, so a close's words cannot be loosened): the way a row filed
     // without it is made whole, alone or beside --ref.
     Opt("--criterion", "criteria", true, false),
     Opt("--intent", "intent", true, false),
+    Opt("--look", "look", true, false),
+    Opt("--look-must", "look_must", true, false),
 ];
 
 /// Every repeatable option dest `fab task update` parses: the label edits AND the ref paths. `scan` collects an
@@ -166,14 +171,22 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
     let labels = labels_asked(got);
     let refs = ref_asked(got);
     let criteria = criteria_asked(got);
+    let look = got.opts.contains_key("look");
+    if !look && got.opts.contains_key("look_must") {
+        return Err("--look-must needs --look 'KIND ARG'".into());
+    }
     let asked = ["priority", "project", "due", "recheck", "intent"]
         .iter()
         .filter(|k| got.opts.contains_key(**k))
         .count()
         + usize::from(labels)
         + usize::from(!after_asked(got).is_empty())
-        + usize::from(!refs.is_empty() || !criteria.is_empty());
+        + usize::from(!refs.is_empty() || !criteria.is_empty())
+        + usize::from(look);
     if asked != 1 {
+        if look {
+            return Err("update --look 'KIND ARG' --look-must 'PHRASE' --because TEXT cannot be combined with another edit".into());
+        }
         if !criteria.is_empty() {
             return Err("update takes exactly one of --priority, --project, --due, --recheck, label edits (--add-label/--remove-label), --intent, or --criterion TEXT with --ref PATH".into());
         }
@@ -188,10 +201,19 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         }
         return Err("update takes exactly one of --priority, --project, --due or --recheck".into());
     }
+    // Fault 4: the look's reading and its must are checked when the row is WRITTEN (one argument, nonempty must).
+    if look {
+        let reading = flag(&got.opts, "look").unwrap_or("");
+        let must = flag(&got.opts, "look_must").unwrap_or("");
+        crate::resident::lookrun::check_at_write(reading, must)?;
+    }
     if labels {
         validate_labels(&mut got.opts, settings)?;
     }
     let why = because(got);
+    if look && why.is_empty() {
+        return Err("--look needs --because TEXT naming why the reading changes".into());
+    }
     if clock_asked(got) && why.is_empty() {
         return Err("--due or --recheck needs --because TEXT naming why the clock moves".into());
     }
@@ -221,37 +243,21 @@ pub(crate) fn checked(got: &mut Parsed, settings: &Settings) -> Result<(), Strin
         if why.is_empty() {
             return Err("--ref needs --because TEXT naming why the row's ref is corrected".into());
         }
-        let mut paths: Vec<String> = Vec::new();
+        let mut validated: Vec<String> = Vec::new();
         for raw in &refs {
-            // The same shape a row's own `--ref` takes at `add` (verbs.rs admit_with_authority: `field`, under the
-            // record's `tasks.field_max`), so a correction cannot write a ref the row never could have carried.
-            let path = crate::text::field(raw.trim());
-            if path.chars().count() > settings.field_max {
-                return Err(format!(
-                    "--ref carries {} characters, over the {}-character bound (tasks.field_max)",
-                    path.chars().count(),
-                    settings.field_max
-                ));
-            }
-            if path.is_empty() {
-                return Err("--ref names the repo-relative path the row corrected its ref to".into());
-            }
-            let Some(named) = crate::commitproof::named_path(&path) else {
-                return Err(format!(
-                    "--ref {} names no path a commit can touch: a correction answers the commit door, which reads a row's \
-                     refs as repo-relative paths (a slash and a final extension, no scheme, no leading `/` or `~`). The \
-                     other refs a row carries (a claimed:SEAT holder, a lane/NAME) stand as they are.",
-                    crate::text::repr(raw.trim())
-                ));
+            // Accepts repo-relative paths and well-formed typed non-path refs (`mood:SEAT`, `meld:...`, `waits-on:...`)
+            // while refusing bare/untyped non-path strings, URL schemes, and `claimed:` spoofing.
+            let item = match crate::commitproof::validate_task_ref(raw, settings.field_max)? {
+                crate::commitproof::TaskRef::Path(p) | crate::commitproof::TaskRef::Typed(p) => p,
             };
-            if !paths.contains(&named) {
-                paths.push(named);
+            if !validated.contains(&item) {
+                validated.push(item);
             }
         }
-        if paths.len() > crate::verbs::REFS_MAX {
-            return Err(format!("a ref correction names {} paths, the most a record holds is {}", paths.len(), crate::verbs::REFS_MAX));
+        if validated.len() > crate::verbs::REFS_MAX {
+            return Err(format!("a ref correction names {} refs, the most a record holds is {}", validated.len(), crate::verbs::REFS_MAX));
         }
-        got.opts.insert("ref".into(), Value::Array(paths.into_iter().map(Value::from).collect()));
+        got.opts.insert("ref".into(), Value::Array(validated.into_iter().map(Value::from).collect()));
     }
     if let Some(rank) = flag(&got.opts, "priority") {
         if settings.exception_priorities.iter().any(|p| p == rank) && why.is_empty() {
@@ -341,8 +347,13 @@ pub(crate) fn hold_of(row: &Row) -> Option<&Value> {
 /// The hold `fab task standdown ID REASON... --until WHEN` writes over the one `current` carries, if any.
 pub(crate) fn hold_over(current: &Row, reason: &str, by: &str, until: Option<f64>, ends: Option<&str>, now: f64) -> Map<String, Value> {
     let old = hold_of(current).and_then(Value::as_object);
-    let same = old.map(|old| old.get("reason").and_then(Value::as_str).map(str::trim) == Some(reason.trim())).unwrap_or(false);
     let carried = |key: &str| old.and_then(|old| old.get(key)).filter(|v| !v.is_null());
+    let reason = if reason.trim().is_empty() {
+        carried("reason").and_then(Value::as_str).map(str::to_owned).unwrap_or_default()
+    } else {
+        reason.to_owned()
+    };
+    let same = old.map(|old| old.get("reason").and_then(Value::as_str).map(str::trim) == Some(reason.trim())).unwrap_or(false);
     let until = until.or_else(|| carried("until").and_then(|v| v.as_f64()));
     let ends = ends.map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
         .or_else(|| carried("ends").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned));
@@ -428,7 +439,8 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
         return Err(format!("--end takes the reason it is given and no reason text: {}", got.text.join(" ").chars().take(80).collect::<String>()));
     }
     let reason = collapse(&got.text.join(" "));
-    if ended.is_none() && reason.is_empty() {
+    let ends_asked = flag(&got.opts, "ends").map(str::trim).filter(|t| !t.is_empty()).is_some();
+    if ended.is_none() && reason.is_empty() && !ends_asked {
         return Err("standdown needs a non-empty reason".into());
     }
     if reason.chars().count() + by.chars().count() + "reason".len() + "by".len() > 4000 {
@@ -441,6 +453,9 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
             return Err(format!("{id} is {}; nothing to stand down", s(&current, "state")));
         }
         let now = crate::clock::now();
+        if ended.is_none() && reason.is_empty() && hold_of(&current).is_none() {
+            return Err(format!("{id} is not stood down; a stand-down needs a reason or a row already stood down"));
+        }
         if let Some(why) = ended {
             let Some(hold) = hold_of(&current).cloned() else { return Err(format!("{id} is not stood down")); };
             let mut row = current.clone();
@@ -464,11 +479,12 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
             return Ok(Done::Unchanged(said("fab task standdown", &format!("stood down {id}"))));
         }
         let mut row = current.clone();
-        row.insert("standdown".into(), hold);
+        row.insert("standdown".into(), hold.clone());
         let rev = current.get("rev").and_then(Value::as_u64).unwrap_or(0).checked_add(1)
             .ok_or("task revision cannot be advanced")?;
         row.insert("rev".into(), Value::from(rev));
-        stamp(&mut row, "standdown", by, Value::from(reason), now);
+        let stamped_reason = hold.get("reason").and_then(Value::as_str).unwrap_or("").to_owned();
+        stamp(&mut row, "standdown", by, Value::from(stamped_reason), now);
         r.publish(row, Expect::Row(&current))?;
         Ok(Done::Wrote(match until {
             Some(until) => format!("stood down {id} until {}", crate::clock::iso(until)),
@@ -487,11 +503,13 @@ pub(crate) fn update(
     got: &Parsed,
     scope: Option<&str>,
     roster: &dyn Roster,
-) -> Result<Done, String> {
+    answered: bool,
+) -> Result<(Done, Option<(String, String)>), String> {
     let why = because(got);
     record.locked(|r| {
         let current = editable_row(r, id, scope)?;
         let now = crate::clock::now();
+        let mut proposal_ended = false;
         let (mut row, note, message) = if !criteria_asked(got).is_empty() {
             if !may_correct(r.root(), &r.settings, &current, by) {
                 return Err("only the row's owner, its project's lead or the integrator may correct its criteria".into());
@@ -513,6 +531,12 @@ pub(crate) fn update(
             let mut row = current.clone();
             row.insert("criteria".into(), Value::Array(held));
             verbs::guard_text_over_bound(&r.settings, &row.iter().filter(|(k, _)| k.as_str() == "criteria").map(|(k, v)| (k.clone(), v.clone())).collect())?;
+            if row.get("close_proposal").filter(|p| p.is_object()).is_some_and(|p| {
+                !crate::verbs::close::reason_matches_criteria(&row, p.get("reason").and_then(Value::as_str).unwrap_or(""))
+            }) {
+                row.remove("close_proposal");
+                proposal_ended = true;
+            }
             let paths = ref_asked(got);
             let mut moved = false;
             if !paths.is_empty() {
@@ -522,11 +546,12 @@ pub(crate) fn update(
                     moved = true;
                 }
             }
-            if added == 0 && !moved {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+            if added == 0 && !moved && !proposal_ended {
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             let refs = if moved { format!(", ref -> {}", paths.join(", ")) } else { String::new() };
-            (row, format!("criteria +{added}{refs}: {why}"), format!("updated {id}: criteria +{added}{refs}"))
+            let ended = if proposal_ended { "; ended pending close proposal" } else { "" };
+            (row, format!("criteria +{added}{refs}{ended}: {why}"), format!("updated {id}: criteria +{added}{refs}{ended}"))
         } else if !ref_asked(got).is_empty() {
             if !may_correct(r.root(), &r.settings, &current, by) {
                 return Err("only the row's owner, its project's lead or the integrator may correct its ref".into());
@@ -536,7 +561,7 @@ pub(crate) fn update(
             }
             let paths = ref_asked(got);
             let Some((mut row, old)) = ref_fields(&current, &paths) else {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             };
             let shown = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(", ") };
             row.insert(
@@ -559,7 +584,7 @@ pub(crate) fn update(
             // spelling it holds, so correcting an old-word row to `probe` is unchanged, not a rewrite.
             let to = fleetd_infra::intent::read(intent).expect("refused_choice took a word this reader knows");
             if old.and_then(fleetd_infra::intent::read) == Some(to) {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             let mut row = current.clone();
             // Written as the stage the word reads as, so a correction never re-files the old spelling. The
@@ -574,14 +599,14 @@ pub(crate) fn update(
         } else if clock_asked(got) {
             let (row, near) = match clock_fields(r, &current, got, by, &why, now, roster) {
                 Ok(row) => row,
-                Err(Stop::Same(line)) => return Ok(Done::Unchanged(line)),
+                Err(Stop::Same(line)) => return Ok((Done::Unchanged(line), None)),
                 Err(Stop::No(why) | Stop::Held { why, .. }) => return Err(why),
             };
             let near = near.map(|n| format!("{n}\n")).unwrap_or_default();
             (row, format!("clock move: {why}"), format!("updated {id}\n{near}").trim_end().to_owned())
         } else if let Some(target) = flag(&got.opts, "project") {
             let Some((row, old)) = move_fields(&current, target, by, now, &why) else {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             };
             // Another project's lead may move the row from then on, so a write grant's row asks who moves it there.
             if let Some(why) = crate::handoff::grant_refusal(r.root(), &r.settings, &current, by, by) {
@@ -611,13 +636,35 @@ pub(crate) fn update(
                 }
             }
             if row == current {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             let shown = if items.is_empty() { "nothing".to_owned() } else { items.join(", ") };
             (row, format!("waits for {shown}"), format!("updated {id}: waits for {shown}"))
+        } else if let Some(look) = flag(&got.opts, "look") {
+            if !may_correct(r.root(), &r.settings, &current, by) {
+                return Err("only the row's owner, its project's lead or the integrator may set its look".into());
+            }
+            if closed(&current) {
+                return Err(format!("{} is {}; its look is stopped", s(&current, "id"), s(&current, "state")));
+            }
+            let look = look.trim();
+            let must = flag(&got.opts, "look_must").unwrap_or("").trim();
+            crate::resident::lookrun::check_at_write(look, must)?;
+            let mut row = current.clone();
+            row.insert("look".into(), Value::from(look));
+            row.insert("look_must".into(), Value::from(must));
+            (row, format!("look {look}: {why}"), format!("updated {id}: look {look}"))
         } else if labels_asked(got) {
             let (add, remove) = label_args(got);
-            let joined = fleetd_infra::owner_wait::card_answers_on(&current, &got.opts);
+            let mut joined = fleetd_infra::owner_wait::card_answers_on(&current, &got.opts);
+            // A row he has answered asks him again only by a card that reads differently, and says what is new in it.
+            if fleetd_infra::owner_wait::card_of(&joined) != fleetd_infra::owner_wait::card_of(&current) {
+                match flag(&got.opts, "asked_before").map(str::trim).filter(|w| !w.is_empty()) {
+                    Some(new) => { joined.insert("asked_before".into(), Value::from(new)); }
+                    None if answered => return Err(format!("he has answered {id}; a card that asks him again says what is new: --asked-before \"<what is different this time>\"")),
+                    None => {}
+                }
+            }
             let whole = serde_json::Value::from(joined.clone());
             let written = label_fields(&joined, &add, &remove, by, now, &why);
             // A card enters his page only with what to do, where, how long, and what happens if not. Taking the label
@@ -635,14 +682,14 @@ pub(crate) fn update(
                 None => (joined.clone(), "card answers".to_owned()),
             };
             if written.is_none() && joined == current {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             (row, note, format!("updated {id}{told}"))
         } else {
             let rank = flag(&got.opts, "priority").unwrap_or_default();
             let held = obj(&current, "priority_because").map(|h| s(h, "because")).unwrap_or("");
             if s(&current, "priority") == rank && (why.is_empty() || why == held) {
-                return Ok(Done::Unchanged(said("fab task update", &format!("unchanged {id}"))));
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
             }
             let mut row = current.clone();
             row.insert("priority".into(), Value::from(rank));
@@ -657,11 +704,16 @@ pub(crate) fn update(
         };
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
-        if !clock_asked(got) {
+        // Work begins when the priority is set or the row enters the fleet's own projects; a label or another project name
+        // on a row that was already one of them begins nothing (a clean-up of project names opened seven meetings).
+        if !clock_asked(got) && (flag(&got.opts, "priority").is_some() || !crate::automeld::eligible(&current, &r.settings)) {
             crate::automeld::prepare(&mut row, "update", by, &r.settings);
         }
+        let pending_tell = proposal_ended
+            .then(|| crate::close_proposal::ended_by_criteria_tell(r.root(), &row, by))
+            .flatten();
         r.publish(row, Expect::Row(&current))?;
-        Ok(Done::Wrote(message))
+        Ok((Done::Wrote(message), pending_tell))
     })
 }
 
@@ -886,34 +938,56 @@ pub(crate) fn may_correct(root: &Path, st: &Settings, row: &Row, by: &str) -> bo
     crate::handoff::may_move(root, st, row, by)
 }
 
-/// The row whose `refs` this ref correction leaves: the old PATH refs (the ones the commit door reads) replaced by `paths`,
-/// and every other ref the row carries (a `claimed:SEAT` holder, a `lane/NAME`) left as it is. None when the row already
-/// names exactly these paths and nothing else, so an ask it already holds writes nothing.
-pub(crate) fn ref_fields(row: &Row, paths: &[String]) -> Option<(Row, Vec<String>)> {
-    let mut held: Vec<String> = Vec::new();
-    let mut carried: Vec<Value> = Vec::new();
-    for held_ref in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
-        match held_ref.as_str().and_then(crate::commitproof::named_path) {
-            Some(path) => {
-                if !held.contains(&path) {
-                    held.push(path);
-                }
-            }
-            None => carried.push(held_ref.clone()),
+/// Returns `None` when nothing would change (or the combined refs exceed `REFS_MAX`).
+pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Option<(Row, Vec<String>)> {
+    let mut new_paths: Vec<String> = Vec::new();
+    let mut new_typed: Vec<String> = Vec::new();
+    for item in wanted {
+        match crate::commitproof::classify_ref(item) {
+            Some(crate::commitproof::TaskRef::Path(p)) if !new_paths.contains(&p) => new_paths.push(p),
+            Some(crate::commitproof::TaskRef::Typed(t)) if !new_typed.contains(&t) => new_typed.push(t),
+            _ => {}
         }
     }
-    let wanted: Vec<Value> = paths.iter().cloned().map(Value::from).collect();
-    if held == paths {
+    let mut held_paths: Vec<String> = Vec::new();
+    let mut held_raw_paths: Vec<Value> = Vec::new();
+    let mut carried: Vec<Value> = Vec::new();
+    for held_ref in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
+        match held_ref.as_str().and_then(crate::commitproof::classify_ref) {
+            Some(crate::commitproof::TaskRef::Path(path)) => {
+                if !held_paths.contains(&path) {
+                    held_paths.push(path);
+                }
+                held_raw_paths.push(held_ref.clone());
+            }
+            _ => carried.push(held_ref.clone()),
+        }
+    }
+    let replace_paths = !new_paths.is_empty();
+    let paths_changed = replace_paths && held_paths != new_paths;
+    let mut typed_added = false;
+    for t in &new_typed {
+        if !carried.iter().any(|v| v.as_str() == Some(t.as_str())) {
+            carried.push(Value::from(t.clone()));
+            typed_added = true;
+        }
+    }
+    if !paths_changed && !typed_added {
         return None;
     }
-    let mut refs = wanted;
+    let mut refs: Vec<Value> = if replace_paths {
+        new_paths.into_iter().map(Value::from).collect()
+    } else {
+        held_raw_paths
+    };
     refs.extend(carried);
     if refs.len() > crate::verbs::REFS_MAX {
         return None;
     }
     let mut new = row.clone();
     new.insert("refs".into(), Value::Array(refs));
-    Some((new, held))
+    let old = if replace_paths { held_paths } else { Vec::new() };
+    Some((new, old))
 }
 
 /// Apply validated `--add-label` / `--remove-label` mutations idempotently with a `label_update` witness and audit note.

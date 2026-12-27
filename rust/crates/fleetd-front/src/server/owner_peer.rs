@@ -11,6 +11,19 @@ use std::time::{Duration, Instant};
 
 type Identity = (String, String, String);
 
+/// The stable node ID and operating system of the device behind `peer`, as its tailscale client reported them to the
+/// daemon: no browser word. It admits nothing; the caller has the device's identity already.
+pub(super) fn os(peer: SocketAddr, bind: IpAddr, limit: usize, timeout: Duration) -> Option<(String, String)> {
+    let deadline = Instant::now().checked_add(timeout)?;
+    let fetch = daemon(peer, bind, limit, timeout, deadline)?.1;
+    system_of(&fetch(&format!("whois?addr={}&proto=tcp", SocketAddr::new(normalize_ip(peer.ip()), peer.port())))?)
+}
+
+fn system_of(who: &Value) -> Option<(String, String)> {
+    let node = who.get("Node")?;
+    Some((text(node, "StableID")?.to_owned(), node["Hostinfo"]["OS"].as_str()?.to_owned()))
+}
+
 pub(super) fn identity(
     peer: SocketAddr,
     bind: IpAddr,
@@ -18,6 +31,20 @@ pub(super) fn identity(
     timeout: Duration,
 ) -> Option<Identity> {
     let deadline = Instant::now().checked_add(timeout)?;
+    let (peer, fetch) = daemon(peer, bind, limit, timeout, deadline)?;
+    let who = fetch(&format!("whois?addr={peer}&proto=tcp"))?;
+    let status = fetch("status?peers=true")?;
+    proof(&who, &status, peer.ip(), normalize_ip(bind))
+}
+
+/// The two tailnet addresses checked and the system daemon ready to be asked: the normalized peer and the asker.
+fn daemon(
+    peer: SocketAddr,
+    bind: IpAddr,
+    limit: usize,
+    timeout: Duration,
+    deadline: Instant,
+) -> Option<(SocketAddr, impl Fn(&str) -> Option<Value>)> {
     let peer = SocketAddr::new(normalize_ip(peer.ip()), peer.port());
     let bind = normalize_ip(bind);
     if !is_tailnet_ip(peer.ip())
@@ -36,13 +63,11 @@ pub(super) fn identity(
     if !meta.file_type().is_socket() || meta.uid() != 0 {
         return None;
     }
-    let fetch = |target: &str| {
+    let fetch = move |target: &str| {
         deadline.checked_duration_since(Instant::now())?;
         request(UnixStream::connect(path).ok()?, target, limit, deadline)
     };
-    let who = fetch(&format!("whois?addr={peer}&proto=tcp"))?;
-    let status = fetch("status?peers=true")?;
-    proof(&who, &status, peer.ip(), bind)
+    Some((peer, fetch))
 }
 
 fn request(mut socket: UnixStream, path: &str, limit: usize, deadline: Instant) -> Option<Value> {
@@ -243,6 +268,14 @@ mod tests {
         who["Node"]["Addresses"] = json!([format!("{v6}/128")]);
         status["Peer"]["nodekey:a"]["TailscaleIPs"] = json!([v6]);
         assert_eq!(proof(&who, &status, v6, bind), expected);
+    }
+
+    #[test]
+    fn the_system_is_the_daemons_word_for_the_named_node() {
+        let (mut who, ..) = fixture();
+        assert_eq!(system_of(&who), Some(("nPhone".into(), "linux".into())));
+        who["Node"]["Hostinfo"] = json!({});
+        assert_eq!(system_of(&who), None);
     }
 
     #[test]

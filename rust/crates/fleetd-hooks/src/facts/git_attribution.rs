@@ -886,7 +886,17 @@ fn ls_remote_oids_in_flight(at: &str, destination: &str, patterns: &[&str], budg
     Err(LiveErr::Unreadable)
 }
 
-fn live_commits(ctx: Option<&LiveFactContext>, at: &str, destination: &str, budget: Budget, patterns: &[&str]) -> Result<Vec<String>, LiveErr> {
+enum RefSource<'a> {
+    Destination(&'a [&'a str]),
+    ApprovedUpstream,
+}
+
+fn live_commits(ctx: Option<&LiveFactContext>, at: &str, destination: &str, budget: Budget, source: RefSource<'_>) -> Result<Vec<String>, LiveErr> {
+    let patterns = match source {
+        RefSource::Destination(patterns) => patterns,
+        RefSource::ApprovedUpstream => &["refs/heads/*", "refs/tags/*"],
+    };
+    // The author rule alone also accepts explicitly named local repositories, by direct ref read.
     if let (Some(dest), Some(prefixes)) = (local_dest(ctx, at, destination), for_each_ref_prefixes(patterns)) {
         match dest {
             LocalDest::SelfRepo => {
@@ -924,6 +934,11 @@ fn live_commits(ctx: Option<&LiveFactContext>, at: &str, destination: &str, budg
                 return resolve_local_oids(at, &oids, budget);
             }
         }
+    }
+    if matches!(source, RefSource::ApprovedUpstream) {
+        let remaining = budget.remaining().ok_or(LiveErr::Unreadable)?;
+        let oids = fleetd_infra::attribution::public_github_tips(destination, remaining).ok_or(LiveErr::Unreadable)?;
+        return resolve_local_oids(at, &oids, budget);
     }
     let oids = ls_remote_oids_cached(at, destination, patterns, budget)?;
     resolve_local_oids(at, &oids, budget)
@@ -1126,7 +1141,7 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
     let patterns = ["refs/*"];
     let network = (!names_local_path(&destination)).then(|| ls_remote_key(at, &destination, &patterns));
     let was_fresh = network.as_ref().is_some_and(|key| fresh_ls_remote(key).is_some());
-    let (mut ok, mut commits) = match live_commits(ctx, at, &destination, budget, &patterns) {
+    let (mut ok, mut commits) = match live_commits(ctx, at, &destination, budget, RefSource::Destination(&patterns)) {
         Ok(commits) => (true, commits),
         Err(LiveErr::Truncated | LiveErr::Unreadable) => (false, tracking_commits(ctx, at, &target, &destination, budget)),
     };
@@ -1154,31 +1169,6 @@ pub(crate) fn read_git_published_tips(ctx: Option<&LiveFactContext>, args: &Valu
     Ok(json!({ "ok": ok, "commits": commits, "target": target, "destination": destination }))
 }
 
-fn plain_github_slug(url: &str) -> Option<String> {
-    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c));
-    let rest = if let Some(r) = url.strip_prefix("git@github.com:").or_else(|| url.strip_prefix("ssh://git@github.com/")) {
-        r
-    } else {
-        let r = url.strip_prefix("https://")?;
-        match r.strip_prefix("github.com/") {
-            Some(r) => r,
-            None => {
-                let (user, host) = r.split_once('@')?;
-                let (name, pass) = user.split_once(':').unwrap_or((user, ""));
-                if !word(name) || !(pass.is_empty() || word(pass)) {
-                    return None;
-                }
-                host.strip_prefix("github.com/")?
-            }
-        }
-    };
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let rest = rest.strip_suffix(".git").filter(|r| !r.ends_with('/')).unwrap_or(rest);
-    let (owner, repo) = rest.split_once('/')?;
-    let ok = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
-    (ok(owner, "-") && ok(repo, "_.-") && !repo.trim_matches('.').is_empty()).then(|| format!("{owner}/{repo}"))
-}
-
 pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &Value) -> Result<Value, String> {
     let obj = args.as_object().ok_or("git.other_remote_tips wants object")?;
     let at = obj.get("at").and_then(Value::as_str).ok_or("git.other_remote_tips wants at: string")?;
@@ -1199,46 +1189,18 @@ pub(crate) fn read_git_other_remote_tips(ctx: Option<&LiveFactContext>, args: &V
     let approved: Vec<String> = ctx.and_then(|c| c.settings.get("judge.attribution_upstreams").and_then(Value::as_array))
         .map(|words| words.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
-    if approved.is_empty() {
-        return Ok(json!([]));
-    }
-    let remote_names: Vec<String> = match super::git::remote_names_no_spawn(ctx, at) {
-        Some(names) => names,
-        None => {
-            let (rc, out) = match run_attr_git_budget(at, &["remote"], None, budget) {
-                Ok(res) => res,
-                Err(_) => return Ok(json!([])),
-            };
-            if rc != 0 { return Ok(json!([])); }
-            py_splitlines(&out).into_iter().map(str::to_owned).collect()
-        }
+    let lines = |args: &[&str]| match run_attr_git_budget(at, args, None, budget) {
+        Ok((0, out)) => Some(py_splitlines(&out).into_iter().map(str::to_owned).collect::<Vec<_>>()),
+        _ => None,
     };
-    let approved_urls: BTreeSet<&str> = approved.iter().map(String::as_str).collect();
-    let approved_slugs: BTreeSet<String> = approved.iter().map(|w| py_casefold(w)).collect();
-    let mut extra = BTreeSet::new();
-    for name in &remote_names {
-        if name.is_empty() || target == Some(name.as_str()) { continue; }
-        let urls: Vec<String> = match super::git::remote_urls_no_spawn(ctx, at, name, false) {
-            Some(urls) => urls,
-            None => {
-                let (rc, fetched) = match run_attr_git_budget(at, &["remote", "get-url", "--all", "--", name], None, budget) {
-                    Ok(res) => res,
-                    Err(_) => continue,
-                };
-                if rc != 0 { continue; }
-                py_splitlines(&fetched).into_iter().map(str::to_owned).collect()
-            }
-        };
-        if urls.len() != 1 || destination == Some(urls[0].as_str()) { continue; }
-        let verified = approved_urls.contains(urls[0].as_str())
-            || approved_slugs.iter().any(|slug| plain_github_slug(&urls[0]).is_some_and(|s| *slug == py_casefold(&s)));
-        if !verified { continue; }
-        match live_commits(ctx, at, &urls[0], budget, &["refs/heads/*", "refs/tags/*"]) {
-            Ok(commits) => extra.extend(commits),
-            Err(LiveErr::Truncated | LiveErr::Unreadable) => {} // it lends nothing
-        }
-    }
-    let extra: Vec<String> = extra.into_iter().collect();
+    let extra = fleetd_infra::attribution::other_remote_tips(
+        &approved,
+        target,
+        destination,
+        || super::git::remote_names_no_spawn(ctx, at).or_else(|| lines(&["remote"])),
+        |name| super::git::remote_urls_no_spawn(ctx, at, name, false).or_else(|| lines(&["remote", "get-url", "--all", "--", name])),
+        |_name, url| live_commits(ctx, at, url, budget, RefSource::ApprovedUpstream).ok(),
+    );
     let extra = match ctx {
         Some(ctx) => tips_within_cap(ctx, at, target, extra, budget).unwrap_or_default(),
         None => extra,

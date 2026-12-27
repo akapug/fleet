@@ -816,8 +816,10 @@ fn fabd_admin_argv(host: &mut dyn Host, seat: &str) -> Result<Vec<String>, Strin
         }
         _ => return Err(format!("fabd_node.ssh is not an argv: {}", py_repr(&ssh))),
     };
-    let token = s_of(conf.get("fabd_node.admin_token")).unwrap_or("");
-    let token = if token.starts_with('/') { token.to_owned() } else { Path::new(r).join(token).to_string_lossy().into_owned() };
+    let token = s_of(conf.get("fabd_node.admin_token"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text("fabd_node.admin_token"));
+    let token = if token.starts_with('/') { token } else { Path::new(r).join(token).to_string_lossy().into_owned() };
     let client = host.env(FAB_CLIENT_ENV).unwrap_or_else(|| {
         format!("{}/entry-points/fab", host.env(CURRENT_RELEASE_ENV).unwrap_or_else(|| CURRENT_RELEASE_DEFAULT.into()).trim_end_matches('/'))
     });
@@ -1214,6 +1216,15 @@ fn claimed(n: &Value) -> Option<f64> {
     number(v)
 }
 
+/// A node's busy cores: fab's sum over the running jobs it could read one by one, or the node's own reading where
+/// that says more.
+fn busy(n: &Value) -> Option<f64> {
+    let read = number(sub(n, "running").and_then(|r| get(r, "busy_cores")))?;
+    let threads = number(get(n, "total_cores")).or_else(|| number(get(n, "online_cpus")));
+    let node = number(sub(n, "gate_admission").and_then(|a| get(a, "busy_per_thread"))).zip(threads).map_or(0.0, |(per, threads)| ((per * threads) * 10.0).round() / 10.0);
+    Some(read.max(node))
+}
+
 fn waited(q: &Value) -> f64 {
     number(get(q, "waited_s")).unwrap_or(0.0)
 }
@@ -1417,13 +1428,15 @@ fn gate_line(q: &Value, nodes: &[Value], s: &Settings) -> String {
     said.join("\n    ")
 }
 
-/// Whether the only node a job may use is held and every hold on it names an end that is still to come: nobody can act on
-/// that wait, so its page waits for the end too. A hold with no end is paged as before.
 fn held_until_later(q: &Value, nodes: &[Value], now: f64) -> bool {
     let Some(host) = hard_pin(q).or_else(|| pin_wait(q).map(|w| w.0)) else { return false };
-    let Some(node) = nodes.iter().find(|n| host_of(n) == host).filter(|n| truthy(get(n, "held"))) else { return false };
+    let Some(node) = nodes.iter().find(|n| host_of(n) == host) else { return false };
     let holds = get(node, "holds").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    !holds.is_empty() && holds.iter().all(|h| number(get(h, "expires_at")).is_some_and(|end| end > now))
+    let ends_later = |h: &Value| number(get(h, "expires_at")).is_some_and(|end| end > now);
+    let booked = holds.iter().any(|h| s_of(get(h, "source")) == Some("book") && !truthy(get(h, "yielded")) && ends_later(h));
+    // A node put to sleep inside its booking also has the sleep's own hold, which has no end: the booking's end is the one.
+    let sleep = |h: &Value| booked && s_of(get(h, "reason")).is_some_and(|r| r.starts_with("node-power:"));
+    (truthy(get(node, "held")) || booked) && !holds.is_empty() && holds.iter().all(|h| ends_later(h) || sleep(h))
 }
 
 /// A pin wait: (host, "held"|"excluded"|..., owner).
@@ -1580,7 +1593,7 @@ fn holder_lines(capacity: &Value, jobs: &[Value], s: &Settings, pins: &[String])
             continue;
         }
         let c = claimed(n);
-        let busy = number(sub(n, "running").and_then(|r| get(r, "busy_cores")));
+        let busy = busy(n);
         held.push((c.unwrap_or(0.0), host, c, busy, here));
     }
     held.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
@@ -1653,7 +1666,7 @@ fn claims_idle_alarms(capacity: &Value, s: &Settings) -> Alarms {
         };
         let Some(waiting) = waiting_of(&mine) else { continue };
         let run = sub(n, "running");
-        let (Some(held), Some(busy)) = (claimed(n), number(run.and_then(|r| get(r, "busy_cores")))) else { continue };
+        let (Some(held), Some(busy)) = (claimed(n), busy(n)) else { continue };
         let why = run.and_then(|r| sub(r, "claim_by_reason")).and_then(Value::as_object);
         let unread = number(why.and_then(|w| w.get("sample_unavailable"))).unwrap_or(0.0);
         // A job running less than its window is not judged yet, which is no fault (fabd keeps it apart from
@@ -1915,12 +1928,20 @@ fn with_queued(capacity: &Value, kept: Vec<Value>) -> Value {
                     q.insert(key.into(), json!(n.checked_sub(removed)));
                 }
             }
+            // fabd's site-wide class (fab_count + caller_held_count == count, with their ages) cannot be re-derived
+            // for a copy that took rows out: a valid one is dropped, so the door judges the kept rows as it does
+            // a meter without a class; a malformed one stays for the door to name.
+            const CLASS: [&str; 5] = ["fab_count", "fab_oldest_s", "fab_p95_s", "caller_held_count", "caller_held_oldest_s"];
             match queue_coverage(capacity) {
                 QueueCoverage::Complete(_) => {
                     let oldest = kept.iter().filter_map(|q| number(get(q, "waited_s"))).fold(0.0, f64::max);
                     q.insert("oldest_s".into(), json!(oldest));
+                    CLASS.iter().for_each(|k| { q.remove(*k); });
                 }
-                QueueCoverage::Partial(_) => { q.insert("oldest_s".into(), Value::Null); }
+                QueueCoverage::Partial(_) => {
+                    q.insert("oldest_s".into(), Value::Null);
+                    CLASS.iter().for_each(|k| { q.remove(*k); });
+                }
                 QueueCoverage::Invalid(_) | QueueCoverage::Legacy => {} // Do not overwrite a malformed age.
             }
         }
@@ -1952,6 +1973,10 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, warm: Option<Dis
     }
     for q in queued.iter().filter(|q| gate_job(q) && waited(q) >= s.num("gate_blocked_page_s") && !held_until_later(q, &nodes, now)) {
         put(&mut alarms, format!("{GATE_PREFIX}{}:{}", py_opt(get(q, "project_id")), py_opt(get(q, "job_id"))), gate_line(q, &nodes, s));
+    }
+    let uncleaned: Vec<String> = nodes.iter().filter_map(|n| s_of(n.get("gc").and_then(|g| g.get("error"))).map(|e| format!("{}: {e}", host_of(n)))).collect();
+    if uncleaned.len() > 1 {
+        put(&mut alarms, "gc-failing".into(), format!("node cleaning fails on {} nodes, and their disks fill until it runs again:\n  {}", uncleaned.len(), uncleaned.join("\n  ")));
     }
     let mut order: Vec<(usize, &Value)> = queued.iter().enumerate().collect();
     order.sort_by(|a, b| by_wait(&a.1, &b.1));
@@ -2804,6 +2829,28 @@ mod tests {
     }
 
     #[test]
+    fn filtering_a_classified_site_meter_keeps_it_readable_and_keeps_contradictions_invalid() {
+        use fleetd_bones::stack_pass::{queue_coverage, QueueCoverage};
+        let pinned = json!({"waited_s":900, "placement":{"host":"n1", "strict":"canary"}});
+        let open = json!({"waited_s":30});
+        let class = json!({"fab_count":2, "fab_oldest_s":120, "fab_p95_s":120, "caller_held_count":1, "caller_held_oldest_s":900});
+        for (count, visible, oldest) in [(2, 2, 900), (3, 2, 900)] {
+            let mut q = json!({"count":count, "visible":visible, "oldest_s":oldest});
+            for (k, v) in class.as_object().unwrap() { q[k] = v.clone(); }
+            if count == 2 { q["fab_count"] = json!(1); q["fab_oldest_s"] = json!(30); q["fab_p95_s"] = json!(30); }
+            let cap = json!({"queued":[pinned.clone(), open.clone()], "meter":{"queue":q}});
+            assert!(!matches!(queue_coverage(&cap), QueueCoverage::Invalid(_)), "fixture must start valid: {cap}");
+            let judged = with_queued(&cap, vec![open.clone()]);
+            assert!(!matches!(queue_coverage(&judged), QueueCoverage::Invalid(_)), "{cap} became {judged}");
+        }
+        // A class fabd sent self-contradicting stays invalid after filtering.
+        let bad = json!({"queued":[pinned.clone(), open.clone()], "meter":{"queue":{"count":2, "visible":2, "oldest_s":900,
+            "fab_count":2, "fab_oldest_s":30, "fab_p95_s":30, "caller_held_count":1, "caller_held_oldest_s":900}}});
+        assert!(matches!(queue_coverage(&bad), QueueCoverage::Invalid(_)));
+        assert!(matches!(queue_coverage(&with_queued(&bad, vec![open.clone()])), QueueCoverage::Invalid(_)));
+    }
+
+    #[test]
     fn hard_pin_reports_the_light_nodes_refusal_instead_of_repeating_the_pin() {
         let mut q = json!({"job_id":"job_test", "project_id":"example", "waited_s":240,
             "cpu_millicores":2000, "placement":{"host":"small", "strict":"canary"},
@@ -2821,9 +2868,10 @@ mod tests {
     #[test]
     fn a_gate_on_a_held_node_is_not_paged_before_the_holds_end() {
         let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
-        let pages = |hold: Value, now: f64| {
-            let held = !hold.is_null();
-            let holds = if held { json!([hold]) } else { json!([]) };
+        // `held` is fabd's own reading of the node, apart from its holds: a booked node is UP and not held, yet its booking
+        // holds it until its end. The table's node keeps the hold it is given whatever that flag says.
+        let pages = |hold: Value, now: f64, held: bool| {
+            let holds = if hold.is_null() { json!([]) } else if hold.is_array() { hold } else { json!([hold]) };
             let cap = json!({"nodes": [{"host": "small", "state": if held { "MAINT" } else { "UP" }, "held": held, "holds": holds}],
                 "queued": [{"job_id": "job_g", "project_id": "p", "priority": "p0", "waited_s": 226, "cpu_millicores": 2000,
                     "placement": {"host": "small", "strict": "its room"}, "reason": "NO_NODE_NOW: placement: small is held"}]});
@@ -2832,10 +2880,18 @@ mod tests {
             gate_job(q) && waited(q) >= s.num("gate_blocked_page_s") && !held_until_later(q, nodes, now)
         };
         let maint = json!({"source": "maint", "reason": "card test", "expires_at": 1000});
-        assert!(!pages(maint.clone(), 900.0), "nobody can act before the end");
-        assert!(pages(maint, 1001.0), "the end has passed and the node is still held");
-        assert!(pages(json!({"source": "maint", "reason": "card test", "expires_at": null}), 900.0), "a hold with no end");
-        assert!(pages(json!(null), 900.0), "the node is free and the gate still waits");
+        let book = json!({"source": "book", "reason": "book: climb", "cores": 100, "expires_at": 1000});
+        assert!(!pages(maint.clone(), 900.0, true), "nobody can act before the end");
+        assert!(pages(maint, 1001.0, true), "the end has passed and the node is still held");
+        assert!(pages(json!({"source": "maint", "reason": "card test", "expires_at": null}), 900.0, true), "a hold with no end");
+        assert!(!pages(book.clone(), 900.0, false), "a booking with an end still to come holds the node too");
+        let asleep = json!({"source": "maint", "reason": "node-power:{\"mode\":\"sleep\"}", "expires_at": null});
+        assert!(!pages(json!([asleep.clone(), book.clone()]), 900.0, true), "put to sleep inside its booking");
+        assert!(pages(asleep, 900.0, true), "asleep with nobody who says until when");
+        assert!(pages(book, 1001.0, false), "the booking has ended and the node is still booked");
+        assert!(pages(json!({"source": "book", "reason": "book: climb", "cores": 100, "expires_at": null}), 900.0, false),
+            "a booking with no end");
+        assert!(pages(json!(null), 900.0, false), "the node is free and the gate still waits");
     }
 
     #[test]
@@ -3160,6 +3216,20 @@ mod tests {
         assert!(pages.iter().any(|(k, _)| k == "fast-idle:n1"), "{pages:?}");
         assert!(pages.iter().any(|(k, _)| k == "disk-warm-refused:n1"), "{pages:?}");
     }
+    // danger: reached-people: node cleaning failed on every node for over an hour and nothing rang.
+    #[test]
+    fn cleaning_that_fails_on_more_than_one_node_rings() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let pages = |failing: usize| {
+            let nodes: Vec<Value> = (0..3).map(|i| json!({"host": format!("n{i}"), "state": "UP", "gc": {"error": (i < failing).then_some("Argument list too long")}})).collect();
+            let cap = json!({"nodes": nodes, "queued": []});
+            let mut get_job = |_: &Value| -> Res<Value> { Err(unk("no job is read")) };
+            queue_alarms(&cap, &[], &s, None, 0.0, &mut get_job, &mut BTreeSet::new(), &mut Vec::new()).unwrap()
+        };
+        assert!(pages(1).iter().all(|(k, _)| k != "gc-failing"), "one node's failure is its own");
+        let rung = pages(2).into_iter().find(|(k, _)| k == "gc-failing").map(|(_, t)| t).unwrap_or_default();
+        assert!(rung.contains("on 2 nodes") && rung.contains("n0: Argument list too long") && rung.contains("n1: "), "{rung}");
+    }
     #[test]
     fn disk_warm_discovery_reads_every_waiter_and_keeps_its_page_on_unknown() {
         const MB: u64 = 1 << 20;
@@ -3248,6 +3318,10 @@ mod tests {
         let clause = json!({"job_id": "job_old", "project_id": "prj_a", "waited_s": 2400.0,
             "reason": "CORE_BLOCKED: placement: node-a core speed 0.35 is under the floor 0.5"});
         assert!(claims_idle_alarms(&json!({"nodes": [node("node-a", 10.0)], "queued": [clause]}), &s).is_empty());
+        // The node's own reading says more than the jobs fab could read one by one: no idle claims there.
+        let mut full = node("node-b", 0.0);
+        (full["total_cores"], full["gate_admission"]) = (json!(32), json!({"busy_per_thread": 0.9}));
+        assert!(claims_idle_alarms(&json!({"nodes": [full], "queued": [floored.clone()]}), &s).is_empty());
         // (b) a newer waiter that may use node-a: node-a pages naming it, node-b names the older one.
         let newer = json!({"job_id": "job_new", "project_id": "prj_b", "waited_s": 900.0, "reason": null, "placement": {"floor_kept_off": []}});
         let pages = claims_idle_alarms(&json!({"nodes": [node("node-a", 10.0), node("node-b", 0.0)], "queued": [floored, newer]}), &s);

@@ -30,6 +30,7 @@ pub mod registry;
 pub mod rollout;
 mod rollout_alias;
 pub mod row_block;
+pub mod say;
 pub mod seat_passes;
 pub mod sensors;
 pub mod settings;
@@ -152,6 +153,11 @@ impl Bones {
                     inputs: Vec::new(),
                     runs: 0,
                     last: None,
+                    last_act: None,
+                    cases_seen: 0,
+                    cases_acted: 0,
+                    unacted_cases: 0,
+                    unacted_detail: None,
                     cost: Default::default(),
                     worker: Default::default(),
                     due: None,
@@ -366,6 +372,11 @@ impl Bones {
         self.kernel.remedy(name, idempotent, f)
     }
 
+    /// Shared `say(kind, about, to, text, still)` episode ledger in the obligation kernel.
+    pub fn say_book(&self) -> say::SayBook {
+        self.kernel.say_book()
+    }
+
     /// Open an obligation, once per id (an id open already answers false and changes nothing). It is settled when its
     /// deadline comes due or one of its inputs moves.
     pub fn obligate(&self, ob: Obligation) -> Result<bool, String> {
@@ -485,7 +496,11 @@ impl Bones {
 
     /// Answer one `cli.run` verb of this duty as `by` (the proved acting seat name, for `fleet heal judge`).
     pub fn cli_as(&self, words: &[String], by: Option<&str>) -> CliAnswer {
-        q::cli(&self.shared, &self.kernel, &self.regs, (&self.loops, self.heal.as_ref()), words, by)
+        q::cli(&self.shared, &self.kernel, &self.regs, &self.keeper, (&self.loops, self.heal.as_ref()), words, by)
+    }
+
+    pub fn job_beats(&self, now_s: f64) -> q::JobBeats {
+        q::job_beats(&self.shared, &self.kernel, &self.regs, &self.keeper, now_s)
     }
 
     /// Inventory this resident's mounted projections, registered sources, and unclassified files
@@ -567,6 +582,23 @@ pub struct Opener {
 }
 
 impl Opener {
+    /// Shared `say(kind, about, to, text, still)` episode ledger in the obligation kernel.
+    pub fn say_book(&self) -> say::SayBook {
+        self.kernel.say_book()
+    }
+
+    pub fn say(
+        &self,
+        kind: &str,
+        about: &str,
+        to: &str,
+        text: &str,
+        still: &say::Still,
+        deliver: impl FnMut(&say::Delivery<'_>) -> Result<(), String>,
+    ) -> Result<say::SayOutcome, String> {
+        self.kernel.say(kind, about, to, text, still, deliver)
+    }
+
     /// [`Opener::obligate`], over a discharged obligation of the same id that is still held for the record: for an id
     /// that names a standing subject, whose next report is a new debt. An open or breached one is left as it is.
     pub fn obligate_over_discharged(&self, ob: Obligation) -> Result<bool, String> {
@@ -580,11 +612,13 @@ impl Opener {
         if kernel::is_open(&self.kernel, &ob.id) {
             return Ok(false);
         }
+        let opened_at = clock::now_system_time();
         hold(&self.kernel.held).insert(
             ob.id.clone(),
             Held {
                 owner: ob.owner.clone(),
                 deadline: ob.deadline,
+                opened_at,
                 remedy: ob.remedy.clone(),
                 why: ob.why.clone(),
                 state: State::Open,
@@ -594,7 +628,7 @@ impl Opener {
         );
         let due_in = ob
             .deadline
-            .duration_since(clock::now_system_time())
+            .duration_since(opened_at)
             .unwrap_or(Duration::ZERO);
         let settle = Settle {
             kernel: Arc::clone(&self.kernel),
@@ -673,6 +707,11 @@ fn mount_body(
             inputs: Vec::new(),
             runs: 0,
             last: None,
+            last_act: None,
+            cases_seen: 0,
+            cases_acted: 0,
+            unacted_cases: 0,
+            unacted_detail: None,
             cost: Default::default(),
             worker: Default::default(),
             due: None,

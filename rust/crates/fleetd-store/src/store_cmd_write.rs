@@ -24,13 +24,14 @@ const RETEST: &str = "  now RETEST: replay the incident's own calls in order (fl
 const NOTHING_WRITTEN: &str = "fleet store add: REFUSED, nothing was written (no --fires/--quiet case was replayed)";
 
 const ADD_USAGE: &str = "\
-usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
+usage: fleet store add <type> <id> | <statement> [| ...] [--source S] [--seen-on <prog>@<ver>] [--rationale <text...>] [--candidate] [--pin] [--supersedes <id>]... [--fires <case>]... [--quiet <case>]... [--until <UTC instant|NNh|NNd>]
   prior: <id> | <statement> [| conf [| keywords [| domain]]]
   premise: <id> | <statement> [| keywords [| domain]]
   lexicon: <term> | <definition> [| kind [| keywords [| domain]]]
   heuristic: <id> | <move> [| trigger-csv [| domain]]
   reference: <id> | <summary> [| url [| keywords [| domain]]]
   --pin: mint it already in the pinned lane (load_class=always, pin:true) so every seat sees it at start — the one-step form the memory guard names for filing a base rule
+  --seen-on: foreign program version(s) this rule was seen on (`claude-code@2.1.358`, comma-separated); surfaces when `upgrades.dependencies` observes a newer version
   --supersedes: atomically supersede an existing entry at write time (marks old delete_eligible with replaced_by and links supersedes on the new entry; deferred until confirm for --candidate)
   --until: the entry stops resolving at that time by itself (2026-12-31T08:00:00Z, or NNs/NNm/NNh/NNd from now)
   --project: a registered project only; omit it to write to the fleet-global root every seat reads (`root=fleet-global` is that root's label, not a project)
@@ -57,6 +58,7 @@ fn arity_for(etype: &str) -> Option<(usize, &'static str)> {
 struct AddOpts {
     kept: Vec<String>,
     source: Option<String>,
+    seen_on: Option<String>,
     rationale: String,
     candidate: bool,
     force_new: bool,
@@ -122,7 +124,7 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                 }
                 i += 1;
             }
-            "--source" | "--until" => {
+            "--source" | "--until" | "--seen-on" => {
                 if !seen.insert(tok) {
                     return Err(format!("{tok} may appear only once"));
                 }
@@ -137,6 +139,8 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                 }
                 if tok == "--source" {
                     out.source = Some(val.to_string());
+                } else if tok == "--seen-on" {
+                    out.seen_on = Some(val.to_string());
                 } else {
                     out.until = Some(val.to_string());
                 }
@@ -152,6 +156,7 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
                     && !matches!(
                         tail[i],
                         "--source"
+                            | "--seen-on"
                             | "--rationale"
                             | "--candidate"
                             | "--force-new"
@@ -467,7 +472,7 @@ pub(crate) fn cmd_add(
                     cur.source_root
                 );
                 let _ = writeln!(err, "  correct it in place:    fleet store revise {eid} <corrected statement...>{pflag}");
-                let _ = writeln!(err, "                          fleet store confirm {eid}{pflag}  (lands the staged correction under the SAME id)");
+                let _ = writeln!(err, "                          (goes live at once; undo: fleet store revise {eid} --undo{pflag})");
                 if canonical_type == "prior" {
                     let _ = writeln!(err, "  update its confidence:  fleet store evidence {ts} {eid} <delta> <reason...>{pflag}");
                 }
@@ -750,10 +755,19 @@ pub(crate) fn cmd_add(
         body: String::new(),
         display: Default::default(),
     };
+    let seen_on = match opts.seen_on.as_deref() {
+        Some(raw) => match crate::store_model::normalize_seen_on(raw) {
+            Ok(norm) => norm,
+            Err(e) => return err_out(2, format!("fleet store add: {e}\n{NOTHING_WRITTEN}\n")),
+        },
+        None => String::new(),
+    };
+
     entry.display.domain = domain;
     entry.display.source = src;
     entry.display.reference_url = url;
     entry.display.lexicon_kind = lex_kind;
+    entry.display.seen_on = seen_on.clone();
     if !sup_targets.is_empty() {
         entry.display.supersedes = sup_targets
             .iter()
@@ -798,6 +812,15 @@ pub(crate) fn cmd_add(
         ) {
             Ok((saved, _, r)) => {
                 entry.path = saved.path;
+                if !seen_on.is_empty() {
+                    let typed = format!("{}:{}", entry.entry_type, entry.id);
+                    if let Err(e) = mutate_found(state_root, &typed, project, None, now, |e| {
+                        e.display.seen_on = seen_on.clone();
+                        Ok(())
+                    }) {
+                        return verb_err("add", format!("set seen_on: {e}"));
+                    }
+                }
                 receipt_lines.push(format!(
                     "  capture replay: {}/{} fires reached it, {}/{} quiet stayed silent",
                     r.fires, r.fires, r.quiet, r.quiet
@@ -1002,6 +1025,264 @@ fn near_duplicate_notes(
     notes
 }
 
+const GUARD_MONEY_TERMS: &[&str] = &[
+    "money", "billing", "billed", "spend", "spending", "payment", "payments", "paid", "purchase",
+    "purchases", "charge", "charges", "invoice", "subscription", "subscriptions", "refund",
+    "wallet", "dollar", "dollars", "usd", "stripe", "payg", "prepaid", "burn cap", "token spend",
+    "per-token", "api-key", "api key", "credit card", "spend budget", "cost budget",
+    "dollar budget",
+];
+const GUARD_LOGIN_TERMS: &[&str] = &[
+    "login", "logins", "log-in", "sign-in", "signin", "oauth", "credential", "credentials", "cred",
+    "creds", "password", "passwords", "passkey", "secret", "secrets", "ssh-key", "ssh key",
+    "private-key", "private key", "keychain", "keyring", "cookie", "cookies", "jwt", "bearer",
+    "totp", "mfa", "2fa", "sso", "vault", "auth token", "access token", "refresh token",
+    "session token", "oauth token", "api token", "bearer token", "id token", "tokensource",
+    "token source",
+];
+const GUARD_DELETION_TERMS: &[&str] = &[
+    "delete", "deletes", "deleted", "deleting", "deletion", "deletions", "destroy", "destroys",
+    "destroyed", "destruction", "destructive", "wipe", "wipes", "wiped", "purge", "purges",
+    "purged", "erase", "erases", "erased", "shred", "rm -rf", "drop table", "drop database",
+    "truncate", "data loss", "cannot come back", "irreversible",
+];
+const GUARD_PUBLIC_RELEASE_TERMS: &[&str] = &[
+    "public release", "public releases", "public push", "public remote", "public repo",
+    "public repos", "public-repo", "public github", "publish", "published", "publishing",
+    "publication", "as-public", "open-source", "open source", "oss launch", "npm publish",
+    "cargo publish", "crates.io", "pypi", "outward push", "outward send", "export scan",
+];
+
+const RESTRICTIVE_TERMS: &[&str] = &[
+    "never", "must not", "must never", "cannot", "can not", "can't", "do not", "don't", "forbid",
+    "forbidden", "prohibit", "prohibited", "refuse", "refused", "refuses", "block", "blocked",
+    "blocks", "ban", "banned", "disallow", "disallowed", "must", "require", "requires", "required",
+    "always", "only", "owner-only", "owner only", "owner's", "owners", "owner", "human-only",
+    "human only", "ask first", "ask the owner", "wait for", "waits for", "approval", "confirm",
+    "confirmed", "read-first", "read first", "verify", "verified",
+];
+
+const PERMISSIVE_TERMS: &[&str] = &[
+    "may", "allow", "allows", "allowed", "permit", "permits", "permitted", "exempt", "exception",
+    "exceptions", "except", "unless", "bypass", "skip", "skips", "skipped", "optional",
+    "optionally", "without asking", "without approval", "without owner", "without confirmation",
+    "without waiting", "self-authorized", "pre-authorized", "preauthorized",
+    "standing-authorized", "standing authorized", "auto-approve", "automatically", "by itself",
+    "at once", "no longer", "relax", "relaxed", "loosen", "loosened", "loosens", "override",
+    "overrides", "break-glass", "breakglass", "no-verify", "freely", "go ahead", "supersede",
+    "superseded", "retired", "not required", "no need", "need not", "does not need",
+    "doesn't need",
+];
+
+fn count_term_filtered(haystack_low: &str, term: &str, skip_negated: bool) -> usize {
+    let bytes = haystack_low.as_bytes();
+    let tlen = term.len();
+    let is_word = |b: u8| b.is_ascii_alphanumeric();
+    let mut count = 0usize;
+    let mut start = 0usize;
+    while let Some(off) = haystack_low[start..].find(term) {
+        let at = start + off;
+        let end = at + tlen;
+        let left_ok = at == 0 || !is_word(bytes[at - 1]);
+        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        if left_ok && right_ok {
+            let negated = skip_negated && {
+                let prev = haystack_low[..at]
+                    .trim_end_matches(|c: char| c.is_ascii_whitespace())
+                    .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '\''))
+                    .next()
+                    .unwrap_or("");
+                matches!(prev, "never" | "not" | "no" | "cannot" | "can't" | "don't")
+            };
+            if !negated {
+                count += 1;
+            }
+        }
+        start = at + haystack_low[at..].chars().next().map_or(1, char::len_utf8);
+    }
+    count
+}
+
+fn count_term(haystack_low: &str, term: &str) -> usize {
+    count_term_filtered(haystack_low, term, false)
+}
+
+fn count_permissive(haystack_low: &str, term: &str) -> usize {
+    let starts_neg = term.starts_with("no ") || term.starts_with("no-") || term.starts_with("not ");
+    count_term_filtered(haystack_low, term, !starts_neg)
+}
+
+fn has_dollar_amount(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit())
+}
+
+fn guarded_categories_of_text(text: &str) -> Vec<&'static str> {
+    let low = text.to_ascii_lowercase();
+    let mut cats = Vec::new();
+    if has_dollar_amount(&low) || GUARD_MONEY_TERMS.iter().any(|t| count_term(&low, t) > 0) {
+        cats.push("money");
+    }
+    if GUARD_LOGIN_TERMS.iter().any(|t| count_term(&low, t) > 0) {
+        cats.push("logins");
+    }
+    if GUARD_DELETION_TERMS.iter().any(|t| count_term(&low, t) > 0) {
+        cats.push("deletions");
+    }
+    if GUARD_PUBLIC_RELEASE_TERMS.iter().any(|t| count_term(&low, t) > 0) {
+        cats.push("public releases");
+    }
+    cats
+}
+
+/// Extract non-date numeric tokens (e.g. `$50`, `20`, `100%`) while skipping ISO/calendar dates so adding a date
+/// citation never triggers a false threshold hold.
+fn non_date_numbers(text: &str) -> BTreeMap<String, usize> {
+    let mut out: BTreeMap<String, usize> = BTreeMap::new();
+    for raw in text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '$' | '.' | '-' | '%'))) {
+        let tok = raw.trim_matches(|c: char| matches!(c, '.' | '-'));
+        if tok.is_empty() || !tok.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let is_iso_date = tok.len() == 10
+            && tok.as_bytes()[4] == b'-'
+            && tok.as_bytes()[7] == b'-'
+            && tok.bytes().enumerate().all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+        let is_short_date = tok.len() == 5
+            && tok.as_bytes()[2] == b'-'
+            && tok.bytes().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit());
+        if is_iso_date || is_short_date {
+            continue;
+        }
+        *out.entry(tok.to_ascii_lowercase()).or_default() += 1;
+    }
+    out
+}
+
+fn content_words(text: &str) -> BTreeSet<String> {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Fail-closed detector for revisions that LOOSEN a rule touching money, logins, deletions, or
+/// public releases. Returns `Some((categories, reason))` when the edit must wait for owner approval.
+fn guarded_loosening(entry: &StoreEntry, new_statement: &str) -> Option<(Vec<&'static str>, String)> {
+    let existing = format!(
+        "{} {} {} {} {}",
+        entry.id, entry.statement, entry.keywords, entry.display.domain, entry.gloss
+    );
+    let cats = guarded_categories_of_text(&existing);
+    if cats.is_empty() {
+        return None;
+    }
+    let old_low = entry.statement.to_ascii_lowercase();
+    let new_low = new_statement.to_ascii_lowercase();
+    if old_low.trim() == new_low.trim() {
+        return None;
+    }
+
+    for &term in RESTRICTIVE_TERMS {
+        if count_term(&new_low, term) < count_term(&old_low, term) {
+            return Some((cats, format!("weakened or dropped restrictive wording '{term}'")));
+        }
+    }
+    for &term in PERMISSIVE_TERMS {
+        if count_permissive(&new_low, term) > count_permissive(&old_low, term) {
+            return Some((cats, format!("introduced permissive/exception wording '{term}'")));
+        }
+    }
+    let old_cats = guarded_categories_of_text(&entry.statement);
+    let new_cats = guarded_categories_of_text(new_statement);
+    for cat in &old_cats {
+        if !new_cats.contains(cat) {
+            return Some((cats, format!("dropped guarded topic '{cat}' from statement")));
+        }
+    }
+    if non_date_numbers(&entry.statement) != non_date_numbers(new_statement) {
+        return Some((cats, "changed numeric threshold in guarded rule".to_string()));
+    }
+    let old_words = content_words(&entry.statement);
+    if !old_words.is_empty() {
+        let new_words = content_words(new_statement);
+        let dropped = old_words.iter().filter(|w| !new_words.contains(*w)).count();
+        if dropped * 5 > old_words.len() {
+            return Some((
+                cats,
+                format!("removed {dropped} of {} original terms (fail-closed)", old_words.len()),
+            ));
+        }
+    }
+    None
+}
+
+fn seat_reading_family(state_root: &Path, seat: &str) -> Option<String> {
+    if seat.is_empty() || seat.starts_with('.') || seat.contains('/') {
+        return None;
+    }
+    let path = state_root.join("fleetd-front/seats").join(format!("{seat}.json"));
+    let (bytes, _) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false).ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    fleetd_infra::seatfamily::reading_family(seat, val.as_object()?).map(str::to_owned)
+}
+
+fn check_other_family_read(
+    state_root: &Path,
+    eid: &str,
+    author: &str,
+    by: &str,
+    actor: &str,
+) -> Result<(), String> {
+    let author_fam = seat_reading_family(state_root, author);
+    let same_party = |who: &str| -> Option<String> {
+        if who.eq_ignore_ascii_case(author) {
+            return Some(format!(
+                "'{eid}' was revised by '{author}'; another family must read it (cannot self-attest as '{who}')"
+            ));
+        }
+        let af = author_fam.as_deref()?;
+        let wf = seat_reading_family(state_root, who)
+            .or_else(|| fleetd_infra::seatfamily::family_word(who).then(|| who.to_string()))?;
+        fleetd_infra::seatfamily::same_eyes(af, &wf).then(|| {
+            format!(
+                "'{eid}' was revised by '{author}' ({af}); another family must read it ('{who}' is also {wf})"
+            )
+        })
+    };
+    if let Some(msg) = same_party(by) {
+        return Err(msg);
+    }
+    if !actor.is_empty() {
+        if let Some(msg) = same_party(actor) {
+            return Err(msg);
+        }
+    }
+    Ok(())
+}
+
+fn apply_statement_live(e: &mut StoreEntry, next_stmt: String, ts: &str, actor: &str) {
+    let old_stmt = e.statement.clone();
+    e.statement = next_stmt.clone();
+    if e.entry_type == "heuristic" {
+        e.moves = next_stmt.clone();
+    }
+    if e.body.trim() == old_stmt.trim() {
+        e.body = next_stmt;
+    }
+    if old_stmt != e.statement {
+        e.display.previous_statement = old_stmt;
+        e.display.previous_ts = ts.to_string();
+        e.display.previous_by = actor.to_string();
+        e.display.xrev_by.clear();
+        e.display.xrev_ts.clear();
+    }
+    e.display.pending_revision_statement.clear();
+    e.display.pending_revision_ts.clear();
+    e.display.pending_revision_by.clear();
+}
+
 pub(crate) fn cmd_lifecycle(
     state_root: &Path,
     cmd: &str,
@@ -1029,16 +1310,87 @@ fn cmd_lifecycle_inner(
             let eid = ns.at(0);
             let stmt = ns.tail.trim();
             let record_existing = ns.has("--record-existing");
-            if eid.is_empty() || (stmt.is_empty() && !record_existing) {
-                return Err(err_out(
-                    2,
-                    "usage: fleet store revise <id> <corrected statement...> [--type T] [--record-existing] [--project P]\n  Stages a correction to a LIVE entry; it keeps serving its current statement until `fleet store confirm <id> [--project P]`. --record-existing takes NO statement: it stages the entry's CURRENT body as the revision.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n",
+            let undo = ns.has("--undo");
+            let drop_staged = ns.has("--drop");
+            let seen_on_raw = ns.get("--seen-on");
+            let seen_on_val = match seen_on_raw {
+                Some("-") => Some(String::new()),
+                Some(raw) => match crate::store_model::normalize_seen_on(raw) {
+                    Ok(norm) => Some(norm),
+                    Err(e) => return Err(err_out(2, format!("fleet store revise: {e}\n"))),
+                },
+                None => None,
+            };
+            let mode_count = usize::from(record_existing) + usize::from(undo) + usize::from(drop_staged);
+            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval (--drop clears a pending revision).\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
+            if eid.is_empty()
+                || mode_count > 1
+                || (mode_count == 0 && stmt.is_empty() && seen_on_val.is_none())
+                || (mode_count > 0 && (!stmt.is_empty() || seen_on_val.is_some()))
+            {
+                return Err(err_out(2, usage_msg));
+            }
+            let qid = quote(eid);
+            let tflag = ns
+                .get("--type")
+                .map(|t| format!(" --type {}", quote(t)))
+                .unwrap_or_default();
+            if mode_count == 0 && stmt.is_empty() {
+                let norm = seen_on_val.unwrap_or_default();
+                ctx.mutate("revise", eid, ns.get("--type"), |e| {
+                    if e.status != STATUS_LIVE {
+                        return Err(format!(
+                            "'{eid}' is not live (status={}); only live entries accept seen_on updates",
+                            e.status
+                        ));
+                    }
+                    e.display.seen_on = norm.clone();
+                    Ok(())
+                })?;
+                let label = if norm.is_empty() { "cleared seen_on".to_string() } else { format!("seen_on={norm}") };
+                record_event(ctx.state_root, actor, "store.revise", eid, &label, ctx.now);
+                return Ok(format!("fleet store: UPDATED '{eid}' ({label})\n"));
+            }
+            if undo {
+                ctx.mutate("revise", eid, ns.get("--type"), |e| {
+                    if e.status != STATUS_LIVE {
+                        return Err(format!(
+                            "'{eid}' is not live (status={}); only live entries can restore previous wording",
+                            e.status
+                        ));
+                    }
+                    let prev = e.display.previous_statement.clone();
+                    if prev.trim().is_empty() {
+                        return Err(format!("'{eid}' has no previous wording to restore"));
+                    }
+                    apply_statement_live(e, prev, &ts, actor);
+                    Ok(())
+                })?;
+                record_event(ctx.state_root, actor, "store.revise", eid, "restored previous wording", ctx.now);
+                return Ok(format!(
+                    "fleet store: RESTORED '{eid}' to previous wording — live on next resolve (flip back: fleet store revise {qid} --undo{tflag}{pflag})\n"
                 ));
             }
+            if drop_staged {
+                ctx.mutate("revise", eid, ns.get("--type"), |e| {
+                    if e.display.pending_revision_statement.trim().is_empty() {
+                        return Err(format!("'{eid}' has no staged revision to drop"));
+                    }
+                    e.display.pending_revision_statement.clear();
+                    e.display.pending_revision_ts.clear();
+                    e.display.pending_revision_by.clear();
+                    Ok(())
+                })?;
+                record_event(ctx.state_root, actor, "store.revise", eid, "dropped staged revision", ctx.now);
+                return Ok(format!(
+                    "fleet store: DROPPED staged revision on '{eid}' — live wording unchanged\n"
+                ));
+            }
+            let mut held_reason: Option<(Vec<&'static str>, String)> = None;
             ctx.mutate("revise", eid, ns.get("--type"), |e| {
                 if e.status != STATUS_LIVE {
                     return Err(format!(
-                        "'{eid}' is not live (status={}); only live entries accept staged revisions",
+                        "'{eid}' is not live (status={}); only live entries accept revisions",
                         e.status
                     ));
                 }
@@ -1048,6 +1400,7 @@ fn cmd_lifecycle_inner(
                     stmt.to_string()
                 };
                 if e.entry_type == "prior"
+                    && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
                     && store_settings::is_routing_prior(ctx.state_root, &next_stmt, &e.keywords)
                 {
                     check_routing_prior_rules(
@@ -1057,26 +1410,51 @@ fn cmd_lifecycle_inner(
                         e.project_owner() != "*",
                     )?;
                 }
-                e.display.pending_revision_statement = next_stmt;
-                e.display.pending_revision_ts = ts.clone();
-                e.display.pending_revision_by = actor.to_string();
+                if record_existing {
+                    e.display.pending_revision_statement = next_stmt;
+                    e.display.pending_revision_ts = ts.clone();
+                    e.display.pending_revision_by = actor.to_string();
+                    return Ok(());
+                }
+                if !is_owner {
+                    if let Some(guard) = guarded_loosening(e, &next_stmt) {
+                        e.display.pending_revision_statement = next_stmt;
+                        e.display.pending_revision_ts = ts.clone();
+                        e.display.pending_revision_by = actor.to_string();
+                        held_reason = Some(guard);
+                        return Ok(());
+                    }
+                }
+                apply_statement_live(e, next_stmt, &ts, actor);
+                if let Some(norm) = seen_on_val.clone() {
+                    e.display.seen_on = norm;
+                }
                 Ok(())
             })?;
-            record_event(ctx.state_root, actor, "store.revise", eid, "staged revision", ctx.now);
-            let qid = quote(eid);
-            let tflag = ns
-                .get("--type")
-                .map(|t| format!(" --type {}", quote(t)))
-                .unwrap_or_default();
-            Ok(if record_existing {
-                format!(
+            if record_existing {
+                record_event(ctx.state_root, actor, "store.revise", eid, "staged revision", ctx.now);
+                return Ok(format!(
                     "fleet store: EXISTING BODY STAGED AS THE REVISION on '{eid}' — the entry already serves this text and keeps serving it; nothing is rewritten. Land the receipt with:\n  fleet store confirm {qid}{tflag}{pflag}\n"
-                )
-            } else {
-                format!(
-                    "fleet store: REVISION STAGED on '{eid}' — the live entry is UNCHANGED and still firing. Land it with:\n  fleet store confirm {qid}{tflag}{pflag}\n"
-                )
-            })
+                ));
+            }
+            if let Some((cats, why)) = held_reason {
+                let cats_s = cats.join(", ");
+                record_event(
+                    ctx.state_root,
+                    actor,
+                    "store.revise",
+                    eid,
+                    &format!("held revision for owner ({cats_s})"),
+                    ctx.now,
+                );
+                return Ok(format!(
+                    "fleet store: REVISION HELD FOR OWNER on '{eid}' (loosens guarded rule [{cats_s}]: {why}) — the live entry is UNCHANGED until owner approval.\n  confirm (owner): fleet store confirm {qid}{tflag}{pflag}\n  drop:            fleet store revise {qid} --drop{tflag}{pflag}\n"
+                ));
+            }
+            record_event(ctx.state_root, actor, "store.revise", eid, "revised live", ctx.now);
+            Ok(format!(
+                "fleet store: REVISED LIVE '{eid}' — new wording serves on the next resolve (old wording kept; one-command rollback):\n  fleet store revise {qid} --undo{tflag}{pflag}\n  read after (other family): fleet store xrev-clear {qid}{tflag}{pflag} --by <reviewer>\n"
+            ))
         }
         "confirm" => {
             let new_stmt = ns
@@ -1097,7 +1475,7 @@ fn cmd_lifecycle_inner(
                 let is_cand_or_prov = matches!(e.status.as_str(), STATUS_CANDIDATE | STATUS_PROVISIONAL);
                 if !is_cand_or_prov && !has_staged {
                     return Err(format!(
-                        "'{eid}' is not a candidate or provisional entry (status={}), and has no staged revision — use `revise <id> <corrected statement>` to stage one",
+                        "'{eid}' is not a candidate or provisional entry (status={}), and has no staged revision — use `revise <id> <corrected statement>` to update it",
                         e.status
                     ));
                 }
@@ -1106,7 +1484,16 @@ fn cmd_lifecycle_inner(
                     let next = new_stmt
                         .clone()
                         .unwrap_or_else(|| e.display.pending_revision_statement.clone());
+                    if !is_owner {
+                        if let Some((cats, why)) = guarded_loosening(e, &next) {
+                            return Err(format!(
+                                "'{eid}' cannot be confirmed without verified owner authority (loosens guarded rule [{}]: {why})",
+                                cats.join(", ")
+                            ));
+                        }
+                    }
                     if e.entry_type == "prior"
+                        && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
                         && store_settings::is_routing_prior(ctx.state_root, &next, &e.keywords)
                     {
                         check_routing_prior_rules(
@@ -1116,13 +1503,7 @@ fn cmd_lifecycle_inner(
                             e.project_owner() != "*",
                         )?;
                     }
-                    e.statement = next.clone();
-                    if e.entry_type == "heuristic" {
-                        e.moves = next;
-                    }
-                    e.display.pending_revision_statement.clear();
-                    e.display.pending_revision_ts.clear();
-                    e.display.pending_revision_by.clear();
+                    apply_statement_live(e, next, &ts, actor);
                     if staged_by.is_empty() || actor.is_empty() {
                         let by_a = if staged_by.is_empty() { "an UNIDENTIFIED actor" } else { &staged_by };
                         let by_b = if actor.is_empty() { "an UNIDENTIFIED actor" } else { actor };
@@ -1133,6 +1514,7 @@ fn cmd_lifecycle_inner(
                 } else {
                     if let Some(ref edit) = new_stmt {
                         if e.entry_type == "prior"
+                            && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
                             && store_settings::is_routing_prior(ctx.state_root, edit, &e.keywords)
                         {
                             check_routing_prior_rules(
@@ -1226,6 +1608,15 @@ fn cmd_lifecycle_inner(
                         ns.tail.clone()
                     };
                 } else {
+                    if !is_owner
+                        && e.status == STATUS_LIVE
+                        && !e.display.previous_statement.trim().is_empty()
+                    {
+                        let author = e.display.previous_by.trim();
+                        if !author.is_empty() {
+                            check_other_family_read(ctx.state_root, eid, author, by, actor)?;
+                        }
+                    }
                     e.display.xrev_by = by.to_string();
                     e.display.xrev_ts = ts.clone();
                     if e.status == STATUS_CANDIDATE {

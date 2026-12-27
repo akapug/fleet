@@ -33,6 +33,8 @@ var (
 	routeJobReads      = []string{"status", "tail", "kill", "artifacts", "log", "logs"}
 	routeNodeReads     = []string{"capacity", "nodes"}
 	routeSelfReads     = []string{"whoami"}
+	routeReadForms     = []string{"config", "job", "capacity"}
+	fabdProjectID      = regexp.MustCompile(`^prj_[0-9a-f]+$`)
 	routeRouted        = []string{"test", "land"}
 	routeNotProjects   = []string{"_global"}
 	fabdJobID          = regexp.MustCompile(`^job_[0-9a-f]{24}$`)
@@ -222,6 +224,66 @@ func (s *routeState) registered() ([]registryRecord, error) {
 		out = append(out, registryRecord{key: key, name: name, path: path})
 	}
 	return out, nil
+}
+
+// namedProjectKnown reports whether a named --project is one the registry knows. A read of an
+// unknown name answers "no project named X; known: ..." with exit 2 and writes nothing; it never
+// onboards. A call that names no project is not checked here: it falls to the unregistered
+// project and onboards that, as before (the first fab test in a new repository still onboards).
+func (s *routeState) namedProjectKnown(project string) (bool, error) {
+	records, err := s.registered()
+	if err != nil {
+		return false, err
+	}
+	// No list (another machine, a new user): nothing to compare with, so fabd answers.
+	if len(records) == 0 {
+		return true, nil
+	}
+	for _, rec := range records {
+		if rec.name == project {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// knownProjectNames lists the registry's project names for a refusal's "known:" tail.
+func (s *routeState) knownProjectNames() []string {
+	records, err := s.registered()
+	if err != nil {
+		return nil
+	}
+	names := make([]string, 0, len(records))
+	for _, rec := range records {
+		names = append(names, rec.name)
+	}
+	return names
+}
+
+func (s *routeState) readRefusesUnknownProject(args []string) bool {
+	if !slices.Contains(routeReadForms, args[0]) {
+		return false
+	}
+	named := flagValue(args, "project")
+	if named == "" {
+		for _, w := range args {
+			if v, ok := strings.CutPrefix(w, "--project="); ok {
+				named = v
+				break
+			}
+		}
+	}
+	// A project id is never refused here: the registry carries no ids, so fabd itself answers for it. The release
+	// follower names its project so.
+	if named == "" || fabdProjectID.MatchString(named) || slices.Contains(routeNotProjects, named) {
+		return false
+	}
+	known, err := s.namedProjectKnown(named)
+	if err != nil || known {
+		return false
+	}
+	routeRefuse(2, "fab: no project named %s; known: %s", named, strings.Join(s.knownProjectNames(), ", "))
+	return true
 }
 
 // pathResolver memoizes realPath across directory prefixes so resolving many sibling paths
@@ -760,6 +822,14 @@ func (s *routeState) onboard(project, root, name string) string {
 		"", onboardTimeout)
 	var refused *fabd.Refused
 	var already *fabd.Unchanged
+	if errors.As(err, &refused) && refused.Code == "FORBIDDEN" && name == project {
+		if said := frontOnboard(project); said != "" {
+			return fmt.Sprintf("fabd refused to onboard %s through the box root %s: %v\n%s", project, root, refused, said)
+		}
+		refused = nil
+		reply, err = fabd.Call(binding, proto.Request{Op: "project.onboard", Fields: map[string]any{"project": name, "repo": name}},
+			"", onboardTimeout)
+	}
 	if errors.As(err, &refused) {
 		return fmt.Sprintf("fabd refused to onboard %s through the box root %s: %v", project, root, refused)
 	}
@@ -835,6 +905,9 @@ func (s *routeState) resolveBinding(project string, canonicalName, onboardProjec
 func computeNative(release string, args []string) {
 	s := routeStateOrExit(release)
 	refuseUnbound(args)
+	if s.readRefusesUnknownProject(args) {
+		return
+	}
 	if job := jobNamed(args); job != "" && (slices.Contains(routeJobReads, args[0]) || args[0] == "job") {
 		s.readJob(job, args)
 	}
@@ -848,6 +921,9 @@ func computeNative(release string, args []string) {
 func computeServe(release string, args []string) {
 	s := routeStateOrExit(release)
 	refuseUnbound(args)
+	if s.readRefusesUnknownProject(args) {
+		return
+	}
 	// These reports parse their own explicit root. Do not require a second, enrolled
 	// box root or resolve a --job filter against a different server first.
 	if args[0] == "status" && currentComputeFlagsMatch(args[0], args[1:]) && carriesAny(args[1:], []string{"--client-root"}) {
@@ -912,6 +988,13 @@ func computeBind(release string, args []string) {
 		cwd, _ := os.Getwd()
 		routeRefuse(2, "%s: REFUSED: %s is no registered project's checkout, so no fabd binds this call: run it from the "+
 			"project's checkout, or name --project or --client-root", word, cwd)
+	}
+	// A read of a named project the registry does not know says so and never onboards it.
+	// computeBind serves every bindHop verb (fab book, fab gc, fab maint, ...), most of them writes;
+	// readRefusesUnknownProject checks args[0] against routeReadForms, so only the reading forms
+	// are refused here and a write keeps its path exactly as it was.
+	if s.readRefusesUnknownProject(args) {
+		return
 	}
 	root, bound, refused, err := s.resolve(project, !slices.Contains(routeSelfReads, args[0]))
 	if err != nil {

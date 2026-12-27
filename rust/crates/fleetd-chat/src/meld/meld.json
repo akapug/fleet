@@ -188,6 +188,7 @@
   "closing_coordinate": "MELD-CLOSING room=%(room)s — your side is closed; %(who)s has not posted DONE",
   "row_long": "[meld %(room)s e:%(epoch)d] %(who)s: %(first)s ... (long row %(id)s: fleet chat read --id %(id)s --full prints it whole)",
   "late": "(%(n)d late chunk(s) after your DONE skipped)",
+  "after_close_over": "(posted after your close, and the meeting is over: for reading only, no answer is awaited in this room)",
   "nojoin": [
     "MELD-NOJOIN room=%(room)s not-joined=%(who)s",
     "no chunk has arrived and %(who)s has not joined yet; its row wakes you (its beacon, or your next tool boundary)."

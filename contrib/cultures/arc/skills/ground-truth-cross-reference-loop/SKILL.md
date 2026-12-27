@@ -10,8 +10,7 @@ metadata:
 # Ground truth: ask the sources that do not share your blind spot
 
 Establish what is true before anyone builds on it. The output is a cited verdict, never a file dump. Three commands
-lead here: `/xchk` (one cited pass over a claim), `/com` (several families answer one brief inside a turn) and `/x`
-(another family at a quality-critical point). One procedure serves all three.
+lead here: `/xchk` (one cited pass over a claim), `/com` (several families answer one brief inside a turn) and `/x` (Fleet's name for another family at a quality-critical point). One procedure serves all three.
 
 ## When
 
@@ -37,7 +36,7 @@ answers first. A source counts only with a citation or its no-hit word.
 | local | project docs, plans, PRD, QA evidence, memory | `NO_LOCAL_HIT`, `NO_PRIOR_MATCH` |
 | code | the owner implementation at `file:line`, not comments or wrappers | `NOT_IN_CODE` |
 | history | `git log`, `git blame`, release notes: the introducing or last commit, sha and date | `NO_HISTORY` |
-| chat and live state | `fleet chat read` or `pending` row id, `fleet who`, `fab work list`; never terminal state | `NO_CHAT_RECORD` |
+| chat and live state | with Fleet: `fleet chat read` or a `pending` row id, `fleet who`, `fab work list`; without it: your chat log, task list and open claims; never terminal state | `NO_CHAT_RECORD` |
 | another family | it attacks the premise (below) | `CROSS_FAMILY DEGRADED: reason` |
 | cheapest probe | a grep, unit repro, API call or live check that could disprove the next step | say why none exists |
 
@@ -67,7 +66,7 @@ the check or mark the gap. If a source that would settle the claim was out of re
   used by the real workload. Two strong models have agreed on a fix for a structure that was empty.
 - **Independent briefs, read-only ground truth.** Give the question, paths, commits and constraints; let each one read the
   files, answer alone and not defer. A brief without tools suits only a framing question.
-- **Send it and keep working.** Only xdiag on a live stall is worth waiting for. Several turns with live seats is a `/meld`.
+- **Send it and keep working.** Only xdiag on a live stall is worth waiting for. Several turns with live seats calls for a meld — `/meld` with Fleet, a shared review thread without.
 - **Never a same-family stand-in, and never a silent skip.** A family that fails or times out is named unavailable and the
   rest goes on; with no other family at all, say so loudly and mark the verdict reduced. Budget changes the depth, not the move.
 - **You synthesize:** your answer first, real dissent said out loud, no receipt wrapper nobody asked for.
@@ -94,9 +93,8 @@ Every substantive line has a locator. Confidence follows the evidence, not how m
 - After two failed attempts, add a new source or another family's refutation.
 - After three, search docs, issues and history before trying again.
 - After four, change the hypothesis category or trace ownership in the source.
-- After five, stop repeating it and take it to a `/meld` with a seat of another family: that convergence is the evidence
+- After five, stop repeating it and take it to a meld — `/meld` with Fleet — with a seat of another family: that convergence is the evidence
   check, and a fix the room AGREES on lands on that agreement. This skill grants no delegation or wake authority.
 
 Done: the next action rests on independent evidence, the cheapest falsifying probe ran before an expensive cycle, and
-findings were acted on (REFUTE, fix, confirm again). Next: `best-practices` for the design call, `/learn` when the result
-should become a rule.
+findings were acted on (REFUTE, fix, confirm again). Next: `best-practices` for the design call; when the result should become a rule, `/learn` with Fleet or your own rules file without.

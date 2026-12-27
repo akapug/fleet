@@ -614,7 +614,7 @@ export function judge(facts: Facts, host: Host): Verdict {
       return refusal(
         "[memory] REFUSED: " + name + " is typed " + pyRepr(typ) + ", a base rule, in a repo memory folder. Repo " +
           "memory holds only dated circumstances that every seat sees at start; a rule lives in the fleet store: " +
-          "`fleet store add` (`--pin` for one every seat must see at start). A temporary fact belongs here as type: " +
+          "`fleet store add` (`--pin` is only for a rule every agent needs in every turn). A temporary fact belongs here as type: " +
           "circumstance with an until:.",
       );
     }
@@ -660,7 +660,7 @@ export function judge(facts: Facts, host: Host): Verdict {
   if (stamped.until !== null && stamped.until - now > k.maxTtlH * 3600) {
     said.push(
       "[memory] " + name + " lives until " + fmt(stamped.until) + ", past memory.max_ttl_h: a fact meant to last is no " +
-        "circumstance. A permanent one every seat must see at start is a pinned store rule (`fleet store add --pin`); " +
+        "circumstance. Put it in the fleet store (`fleet store add`; `--pin` is only for a rule every agent needs in every turn); " +
         "then delete this file.",
     );
   }

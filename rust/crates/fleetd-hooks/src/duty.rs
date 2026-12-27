@@ -65,7 +65,7 @@ fn run_slice_turn(
     s: &Settlement,
 ) {
     let Some(producer) = producer else { return };
-    if s.event != Event::Stop || crate::settle::blocks(&s.action, s.exit) {
+    if s.event != Event::Stop || crate::settle::stop_blocks(&s.action, s.exit) {
         return;
     }
     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -842,7 +842,7 @@ impl HooksDuty {
     fn aftlog_stop(&self, s: &Settlement, seat: Option<&str>) {
         let Some(judge) = self.aftlog_judge.clone() else { return };
         if s.event != Event::Stop
-            || crate::settle::blocks(&s.action, s.exit)
+            || crate::settle::stop_blocks(&s.action, s.exit)
             || s.payload.get("agent_id").is_some_and(crate::facts::truthy)
         {
             return;
@@ -874,6 +874,7 @@ impl HooksDuty {
         // What a reading asks before it names a slip: the seat's own checkout for main, and the chat store for melds.
         let cwd = text("cwd").map(std::path::PathBuf::from).filter(|p| p.is_dir());
         let chat_dir = config.chat.as_ref().map(|seam| seam.0.chat_dir().to_path_buf());
+        let tasks = self.friction_tasks.clone();
         let submitted = self.after_pool.try_submit(AfterLane::Slow, move || {
             let at = crate::settle::prompt::now_iso();
             let ask = crate::aftlog::Ask {
@@ -882,6 +883,7 @@ impl HooksDuty {
                 seat: seat.as_deref(),
                 cwd: cwd.as_deref(),
                 chat_dir: chat_dir.as_deref(),
+                tasks: tasks.as_deref(),
                 transcript: Path::new(&transcript),
                 asks: &asks,
                 knobs: &knobs,
@@ -2246,7 +2248,18 @@ impl HooksDuty {
         } else {
             evaluated.judgment.notes.extend(staged);
         }
-        let rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
+        let mut rendered = render_judgment(canonical_event, &evaluated.judgment, &render_cfg);
+        if canonical_event == Event::Stop && !rendered.denied {
+            if let Some(reason) = evaluated.stop_halt.as_deref() {
+                rendered.action = serde_json::to_string(&json!({
+                    "continue": false,
+                    "stopReason": reason,
+                }))
+                .unwrap_or_default();
+                rendered.stderr.clear();
+                rendered.exit = 0;
+            }
+        }
         let settings = &self.host.config().settings;
         let chars_per_token = settings.get(TOKEN_CHARS_KEY).and_then(Value::as_i64).unwrap_or(0);
         let tokens = answer_tokens(&rendered.action, &rendered.stderr, chars_per_token);
@@ -2329,7 +2342,7 @@ impl HooksDuty {
                     && !crate::settle::blocks(&action, exit)
                     && crate::settle::GUARDED.contains(&tool)
             }
-            Event::Stop => !crate::settle::blocks(&action, exit),
+            Event::Stop => !crate::settle::stop_blocks(&action, exit),
             _ => false,
         };
         let turn_door_enabled = self

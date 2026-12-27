@@ -21,6 +21,10 @@ pub struct Subs {
     /// commit_guard.edit_checks_timeout_s, baked into the pre-commit's edit-checks rung.
     pub edit_checks_timeout: u64,
     pub notes: Notes,
+    /// The landing system's own folder, `<global>/land/mains`, canonicalized at install. A push whose remote RESOLVES
+    /// under it is the landing's work, not the author's: [`PUSH_CHECKS`] answers it before any scan runs. Baked, never
+    /// read from the environment, so no run can name its own folder and take its push past the scan.
+    pub land_mains: String,
 }
 
 /// `work.commit_notes` (on), `work.commit_notes_ref` (reference) and `work.commit_notes_carry` (carry).
@@ -284,13 +288,15 @@ fn merge_rungs() -> String {
 /// listed is refused, whoever reads the remote. In a project without settings names marked as projects and this
 /// host's own paths alone have an exit of their own, and are let through where the host-path rung's own answer
 /// (hostpath.rs --readers) is a proven private remote: a path is named, and names are the one closing line, however
-/// many commits add them. It is asked after such a finding, so a clean push asks nobody. No path of this host, no
-/// address and no remote in what the hook says: it is pasted into rooms.
-const PUSH_CHECKS: &str = r#"fab_push_checks() {
+/// many commits add them. It is asked after such a finding, so a clean push asks nobody. Nor does one ask what an
+/// approved upstream has published (`--guard`, upstream.rs): leak judges no commit of those, the names are judged
+/// in all. No path of this host, no address and no remote in what the hook says: it is pasted into rooms.
+const PUSH_CHECKS: &str = r#"land_mains=@LAND_MAINS@
+fab_push_checks() {
   fab_out_rc=127
   fab_out=
   if [ -x "$fab_checks" ]; then
-    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" 2>&1)
+    fab_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --pushed --root "$fab_top" --remote "$1" --url "$fab_url" --tip "$2" --old "$3" --remote-refs "$fab_push_probe" --guard "$native_fleetd" 2>&1)
     fab_out_rc=$?
   fi
   fab_way="push again; fleet owns it. A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung"
@@ -333,6 +339,34 @@ $fab_out"
   fi
   exit 1
 }
+# THE LANDING SYSTEM'S OWN FOLDER DECIDES BEFORE ANY SCAN RUNS. `fleet land enter` puts the lane on main, so
+# a hand push to the landing's own folder needs no name scan and no advice to rewrite a commit: it answers ONE line and
+# stops. The folder is the installer's baked `land_mains` (never the environment), and the remote is RESOLVED before it is
+# compared — symlinks and `..` settled, so a folder that is not that folder is no matter what its words say. Only a local
+# path counts: an ssh, https or scp-like remote is every other remote, exactly as today.
+if [ -n "$land_mains" ]; then
+  fab_remote=$2
+  fab_remote=${fab_remote#file://}
+  case "$fab_remote" in
+    /*|./|*/*)
+      fab_real=$(realpath -m -- "$fab_remote" 2>/dev/null) || fab_real=
+      case "$fab_real" in
+        "$land_mains"/*)
+          # The landing system goes on to the scan: its engine pushes there through this hook, from its own clone beside that
+          # folder, and fleet land enter first asks this hook by a dry run from the author's folder.
+          fab_from=$(git rev-parse --absolute-git-dir 2>/dev/null) && fab_from=$(realpath -m -- "$fab_from" 2>/dev/null) || fab_from=
+          case "${@ONLY_ASKS@:-}:$fab_from" in
+            1:*|*:"${land_mains%/*}"/*) ;;
+            *)
+              echo "[fab push-checks] no push needed: fleet land enter puts it on main if you are on its team, else hand its sha to its lead (fleet team PROJECT names it)" >&2
+              exit 1
+              ;;
+          esac
+          ;;
+      esac
+      ;;
+  esac
+fi
 # A repository without a work tree is read at its git folder.
 fab_top=$(git rev-parse --show-toplevel 2>/dev/null || git rev-parse --absolute-git-dir 2>/dev/null)
 fab_checks=$(dirname "$native_fleetd")/checks
@@ -391,9 +425,13 @@ fn with_edit_timeout(text: &str, subs: &Subs) -> String {
     text.replace("@EDIT_TIMEOUT@", &subs.edit_checks_timeout.to_string())
 }
 
-/// A push hook with the scan of what it sends: one body in both profiles.
+/// A push hook with the scan of what it sends: one body in both profiles. The landing system's own folder is baked in, so
+/// both profiles answer a push to it the same one line, before any scan runs.
 fn with_push_checks(text: &str, subs: &Subs) -> String {
-    with_edit_timeout(&text.replace("@PUSH_CHECKS@", PUSH_CHECKS), subs)
+    with_edit_timeout(
+        &text.replace("@PUSH_CHECKS@", &PUSH_CHECKS.replace("@LAND_MAINS@", &q(&subs.land_mains)).replace("@ONLY_ASKS@", fleetd_land::enter_merge::ONLY_ASKS)),
+        subs,
+    )
 }
 
 /// The leak profile's pre-commit rungs: conflict-marker, the private-name change rung, secret, edit-checks, never-track.

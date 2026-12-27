@@ -180,6 +180,7 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
                 None => rows.push((name.to_string(), record.clone())),
             }
         }
+        drop_replaced(&mut projection, &auth, name, path);
         write_json(projection_path, &projection)?;
     }
     Ok(Plan {
@@ -746,6 +747,15 @@ pub fn repoint(projection: &Path, authored: &Path, req: &RepointRequest<'_>, loc
     Ok(target)
 }
 
+/// `name` now stands for `path`: a forgotten name of the same folder leaves the projection in the same write. The build
+/// client reads that file alone, takes the first name it finds for a folder, and knows nothing of what is forgotten.
+fn drop_replaced(projection: &mut PyJson, auth: &PyJson, name: &str, path: &str) {
+    let Some(gone) = auth.get("forgotten_projects") else { return };
+    if let Some(PyJson::Object(rows)) = projection_object_mut(projection, "projects") {
+        rows.retain(|(key, row)| key == name || gone.get(key).is_none() || row.get("path").and_then(PyJson::as_str) != Some(path));
+    }
+}
+
 pub fn forget(projection: &Path, authored: &Path, name: &str, apply: bool, lock_wait: Duration) -> Result<String, Refusal> {
     archive(projection, authored, name, apply, lock_wait, false)
 }
@@ -912,6 +922,7 @@ pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock
         if let Some(rp) = projection_object_mut(&mut reg, "projects") {
             rp.set(name, projected);
         }
+        drop_replaced(&mut reg, &auth, name, &rec_path);
         write_json(projection, &reg).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
         if !keep.is_empty() {
             let slot = authority_slot(&auth, name, &rec_path);
@@ -931,6 +942,386 @@ pub fn restore(projection: &Path, authored: &Path, name: &str, apply: bool, lock
         write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
     }
     Ok(rec_path)
+}
+
+/// Remove a standalone clone's projection entries from `registry.json` under the shared registry lock,
+/// refusing if `real_path` is a registered project (unless it is authored `retired` or archived under
+/// `forgotten_projects`), contains another registered project checkout, or sits inside a registered parent
+/// project unless `real_path` (currently on disk at `at`) owns its own standalone `.git` directory and is
+/// not tracked by any enclosing git repository.
+///
+/// With `apply == false`, runs the exact same checks without acquiring the lock or writing and returns the
+/// sorted projection keys that `--apply` would remove.
+pub fn unregister_clone(
+    projection: &Path,
+    authored: &Path,
+    real_path: &Path,
+    at: &Path,
+    land_active: &[String],
+    apply: bool,
+    lock_wait: Duration,
+) -> Result<Vec<String>, Refusal> {
+    let unknown = |e: String| Refusal::ValueError(format!("registry UNKNOWN: {e}"));
+    let _guard = if apply { Some(lock(projection, lock_wait)?) } else { None };
+    let mut proj = read_layer(projection)?;
+    let auth = read_layer(authored)?;
+    forgotten(&auth).map_err(unknown)?;
+
+    let mut merged = proj.clone();
+    let mut auth_for_merge = auth.clone();
+    let mut deps = Resolutions::default();
+    merge_in_place(&mut merged, &mut auth_for_merge, &mut deps).map_err(unknown)?;
+
+    // The clone may have been moved aside already, so a folder that is gone is read through its parent's real path.
+    let resolve_entry = |raw: &str| -> PathBuf {
+        let plain = PathBuf::from(normalize_path(raw));
+        std::fs::canonicalize(raw)
+            .ok()
+            .or_else(|| Some(std::fs::canonicalize(plain.parent()?).ok()?.join(plain.file_name()?)))
+            .unwrap_or(plain)
+    };
+
+    if let Some(PyJson::Object(active)) = object_at(&merged, "projects") {
+        for (name, rec) in active {
+            let Some(raw) = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()) else {
+                continue;
+            };
+            let entry_path = resolve_entry(raw);
+            if entry_path != real_path {
+                if real_path.starts_with(&entry_path) {
+                    check_registered_parent(name, &entry_path, real_path, at)?;
+                    continue;
+                }
+                if entry_path.starts_with(real_path) {
+                    return Err(Refusal::ValueError(format!(
+                        "target {} contains registered project '{name}' ({})",
+                        real_path.display(),
+                        entry_path.display()
+                    )));
+                }
+                continue;
+            }
+            let retired = rec
+                .get("retired")
+                .is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false)));
+            let has_authored = authority_record(&auth, name, Some(raw), &mut Resolutions::default())
+                .map_err(unknown)?
+                .1
+                .filter(|e| matches!(e, PyJson::Object(_)))
+                .is_some_and(|e| {
+                    let auth_retired = e
+                        .get("retired")
+                        .is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false)));
+                    !auth_retired
+                        && AUTHORED_FIELDS
+                            .iter()
+                            .any(|field| e.get(field).is_some_and(|v| !matches!(v, PyJson::Null | PyJson::Bool(false))))
+                });
+            let in_land = land_active.iter().any(|p| p == name);
+            // Its status is no leave: "shelf" and "dormant" only say that no agent worked there lately, which is true of
+            // projects of ours too. Somebody's word is: `forget`, or an authored `retired`.
+            if in_land || has_authored || !retired {
+                return Err(Refusal::ValueError(format!(
+                    "'{name}' is a registered project at {}; unregister it first with `fleet projects forget {name} --apply`",
+                    real_path.display()
+                )));
+            }
+        }
+    }
+
+    let mut removed: Vec<String> = Vec::new();
+    if let Some(PyJson::Object(rows)) = object_at(&proj, "projects") {
+        for (key, rec) in rows {
+            if let Some(raw) = rec.get("path").and_then(PyJson::as_str).filter(|p| !p.is_empty()) {
+                if Path::new(raw) == real_path || resolve_entry(raw) == real_path {
+                    removed.push(key.clone());
+                }
+            }
+        }
+    }
+    removed.sort();
+    removed.dedup();
+
+    if apply && !removed.is_empty() {
+        if let Some(PyJson::Object(rows)) = projection_object_mut(&mut proj, "projects") {
+            rows.retain(|(key, _)| !removed.contains(key));
+        }
+        write_json(projection, &proj).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+    }
+    Ok(removed)
+}
+
+fn check_registered_parent(name: &str, entry_path: &Path, real_path: &Path, at: &Path) -> Result<(), Refusal> {
+    let refuse = |detail: &str| {
+        Refusal::ValueError(format!(
+            "target {} is inside registered project '{name}' ({}): {detail}",
+            real_path.display(),
+            entry_path.display()
+        ))
+    };
+    let Ok(rel) = real_path.strip_prefix(entry_path) else {
+        return Err(refuse("cannot resolve relative path under registered parent"));
+    };
+    if rel.as_os_str().is_empty() || rel.components().any(|c| c.as_os_str() == ".git") {
+        return Err(refuse("target sits inside parent's .git directory"));
+    }
+    verify_target_standalone_git(at, &refuse)?;
+    check_not_owned_by_repo(entry_path, real_path, &refuse)?;
+    if let Some(parent) = real_path.parent().filter(|p| *p != entry_path) {
+        check_not_owned_by_repo(parent, real_path, &refuse)?;
+    }
+    Ok(())
+}
+
+fn verify_target_standalone_git(at: &Path, refuse: &dyn Fn(&str) -> Refusal) -> Result<(), Refusal> {
+    let dot_git = at.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Ok(m) if m.file_type().is_symlink() => return Err(refuse("target has a symlinked .git")),
+        Ok(m) if !m.is_dir() => return Err(refuse("target .git is not a directory (linked worktree or submodule)")),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(refuse("target has no standalone .git directory"));
+        }
+        Err(e) => return Err(refuse(&format!("cannot inspect target .git: {e}"))),
+    }
+    match std::fs::symlink_metadata(dot_git.join("commondir")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Err(refuse("target shares another repository's git directory")),
+        Err(e) => return Err(refuse(&format!("cannot inspect target .git/commondir: {e}"))),
+    }
+    if is_hooks_only_shell(at).map_err(|e| refuse(&e))? {
+        return Ok(());
+    }
+    let at_real = std::fs::canonicalize(at).map_err(|e| refuse(&format!("cannot canonicalize target: {e}")))?;
+    let expected_git = at_real.join(".git");
+    let (rc, out, err) = git_scrubbed(
+        at,
+        &["rev-parse", "--is-bare-repository", "--show-toplevel", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+    )
+    .map_err(|e| refuse(&format!("cannot inspect target git repository: {e}")))?;
+    let err = non_hint_stderr(&err);
+    let lines: Vec<&str> = out.lines().collect();
+    if rc != Some(0) || !err.is_empty() || lines.len() != 4 {
+        let why = if err.is_empty() { format!("rc {rc:?}") } else { err };
+        return Err(refuse(&format!("target is not a standalone git checkout ({why})")));
+    }
+    let top_real = std::fs::canonicalize(lines[1]).map_err(|e| refuse(&format!("cannot canonicalize target toplevel: {e}")))?;
+    let git_real = std::fs::canonicalize(lines[2]).map_err(|e| refuse(&format!("cannot canonicalize target git-dir: {e}")))?;
+    let common_real = std::fs::canonicalize(lines[3]).map_err(|e| refuse(&format!("cannot canonicalize target git-common-dir: {e}")))?;
+    if lines[0] != "false" || top_real != at_real || git_real != expected_git || common_real != expected_git {
+        return Err(refuse("target is not a standalone git repository root"));
+    }
+    Ok(())
+}
+
+fn is_hooks_only_shell(at: &Path) -> Result<bool, String> {
+    let mut top = Vec::new();
+    for entry in std::fs::read_dir(at).map_err(|e| format!("cannot read {}: {e}", at.display()))? {
+        top.push(entry.map_err(|e| format!("cannot read {}: {e}", at.display()))?.file_name());
+    }
+    if top.len() != 1 || top[0].to_str() != Some(".git") {
+        return Ok(false);
+    }
+    let dot_git = at.join(".git");
+    let mut inner = Vec::new();
+    for entry in std::fs::read_dir(&dot_git).map_err(|e| format!("cannot read {}: {e}", dot_git.display()))? {
+        inner.push(entry.map_err(|e| format!("cannot read {}: {e}", dot_git.display()))?.file_name());
+    }
+    Ok(!inner.is_empty() && inner.iter().all(|n| matches!(n.to_str(), Some("hooks" | "fab-hooks"))))
+}
+
+fn has_dot_git_on_chain(dir: &Path) -> Result<bool, String> {
+    let meta = std::fs::metadata(dir).map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let dev = meta.dev();
+    for anc in dir.ancestors() {
+        if anc != dir {
+            match std::fs::metadata(anc) {
+                Ok(m) if m.dev() != dev => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        match std::fs::symlink_metadata(anc.join(".git")) {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if anc == dir => return Err(format!("cannot inspect {}: {e}", anc.join(".git").display())),
+            Err(_) => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+fn check_not_owned_by_repo(probe_dir: &Path, real_path: &Path, refuse: &dyn Fn(&str) -> Refusal) -> Result<(), Refusal> {
+    let has_dot_git = has_dot_git_on_chain(probe_dir).map_err(|e| refuse(&e))?;
+    let (rc, out, err) = git_scrubbed(probe_dir, &["rev-parse", "--path-format=absolute", "--git-dir"])
+        .map_err(|e| refuse(&format!("cannot inspect parent git repository: {e}")))?;
+    if rc == Some(128) && !has_dot_git && out.trim().is_empty() && err.contains("not a git repository") {
+        return Ok(());
+    }
+    let clean_err = non_hint_stderr(&err);
+    if rc != Some(0) || !clean_err.is_empty() || out.trim().is_empty() {
+        let why = if clean_err.is_empty() { format!("rc {rc:?}") } else { clean_err };
+        return Err(refuse(&format!("cannot inspect parent git repository ({why})")));
+    }
+
+    let (brc, bout, berr) = git_scrubbed(probe_dir, &["rev-parse", "--is-bare-repository", "--is-inside-work-tree"])
+        .map_err(|e| refuse(&format!("cannot inspect parent git repository: {e}")))?;
+    let berr = non_hint_stderr(&berr);
+    let blines: Vec<&str> = bout.lines().collect();
+    if brc != Some(0) || !berr.is_empty() || blines.len() != 2 {
+        let why = if berr.is_empty() { format!("rc {brc:?}") } else { berr };
+        return Err(refuse(&format!("cannot inspect parent git repository ({why})")));
+    }
+    if blines[0] != "false" || blines[1] != "true" {
+        return Err(refuse("parent is a bare or git-dir repository"));
+    }
+
+    let (prc, pout, perr) = git_scrubbed(
+        probe_dir,
+        &["rev-parse", "--show-toplevel", "--path-format=absolute", "--git-dir", "--git-common-dir"],
+    )
+    .map_err(|e| refuse(&format!("cannot inspect parent git repository: {e}")))?;
+    let perr = non_hint_stderr(&perr);
+    let plines: Vec<&str> = pout.lines().collect();
+    if prc != Some(0) || !perr.is_empty() || plines.len() != 3 {
+        let why = if perr.is_empty() { format!("rc {prc:?}") } else { perr };
+        return Err(refuse(&format!("cannot resolve parent git paths ({why})")));
+    }
+    let top_real = std::fs::canonicalize(plines[0]).map_err(|e| refuse(&format!("cannot canonicalize parent toplevel: {e}")))?;
+    let git_real = std::fs::canonicalize(plines[1]).map_err(|e| refuse(&format!("cannot canonicalize parent git-dir: {e}")))?;
+    let common_real = std::fs::canonicalize(plines[2]).map_err(|e| refuse(&format!("cannot canonicalize parent git-common-dir: {e}")))?;
+    if real_path == git_real || real_path.starts_with(&git_real) || real_path == common_real || real_path.starts_with(&common_real) {
+        return Err(refuse("target sits inside parent's git directory"));
+    }
+    let Ok(rel_from_top) = real_path.strip_prefix(&top_real) else {
+        return Err(refuse("cannot resolve target relative to parent repository root"));
+    };
+    if rel_from_top.as_os_str().is_empty() {
+        return Err(refuse("target matches parent repository root"));
+    }
+
+    // 1. Tracked in parent's index (files, directories, or 160000 gitlinks/submodules).
+    let (lrc, lout, lerr) = git_scrubbed_os(
+        &top_real,
+        &[std::ffi::OsStr::new("ls-files"), std::ffi::OsStr::new("-z"), std::ffi::OsStr::new("--"), rel_from_top.as_os_str()],
+    )
+    .map_err(|e| refuse(&format!("cannot check parent git index: {e}")))?;
+    let lerr = non_hint_stderr(&lerr);
+    if lrc != Some(0) || !lerr.is_empty() {
+        let why = if lerr.is_empty() { format!("rc {lrc:?}") } else { lerr };
+        return Err(refuse(&format!("cannot check parent git index ({why})")));
+    }
+    if !lout.is_empty() {
+        return Err(refuse("target is tracked in parent's git index"));
+    }
+
+    // 2. Tracked in parent's HEAD (catches staged deletions like `git rm --cached`).
+    let (hrc, _hout, herr) = git_scrubbed(&top_real, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+        .map_err(|e| refuse(&format!("cannot check parent HEAD: {e}")))?;
+    let herr = non_hint_stderr(&herr);
+    if hrc == Some(0) && herr.is_empty() {
+        let (trc, tout, terr) = git_scrubbed_os(
+            &top_real,
+            &[
+                std::ffi::OsStr::new("ls-tree"),
+                std::ffi::OsStr::new("-z"),
+                std::ffi::OsStr::new("HEAD"),
+                std::ffi::OsStr::new("--"),
+                rel_from_top.as_os_str(),
+            ],
+        )
+        .map_err(|e| refuse(&format!("cannot check parent HEAD tree: {e}")))?;
+        let terr = non_hint_stderr(&terr);
+        if trc != Some(0) || !terr.is_empty() {
+            let why = if terr.is_empty() { format!("rc {trc:?}") } else { terr };
+            return Err(refuse(&format!("cannot check parent HEAD tree ({why})")));
+        }
+        if !tout.is_empty() {
+            return Err(refuse("target is tracked in parent's HEAD"));
+        }
+    } else if hrc == Some(1) && herr.is_empty() {
+        let (src, sout, serr) = git_scrubbed(&top_real, &["symbolic-ref", "-q", "HEAD"])
+            .map_err(|e| refuse(&format!("cannot check parent HEAD: {e}")))?;
+        let serr = non_hint_stderr(&serr);
+        let sym = sout.trim();
+        let missing = |base: &Path| {
+            matches!(std::fs::symlink_metadata(base.join(sym)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+        };
+        if src != Some(0) || !serr.is_empty() || !sym.starts_with("refs/") || !missing(&git_real) || !missing(&common_real) {
+            return Err(refuse("cannot verify parent HEAD"));
+        }
+    } else {
+        let why = if herr.is_empty() { format!("rc {hrc:?}") } else { herr };
+        return Err(refuse(&format!("cannot verify parent HEAD ({why})")));
+    }
+
+    // 3. Declared as a submodule in parent's `.gitmodules`.
+    match std::fs::symlink_metadata(top_real.join(".gitmodules")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(refuse(&format!("cannot inspect parent .gitmodules: {e}"))),
+        Ok(_) => {
+            let (mrc, mout, merr) = git_scrubbed(
+                &top_real,
+                &["config", "--file", ".gitmodules", "--null", "--get-regexp", "^submodule\\..*\\.path$"],
+            )
+            .map_err(|e| refuse(&format!("cannot inspect parent .gitmodules: {e}")))?;
+            let merr = non_hint_stderr(&merr);
+            if mrc == Some(0) && merr.is_empty() {
+                for entry in mout.split('\0').filter(|e| !e.is_empty()) {
+                    let Some((_, raw_sub)) = entry.split_once('\n') else {
+                        return Err(refuse("unreadable entry in parent .gitmodules"));
+                    };
+                    let mut norm = PathBuf::new();
+                    for comp in Path::new(raw_sub).components() {
+                        match comp {
+                            std::path::Component::CurDir => {}
+                            other => norm.push(other.as_os_str()),
+                        }
+                    }
+                    if !norm.as_os_str().is_empty()
+                        && (rel_from_top == norm || rel_from_top.starts_with(&norm) || norm.starts_with(rel_from_top))
+                    {
+                        return Err(refuse("target is declared in parent's .gitmodules"));
+                    }
+                }
+            } else if !(mrc == Some(1) && merr.is_empty() && mout.is_empty()) {
+                let why = if merr.is_empty() { format!("rc {mrc:?}") } else { merr };
+                return Err(refuse(&format!("cannot inspect parent .gitmodules ({why})")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn non_hint_stderr(err: &str) -> String {
+    err.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("hint:"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn git_scrubbed(path: &Path, args: &[&str]) -> Result<(Option<i32>, String, String), String> {
+    let os_args: Vec<&std::ffi::OsStr> = args.iter().map(std::ffi::OsStr::new).collect();
+    git_scrubbed_os(path, &os_args)
+}
+
+fn git_scrubbed_os(path: &Path, args: &[&std::ffi::OsStr]) -> Result<(Option<i32>, String, String), String> {
+    let mut cmd = Command::new("git");
+    cmd.arg("--literal-pathspecs").arg("-C").arg(path).args(["-c", "core.fsmonitor=false"]).args(args);
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    match bounded(&mut cmd, None, GIT_TIMEOUT) {
+        Ok(got) if got.finished() => Ok((got.code(), got.out_text(), got.err_text())),
+        Ok(_) => Err("git did not answer inside its bound".to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn set_host_value(
@@ -1056,6 +1447,7 @@ mod tests {
                 "live": {"name": "live", "path": live_s, "status": "active"},
                 "clash-name": {"name": "clash-name", "path": clash_new_s, "status": "active"},
                 "gone": {"name": "gone", "path": gone_s, "gate": {"mode": "standing"}},
+                "a-later-name": {"name": "a-later-name", "path": gone_s, "status": "active"},
             }
         })
         .to_string();
@@ -1075,6 +1467,11 @@ mod tests {
                     },
                     "forgotten_at": "2026-12-16T00:00:00Z",
                     "authored_fields": ["state"],
+                },
+                "a-later-name": {
+                    "record": {"name": "a-later-name", "path": gone_s, "status": "active"},
+                    "forgotten_at": "2026-12-16T00:00:00Z",
+                    "authored_fields": [],
                 },
                 "clash-name": {
                     "record": {"name": "clash-name", "path": clash_old_s, "status": "active"},
@@ -1124,6 +1521,9 @@ mod tests {
         let proj_written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&proj).unwrap()).unwrap();
         let auth_written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
         assert_eq!(proj_written["projects"]["gone"]["name"], "gone");
+        // The name the folder had meanwhile is forgotten: a reader of the projection alone finds only the restored one.
+        assert!(proj_written["projects"].get("a-later-name").is_none());
+        assert!(auth_written["forgotten_projects"].get("a-later-name").is_some());
         assert_eq!(proj_written["projects"]["gone"]["path"], gone_s);
         assert_eq!(proj_written["projects"]["gone"]["gate"]["mode"], "standing");
         assert_eq!(proj_written["projects"]["gone"]["residency"]["value"], "lan-only");

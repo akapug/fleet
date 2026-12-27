@@ -67,10 +67,12 @@ impl Estate {
 
 /// The door's pass with the pool's meter reading `spent` (the daily window's reset, or clear when None), and every resume and
 /// page it asked for.
-struct Pass { spent: Cell<Option<f64>>, resumed: RefCell<Vec<(String, String)>>, told: RefCell<Vec<(String, String)>> }
+struct Pass { spent: Cell<Option<f64>>, resumed: RefCell<Vec<(String, String)>>, told: RefCell<Vec<(String, String)>>,
+    /// The mode picture's reading of the seat's meter, (percent left, when), and who was told as a rest's setter.
+    meter: Cell<Option<(f64, f64)>>, setters: Arc<std::sync::Mutex<Vec<String>>> }
 
 impl Pass {
-    fn new() -> Self { Pass { spent: Cell::new(None), resumed: RefCell::default(), told: RefCell::default() } }
+    fn new() -> Self { Pass { spent: Cell::new(None), resumed: RefCell::default(), told: RefCell::default(), meter: Cell::new(None), setters: Arc::default() } }
 
     fn tick(&self, estate: &Estate, now: f64) -> Vec<String> {
         let resume = |seat: &str, line: &str| {
@@ -87,7 +89,20 @@ impl Pass {
                 _ => Err(format!("its {window} window reads 40% used")),
             }
         };
-        estate.duty.wall_door_turn(&Door::new(&estate.global), &seams, &|_| None, &meter, now)
+        let read: std::collections::BTreeMap<String, (f64, f64)> = self.meter.get().map(|r| (SEAT.to_owned(), r)).into_iter().collect();
+        let setters = Arc::clone(&self.setters);
+        let door = Door::new(&estate.global).with_meters(Arc::new(move |_| read.clone()), Arc::new(move |to, _, _| setters.lock().unwrap().push(to.to_owned())));
+        estate.duty.wall_door_turn(&door, &seams, &|_| None, &meter, now)
+    }
+
+    fn feed_meters(&self, estate: &Estate, row: &str, readings: &[Option<(f64, f64)>], fallback_at: f64) -> Vec<String> {
+        let mut lines = Vec::new();
+        for reading in readings {
+            assert!(self.resumed.borrow().is_empty(), "{row}: not before the last reading: {lines:?}");
+            self.meter.set(*reading);
+            lines.extend(self.tick(estate, reading.map_or(fallback_at, |r| r.1) + 30.0));
+        }
+        lines
     }
 }
 
@@ -240,6 +255,17 @@ fn an_end_added_to_a_standing_rest_keeps_its_reason_setter_and_start() {
     let closed = owner.record();
     let (rc, said) = owner.rest_as("seat-b", &["--until", "2h"]);
     assert_eq!((rc, owner.record()), (1, closed), "{said}");
+
+    // A hand may describe the end, but a later close naming a wall cannot turn it into a date on the next pass.
+    let (rc, said) = owner.rest_as("seat-b", &["--ends", "when the owner says so"]);
+    assert_eq!(rc, 0, "{said}");
+    let (rc, said) = owner.seat_as("seat-b", "close", &["--because", "429", "--force"]);
+    assert_eq!(rc, 0, "{said}");
+    let closed = owner.record();
+    assert_eq!(closed.rest["ends"], json!("when the owner says so"));
+    assert_eq!(closed.until, None);
+    let lines = Pass::new().tick(&owner, closed.at + 60.0);
+    assert_eq!((owner.record().until, owner.entry()), (None, None), "{lines:?}");
 }
 
 /// seats.wall_rest_resume off (the rollback): the verb says so and the door leaves the hand's wall rest alone at its date.
@@ -714,4 +740,129 @@ fn a_seat_the_door_stopped_is_woken_once_at_its_reset_and_never_out_of_another_r
         for later in [130.0, 300.0, 86_400.0] { tick(until + later); }
         assert_eq!((resumes.get(), stops.get()), (wakes, 1), "{over:?}: woken once, stopped once: {}", estate.entry().unwrap());
     }
+}
+
+#[test]
+fn a_dated_hand_rest_for_a_used_up_account_ends_when_its_meter_reads_room_twice() {
+    const DEVIN: &str = "Devin weekly paid quota used up; its own status now names the reset, 2026-12-27T08:00Z (Sun 12:00 AM PT), read 3:16 PM PT 12-24, instead of the estimate 19:30Z. Tier 2, comes back by itself then";
+    let (at, until) = (1_798_155_141.464147_f64, 1_798_358_700.0_f64);
+    let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
+    for (row, by, because, readings, back) in [
+        ("the live case", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("one good reading, read twice", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some(first)], false),
+        ("an empty reading between two", "fleet-demorc-expert", DEVIN, vec![Some(empty), Some(first), Some((0.0, first.1 + 60.0)), Some(second)], false),
+        ("never seen at its end", "fleet-demorc-expert", DEVIN, vec![Some(first), Some(second)], false),
+        ("no reading", "fleet-demorc-expert", DEVIN, vec![Some(empty), None, None], false),
+        ("on the owner's word", "owner-a", DEVIN, vec![Some(empty), Some(first), Some(second)], false),
+        ("another reason", "lead-a", "stand-down: quiet by order until the review is read", vec![Some(empty), Some(first), Some(second)], false),
+    ] {
+        let estate = Estate::new(json!({"chat.owner_names": ["owner-a"]}));
+        rest::mark(&estate.global, SEAT, because, by, "owner", Some(until), at).unwrap();
+        let pass = Pass::new();
+        let lines = pass.feed_meters(&estate, row, &readings, second.1);
+        assert_eq!(pass.resumed.borrow().len(), usize::from(back), "{row}: {lines:?}");
+        assert_eq!(estate.record().ended.is_some(), back, "{row}: {lines:?}");
+        let told: Vec<String> = pass.told.borrow().iter().map(|t| t.0.clone()).filter(|t| t.contains("early resume requested")).collect();
+        if back {
+            assert!(pass.resumed.borrow()[0].1.contains("your meter reads 100 percent left"), "{:?}", pass.resumed.borrow());
+            assert_eq!((told.len(), pass.setters.lock().unwrap().clone()), (1, vec![by.to_owned()]), "{told:?}");
+            assert!(told[0].contains("100 percent left"), "{told:?}");
+        } else {
+            assert!(told.is_empty() && estate.record().until == Some(until), "{row}: the date stands: {told:?}");
+        }
+    }
+}
+
+#[test]
+fn a_wall_door_rest_ends_early_when_its_meter_refills_and_stays_fail_closed() {
+    let (at, until) = (1_798_155_141.0_f64, 1_798_358_700.0_f64);
+    let (empty, first, second) = ((0.0, 1_798_215_780.0), (100.0, 1_798_217_580.0), (100.0, 1_798_219_380.0));
+    for (row, watch_only, hands_on, pooled, replace_owner, readings, back) in [
+        ("wall-door stopped seat refills", false, true, false, false, vec![Some(empty), Some(first), Some(first), Some(second)], true),
+        ("wall-door watch-only seat refills", true, true, false, false, vec![Some(empty), Some(first), Some(second)], true),
+        ("wall-door seat still refills with wall_rest_resume off", false, false, false, false, vec![Some(empty), Some(first), Some(second)], true),
+        ("wall-door seat with unreadable meter stays", false, true, false, false, vec![Some(empty), None, None], false),
+        ("wall-door seat with one room reading read twice stays", false, true, false, false, vec![Some(empty), Some(first), Some(first)], false),
+        ("wall-door seat never seen empty stays", false, true, false, false, vec![Some(first), Some(second)], false),
+        ("wall-door pooled seat stays for pool_end/moved_off", false, true, true, false, vec![Some(empty), Some(first), Some(second)], false),
+        ("wall-door rest replaced by owner pause stays", false, true, false, true, vec![Some(empty), Some(first), Some(second)], false),
+    ] {
+        let estate = Estate::new(json!({"seats.wall_rest_resume": hands_on, "chat.owner_names": ["owner-a"]}));
+        let door = Door::new(&estate.global);
+        let (lanes, tickets, tell) = (|_: &str| (Vec::new(), None), |_: &str| (Some(Vec::new()), None), |_: &str, _: &str, _: &str| {});
+        let stop = |_: &str, _: &str| Ok(Said { ok: true, words: "stopped".into() });
+        let wall = walldoor::Wall { until, reading: "Your usage quota has been exhausted.", since: at, meter: &|| Ok(until), login: None };
+        if watch_only {
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            door.enter_pane(&seams, SEAT, &wall, at, Some("daily|1798358700"));
+        } else {
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: Some(&stop), resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            door.enter(&seams, SEAT, &wall, at);
+        }
+        if pooled {
+            let path = estate.global.join(".state").join(walldoor::RECORD);
+            let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            doc[SEAT]["pooled"] = json!(true);
+            fs::write(&path, doc.to_string()).unwrap();
+        }
+        if replace_owner {
+            rest::mark(&estate.global, SEAT, "paused by owner", "owner-a", "owner", None, at + 60.0).unwrap();
+        }
+        let pass = Pass::new();
+        let lines = pass.feed_meters(&estate, row, &readings, second.1);
+        assert_eq!(pass.resumed.borrow().len(), usize::from(back), "{row}: {lines:?}");
+        assert!(pass.setters.lock().unwrap().is_empty(), "{row}: wall-door rest has no hand setter: {:?}", pass.setters.lock().unwrap());
+        let told: Vec<String> = pass.told.borrow().iter().map(|t| t.0.clone()).filter(|t| t.contains("early resume requested")).collect();
+        if back {
+            assert!(estate.record().ended.is_some(), "{row}: rest ended: {lines:?}");
+            let first_line = &pass.resumed.borrow()[0].1;
+            assert!(first_line.contains("your meter reads 100 percent left"), "{row}: {first_line}");
+            assert_eq!(first_line.contains("Monitors and background waiter ended"), !watch_only, "{row}: {first_line}");
+            assert_eq!(told.len(), 1, "{row}: lead gets one line: {told:?}");
+            assert!(told[0].contains("100 percent left"), "{row}: {told:?}");
+            let resumed_at = estate.entry().expect("entry")["resumed"].as_f64().expect("resumed");
+            let seams = Seams { lanes: &lanes, tickets: &tickets, stop: None, resume: None, waker: None, quiet: None, tell: &tell, hands: None };
+            assert!(door.enter(&seams, SEAT, &wall, resumed_at + 60.0).contains("not rested again"), "{row}: old refusal must not re-enter");
+            let next = walldoor::Wall { until, reading: "new refusal after refill", since: resumed_at + 120.0, meter: &|| Ok(until), login: None };
+            assert!(door.enter(&seams, SEAT, &next, resumed_at + 120.0).contains("is RESTING until"), "{row}: new refusal with same reset must enter");
+            assert!(estate.record().ended.is_none(), "{row}: new rest must stand");
+        } else {
+            assert!(told.is_empty(), "{row}: must not tell lead: {told:?}");
+            if replace_owner {
+                assert_eq!((estate.record().by.as_str(), estate.record().until), ("owner-a", None), "{row}");
+            } else {
+                assert!(estate.record().ended.is_none() && estate.record().until == Some(until), "{row}: date stands");
+            }
+        }
+    }
+}
+
+/// danger: reached-people: without this the weekly list asks the setter what ends a test agent that is already over.
+#[test]
+fn a_close_on_a_test_seat_writes_that_end_itself() {
+    let estate = Estate::new(json!({}));
+    // Mark the seat a test seat (role: "test").
+    let mut rec = estate.duty.register().get_map(SEAT).ok().flatten().unwrap_or_default();
+    rec.insert("role".into(), json!("test"));
+    record::put_map(&estate.duty.register(), SEAT, &mut rec).unwrap();
+    let (rc, said) = estate.seat_as("lead-a", "close", &["--because", "consolidating", "--force"]);
+    assert_eq!(rc, 0, "{said}");
+    let rest = estate.record();
+    assert_eq!(rest.rest.get("ends").and_then(Value::as_str), Some("over, a test agent"), "the close writes the test seat's end: {rest:?} {said}");
+}
+
+/// danger: reached-people: without this a close over a closed agent writes a new rest whose end is gone, and the weekly
+/// list asks what ends it again.
+#[test]
+fn a_second_close_keeps_the_end_that_stands() {
+    let estate = Estate::new(json!({}));
+    // Rest it with an end (the setter's words).
+    let (rc, said) = estate.rest_as("lead-a", &["--ends", "when the review lands"]);
+    assert_eq!(rc, 0, "{said}");
+    assert_eq!(estate.record().rest.get("ends").and_then(Value::as_str), Some("when the review lands"), "{said}");
+    // A second close: the new rest keeps the standing end.
+    let (rc, said) = estate.seat_as("lead-a", "close", &["--because", "consolidating", "--force"]);
+    assert_eq!(rc, 0, "{said}");
+    let rest = estate.record();
+    assert_eq!(rest.rest.get("ends").and_then(Value::as_str), Some("when the review lands"), "the second close keeps the end: {rest:?} {said}");
 }

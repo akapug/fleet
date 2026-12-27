@@ -90,7 +90,7 @@ pub const PAGES: &[Page] = &[
     page!("burndown", "Burndown", "graph trend open problems", "stable", "fab task list --all-projects --json; fleetd tick burndown show", "console_burndown.burndown_read", SourceKind::Burndown),
     page!("morning-trend", "Morning trend", "mood satisfaction", "experimental", "this page with ?format=json", "console_morning_trend.morning_trend_read", SourceKind::MorningLog),
     page!("projects", "Projects", "repo team", "stable", "fleet projects list; fleet team KEY; fleet ship mode --project P --json; fab task health --all-projects", "console_fabric.projects_read", SourceKind::ProjectRegistry),
-    page!("lanes", "Lanes", "branch worktree", "stable", "fab work list --json; fab work map --json (in the project)", "console_fabric.lanes_read", SourceKind::LaneRegistry),
+    page!("lanes", "Branches", "branch worktree", "stable", "fab work list --json; fab work map --json (in the project)", "console_fabric.lanes_read", SourceKind::LaneRegistry),
     page!("pulse", "Pulse", "mood feeling", "experimental", "fleet seat mood set <word> --rating 1-5; this page with ?format=json", "pulse_read", SourceKind::Pulse),
     page!("nodes", "Machines", "machine box computer cpu gpu", "stable", "fab capacity --json", "nodes_read", SourceKind::Nodes),
     page!("drives", "Drives", "disk storage space full", "stable", "fleet vitals collect --dry", "drives_read", SourceKind::Vitals),

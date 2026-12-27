@@ -1226,7 +1226,8 @@ fn read_runway(
 }
 
 fn build_seat_burn(s: &Settings, usage: Option<&UsageFold>, now: f64) -> Value {
-    let window_s = s.number("codexpace.top_seats_s").unwrap_or(10_800.0).max(1.0);
+    // The window the pace's burn is read over (modes.rs MainPace): the shares divide that burn, so they span the same hours.
+    let window_s = s.number("pace.main_window_s").unwrap_or(7200.0).max(1.0);
     let Some(u) = usage else {
         return json!({"v": V, "ts": now, "window_s": window_s, "families": {}, "why": "the proxy-usage ledger could not be read"});
     };

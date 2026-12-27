@@ -5,7 +5,8 @@
 //! or the `because` of its last `clock_move`. A row waits on the owner when any of those says one of the phrases
 //! (`console.owner_wait_phrases`, `{owner}` standing for the owner's name), compared casefolded. No new field is added.
 //!
-//! Once he has answered the row it is his again only when such words are written after his answer ([`answered`]).
+//! Once he has answered the row such words ask nothing again: only its card ([`CARD_ANSWERS`]), reading differently than it
+//! did when he answered, does ([`answered`]).
 
 use crate::regex::{python, Regex};
 use serde_json::{Map, Value};
@@ -78,57 +79,41 @@ fn affirmative(text: &str, phrase: &str) -> bool {
 /// A missing owner name disables name phrases only; an empty phrase list disables phrase matches.
 /// An explicit owner-wait marker (`waits:owner` label/ref, `owner-only`, `needs-person`, or `waits: "owner"`) always holds.
 pub fn waits_on_owner(row: &Value, owner: &str, phrases: &[String]) -> bool {
-    row.as_object().is_some_and(|row| asking(row, owner, phrases).contains(&true))
-}
-
-/// Which of the places [`Written`] times hand him the row.
-fn asking(row: &Map<String, Value>, owner: &str, phrases: &[String]) -> [bool; 4] {
+    let Some(row) = row.as_object() else { return false };
+    if marked(row) {
+        return true;
+    }
     let owner = owner.trim().to_lowercase();
     let texts = words_of(row).map(str::to_lowercase);
-    let mut asks = [false, false, false, marked(row)];
-    for p in phrases {
+    phrases.iter().any(|p| {
         let p = p.trim().to_lowercase();
-        if p.is_empty() || (p.contains("{owner}") && owner.is_empty()) { continue; }
+        if p.is_empty() || (p.contains("{owner}") && owner.is_empty()) { return false; }
         let p = p.replace("{owner}", &owner);
-        for (ask, text) in asks.iter_mut().zip(&texts) { *ask |= affirmative(text, &p); }
-    }
-    asks
+        texts.iter().any(|t| affirmative(t, &p))
+    })
 }
 
-/// When a row's next step, its note, its clock's reason and its owner-wait marker were each written as they now read; None
-/// for one it does not carry, or whose time is not known.
-pub type Written = [Option<f64>; 4];
+/// The four [`CARD_ANSWERS`] of `row`, read as one text; empty for a row with no card.
+pub fn card_of(row: &Map<String, Value>) -> String {
+    let four = CARD_ANSWERS.map(|(key, _)| row.get(key).and_then(Value::as_str).unwrap_or("").trim());
+    if four.iter().all(|v| v.is_empty()) { String::new() } else { four.join("\n") }
+}
+
+/// When a row's card last came to read as it does; None for a row with no card, or one whose time is not known.
+pub type Written = Option<f64>;
 
 /// The member a task row carries its [`Written`] under when the task record hands it out.
-pub const WRITTEN: &str = "words_at";
+pub const WRITTEN: &str = "card_at";
 
-/// The [`Written`] of `row`, given the row it replaces: what reads as it did keeps its time, whatever else the write touched.
+/// The [`Written`] of `row`, given the row it replaces: a card that reads as it did keeps its time, whatever else the write touched.
 pub fn written(row: &Map<String, Value>, before: Option<(&Map<String, Value>, &Written)>) -> Written {
-    let at = row.get("at").and_then(Value::as_f64);
-    let now = words_of(row);
-    let was = before.map(|(row, _)| words_of(row));
-    let mut out: Written = [None; 4];
-    for (n, text) in now.iter().enumerate().filter(|(_, text)| !text.is_empty()) {
-        out[n] = before.zip(was).filter(|(_, was)| was[n] == *text).map_or(at, |((_, times), _)| times[n]);
-    }
-    // A clock move's note says its reason again.
-    if !now[2].is_empty() && now[1].ends_with(now[2]) { out[1] = out[2]; }
-    if marked(row) { out[3] = before.filter(|(row, _)| marked(row)).map_or(at, |(_, times)| times[3]); }
-    out
+    let card = card_of(row);
+    if card.is_empty() { return None; }
+    before.filter(|(was, _)| card_of(was) == card).map_or_else(|| row.get("at").and_then(Value::as_f64), |(_, at)| *at)
 }
 
-/// When the newest words that hand him `row` were written, or None. A row no record timed says it of its clock and its label.
-pub fn last_asked(row: &Value, owner: &str, phrases: &[String]) -> Option<f64> {
-    let row = row.as_object()?;
-    let mut times: Written = [None; 4];
-    if let Some(known) = row.get(WRITTEN).and_then(Value::as_array) {
-        for (time, known) in times.iter_mut().zip(known) { *time = known.as_f64(); }
-    } else {
-        times[2] = row.get("clock_move").and_then(|c| c.get("at")).and_then(Value::as_f64);
-        times[3] = row.get("label_update").and_then(|l| added(l, "")).and_then(|l| l.get("at")).and_then(Value::as_f64);
-    }
-    asking(row, owner, phrases).into_iter().zip(times).filter_map(|(asks, at)| at.filter(|_| asks)).reduce(f64::max)
-}
+/// When `row` last asked him by its card, or None. Free words on a row ask him once ([`waits_on_owner`]); they are no new ask.
+pub fn last_asked(row: &Value) -> Option<f64> { row.get(WRITTEN).and_then(Value::as_f64) }
 
 /// The label edit `update`, when it added `label` or an owner-wait marker.
 fn added<'a>(update: &'a Value, label: &str) -> Option<&'a Value> {
@@ -142,8 +127,8 @@ const ANSWER_ABOUT: &str = "My answer about ";
 /// The row a request card of his answers.
 pub fn answers_row(title: &str) -> Option<&str> { title.strip_prefix(ANSWER_ABOUT).map(str::trim) }
 
-/// His newest answer about the row `id` among his request `cards`, whatever became of the card, unless words that ask him were
-/// written after it (`asked`: [`last_asked`]): with one, the row is not his to move. A time that does not read asks nothing new.
+/// His newest answer about the row `id` among his request `cards`, whatever became of the card, unless the row's card came to read
+/// differently after it (`asked`: [`last_asked`]): without that, the row is not his to move. A time that does not read asks nothing new.
 pub fn answered<'c>(id: &str, asked: Option<f64>, cards: impl IntoIterator<Item = &'c Map<String, Value>>) -> Option<&'c Map<String, Value>> {
     let text = |card: &'c Map<String, Value>, key: &str| card.get(key).and_then(Value::as_str);
     let sent = |card: &'c Map<String, Value>| ["rev_ts", "ts"].iter().filter_map(|k| text(card, k)).find_map(crate::time::UtcTimestamp::parse_rfc3339)
@@ -172,6 +157,11 @@ pub const CARD_ANSWERS: [(&str, &str); 4] = [
     ("if_not", "what happens if he does nothing"),
 ];
 
+pub const TRIED_KEY: &str = "tried";
+
+/// The plain name [`judge_card`] asks `tried` under, in the refusal it already prints.
+const TRIED_PLAIN: &str = "what was tried without him and by which means";
+
 /// How long the what-to-do sentence may be, in words.
 const DO_MAX_WORDS: usize = 25;
 
@@ -187,6 +177,94 @@ const EXAMPLE: [(&str, &str); 4] = [
     ("takes", "about 5 minutes"),
     ("if_not", "the copy fails again tonight"),
 ];
+
+/// The filled-in `tried`, shown beside the four when [`judge_card`] asks for it.
+const TRIED_EXAMPLE: &str = "signed in to the machine and ran the test ourselves on a device of ours";
+
+/// The means a card may say it reached by, each a word or short phrase the card's own words carry when it names one
+/// (sign in to the machine, computer use, a test device of ours, a decision of the lead). A card that says none of
+/// these is not asked for `tried`: it never reached past his page into his hands or a yes on how we work.
+const MEANS: &[&str] = &[
+    "sign in", "signed in", "sign-on", "sign on", "login", "log in", "logged in", "credential",
+    "computer use", "computer-use", "computer", "remote", "ssh", "terminal", "shell", "cli",
+    "test device", "test box", "test machine", "test seat", "test vm", "test vps", "test server",
+    "our own device", "our device", "a device of ours", "our machine", "our box", "our server",
+    "our vm", "our vps", "our computer", "our test", "decision of the lead", "lead decided", "lead decided it",
+    "lead's decision", "lead decision", "by the lead", "the lead ruled",
+];
+
+/// Whether `text` carries `phrase` as a whole word or phrase, read case-blind: `push` is not carried by `pushing`,
+/// and `pay` by `payload`. The boundary is a word character on either side of the match.
+fn says_whole(text: &str, phrase: &str) -> bool {
+    let low = text.to_lowercase();
+    let p = phrase.to_lowercase();
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    low.match_indices(p.as_str()).any(|(i, hit)| {
+        let before = &low[..i];
+        let after = &low[i + hit.len()..];
+        !((hit.starts_with(word) && before.ends_with(word)) || (hit.ends_with(word) && after.starts_with(word)))
+    })
+}
+
+/// Whether `text` says it reached the owner by one of the means in [`MEANS`], read case-blind over whole words.
+fn says_a_means(text: &str) -> bool {
+    MEANS.iter().any(|m| says_whole(text, m))
+}
+
+/// Whether a card asks for the owner's hands or his yes on how we work — the two shapes that owe [`TRIED_KEY`]:
+/// a place other than his page (the card asks him to do something at a place he must go to — the bench, a site he signs
+/// in to), or a yes on how we work (the card asks him to let, allow, keep, stop, change, switch, warn, or decide a way
+/// of working). Money, logins, public pushes and deletions are his own call and are never asked for `tried` (the row's
+/// keep); a card that asks his hands for one of those is held by his call alone, and a card that asks his yes on how we
+/// work for one of those still owes the fifth answer. A card that owes nothing goes through as it always has.
+fn needs_tried(row: &Value) -> bool {
+    // The card's own words, the title standing where the seat left the what-to-do to the title.
+    let do_ = row.get("do").and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+        .or_else(|| row.get("title").and_then(Value::as_str)).unwrap_or("");
+    let where_ = row.get("where").and_then(Value::as_str).unwrap_or("");
+    let whole = format!("{do_} {where_} {}", row.get("if_not").and_then(Value::as_str).unwrap_or(""));
+    let low = whole.to_lowercase();
+    // His own call: money, logins, public pushes, deletions. A card that says one of these is his alone and goes in as
+    // today, never asked for the fifth answer. Each is read as a WHOLE word ([`says_whole`]): a card that says it will
+    // `push` the change is his call, and a card whose words merely carry `push` inside another word is not.
+    let his_own_call = ["money", "pay", "paid", "payment", "refund", "dollar", "login", "log in", "log-in",
+        "sign in", "signed in", "credential", "password", "public push", "push", "release", "publish", "delete",
+        "deletion", "wipe", "evict"].iter().any(|w| says_whole(&low, w));
+    if his_own_call {
+        return false;
+    }
+    let yes_on_how_we_work = ["let", "allow", "keep", "stop", "change", "switch", "warn", "decide", "rule", "permit",
+        "forbid", "ban", "make", "move", "send", "retire", "clean", "delete", "approve", "reject", "ok", "agree",
+        "sign off", "sign-off"].iter()
+        .any(|v| do_.to_lowercase().split_whitespace().any(|w| w.trim_matches(|c: char| !c.is_alphanumeric()) == *v));
+    // A place other than his page: a place he must go to, read as a place the card names beyond his page.
+    let here = ["here", "this page", "this card", "on this card", "one press", "one tap", "one button", "a press", "the page"];
+    let place_other_than_here = !where_.trim().is_empty()
+        && !here.iter().any(|h| where_.trim().to_lowercase() == *h || where_.trim().to_lowercase().starts_with(&format!("{h},")));
+    // His hands: the card asks him to go, visit, plug in, sign in, or do it himself somewhere.
+    let his_hands = ["visit", "go to", "go ", "plug", "unplug", "sign in", "log in", "type ", "press ", "tap ", "turn ",
+        "power", "cable", "drive", "disk", "button", "switch", "laptop", "bench", "the lab"]
+        .iter().any(|w| low.contains(w));
+    yes_on_how_we_work || (place_other_than_here && his_hands)
+}
+
+/// Whether a card that owes [`TRIED_KEY`] says what was tried without the owner and by which means: its own `tried`
+/// field when it carries one, else a means named in its words ([`says_a_means`] over `do`, `where` and `if_not`).
+fn says_tried(row: &Value) -> bool {
+    let tried = row.get(TRIED_KEY).and_then(Value::as_str).unwrap_or("").trim();
+    if !tried.is_empty() {
+        return true;
+    }
+    let words = [row.get("do"), row.get("where"), row.get("if_not")]
+        .into_iter().filter_map(|v| v.and_then(Value::as_str)).collect::<Vec<_>>().join(" ");
+    says_a_means(&words)
+}
+
+/// Whether a card owes the fifth answer ([`needs_tried`]) and whether it says what was tried without him
+/// ([`says_tried`]): the replay of the last seven days' cards reads the one judge's own answer to both.
+pub fn owes_tried(row: &Value) -> (bool, bool) {
+    (needs_tried(row), says_tried(row))
+}
 
 /// What [`judge_card`] says about a card. `faults` keep it out of his page; `notes` are what the judge was unsure of,
 /// and the card enters with them.
@@ -283,6 +361,9 @@ pub fn judge_card(row: &Value) -> CardJudged {
     if !do_.trim().is_empty() && !opens_on_his_act(do_) {
         notes.push("does not open on what he does".into());
     }
+    if needs_tried(row) && !says_tried(row) {
+        fault(&mut faults, format!("says nothing about {TRIED_PLAIN}"));
+    }
     CardJudged { faults, notes }
 }
 
@@ -299,9 +380,9 @@ pub fn asked_for_answers(before: &serde_json::Map<String, Value>, after: &serde_
         && (!on_the_page(before) || CARD_ANSWERS.iter().any(|(key, _)| opts.get(*key).and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())))
 }
 
-/// Put the four answers a card carries (`--do --where --takes --if-not`) on `row`, each its own field. A flag not
-/// given leaves the field as it was, so a card already standing on his page is never judged again by a change to
-/// another field of it.
+/// Put the answers a card carries (`--do --where --takes --if-not` and, where it owes one, `--tried`) on `row`, each
+/// its own field. A flag not given leaves the field as it was, so a card already standing on his page is never judged
+/// again by a change to another field of it.
 pub fn card_answers_on(row: &serde_json::Map<String, Value>, opts: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
     let mut new = row.clone();
     for (key, _) in CARD_ANSWERS {
@@ -309,14 +390,19 @@ pub fn card_answers_on(row: &serde_json::Map<String, Value>, opts: &serde_json::
             new.insert(key.to_owned(), Value::from(value));
         }
     }
+    if let Some(value) = opts.get(TRIED_KEY).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
+        new.insert(TRIED_KEY.to_owned(), Value::from(value));
+    }
     new
 }
 
-/// The card as his page would draw it from these four answers: the what-to-do as its title, then where, how long, and
-/// "If you do nothing: ..." as a quiet last line.
+/// The card as his page would draw it from these answers: the what-to-do as its title, then where, how long,
+/// "If you do nothing: ...", and — when the card carries one — "Tried without you:" as a quiet last line.
 pub fn card_look(four: &[(&str, &str)]) -> String {
     let at = |key: &str| four.iter().find(|(k, _)| *k == key).map(|(_, v)| *v).unwrap_or("");
-    format!("{}\nWhere: {}\nHow long: {}\nIf you do nothing: {}", at("do"), at("where"), at("takes"), at("if_not"))
+    let tried = at(TRIED_KEY);
+    let tried_line = if tried.is_empty() { String::new() } else { format!("\nTried without you: {tried}") };
+    format!("{}\nWhere: {}\nHow long: {}\nIf you do nothing: {}{tried_line}", at("do"), at("where"), at("takes"), at("if_not"))
 }
 
 /// The refusal a door gives when [`judge_card`] keeps a card out: a short text that names ONLY what is missing or
@@ -328,9 +414,20 @@ pub fn card_refusal(door: &str, row: &Value, judged: &CardJudged) -> String {
         let model = EXAMPLE.iter().find(|(k, _)| k == key).map(|(_, v)| *v).unwrap_or("");
         (card_flag(key), if given.is_empty() { model.to_owned() } else { given })
     }).collect();
-    let look = CARD_ANSWERS.iter().map(|(key, _)| (*key, filled.iter().find(|(k, _)| k == &card_flag(key)).map(|(_, v)| v.as_str()).unwrap_or("")))
+    let mut look = CARD_ANSWERS.iter().map(|(key, _)| (*key, filled.iter().find(|(k, _)| k == &card_flag(key)).map(|(_, v)| v.as_str()).unwrap_or("")))
         .collect::<Vec<_>>();
-    let flags = filled.iter().map(|(k, v)| format!("{k} \"{}\"", v.replace('"', "'"))).collect::<Vec<_>>().join(" ");
+    let mut flags = filled.iter().map(|(k, v)| format!("{k} \"{}\"", v.replace('"', "'"))).collect::<Vec<_>>().join(" ");
+    let tried = if needs_tried(row) {
+        let given = row.get(TRIED_KEY).and_then(Value::as_str).unwrap_or("").trim().to_owned();
+        let tried = if given.is_empty() { TRIED_EXAMPLE.to_owned() } else { given };
+        flags.push_str(&format!(" {} \"{}\"", card_flag(TRIED_KEY), tried.replace('"', "'")));
+        Some(tried)
+    } else {
+        None
+    };
+    if let Some(tried) = tried.as_deref() {
+        look.push((TRIED_KEY, tried));
+    }
     format!(
         "{door}: REFUSED — the card does not enter his page: {}. File it as: {door} <title...> {flags}\nIt will look like:\n{}",
         judged.faults.join("; "),
@@ -399,12 +496,40 @@ fn escaped(name: &str) -> String {
     name.chars().flat_map(|c| (!c.is_alphanumeric() && c != ' ').then_some('\\').into_iter().chain([c])).collect()
 }
 
-/// The owner's name as the settings give it: the first of `chat.owner_names`, else the login, else "owner".
+/// The owner's name as the settings give it: the first of [`owner_names`].
 pub fn owner_name(values: &serde_json::Map<String, Value>) -> String {
-    values.get("chat.owner_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
-        .map(str::trim).find(|s| !s.is_empty()).map(str::to_owned)
-        .or_else(|| ["LOGNAME", "USER"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())))
-        .unwrap_or_else(|| "owner".to_owned())
+    owner_names(values.get("chat.owner_names")).swap_remove(0)
+}
+
+fn listed(set: Option<&Value>) -> Vec<String> {
+    set.and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
+}
+
+/// Every name the owner goes by, the one he is called by first: those `chat.owner_names` (`set`) lists, else the login, and
+/// always the word `owner`.
+pub fn owner_names(set: Option<&Value>) -> Vec<String> {
+    let mut names = listed(set);
+    if names.is_empty() { names.extend(["LOGNAME", "USER"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))); }
+    names.push("owner".to_owned());
+    names
+}
+
+/// Whether `name` is one of the owner's `names` ([`owner_names`]): case, a leading `@` and spaces around it do not matter.
+pub fn is_owner_name(names: &[String], name: &str) -> bool {
+    let name = name.trim().trim_start_matches('@').to_lowercase();
+    names.iter().any(|n| n.to_lowercase() == name)
+}
+
+/// Why no agent may carry `name`, or None: it is one of the owner's, and some doors take him by his name alone. The one
+/// judgement of every door that gives a name out. With no list set, any login a door may read for his name counts.
+pub fn no_agents_name(set: Option<&Value>, name: &str) -> Option<String> {
+    let mut names = owner_names(set);
+    if listed(set).is_empty() {
+        names.extend(["USER", "LNAME", "USERNAME"].iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()));
+        names.extend(crate::account::login(crate::fs::current_uid()).ok().flatten());
+    }
+    is_owner_name(&names, name).then(|| format!("{} is a name of the owner, no agent can carry it; take another name", name.trim()))
 }
 
 /// When the row became one of the owner's asks (or marked `waits:owner`): the instant its `label` or wait marker was
@@ -510,6 +635,54 @@ mod tests {
         assert!(sure.enters(), "{sure:?}");
         assert_eq!(card_note("fleet decide", &sure), None, "a sure card says nothing: {sure:?}");
         assert_eq!(card_note("fleet decide", &judge_card(&json!({"do": "decide"}))), None, "a refused card says nothing");
+        let off_page = json!({"do": "Approve the new backup plan", "where": "the Settings page", "takes": "5 minutes", "if_not": "the plan stays unruled"});
+        let judged = judge_card(&off_page);
+        assert!(!judged.enters(), "{judged:?}");
+        assert!(judged.faults.iter().any(|f| f.contains("what was tried without him")), "{judged:?}");
+        // The refusal it already prints asks for the line once, beside the four.
+        let refusal = card_refusal("fleet decide", &off_page, &judged);
+        assert!(refusal.contains("--tried "), "{refusal}");
+        assert!(refusal.contains("Tried without you:"), "{refusal}");
+        // The same card with the line goes through.
+        let with_tried = json!({"do": "Approve the new backup plan", "where": "the Settings page", "takes": "5 minutes", "if_not": "the plan stays unruled", "tried": "signed in to the machine and checked the plan ourselves"});
+        let judged = judge_card(&with_tried);
+        assert!(judged.enters(), "{judged:?}");
+        // A card that says a means in its own words owes nothing further: the line is already in it.
+        let said_a_means = json!({"do": "Approve the new backup plan", "where": "the Settings page", "takes": "5 minutes", "if_not": "we signed in to the machine and ran the test ourselves"});
+        let judged = judge_card(&said_a_means);
+        assert!(judged.enters(), "{judged:?}");
+        // A card that asks a yes on how we work owes the fifth answer too.
+        let a_yes = json!({"do": "Allow the new gate to run on the shared hub", "where": "here", "takes": "5 minutes", "if_not": "the gate stays off"});
+        let judged = judge_card(&a_yes);
+        assert!(!judged.enters(), "{judged:?}");
+        assert!(judged.faults.iter().any(|f| f.contains("what was tried without him")), "{judged:?}");
+        // A card he asked for himself, and a card that owes nothing, go in as today: nothing held back silently.
+        let on_page_only = json!({"do": "Plug in the new backup disk", "where": "here", "takes": "5 minutes", "if_not": "the copy fails again tonight"});
+        let judged = judge_card(&on_page_only);
+        assert!(judged.enters(), "{judged:?}");
+        // His own call — money, logins, public pushes, deletions — is never asked for the fifth answer.
+        for do_ in ["Pay for the new backup disk", "Sign in to the router page", "Publish the release", "Delete the old folder"] {
+            let card = json!({"do": do_, "where": "the Settings page", "takes": "5 minutes", "if_not": "it stays"});
+            let judged = judge_card(&card);
+            assert!(judged.enters(), "{do_} is his own call, never asked for tried: {judged:?}");
+        }
+    }
+
+    // danger: login: an agent that carries a name of the owner is taken for him at every door that asks for his name alone
+    #[test]
+    fn a_name_of_the_owner_is_no_agents_however_it_is_written() {
+        let set = json!(["Robin", " Sam ", ""]);
+        for name in ["Robin", "robin", "ROBIN", "@robin", " robin ", "sam", "owner", "Owner", "@owner"] {
+            let why = no_agents_name(Some(&set), name).unwrap_or_else(|| panic!("{name:?} is his"));
+            assert_eq!(why, format!("{} is a name of the owner, no agent can carry it; take another name", name.trim()));
+        }
+        for name in ["admin", "", "@", "seat-a", "robin-2", "not-robin", "owner-ask", "robin.sam"] { assert_eq!(no_agents_name(Some(&set), name), None, "{name:?}"); }
+        assert_eq!(owner_name(json!({"chat.owner_names": set}).as_object().unwrap()), "Robin");
+        // With no list, the login is his, and the word owner still.
+        let login = crate::account::login(crate::fs::current_uid()).unwrap().unwrap();
+        for unset in [None, Some(&json!([]))] {
+            assert!(no_agents_name(unset, &login).is_some() && no_agents_name(unset, "owner").is_some() && no_agents_name(unset, "seat-a").is_none());
+        }
     }
 
     #[test]

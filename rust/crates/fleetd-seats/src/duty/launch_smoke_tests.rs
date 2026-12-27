@@ -941,9 +941,15 @@ fn a_walled_seat_rested_by_hand_with_its_folder_gone_is_resumed_by_one_wall_door
     let derived = rest::mark(&e.global, seat, "walled until the weekly reset by its error's stated wait", walldoor::BY, walldoor::ROLE, Some(end), now - 60.0).unwrap();
     fs::write(e.global.join(".state").join(walldoor::RECORD), json!({seat: {"until": end, "since": now - 120.0, "rest_at": derived.at,
         "resume_at": end, "resumed": null, "released": null, "stopped": false, "rerouted": [], "source": "its error"}}).to_string()).unwrap();
-    // A hand rests it open-ended over that wall and gives no reason. (A reason that names no wall is that reason's rest and
-    // stays: hand_wall_tests a_later_rest_for_another_reason_over_a_wall_rest_is_no_wall_rest.)
+    let before = read::rest_record(&e.global, seat);
     let (rc, said) = e.words(&["seat", "rest", seat]);
+    assert_eq!(rc, 0, "{said}");
+    assert!(said.contains("is resting"), "{said}");
+    match (&before, read::rest_record(&e.global, seat)) {
+        (Reader::Read(a), Reader::Read(b)) => assert_eq!((&a.at, &a.because, &a.by), (&b.at, &b.because, &b.by), "the bare call wrote no rest: {said}"),
+        _ => panic!("its rest record does not read: {before:?}"),
+    }
+    let (rc, said) = e.words(&["seat", "rest", seat, "--ends", "the wall's own end"]);
     assert_eq!(rc, 0, "{said}");
 
     // One wall door pass past the wall's end: the pool's meter reads clear, the door's own resume door is bound, and the

@@ -3,10 +3,14 @@
 //! it out of its window; a host built with a fixed clock reports the exact age.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 /// A clock: seconds since the epoch.
 pub trait Clock {
     fn now(&self) -> f64;
+
+    /// Interval deadlines must not move with wall-clock corrections.
+    fn monotonic(&self) -> Instant { Instant::now() }
 }
 
 /// The real clock: `SystemTime` since the epoch, seconds.

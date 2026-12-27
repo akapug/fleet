@@ -33,6 +33,7 @@ pub struct Seams {
     pub tell: Option<Tell>,
     pub rows: Option<Rows>,
     pub lands: Option<Lands>,
+    pub stood_down: Option<crate::healthtick::StoodDownFn>,
 }
 
 impl Seams {
@@ -317,10 +318,8 @@ impl PassCensus {
     }
 }
 
-/// Mount every body of group B on `bones` over `duty`'s tree, with the seams the front binds; `gates` is the planner's
-/// api-credit fallback verdict the reserve park reads (reservepark.rs, THE FALLBACK), None where it is not bound.
-pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<crate::reservepark::CreditGates>) -> Result<(), String> {
-    crate::reservepark::mount(bones, Arc::clone(&duty), seams.clone(), gates).map_err(|e| format!("duty 2 reserve-park: {e}"))?;
+pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<crate::reservepark::CreditGates>, left: Option<crate::nothingleft::Doors>, mood: crate::moodsub::MoodDoors) -> Result<(), String> {
+    crate::reservepark::mount(bones, Arc::clone(&duty), seams.clone(), gates, left).map_err(|e| format!("duty 2 reserve-park: {e}"))?;
     crate::restlive::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-affects: {e}"))?;
     crate::restweekly::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 rest-weekly: {e}"))?;
     crate::seatmem::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 seat-memory: {e}"))?;
@@ -330,7 +329,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<cr
         .map_err(|e| format!("duty 2 relaunch-watch: {e}"))?;
     crate::facemirror::mount(bones, Arc::clone(&duty), seams.clone()).map_err(|e| format!("duty 2 face-mirror: {e}"))?;
     crate::seatvalue::mount(bones, duty.fleet_global(), seams.lands.clone()).map_err(|e| format!("duty 2 seat-value: {e}"))?;
-    crate::moodsub::mount(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams).map_err(|e| format!("duty 2 mood: {e}"))
+    crate::moodsub::mount_with_doors(bones, duty.fleet_global(), duty.state_root(), duty.chat_dir(), seams, mood).map_err(|e| format!("duty 2 mood: {e}"))
 }
 
 #[cfg(test)]

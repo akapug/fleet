@@ -57,7 +57,7 @@ func TestFabTestReadsOrRefusesEveryOptionPair(t *testing.T) {
 			}
 			continue
 		}
-		said := strings.Contains(out, "fab job log job_pair --offset 0 --follow")
+		said := strings.Contains(out, "fab job log job_pair --offset 0 --follow") && strings.Contains(out, "the failed tests stand at the end of that log")
 		if quiet, detached := slices.Contains(pair.words, "--quiet"), slices.Contains(pair.words, "--detach"); said == (quiet || detached) {
 			t.Errorf("%v: names the streaming read=%v:\n%s", pair.words, said, out)
 		}

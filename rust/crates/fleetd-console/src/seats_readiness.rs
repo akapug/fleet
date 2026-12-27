@@ -774,7 +774,7 @@ pub(crate) fn enrich_readiness(
             trouble_desc.join(", ")
         )
     };
-    let listeners_said = format!("{working} working, {listening} listening, {down_i} put down on purpose");
+    let listeners_said = format!("{working} burning, {listening} idle, {down_i} put down on purpose");
 
     let cfg = SettingsView::open(global_dir, settings);
     let families = match families_signal(global_dir, &cfg, now_s()) {

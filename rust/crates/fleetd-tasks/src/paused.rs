@@ -748,7 +748,7 @@ pub(crate) fn config_has_include(common: &Path) -> Option<bool> {
     (!meta.truncated).then_some(meta.has_include)
 }
 
-pub(crate) fn lane_bindings(common: &Path) -> Arc<Vec<(String, String)>> {
+pub fn lane_bindings(common: &Path) -> Arc<Vec<(String, String)>> {
     load_config_meta(common)
         .map(|m| Arc::clone(&m.bindings))
         .unwrap_or_else(|| Arc::new(Vec::new()))

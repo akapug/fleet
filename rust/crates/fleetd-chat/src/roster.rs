@@ -14,11 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const RENAME_SCHEMA: &str = "native-identity-rename/1";
 
 pub fn seat_name<'a>(store: &ChatStore, name: &'a str) -> Result<&'a str> {
-    if !fleetd_seats::record::valid_name(name) {
-        return Err(ChatError::InvalidInput(
-            "seat name must be 1-64 chars of [A-Za-z0-9._-], never . or ..".into(),
-        ));
-    }
+    let name = seat_token(name)?;
     if store
         .settings()
         .words("chat.join_reserved_names")
@@ -29,7 +25,15 @@ pub fn seat_name<'a>(store: &ChatStore, name: &'a str) -> Result<&'a str> {
             "seat name is reserved (owner/broadcast name)".into(),
         ));
     }
-    Ok(name)
+    match fleetd_seats::record::owner_name_refusal(store.settings_root(), name) {
+        Some(why) => Err(ChatError::InvalidInput(why)),
+        None => Ok(name),
+    }
+}
+
+fn seat_token(name: &str) -> Result<&str> {
+    if fleetd_seats::record::valid_name(name) { return Ok(name); }
+    Err(ChatError::InvalidInput("seat name must be 1-64 chars of [A-Za-z0-9._-], never . or ..".into()))
 }
 
 pub(crate) type Rows = serde_json::Map<String, serde_json::Value>;
@@ -597,7 +601,8 @@ pub fn rename(store: &ChatStore, old_seat: &str, new_seat: &str) -> Result<SeatR
 }
 
 pub(crate) fn rename_key(store: &ChatStore, write: &RosterWrite, old: &str, new: &str) -> Result<String> {
-    let old = seat_name(store, old.trim())?;
+    // Only the new name is asked for: one that should never have been given is what a rename takes away.
+    let old = seat_token(old.trim())?;
     let new = seat_name(store, new.trim())?;
     if old.eq_ignore_ascii_case(new) {
         return Err(ChatError::InvalidInput("old_seat and new_seat must differ".into()));

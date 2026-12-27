@@ -35,7 +35,9 @@ const helpText = `fab: run a test or any command on a node, in a git checkout's 
   fab status|tail|capacity|config|whoami
   fab maint [HOST [set] HOURS [reason] | HOST clear | clear HOST] [--if-reason-prefix P]
   fab maint reboot [HOST --when-idle [--reason R] | HOST cancel]
-  fab node remove NODE     drop the record of a node fab no longer has
+  fab node add NAME --ssh USER@ADDRESS[:PORT] --project P [--hours N] [--idle MINUTES]
+                           any Linux machine ssh reaches takes this project's jobs for a time (fab node add --help)
+  fab node remove NODE     take it out again, or drop the record of a node fab no longer has
   fab node list [--json]   the read-only node table, the same as fab nodes (fab node --help)
   fab node drain|maintain|return|status NODE   take a node out of fab for hardware work and put it back (fab node --help)
                           each node's reboot state; a reboot when the node is idle and its window, booking and lock allow
@@ -62,9 +64,17 @@ const jobFlags = `job flags:
                                       with no --ref the folder goes as it stands: fab names the files git does not track
   --send FILE                         such a file stays when its name reads as a secret's (.env, *.key) or it is on the
                                       never-track list; this sends it all the same; repeatable, from the repository's top
+  --send-loose                        send the untracked files also when they are past fab.loose_files_max_mb together
   --patch FILE|-                      REF (else HEAD) plus this diff, one commit made with no checkout; --tree checks it
   --again JOB [-- COMMAND]            JOB's commit, tree and command again, held to the node that ran it
   --key K | --job-id K                a rerun with the same key is the same job
+  --booking ID                        run this job on a booking's CPUs; FAB_BOOKING is the same for every job of the
+                                      shell, and --booking over it. Only the booking's holder may name it
+  --executor EXECUTOR                 the executor the job runs under, beside --host and --role
+  --kind KIND                         the job's kind, as fabd calls it: CARGO_BUILD, BUILD, LAND and the rest
+  --suite NAME                        the suite the job runs, named on the submission
+  --no-answer-reuse                   never answer this job from a stored observation (job.fabtest_trial's arm b)
+  --supersede-key KEY                 the key a rerun supersedes; computed from repo, command, ref and lane when absent
   --cores N|MIN:MAX|auto|all [--exact WHY] --cores-max N --cores-exact N --memory-gb G --scratch-gb G --wall-min M
                                       N is the useful most: fabd starts it on what is free, from a least it sets per job
                                       class (fab.cores_min_share); MIN:MAX names the least; --exact WHY: exactly N, WHY recorded
@@ -83,7 +93,7 @@ const jobFlags = `job flags:
   --docker                            the node's docker socket for this job; needs the grant job.docker on the repo;
                                       a job gets it only this way, unless its project sets fab.docker_requires_ask false
                                       a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs
-                                      user namespaces, which a job does not get; run it from a docker image under --docker
+                                      user namespaces; --require probe=own-kernel runs the command in a small machine that has them
   --isolated-network none             no network of its own (private network and pid namespaces), whatever the
                                       node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-limits BYTES TASKS CPU_PERCENT   finite native job-unit limits
@@ -95,6 +105,8 @@ const jobFlags = `job flags:
   --fab-source | --fab-source-repo DIR --fab-source-commit SHA --fab-source-tree TREE
       independent source checkout, verified by the native supervisor before argv
   --input PATH --artifact SELECTOR    data for the job, and result files back; a link inside PATH stays a link
+                                      PATH is files beside the checkout, read at $FAB_INPUT_DIR; the job still builds
+                                      --repo (or this folder), never PATH
   --input-follow-outside              a link that leaves PATH goes as the file it names (refused otherwise)
   --detach --json --quiet --project P --fabd-repo R --client-root DIR
       a detached background job still in line after 60 min (dispatch.overtaken_after_min) is cancelled once its
@@ -351,6 +363,9 @@ func cmdMaint(argv []string) int {
 	fields := map[string]any{}
 	if guarded {
 		fields["if_reason_prefix"] = prefix
+	}
+	if by := caller(); len(by) > 0 {
+		fields["from"] = by
 	}
 	if argv[0] == "clear" || (len(argv) > 1 && argv[1] == "clear") {
 		if len(argv) != 2 {
@@ -684,14 +699,22 @@ func bookSet(binding *fabd.Binding, host string, rest []string, use string) int 
 	}
 	cores, gb := fabd.NumInt(book["cores"]), fabd.NumInt(book["mem_gb"])
 	if cores > 0 {
-		fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+		if fields["fixed"] == true {
+			fmt.Printf("  %d cores of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+		} else {
+			fmt.Printf("  %d cores of %s are yours when you need them; idle ones are lent to waiting jobs (--fixed keeps them empty, for timing runs)\n", cores, host)
+		}
 	}
 	fixedCoresSaid(host, book)
 	if fields["fixed"] == true && !started {
 		fmt.Printf("  FIXED from its start: fab lends them while they idle until you say fab book %s started --id %s, which names the CPUs\n", host, fabd.Str(book["id"]))
 	}
 	if gb > 0 {
-		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
+		if fields["fixed"] == true {
+			fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
+		} else {
+			fmt.Printf("  %d GiB of %s's memory are a hold on its free headroom: fab counts free memory as at most its RAM less them\n", gb, host)
+		}
 	}
 	booking, _ := reply["booking"].(map[string]any)
 	cardsOnly, _ := booking["cards_only"].(bool)

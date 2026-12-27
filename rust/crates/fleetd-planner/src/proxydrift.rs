@@ -4,17 +4,17 @@
 //! body matching `proxydrift.overload_patterns`), hangs (latency past `proxydrift.hang_ms` or a `proxydrift.hang_statuses`
 //! status) and slow first tokens (past `proxydrift.ttft_ms`, of the timed ones).
 //!   - 429: a `proxydrift.window_s` of at least `proxydrift.min_calls` calls whose own-429 share is over
-//!   max(`proxydrift.rate429_floor_pct`, its `proxydrift.baseline_s` baseline x `proxydrift.rate429_factor`) (rising) or
-//!   over `proxydrift.err_share_ceiling` (steady high).
+//!     max(`proxydrift.rate429_floor_pct`, its `proxydrift.baseline_s` baseline x `proxydrift.rate429_factor`) (rising) or
+//!     over `proxydrift.err_share_ceiling` (steady high).
 //!   - overload, hang, ttft over their short windows (`proxydrift.overload_window_s`, `proxydrift.hang_window_s`) with
-//!   `proxydrift.short_min_calls` calls and `proxydrift.short_min_hits` hits, over max(floor, baseline x
-//!   `proxydrift.short_factor`) or their ceiling; an alarm on holds while its share stays over its bar x
-//!   `proxydrift.short_clear_ratio`.
+//!     `proxydrift.short_min_calls` calls and `proxydrift.short_min_hits` hits, over max(floor, baseline x
+//!     `proxydrift.short_factor`) or their ceiling; an alarm on holds while its share stays over its bar x
+//!     `proxydrift.short_clear_ratio`.
 //!   - cache: a window of `proxydrift.min_calls` calls with input whose hit rate is more than `proxydrift.cache_drop_points`
-//!   under the baseline's.
+//!     under the baseline's.
 //!   - collector: the newest ledger request of a `proxydrift.collector_providers` seat more than `proxydrift.collector_lag_s`
-//!   ahead of the collector's newest row (`proxydrift.collector_dir`); when `proxydrift.remedy_enabled`, one
-//!   `proxydrift.collector_unit` start, and a row if it did not hold.
+//!     ahead of the collector's newest row (`proxydrift.collector_dir`); when `proxydrift.remedy_enabled`, one
+//!     `proxydrift.collector_unit` start, and a row if it did not hold.
 //!
 //! WHEN AND HOW IT SAYS SO. Every pass once `proxydrift.every_s` has passed since the rung last ran. One row per (seat, kind)
 //! transition into alarm and one when it clears, to `proxydrift.room` through the pass's notice door when

@@ -196,7 +196,7 @@ impl Elder {
             ("GIT_CONFIG_NOSYSTEM", "1".into()), ("GIT_CONFIG_GLOBAL", "/dev/null".into()), ("GIT_TERMINAL_PROMPT", "0".into()),
             ("GIT_NO_LAZY_FETCH", "1".into()), ("GIT_OPTIONAL_LOCKS", "0".into())]
             .into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-        run("git", &argv, &env, self.setting("history.git_timeout_s").as_f64().unwrap_or(30.0)).map_err(|e| match e {
+        run("git", &argv, &env, self.setting("history.git_timeout_s").as_f64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("history.git_timeout_s"))).map_err(|e| match e {
             "missing" => no("git-missing", "git not installed"),
             "overflow" => no("git-failed", "git history output exceeded size limit"),
             _ => no("git-timeout", "git history request timed out"),
@@ -301,7 +301,7 @@ impl Elder {
             Ok(Err(why)) => return Err(no("cv-missing", format!("{why}; elder open needs cv rewind"))),
             Err(_) => return Err(no("cv-missing", format!("{}: elder open needs cv rewind; nothing ran", fleetd_infra::cv::NO_CV_HERE))),
         };
-        let got = run(program, &argv, &env, self.setting("history.cv_timeout_s").as_f64().unwrap_or(300.0)).map_err(|e| match e {
+        let got = run(program, &argv, &env, self.setting("history.cv_timeout_s").as_f64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("history.cv_timeout_s"))).map_err(|e| match e {
             "missing" => no("cv-missing", format!("{}; elder open needs cv rewind", fleetd_infra::cv::CV_CLAUSE)),
             "overflow" => no("receipt-unreadable", "cv rewind output exceeded size limit — the rewound copy may already exist; NOT retrying would be safe, a blind retry double-mints"),
             _ => no("cv-timeout", "cv rewind timed out; its copy may exist; do not blindly retry"),

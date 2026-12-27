@@ -110,13 +110,13 @@ mod tests {
 
     #[test]
     fn extract_task_ids_preserves_shorthand_and_rejects_false_positives() {
-        assert_eq!(lane_task_ids("t14771-something"), vec!["task/24771"]);
-        assert_eq!(lane_task_ids("lane/t14771"), vec!["task/24771"]);
-        assert_eq!(lane_task_ids("fix-t-14771-and-t_14772"), vec!["task/24771", "task/24772"]);
-        assert_eq!(lane_task_ids("task14771 task-14772 task/24773 task_14774"), vec!["task/24771", "task/24772", "task/24773", "task/24774"]);
-        assert_eq!(lane_task_ids("neon-14583-helper-1224"), vec!["task/24583"]);
-        assert_eq!(explicit_task_ids("Work t14771 and task/24772; port 54321 date 1224 sha deadbeef"), vec!["task/24771", "task/24772"]);
-        assert!(lane_task_ids("t14771a-t01234-t12-t123-git14771-1224-23231173-01234-task-0").is_empty());
-        assert!(explicit_task_ids("multitask-12 task-12abc v14583 deadbeef14771").is_empty());
+        assert_eq!(lane_task_ids("t24771-something"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("lane/t24771"), vec!["task/24771"]);
+        assert_eq!(lane_task_ids("fix-t-24771-and-t_24772"), vec!["task/24771", "task/24772"]);
+        assert_eq!(lane_task_ids("task24771 task-24772 task/24773 task_24774"), vec!["task/24771", "task/24772", "task/24773", "task/24774"]);
+        assert_eq!(lane_task_ids("neon-24583-helper-1224"), vec!["task/24583"]);
+        assert_eq!(explicit_task_ids("Work t24771 and task/24772; port 54321 date 1224 sha deadbeef"), vec!["task/24771", "task/24772"]);
+        assert!(lane_task_ids("t24771a-t01234-t12-t123-git24771-1224-23231173-01234-task-0").is_empty());
+        assert!(explicit_task_ids("multitask-12 task-12abc v24583 deadbeef24771").is_empty());
     }
 }

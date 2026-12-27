@@ -206,6 +206,12 @@ pub(crate) fn cmd_get(
     }
     let Some(e) = find_typed(state_root, &eid, project, None, now) else {
         let mut out = format!("fleet store: '{eid}' not found\n");
+        // A meld ref is chat's, not the store's.
+        let room = eid.strip_prefix("meld:").unwrap_or(&eid);
+        if eid.starts_with("meld:") || room.starts_with("meld-") {
+            let room = if room.starts_with("meld-") { room } else { "meld-..." };
+            let _ = writeln!(out, "  it names a meld, not a store entry: read its room with fleet chat read --room {room}");
+        }
         let rows = load_all_rows(state_root, project, now);
         let grouped = statement_id_matches(&eid, &rows, None);
         if grouped.len() > 1 {
@@ -238,12 +244,13 @@ pub(crate) fn cmd_get(
         e.scope_label(),
         e.statement
     );
-    let fields: [(&str, &str); 12] = [
+    let fields: [(&str, &str); 13] = [
         ("gloss", &e.gloss),
         ("keywords", &e.keywords),
         ("gates", &e.gates),
         ("gate_probes", &e.gate_probes),
         ("source", e.source()),
+        ("seen_on", e.seen_on()),
         ("domain", &e.display.domain),
         ("url", &e.display.reference_url),
         ("supersedes", &e.display.supersedes),
@@ -290,6 +297,21 @@ pub(crate) fn cmd_get(
             let _ = writeln!(out, "    staged {ts}");
         } else {
             let _ = writeln!(out, "    staged {ts} by {}", e.display.pending_revision_by);
+        }
+    }
+    if !e.display.previous_statement.is_empty() {
+        let pflag = project_flag(project);
+        let _ = writeln!(
+            out,
+            "  PREVIOUS WORDING — `fleet store revise {} --undo{pflag}` restores this:",
+            quote(&e.id)
+        );
+        let _ = writeln!(out, "    {}", e.display.previous_statement);
+        let ts = nonempty_or(&e.display.previous_ts, "at an unrecorded time");
+        if e.display.previous_by.is_empty() {
+            let _ = writeln!(out, "    replaced {ts}");
+        } else {
+            let _ = writeln!(out, "    replaced {ts} by {}", e.display.previous_by);
         }
     }
     let _ = writeln!(out, "  path: {}", e.path.display());
@@ -387,6 +409,69 @@ pub(crate) fn cmd_list(
                 e.scope_label(),
                 until,
                 stmt
+            );
+        }
+        return (out, String::new(), 0);
+    }
+
+    if ns.has("--unread") {
+        let mut ur: Vec<StoreEntry> = rows
+            .into_iter()
+            .filter(|e| {
+                e.status == STATUS_LIVE
+                    && !expired(e, now)
+                    && type_filter.is_none_or(|t| e.entry_type == t)
+                    && !e.display.previous_statement.trim().is_empty()
+                    && e.display.xrev_by.trim().is_empty()
+            })
+            .collect();
+        if ur.is_empty() {
+            return (
+                "fleet store list --unread: empty (no unread live revisions)\n".to_string(),
+                String::new(),
+                0,
+            );
+        }
+        ur.sort_by(|a, b| {
+            a.display
+                .previous_ts
+                .cmp(&b.display.previous_ts)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut by_slug: BTreeMap<String, usize> = BTreeMap::new();
+        for e in &ur {
+            *by_slug.entry(slug(&e.id)).or_insert(0) += 1;
+        }
+        let mut out = format!(
+            "fleet store list --unread ({} — live revisions awaiting a read by another family):\n",
+            ur.len()
+        );
+        let pflag = project_flag(project);
+        for e in &ur {
+            let dq = if by_slug.get(&slug(&e.id)).copied().unwrap_or(0) > 1 {
+                format!(" --type {}", e.entry_type)
+            } else {
+                String::new()
+            };
+            let by = nonempty_or(&e.display.previous_by, "?");
+            let at = nonempty_or(&e.display.previous_ts, "?");
+            let stmt: String = e.statement.chars().take(100).collect();
+            let prev: String = e.display.previous_statement.chars().take(100).collect();
+            let qid = quote(&e.id);
+            let _ = writeln!(
+                out,
+                "  * {} [{} {} by={} at={}]: {}",
+                e.id,
+                e.entry_type,
+                e.scope_label(),
+                by,
+                at,
+                stmt
+            );
+            let _ = writeln!(out, "      was:  {prev}");
+            let _ = writeln!(
+                out,
+                "      read: fleet store xrev-clear {qid}{dq}{pflag} --by <reviewer>   undo: fleet store revise {qid} --undo{dq}{pflag}"
             );
         }
         return (out, String::new(), 0);

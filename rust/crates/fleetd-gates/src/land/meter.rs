@@ -84,10 +84,11 @@ const DEAD_SEAT_SWEEP_CLOCK_INTERVAL_S: f64 = 1800.0;
 /// Seconds per minute for converting release-lag seconds to minutes.
 const SECS_PER_MIN: f64 = 60.0;
 
-/// Every whole `task/N` token in a commit message, each once, in the order written.
+/// Every whole `task/N` token in a commit's SUBJECT line, each once, in the order written.
 pub(crate) fn task_tokens(message: &str) -> Vec<String> {
+    let subject = message.lines().next().unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
-    for tok in message.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')) {
+    for tok in subject.split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')) {
         let exact = tok.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         if exact && !out.iter().any(|t| t == tok) {
             out.push(tok.to_owned());
@@ -113,6 +114,44 @@ fn is_revert(message: &str) -> bool {
         || subject.starts_with("take out ")
         || subject.starts_with("take out:");
     revert_subject && message.lines().any(|l| l.starts_with("This reverts commit "))
+}
+
+fn lane_bound_rows(where_: &Path, lane: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // The checkout's own git config bindings: `[branch "lane/<name>"] fabTask = task/N`.
+    if let Some(common) = super::shared::common_gitdir(where_) {
+        for (bound_lane, task) in fleetd_tasks::paused::lane_bindings(&common).iter() {
+            if bound_lane == lane && task.starts_with("task/") {
+                out.push(task.clone());
+            }
+        }
+    }
+    // A helper lane named for this exact row: `helper-<seat>-task-<N>` with exact numeric `<N>`.
+    let row_num = lane.rsplit_once("-task-").and_then(|(_, n)| n.parse::<u64>().ok());
+    if let Some(num) = row_num {
+        let candidate = format!("task/{num}");
+        if lane.starts_with("helper-") && !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+fn row_in_read_repo(door: &Arc<dyn TaskDoor>, id: &str, where_: &Path, fleet_home: &Path) -> bool {
+    let Some(project) = door.row_project(id) else { return true };
+    let checkouts = fleetd_tasks::commitproof::project_checkouts(fleet_home, &project, "");
+    checkouts.iter().any(|c| same_checkout(c, where_))
+}
+
+/// Whether two paths are the same checkout: the same real path, or the same shared git common dir (a lane worktree and its main share one).
+fn same_checkout(a: &Path, b: &Path) -> bool {
+    if super::shared::realpath(a) == super::shared::realpath(b) {
+        return true;
+    }
+    match (fleetd_tasks::vcs::common_of(a), fleetd_tasks::vcs::common_of(b)) {
+        (Some((_, ca)), Some((_, cb))) => ca == cb,
+        _ => false,
+    }
 }
 
 impl Meter {
@@ -183,7 +222,16 @@ impl Meter {
         let mut named: Vec<(String, &str, bool)> = Vec::new();
         for (sha, message) in &commits {
             let revert = is_revert(message);
-            for id in task_tokens(message) {
+            let lane = fleetd_tasks::commitproof::commit_lane(message);
+            let mut ids = task_tokens(message);
+            if let Some(lane) = lane {
+                for id in lane_bound_rows(where_, &lane) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            for id in ids {
                 match named.iter_mut().find(|(seen, ..)| *seen == id) {
                     None => named.push((id, sha, revert)),
                     Some(kept) if revert && !kept.2 => *kept = (id, sha, true),
@@ -199,6 +247,10 @@ impl Meter {
                     passed.push(json!({"task": id, "sha": sha, "state": other}));
                     continue;
                 }
+            }
+            if !row_in_read_repo(door, &id, where_, &self.fleet_home) {
+                passed.push(json!({"task": id, "sha": sha, "state": "another repository"}));
+                continue;
             }
             let words = if revert { fleetd_tasks::REVERT_WORDS } else { " and its message names " };
             let evidence = format!("trunk: commit {sha} reached {remote}/{branch}{words}{id}");
@@ -277,17 +329,14 @@ pub(crate) const STATE_NAME: &str = "land-meter.json";
 pub const REPORT_NAME: &str = "land-meter-report.json";
 const STATE_VERSION: i64 = 1;
 const DAY: f64 = 86400.0;
-pub(crate) const USAGE: &str = "usage: fleet land meter [--json] [--repo DIR]\n  Landings are counted by `fleet q lands`. This runs the land pass: task rows named by new commits on main, rows of gone seats, and the release lag against its own band (land.meter.history_*). What its records cannot give reads UNKNOWN with why.";
-const RELEASE_LAG: &str = "release_lag_min";
-const LAG_KEY: &str = "release_lag";
+pub(crate) const USAGE: &str = "usage: fleet land meter [--json] [--repo DIR]\n  Landings are counted by `fleet q lands`. This runs the land pass: task rows named by new commits on main, rows of gone seats, and the median time from landing to accepting traffic against its own band (land.meter.history_*). What its records cannot give reads UNKNOWN with why.";
+/// Separate stage so a median never closes or adopts an old `release_lag_min` mean episode.
+const RELEASE_LAG: &str = "landed_to_live_p50_min";
 /// The follower's state file in its estate (fleetd-release release_follower.rs `follow-state.json`).
 const FOLLOW_STATE: &str = "follow-state.json";
 const FOLLOW_ROOT_KEY: &str = "release.follow.estate_root";
 const FOLLOW_REPO_KEY: &str = "release.follow.repo";
-const STAGES: [(&str, &str, &str); 1] = [
-    // The release follower's reading (<estate>/follow-state.json lag.age_s), sampled into the meter's state.
-    (RELEASE_LAG, "release lag behind main", "min"),
-];
+const RELEASE_LABEL: &str = "median time from landing to accepting traffic";
 
 #[derive(Clone, Debug)]
 pub(crate) struct MeterSettings {
@@ -396,7 +445,7 @@ const FOLLOWED_MAX: usize = 64;
 type StateCacheEntry = (StatKey, Map<String, Value>);
 static STATE_CACHE: Mutex<BTreeMap<PathBuf, StateCacheEntry>> = Mutex::new(BTreeMap::new());
 /// Parsed release-lag reading from `follow-state.json` cached by `(path, StatKey)` so unchanged passes read 0 bytes.
-type FollowLagCacheEntry = (StatKey, Result<(f64, f64), String>);
+type FollowLagCacheEntry = (StatKey, Result<Arc<FollowLag>, String>);
 static FOLLOW_STATE_CACHE: Mutex<BTreeMap<PathBuf, FollowLagCacheEntry>> = Mutex::new(BTreeMap::new());
 
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
@@ -418,13 +467,17 @@ pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
 }
 
 #[derive(Default)]
-struct Records {
-    /// RELEASE_LAG's samples: (the follower's reading time, minutes), as the meter's state keeps them.
-    lag: Vec<(f64, f64)>,
-    /// Why this pass took no release-lag sample.
-    lag_fault: Option<String>,
-    /// What each read stage reads, said in its band.
-    reads: BTreeMap<&'static str, String>,
+struct FollowLag {
+    /// Landing epoch seconds and elapsed minutes, once per commit.
+    samples: Vec<(f64, f64)>,
+    missing: Option<u64>,
+    as_of: Option<f64>,
+    pending: Option<u64>,
+    pending_unknown: Option<u64>,
+    /// Known pending intervals occupy the first part of samples.
+    pending_len: usize,
+    incomplete: bool,
+    fault: Option<String>,
 }
 
 fn median(xs: &[f64]) -> Option<f64> {
@@ -590,6 +643,14 @@ impl Meter {
         let state_path = dir.join(STATE_NAME);
         let (mut state, state_fault) = load_state(&state_path);
         let before = state.clone();
+        // Retire the pending-age mean without closing its task or claiming a recovery.
+        if let Some(old) = state.get_mut("latches").and_then(Value::as_object_mut).and_then(|l| l.remove("release_lag_min")) {
+            if let Some(archive) = state.entry("archived_latches").or_insert_with(|| json!({})).as_object_mut() {
+                archive.insert("release_lag_min".into(), old);
+            } else {
+                state.insert("archived_latches".into(), json!({"release_lag_min": old}));
+            }
+        }
         // Resolve trunk declaration and head OID ONCE via the persistent Repo helper (zero redundant .git/config or
         // `git rev-parse` subprocess spawns across a pass).
         let trunk_resolved: Option<(String, String, String)> = trunk_of(where_).ok().and_then(|(remote, branch)| {
@@ -599,13 +660,10 @@ impl Meter {
             is_oid(&head).then_some((remote, branch, head))
         });
         let resolved_ref = trunk_resolved.as_ref().map(|(r, b, h)| (r.as_str(), b.as_str(), h.as_str()));
-        let mut records = Records::default();
-        let lag_keep = (today - conf.history_days).min(day_of(at - conf.retain_days as f64 * DAY)) as f64 * DAY;
-        self.release_records(&mut records, &mut state, where_, &dir, lag_keep);
-        let band = band(&records, &conf, at);
+        let band = self.release_band(where_, &conf, at);
         let mut steps = Vec::new();
         for (stage, got) in &band {
-            if let Some(said) = self.band_step(&mut state, stage, got, &conf, at) {
+            if let Some(said) = self.band_step(&mut state, stage, got, &conf, &root, at) {
                 steps.push(said);
             }
         }
@@ -694,23 +752,20 @@ impl Meter {
         (follow, followed)
     }
 
-    /// What each read stage reads, and the release follower's reading for RELEASE_LAG, where the fleet catalog's `release.follow.*` keys put it and only for the project the follower follows: it names no repository, so another project's meter reads none of it.
-    fn release_records(&self, records: &mut Records, state: &mut Map<String, Value>, where_: &Path, dir: &Path, lag_keep: f64) {
+    /// Only the followed project can use the follower's records: they carry no repository name.
+    fn release_band(&self, where_: &Path, conf: &MeterSettings, at: f64) -> BTreeMap<String, Map<String, Value>> {
         let (follow, followed) = self.release_follow_paths();
-        records.reads.insert(
-            RELEASE_LAG,
-            format!("the release follower's reading {} (lag.age_s at lag.at), one sample per reading kept in {}", follow.display(), dir.join(STATE_NAME).display()),
-        );
+        let reads = format!("{} landed_to_live plus lag.pending_lands through lag.at (one interval per commit)", follow.display());
         let root = project_root(where_);
-        if project_identity(&project_root(&followed)) != project_identity(&root) {
-            records.lag_fault = Some(format!("the release record follows {}, another project than this meter's {}", followed.display(), root.display()));
-            return;
-        }
-        records.lag_fault = sample_release_lag(state, &follow, lag_keep);
-        records.lag = lag_ring(state);
+        let lag = if project_identity(&project_root(&followed)) != project_identity(&root) {
+            Err(format!("the release record follows {}, another project than this meter's {}", followed.display(), root.display()))
+        } else {
+            read_follow_lag(&follow)
+        }.unwrap_or_else(|why| Arc::new(FollowLag { fault: Some(why), ..Default::default() }));
+        BTreeMap::from([(RELEASE_LAG.to_owned(), band(&lag, &reads, conf, at))])
     }
 
-    fn band_step(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, conf: &MeterSettings, at: f64) -> Option<String> {
+    fn band_step(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, conf: &MeterSettings, root: &Path, at: f64) -> Option<String> {
         let regressed = got.get("regressed").and_then(Value::as_bool);
         let latches = state.entry("latches").or_insert_with(|| json!({}));
         let latch = latches.as_object_mut().and_then(|l| l.get(stage).cloned());
@@ -724,7 +779,7 @@ impl Meter {
                 if !conf.auto_revert_keys.is_empty() {
                     latch.insert("dose_fault".into(), json!("no settings door is bound to the land service; nothing was reverted"));
                 }
-                let said = self.band_file(state, stage, got, &mut latch, conf, at);
+                let said = self.band_file(state, stage, got, &mut latch, conf, root, at);
                 set_latch(state, stage, latch);
                 Some(said)
             }
@@ -758,7 +813,7 @@ impl Meter {
                         latch.insert("frame".into(), json!(card));
                     }
                 }
-                let said = self.band_file(state, stage, got, &mut latch, conf, at);
+                let said = self.band_file(state, stage, got, &mut latch, conf, root, at);
                 set_latch(state, stage, latch);
                 Some(said)
             }
@@ -807,7 +862,8 @@ impl Meter {
         }
     }
 
-    fn band_file(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, latch: &mut Map<String, Value>, conf: &MeterSettings, at: f64) -> String {
+    #[allow(clippy::too_many_arguments)]
+    fn band_file(&self, state: &mut Map<String, Value>, stage: &str, got: &Map<String, Value>, latch: &mut Map<String, Value>, conf: &MeterSettings, root: &Path, at: f64) -> String {
         let since = latch.get("since").and_then(Value::as_f64).unwrap_or(at);
         let mut words = got.clone();
         if let Some(Value::Object(band)) = latch.get("band") {
@@ -859,7 +915,7 @@ impl Meter {
                 ),
                 "note": note_lines.join("\n"),
                 "priority": conf.fix_priority, "project": conf.fix_project,
-                "owner": fleetd_tasks::keeper_of(&self.fleet_home.join("_global"), None, &["rust/crates/fleetd-release"]).unwrap_or_else(|| conf.seat.clone()),
+                "owner": fleetd_tasks::keeper_of(&self.fleet_home.join("_global"), Some(root), &["rust/crates/fleetd-release"]).unwrap_or_else(|| conf.seat.clone()),
                 "due": format!("{}h", conf.fix_due_h),
             })
         });
@@ -987,7 +1043,7 @@ fn load_state(path: &Path) -> (Map<String, Value>, Option<String>) {
             Ok(Value::Object(mut m)) if fleetd_infra::json::py_eq_int(m.get("v"), STATE_VERSION) => {
                 m.entry("band_rows").or_insert_with(|| json!({}));
                 m.entry("latches").or_insert_with(|| json!({}));
-                m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | CITES_KEY | LAG_KEY | "trunk_obs_daily"));
+                m.retain(|k, _| matches!(k.as_str(), "v" | "band_rows" | "latches" | "archived_latches" | CITES_KEY | "trunk_obs_daily"));
                 match stat_no_follow(path) {
                     Ok(Some(after)) if after == key => cache_state(path, key, m.clone()),
                     _ => {
@@ -1034,7 +1090,7 @@ fn expand(raw: &str, global: &Path) -> PathBuf {
     }
 }
 
-fn read_follow_lag(follow: &Path) -> Result<(f64, f64), String> {
+fn read_follow_lag(follow: &Path) -> Result<Arc<FollowLag>, String> {
     let key = match stat_no_follow(follow) {
         Ok(Some(k)) => k,
         Ok(None) => {
@@ -1062,21 +1118,9 @@ fn read_follow_lag(follow: &Path) -> Result<(f64, f64), String> {
             return Err(format!("{}: {e}", follow.display()));
         }
     };
-    let parsed = match serde_json::from_slice::<Value>(&raw) {
-        Ok(doc) => match doc.get("lag") {
-            None => Err(format!("{} holds no release-lag reading (lag)", follow.display())),
-            Some(lag) if lag.get("state").and_then(Value::as_str) == Some("UNKNOWN") => Err(format!(
-                "the release follower's last reading ({}) is UNKNOWN: {}",
-                follow.display(),
-                lag.get("why").and_then(Value::as_str).unwrap_or("")
-            )),
-            Some(lag) => match (lag.get("at").and_then(Value::as_f64), lag.get("age_s").and_then(Value::as_f64)) {
-                (Some(at), Some(age)) if at.is_finite() && age.is_finite() && age >= 0.0 => Ok((at, age)),
-                _ => Err(format!("the release follower's last reading ({}) carries no at and age_s", follow.display())),
-            },
-        },
-        Err(_) => Err(format!("{} holds no release-lag reading (lag)", follow.display())),
-    };
+    let parsed = serde_json::from_slice::<Value>(&raw)
+        .map(|doc| Arc::new(follow_lag(&doc)))
+        .map_err(|e| format!("{}: {e}", follow.display()));
     match stat_no_follow(follow) {
         Ok(Some(after)) if after == key => {
             let mut cache = FOLLOW_STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner());
@@ -1095,98 +1139,125 @@ fn read_follow_lag(follow: &Path) -> Result<(f64, f64), String> {
     parsed
 }
 
-/// RELEASE_LAG's sample this pass: the release follower's last reading (`follow`'s `lag`: `age_s`, how long the oldest
-/// main commit the live release does not hold has waited, at its `at`), kept in `state` once per reading, the ring cut
-/// to `keep`. -> why no sample was taken.
-fn sample_release_lag(state: &mut Map<String, Value>, follow: &Path, keep: f64) -> Option<String> {
-    let mut ring: Vec<Value> = state.get(LAG_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
-    ring.retain(|s| s.get(0).and_then(Value::as_f64).is_some_and(|at| at >= keep) && s.get(1).and_then(Value::as_f64).is_some());
-    let fault = match read_follow_lag(follow) {
-        Ok((at, age)) => {
-            if at >= keep && !ring.iter().any(|s| s.get(0).and_then(Value::as_f64) == Some(at)) {
-                ring.push(json!([at, age / SECS_PER_MIN]));
-            }
-            None
-        }
-        Err(why) => Some(why),
+fn follow_lag(doc: &Value) -> FollowLag {
+    let reading = &doc["lag"];
+    let mut lag = FollowLag {
+        as_of: reading["at"].as_f64().filter(|at| *at > 0.0),
+        // A rollback can put a previously served commit back in `behind`, not in this cohort.
+        pending: reading["pending_count"].as_u64().or_else(|| reading["behind"].as_u64()).filter(|_| reading["state"] != "UNKNOWN"),
+        pending_unknown: reading["pending_unknown"].as_u64(),
+        missing: doc["landed_to_live_missing"].as_u64().filter(|_| doc["acceptance_unbounded_at"].is_null()),
+        ..Default::default()
     };
-    if ring.is_empty() {
-        state.remove(LAG_KEY);
-    } else {
-        state.insert(LAG_KEY.into(), Value::Array(ring));
+    if let (Some(at), Some(lands)) = (lag.as_of, reading["pending_lands"].as_array()) {
+        for land in lands {
+            if let Some(start) = land.as_f64().filter(|t| *t > 0.0 && *t <= at) {
+                lag.samples.push((start, (at - start) / SECS_PER_MIN));
+            } else {
+                lag.pending_unknown = lag.pending_unknown.and_then(|n| n.checked_add(1));
+            }
+        }
     }
-    fault
-}
-
-/// The release-lag samples the meter's state keeps: (at, minutes).
-fn lag_ring(state: &Map<String, Value>) -> Vec<(f64, f64)> {
-    state
-        .get(LAG_KEY)
-        .and_then(Value::as_array)
-        .map(|ring| ring.iter().filter_map(|s| Some((s.get(0)?.as_f64()?, s.get(1)?.as_f64()?))).collect())
-        .unwrap_or_default()
-}
-
-fn stage_reading(records: &Records, stage: &str, start: f64, end: f64, min: usize) -> (Option<f64>, usize) {
-    let within = |xs: &[(f64, f64)]| -> Vec<f64> { xs.iter().filter(|(at, _)| start <= *at && *at < end).map(|(_, v)| *v).collect() };
-    if stage == RELEASE_LAG {
-        let xs = within(&records.lag);
-        return (if !xs.is_empty() && xs.len() >= min { Some(xs.iter().sum::<f64>() / xs.len() as f64) } else { None }, xs.len());
+    lag.pending_len = lag.samples.len();
+    lag.incomplete = lag.as_of.is_none() || lag.pending_unknown != Some(0) || lag.pending != Some(lag.pending_len as u64);
+    let Some(commits) = doc["landed_to_live"].as_object() else {
+        lag.fault = Some("the release follower has no landed_to_live record".into());
+        return lag;
+    };
+    for pair in commits.values() {
+        if let (Some(landed), Some(accepted)) = (pair[0].as_f64(), pair[1].as_f64()) {
+            if landed > 0.0 && accepted >= landed && pair.as_array().is_some_and(|p| p.len() == 2) {
+                lag.samples.push((landed, (accepted - landed) / SECS_PER_MIN));
+                continue;
+            }
+        }
+        lag.missing = lag.missing.and_then(|n| n.checked_add(1));
     }
-    (None, 0)
+    lag
 }
 
-fn band(records: &Records, conf: &MeterSettings, at: f64) -> BTreeMap<String, Map<String, Value>> {
+fn band(lag: &FollowLag, reads: &str, conf: &MeterSettings, at: f64) -> Map<String, Value> {
     let today = day_of(at);
     let first = (day_of(at - conf.retain_days as f64 * DAY) + 1).max(today - conf.history_days);
-    let mut out = BTreeMap::new();
-    for (stage, label, unit) in STAGES {
-        let mut got = Map::new();
-        got.insert("label".into(), json!(label));
-        got.insert("unit".into(), json!(unit));
-        for k in ["base", "limit", "current", "regressed", "why"] {
-            got.insert(k.into(), Value::Null);
-        }
-        got.insert("days".into(), json!(0));
-        got.insert("samples".into(), json!(0));
-        got.insert("reads".into(), json!(records.reads.get(stage)));
-        let past: Vec<f64> = (first..today)
-            .filter_map(|d| stage_reading(records, stage, d as f64 * DAY, (d + 1) as f64 * DAY, conf.history_min_samples).0)
-            .collect();
-        let (current, samples) = stage_reading(records, stage, at - DAY, at, conf.history_min_samples);
-        got.insert("days".into(), json!(past.len()));
-        got.insert("current".into(), json!(current));
-        got.insert("samples".into(), json!(samples));
-        // Why the stage has no current reading, when its record did not read (each stage's own record).
-        let fault = match stage {
-            RELEASE_LAG => records.lag_fault.as_ref().map(|f| format!("this pass took no release-lag sample: {f}")),
-            _ => None,
-        };
-        let why = if let Some(fault) = fault.filter(|_| current.is_none()) {
-            Some(fault)
-        } else if past.len() < conf.history_min_days {
-            Some(format!("{} day(s) of history, land.meter.history_min_days is {}", past.len(), conf.history_min_days))
-        } else if let Some(current) = current {
-            let base = median(&past).unwrap_or(0.0);
+    let window = |start, end| fleetd_release::releaselag::landed_to_live_bounds(&lag.samples, start, end, lag.missing.unwrap_or(0));
+    let pending = &lag.samples[..lag.pending_len];
+    let pending_in = |start: f64, end: f64| pending.iter().filter(|(t, _)| start <= *t && *t < end).count();
+    let censored = pending_in(at - DAY, at);
+    let past: Vec<_> = (first..today)
+        .filter(|&d| pending_in(d as f64 * DAY, (d + 1) as f64 * DAY) == 0)
+        .filter_map(|d| window(d as f64 * DAY, (d + 1) as f64 * DAY))
+        .filter(|c| c.count >= conf.history_min_samples)
+        .collect();
+    let day = window(at - DAY, at);
+    let samples = day.map_or(0, |c| c.count);
+    // Show measured percentiles even below the sample floor, but never judge the band on them.
+    let current = day.filter(|_| samples >= conf.history_min_samples);
+    let mut got = Map::new();
+    let label = if censored > 0 { format!("lower bound on the {RELEASE_LABEL}") } else { RELEASE_LABEL.to_owned() };
+    got.insert("label".into(), json!(label));
+    got.insert("unit".into(), json!("min"));
+    for k in ["base", "limit", "regressed", "why"] {
+        got.insert(k.into(), Value::Null);
+    }
+    got.insert("reads".into(), json!(reads));
+    got.insert("days".into(), json!(past.len()));
+    got.insert("current".into(), json!(current.map(|c| c.median)));
+    got.insert("p50".into(), json!(day.map(|c| c.median)));
+    got.insert("p90".into(), json!(day.map(|c| c.p90)));
+    got.insert("samples".into(), json!(lag.fault.is_none().then_some(samples)));
+    got.insert("missing".into(), json!(lag.missing));
+    got.insert("pending".into(), json!(lag.pending));
+    got.insert("as_of".into(), json!(lag.as_of));
+    got.insert("pending_unknown".into(), json!(lag.pending_unknown));
+    got.insert("pending_24h".into(), json!((!lag.incomplete && lag.pending.is_some()).then_some(censored)));
+    got.insert("oldest_pending_min".into(), json!(pending.iter().map(|(_, age)| *age).reduce(f64::max)));
+    got.insert("lower_bound".into(), json!(day.map(|_| censored > 0)));
+    got.insert("incomplete".into(), json!(lag.fault.is_some() || lag.incomplete || lag.missing != Some(0)));
+    let why = if let Some(fault) = &lag.fault {
+        Some(fault.clone())
+    } else if lag.missing.is_none() {
+        Some("incomplete follower record: unknown number of missing intervals".into())
+    } else if lag.incomplete {
+        Some("incomplete pending record: landing dates, count or observation time unknown or inconsistent".into())
+    } else if past.len() < conf.history_min_days {
+        Some(format!("{} day(s) of history, land.meter.history_min_days is {}", past.len(), conf.history_min_days))
+    } else if let Some(current) = current {
+        // Missing intervals have no reliable day. Allow the full count in each
+        // qualifying day independently, including in the current rolling window.
+        let bounds: Option<Vec<_>> = past.iter().map(|c| c.median_bounds).collect();
+        if let (Some((low, high)), Some(bounds)) = (current.median_bounds, bounds) {
+            let (lows, highs): (Vec<_>, Vec<_>) = bounds.into_iter().unzip();
+            let base = median(&past.iter().map(|c| c.median).collect::<Vec<_>>()).unwrap_or(0.0);
+            let base_low = median(&lows).unwrap_or(0.0);
+            let base_high = median(&highs).unwrap_or(0.0);
+            let factor = 1.0 + conf.history_rise_pct / 100.0;
             got.insert("base".into(), json!(base));
-            if base <= 0.0 {
-                Some("its band is 0: a rise over nothing has no scale".to_owned())
+            if base_low <= 0.0 {
+                Some("its band can be 0: a rise over nothing has no scale".to_owned())
             } else {
-                let limit = base * (1.0 + conf.history_rise_pct / 100.0);
-                got.insert("limit".into(), json!(limit));
-                got.insert("regressed".into(), json!(current > limit));
-                None
+                got.insert("limit".into(), json!(base * factor));
+                if low > base_high * factor {
+                    got.insert("regressed".into(), json!(true));
+                    None
+                } else if censored > 0 {
+                    Some("pending commits can still raise the median above the limit".into())
+                } else if high <= base_low * factor {
+                    got.insert("regressed".into(), json!(false));
+                    None
+                } else {
+                    Some("missing intervals could change which side of the limit the median is on".into())
+                }
             }
         } else {
-            Some(format!("the last 24 h read {samples} sample(s), land.meter.history_min_samples is {}", conf.history_min_samples))
-        };
-        if let Some(why) = why {
-            let reads = records.reads.get(stage).map(|r| format!("; it reads {r}")).unwrap_or_default();
-            got.insert("why".into(), json!(format!("{why}{reads}")));
+            Some("at least as many missing intervals as measured commits in a qualifying window".into())
         }
-        out.insert(stage.to_owned(), got);
+    } else {
+        Some(format!("the last 24 h read {samples} sample(s), land.meter.history_min_samples is {}", conf.history_min_samples))
+    };
+    if let Some(why) = why {
+        got.insert("why".into(), json!(format!("{why}; it reads {reads}")));
     }
-    out
+    got
 }
 
 pub fn lines(report: &Value) -> Vec<String> {
@@ -1199,6 +1270,19 @@ fn report_lines(rep: &Map<String, Value>) -> Vec<String> {
         for (stage, got) in band {
             let Some(got) = got.as_object() else { continue };
             let unit = unit_of(got);
+            if stage == RELEASE_LAG {
+                let count = |k: &str| got.get(k).and_then(Value::as_u64).map_or_else(|| "?".into(), |n| n.to_string());
+                let bound = if got.get("lower_bound") == Some(&Value::Bool(true)) { ">= " } else { "" };
+                let incomplete = if got.get("incomplete") == Some(&Value::Bool(true)) { " (incomplete)" } else { "" };
+                let as_of = got.get("as_of").and_then(Value::as_f64).map_or_else(|| "?".into(), clock_day_hm);
+                out.push(format!(
+                    "landing to accepting traffic (24 h){incomplete}: median {bound}{}, p90 {bound}{}, {} commits ({} pending); missing {} (follower record); all pending as of {as_of}: {}, oldest known {}, unknown dates {}",
+                    value_said(got.get("p50").and_then(Value::as_f64), unit),
+                    value_said(got.get("p90").and_then(Value::as_f64), unit),
+                    count("samples"), count("pending_24h"), count("missing"), count("pending"),
+                    value_said(got.get("oldest_pending_min").and_then(Value::as_f64), unit), count("pending_unknown")
+                ));
+            }
             out.push(match got.get("regressed").and_then(Value::as_bool) {
                 Some(true) => format!("band {stage}: REGRESSED: {}", band_words(got)),
                 Some(false) => format!(
@@ -1307,9 +1391,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The meter keeps its own release-lag ring and daily trunk-observation tally across passes; anything else is dropped.
+    /// Never mix the old pending-age ring into the per-commit series.
     #[test]
-    fn a_kept_state_holds_the_lag_ring_and_the_daily_tally() {
+    fn a_kept_state_drops_the_lag_ring_and_keeps_the_daily_tally() {
         let dir = std::env::temp_dir().join(format!("g5meter-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1318,7 +1402,7 @@ mod tests {
         std::fs::write(&path, doc.to_string()).unwrap();
         let (m, fault) = load_state(&path);
         assert!(fault.is_none(), "{fault:?}");
-        assert_eq!(lag_ring(&m), vec![(100.0, 5.0)]);
+        assert!(!m.contains_key("release_lag"));
         assert_eq!(m["trunk_obs_daily"]["20434"], 3);
         assert!(!m.contains_key("stray"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1398,7 +1482,7 @@ mod tests {
         );
         state.insert("latches".into(), Value::Object(latches));
         let mut got_missed = Map::new();
-        got_missed.insert("label".into(), json!("release lag behind main"));
+        got_missed.insert("label".into(), json!(RELEASE_LABEL));
         got_missed.insert("unit".into(), json!("min"));
         got_missed.insert("base".into(), json!(2.0));
         got_missed.insert("limit".into(), json!(3.0));
@@ -1406,12 +1490,12 @@ mod tests {
         got_missed.insert("days".into(), json!(7));
         got_missed.insert("regressed".into(), json!(true));
 
-        let step_missed = meter.band_step(&mut state, RELEASE_LAG, &got_missed, &conf, 1_765_000_900.0);
+        let step_missed = meter.band_step(&mut state, RELEASE_LAG, &got_missed, &conf, &dir, 1_765_000_900.0);
         assert!(step_missed.is_some());
         let filings = door.filings.lock().unwrap();
         assert_eq!(filings.len(), 1);
         assert!(
-            filings[0].note.contains("CURE: the timed revert of fleet release.follow.quiet_s -> 2 moved the release lag behind main from 5.0 min to 4.6 min (band limit 3.0 min): this cure moved the number less than its band: before a second cure, question the frame"),
+            filings[0].note.contains("CURE: the timed revert of fleet release.follow.quiet_s -> 2 moved the median time from landing to accepting traffic from 5.0 min to 4.6 min (band limit 3.0 min): this cure moved the number less than its band: before a second cure, question the frame"),
             "missed revert note missing CURE line:\n{}",
             filings[0].note
         );
@@ -1437,7 +1521,7 @@ mod tests {
         let mut got_held = got_missed.clone();
         got_held.insert("current".into(), json!(2.2));
         got_held.insert("regressed".into(), json!(false));
-        let step_held = meter.band_step(&mut state_ok, RELEASE_LAG, &got_held, &conf, 1_765_000_900.0);
+        let step_held = meter.band_step(&mut state_ok, RELEASE_LAG, &got_held, &conf, &dir, 1_765_000_900.0);
         assert!(step_held.as_deref().is_some_and(|s| s.contains("back inside its band")));
         assert_eq!(door.filings.lock().unwrap().len(), 1, "revert that held must file no framecard row");
         assert!(
@@ -1448,28 +1532,97 @@ mod tests {
     }
 
     #[test]
+    fn a_band_row_is_owned_by_the_releases_keeper_not_the_configured_seat() {
+        use super::super::ports::TaskDoor;
+        use std::sync::{Arc, Mutex};
+
+        struct OneDoor(Mutex<Vec<Filing>>);
+        impl TaskDoor for OneDoor {
+            fn report(&self, f: &Filing) -> Result<String, String> {
+                self.0.lock().unwrap().push(f.clone());
+                Ok("task/901".into())
+            }
+            fn observed(&self, _id: &str, _text: &str, _close: bool, _repo: Option<&Path>) -> Result<(), String> {
+                Ok(())
+            }
+            fn state(&self, _id: &str) -> Option<String> {
+                None
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("g5meter-keeper-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // The measured checkout the pass runs over, its .git a plain dir (top_of reads the folder, never git).
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("rust/crates/fleetd-release")).unwrap();
+        // The keeper's record under the fleet home's _global, its claim the ABSOLUTE folder of the release crate —
+        // the shape a relative ask with no checkout never met.
+        let seats = dir.join("_global/fleetd-front/seats");
+        std::fs::create_dir_all(&seats).unwrap();
+        let claim = repo.join("rust/crates/fleetd-release").display().to_string();
+        std::fs::write(
+            seats.join("keeper-seat.json"),
+            json!({"v": 2, "seat": "keeper-seat", "area": format!("{claim} | the release crate"), "worktree": repo.display().to_string()}).to_string(),
+        )
+        .unwrap();
+
+        let door = Arc::new(OneDoor(Mutex::new(Vec::new())));
+        let meter = Meter::new(&dir, &dir).with_tasks(door.clone());
+        let conf = MeterSettings { seat: "configured-seat".into(), ..MeterSettings::default() };
+        let mut state = Map::new();
+        let mut got = Map::new();
+        got.insert("label".into(), json!(RELEASE_LABEL));
+        got.insert("unit".into(), json!("min"));
+        got.insert("base".into(), json!(2.0));
+        got.insert("limit".into(), json!(3.0));
+        got.insert("current".into(), json!(4.6));
+        got.insert("days".into(), json!(7));
+        got.insert("regressed".into(), json!(true));
+        let mut latch = Map::new();
+        latch.insert("since".into(), json!(1_765_000_000.0));
+        latch.insert("band".into(), json!({"base": 2.0, "limit": 3.0, "current": 5.0, "days": 7}));
+
+        let said = meter.band_file(&mut state, RELEASE_LAG, &got, &mut latch, &conf, &repo, 1_765_000_900.0);
+        assert!(said.contains("opened task/901"), "{said}");
+        let filings = door.0.lock().unwrap();
+        assert_eq!(filings.len(), 1);
+        assert_eq!(filings[0].owner, "keeper-seat", "the release crate's keeper owns the row: {filings:?}");
+        drop(filings);
+
+        // The same filing with the lookup naming nobody — no seat record — stands on the configured seat.
+        std::fs::remove_file(seats.join("keeper-seat.json")).unwrap();
+        let mut state2 = Map::new();
+        let mut latch2 = Map::new();
+        latch2.insert("since".into(), json!(1_765_000_000.0));
+        latch2.insert("band".into(), json!({"base": 2.0, "limit": 3.0, "current": 5.0, "days": 7}));
+        // band_rows of the first filing would adopt task/901, so ask a second stage's worth of state instead:
+        // a fresh latch still files once because state2 holds no band_rows for the stage.
+        meter.band_file(&mut state2, RELEASE_LAG, &got, &mut latch2, &conf, &repo, 1_765_000_900.0);
+        let filings = door.0.lock().unwrap();
+        assert_eq!(filings.len(), 2);
+        assert_eq!(filings[1].owner, "configured-seat", "nobody claims it: the configured seat stands: {filings:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn load_state_caches_unchanged_file_and_invalidates_on_change_or_replacement() {
         /// Upper bound on thread read bytes for a cached hit (only stat syscalls run; file bytes stay unread).
         const CACHE_HIT_READ_BOUND_BYTES: u64 = 16 * 1024;
-        /// Sample count large enough that an uncached re-read clearly exceeds `CACHE_HIT_READ_BOUND_BYTES`.
-        const SEED_LAG_SAMPLES: usize = 6_000;
+        /// Row count large enough that an uncached re-read clearly exceeds `CACHE_HIT_READ_BOUND_BYTES`.
+        const SEED_ROWS: usize = 6_000;
 
         let dir = std::env::temp_dir().join(format!("meter-state-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("land-meter.json");
-        let lag: Vec<Value> = (0..SEED_LAG_SAMPLES)
-            .map(|i| json!([1_700_000_000.0 + i as f64, 1.5]))
-            .collect();
-        std::fs::write(
-            &path,
-            json!({"v": 1, "band_rows": {"r": ["task/1"]}, "latches": {}, "release_lag": lag}).to_string(),
-        )
+        let rows: Vec<_> = (0..SEED_ROWS).map(|i| format!("task/{i}")).collect();
+        std::fs::write(&path, json!({"v": 1, "band_rows": {"r": rows}, "latches": {}}).to_string())
         .unwrap();
 
         let (first, err) = load_state(&path);
         assert!(err.is_none(), "{err:?}");
-        assert_eq!(lag_ring(&first).len(), SEED_LAG_SAMPLES);
+        assert_eq!(first["band_rows"]["r"].as_array().unwrap().len(), SEED_ROWS);
 
         let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         let (second, err) = load_state(&path);
@@ -1485,13 +1638,12 @@ mod tests {
         // Overwrite with a new record: cache invalidates and reads updated content.
         std::fs::write(
             &path,
-            json!({"v": 1, "band_rows": {"r": ["task/2"]}, "latches": {}, "release_lag": [[1_700_009_000.0, 2.5]]}).to_string(),
+            json!({"v": 1, "band_rows": {"r": ["task/2"]}, "latches": {}}).to_string(),
         )
         .unwrap();
         let (updated, err) = load_state(&path);
         assert!(err.is_none(), "{err:?}");
         assert_eq!(updated["band_rows"]["r"], json!(["task/2"]));
-        assert_eq!(lag_ring(&updated), vec![(1_700_009_000.0, 2.5)]);
 
         // Atomic replacement (new inode): cache invalidates and reads the new file.
         let tmp = dir.join("land-meter.json.tmp");
@@ -1514,7 +1666,60 @@ mod tests {
     }
 
     #[test]
-    fn sample_release_lag_caches_unchanged_follow_state_and_refreshes_on_update() {
+    fn pending_landings_are_floors_at_observation_and_never_clear_a_band() {
+        let at = 20.0 * DAY;
+        let mut doc = json!({"landed_to_live": {"a": [at - 2.0 * DAY, at - 2.0 * DAY + 600.0]},
+            "landed_to_live_missing": 0, "lag": {"at": at - 600.0, "behind": 1,
+                "pending_lands": [at - 720.0], "pending_unknown": 0}});
+        let mut conf = MeterSettings::default();
+        let read = |doc: &Value, conf: &MeterSettings| band(&follow_lag(doc), "test", conf, at);
+        let first = read(&doc, &conf);
+        assert_eq!(first["p50"], 2.0);
+        assert_eq!(first["p90"], 2.0);
+        assert!(first["regressed"].is_null());
+        let report = json!({"band": {(RELEASE_LAG): first}});
+        assert!(lines(&report).join(" ").contains("median >= 2.0 min, p90 >= 2.0 min"));
+        conf.history_min_samples = 1;
+        conf.history_min_days = 1;
+        let held = read(&doc, &conf);
+        assert_eq!(held["limit"], 15.0);
+        assert!(held["regressed"].is_null());
+        doc["lag"]["pending_lands"] = json!([at - 3600.0]);
+        assert_eq!(read(&doc, &conf)["regressed"], true);
+        doc["lag"]["behind"] = json!(2);
+        doc["lag"]["pending_unknown"] = json!(1);
+        let incomplete = read(&doc, &conf);
+        assert_eq!(incomplete["incomplete"], true);
+        assert!(incomplete["regressed"].is_null());
+        doc["lag"]["pending_unknown"] = json!(0);
+        doc["lag"]["pending_lands"] = json!([at - 3600.0, at - 2.0 * DAY + 10.0]);
+        assert_eq!(read(&doc, &conf)["days"], 0, "a censored day cannot set the baseline");
+
+        // One unknown can move either the current median or a historical day's median.
+        let at = at + DAY / 2.0;
+        let check = |history: [i32; 3], now: [i32; 3], missing: u64| {
+            let mut doc = json!({"landed_to_live": {}, "landed_to_live_missing": missing,
+                "lag": {"at": at, "behind": 0, "pending_lands": [], "pending_unknown": 0}});
+            for (i, minutes) in history.into_iter().chain(now).enumerate() {
+                let land = at - if i < 3 { 2.0 * DAY } else { 7200.0 };
+                doc["landed_to_live"][i.to_string()] = json!([land, land + f64::from(minutes) * 60.0]);
+            }
+            band(&follow_lag(&doc), "test", &conf, at)
+        };
+        let robust = check([10; 3], [20; 3], 1);
+        assert_eq!(robust["regressed"], true);
+        assert_eq!(robust["incomplete"], true);
+        assert_eq!(robust["p50"], 20.0);
+        assert_eq!(robust["p90"], 20.0);
+        assert_eq!(check([10; 3], [15; 3], 1)["regressed"], false);
+        assert!(check([10; 3], [1, 20, 20], 1)["regressed"].is_null());
+        assert!(check([10, 10, 30], [20; 3], 1)["regressed"].is_null());
+        assert!(check([10; 3], [20; 3], 3)["regressed"].is_null());
+        assert!(check([10; 3], [20; 3], u64::MAX)["regressed"].is_null());
+    }
+
+    #[test]
+    fn read_follow_lag_caches_unchanged_follow_state_and_refreshes_on_update() {
         /// Upper bound on thread read bytes for a cached follow-state hit.
         const CACHE_HIT_READ_BOUND_BYTES: u64 = 16 * 1024;
         /// Padding size large enough that an uncached re-read clearly exceeds `CACHE_HIT_READ_BOUND_BYTES`.
@@ -1527,16 +1732,14 @@ mod tests {
         let pad = "x".repeat(PAD_LEN);
         std::fs::write(
             &follow,
-            json!({"lag": {"at": 1_700_000_100.0, "age_s": 120.0}, "pad": pad}).to_string(),
+            json!({"landed_to_live": {"a": [1700000100, 1700000220]}, "pad": pad}).to_string(),
         )
         .unwrap();
 
-        let mut state = Map::new();
-        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
-        assert_eq!(lag_ring(&state), vec![(1_700_000_100.0, 2.0)]);
-
+        let first = read_follow_lag(&follow).unwrap();
+        assert_eq!(first.samples, vec![(1_700_000_100.0, 2.0)]);
         let b0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
-        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
+        assert!(Arc::ptr_eq(&first, &read_follow_lag(&follow).unwrap()));
         let b1 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         assert!(
             b1.saturating_sub(b0) < CACHE_HIT_READ_BOUND_BYTES,
@@ -1544,16 +1747,17 @@ mod tests {
             b1.saturating_sub(b0)
         );
 
-        // Replacing follow-state with a newer reading invalidates the cache and appends the new sample.
+        // Replacement invalidates the cache; the old reading must not survive.
         let tmp = dir.join("follow-state.json.tmp");
-        std::fs::write(
-            &tmp,
-            json!({"lag": {"at": 1_700_000_200.0, "age_s": 300.0}}).to_string(),
-        )
-        .unwrap();
+        std::fs::write(&tmp, json!({"lag": {"at": 1700000200, "age_s": 300, "behind": 3}}).to_string()).unwrap();
         std::fs::rename(&tmp, &follow).unwrap();
-        assert!(sample_release_lag(&mut state, &follow, 1_700_000_000.0).is_none());
-        assert_eq!(lag_ring(&state), vec![(1_700_000_100.0, 2.0), (1_700_000_200.0, 5.0)]);
+        let lag = read_follow_lag(&follow).unwrap();
+        let got = band(&lag, "follow-state.json", &MeterSettings::default(), 1_700_000_500.0);
+        assert_eq!(got["pending"], 3);
+        for key in ["current", "p50", "p90", "samples", "missing", "regressed"] {
+            assert!(got[key].is_null(), "{got:#?}");
+        }
+        assert!(got["why"].as_str().unwrap().contains("no landed_to_live"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

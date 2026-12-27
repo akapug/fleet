@@ -394,6 +394,7 @@ struct HeldSum {
     dev: u64,
     ino: u64,
     len: u64,
+    stamp: Option<crate::statkey::Stamp>,
     seen: Seen,
     probe: Vec<u8>,
     sum: Summary,
@@ -419,6 +420,23 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
     use std::os::unix::fs::MetadataExt;
     let unreadable = || Summary { fault: Some("unreadable".into()), ..Default::default() };
     let path = store.room_path(room);
+    if let Some(settled_stamp) = crate::statkey::settled(&path) {
+        let slot = {
+            let mut all = sum_hold().lock().unwrap_or_else(|e| e.into_inner());
+            all.tick += 1;
+            let tick = all.tick;
+            all.rooms.get_mut(&path).map(|e| {
+                e.1 = tick;
+                Arc::clone(&e.0)
+            })
+        };
+        if let Some(slot) = slot {
+            let held = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = held.as_ref().filter(|h| h.stamp == Some(settled_stamp)) {
+                return h.sum.clone();
+            }
+        }
+    }
     let (file, meta) = match open_room_read(&path) {
         Ok(Some(pair)) => pair,
         Ok(None) => return Summary::default(),
@@ -442,7 +460,7 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
     };
     let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
     let fits = held.as_ref().is_some_and(|h| (h.dev, h.ino) == (dev, ino) && h.len <= size && probe(&file, h.len).as_ref() == Some(&h.probe));
-    let mut h = held.take().filter(|_| fits).unwrap_or(HeldSum { dev, ino, len: 0, seen: Seen::default(), probe: Vec::new(), sum: Summary::default() });
+    let mut h = held.take().filter(|_| fits).unwrap_or(HeldSum { dev, ino, len: 0, stamp: None, seen: Seen::default(), probe: Vec::new(), sum: Summary::default() });
     let (mut next, mut seen, mut tail) = (h.sum.clone(), h.seen, Vec::new());
     let Some(whole) = stream_onto(&file, h.len, size, &mut next, &mut seen, &mut tail) else { return unreadable() };
     if whole > 0 || h.sum.identity.is_none() {
@@ -455,6 +473,13 @@ pub fn summary(store: &ChatStore, room: &str) -> Summary {
     if !tail.is_empty() {
         parse_onto(&mut out, &mut h.seen.clone(), &tail, h.len);
         out.identity = Some((dev, ino, size));
+        h.stamp = None;
+    } else if h.len == size {
+        let start_stamp = crate::statkey::checked_stamp_of(&meta);
+        let end_stamp = file.metadata().ok().and_then(|m| crate::statkey::checked_stamp_of(&m));
+        h.stamp = start_stamp.filter(|s| end_stamp == Some(*s));
+    } else {
+        h.stamp = None;
     }
     *held = Some(h);
     out
@@ -798,5 +823,39 @@ mod failopen_hardening_tests {
             Some("unreadable"),
             "read_checked_path must refuse non-regular /dev/null, got {got:?}"
         );
+    }
+
+    /// danger: stuck: rows::summary opens every settled room file and runs a 128 B probe on every chat.rooms sweep
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn summary_settled_fast_path_skips_probe_reads_and_invalidates_on_append() {
+        let scratch = Scratch::new("summary-fast");
+        let store = scratch.store();
+        let path = store.room_path("quiet");
+        fs::write(
+            &path,
+            br#"{"id":"r1","ts":"2026-12-10T08:00:00Z","from":"alice","text":"hello world with enough bytes to fill the 128-byte probe window cleanly and deterministically"}
+"#,
+        )
+        .unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let first = summary(&store, "quiet");
+        assert_eq!(first.total, 1);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..100 {
+            let s = summary(&store, "quiet");
+            assert_eq!(s.total, 1);
+        }
+        let warm = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(warm < 2048, "100 warm summary() calls on settled room must skip file probes (< 2 KiB, got {warm} B)");
+
+        let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write as _;
+        let row2 = serde_json::json!({"id": "r2", "ts": "2026-12-10T08:05:00Z", "from": "bob", "text": "second"});
+        writeln!(f, "{row2}").unwrap();
+        drop(f);
+        let after = summary(&store, "quiet");
+        assert_eq!(after.total, 2, "summary() must reflect appended row immediately");
     }
 }

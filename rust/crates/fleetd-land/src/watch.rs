@@ -4,7 +4,7 @@
 //! A part is judged by the work it shows, never by a round that ended: one listing and one round can last longer than any
 //! limit that is of use here, so whoever is at a long step says so meanwhile ([Busy]).
 
-use crate::behind::{NO_ANSWER_FROM, NO_ROUND, OWN, PART, SILENT};
+use crate::behind::{NO_ANSWER_FROM, NO_ROUND, OWN, PART, SILENT, WAIT};
 use crate::clocks::Clocks;
 use crate::desk::branch_of;
 use crate::kinds::{Answer, Change, ChangeId, Check, Oid, Refusal, TestId};
@@ -90,7 +90,7 @@ impl Busy<'_> {
 
 /// The word of a part that has gone round, to the end.
 pub(crate) fn went_round(did: &str) -> bool {
-    !did.starts_with(STILL) && !did.starts_with(NO_ROUND) && !did.starts_with(BEGINS)
+    !did.starts_with(STILL) && !did.starts_with(NO_ROUND) && !did.starts_with(BEGINS) && !did.starts_with(WAIT)
 }
 
 /// The last work that a part has shown.
@@ -108,7 +108,7 @@ impl Work {
     fn says(&mut self, at_ms: u64, did: &str) {
         if [NO_ROUND, SILENT].iter().any(|no| did.starts_with(no)) {
             self.failed = true;
-        } else if did.starts_with(STILL) && !self.failed {
+        } else if (did.starts_with(STILL) || did.starts_with(WAIT)) && !self.failed {
             self.last_ms = at_ms;
         }
     }

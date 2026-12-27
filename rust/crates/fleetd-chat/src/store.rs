@@ -657,6 +657,20 @@ pub struct ChatStore {
     /// The harness session one call proved it is the seat's own run in ([`crate::delivery::OWN_CALL`]); None on every
     /// store a call did not bind.
     own_call: Option<String>,
+    gate: Option<PostGate>,
+}
+
+/// Asked right before a row of a store that carries it is written; shut, nothing is. A call holds one ([`ChatStore::with_gate`]).
+#[derive(Clone)]
+pub struct PostGate(std::sync::Arc<dyn Fn() -> bool + Send + Sync>);
+
+impl PostGate {
+    pub fn new(open: impl Fn() -> bool + Send + Sync + 'static) -> Self { Self(std::sync::Arc::new(open)) }
+    pub fn open(&self) -> bool { (self.0)() }
+}
+
+impl std::fmt::Debug for PostGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("PostGate") }
 }
 
 /// Create `dir` (and any missing parents). When `dir` is a dangling symlink (e.g.
@@ -685,7 +699,7 @@ pub fn ensure_dir_following_dangling_link(dir: &Path) -> std::io::Result<()> {
 
 impl ChatStore {
     pub fn new(chat_dir: impl Into<PathBuf>, global_dir: impl Into<PathBuf>) -> Self {
-        Self { chat_dir: chat_dir.into(), global_dir: global_dir.into(), settings_root: None, own_call: None }
+        Self { chat_dir: chat_dir.into(), global_dir: global_dir.into(), settings_root: None, own_call: None, gate: None }
     }
 
     /// Override the directory `settings.json` is read from when the front's state root (`global_dir`)
@@ -694,6 +708,19 @@ impl ChatStore {
 
     /// This store as one call sees it, with the session that call proved it is the seat's own run in.
     pub fn with_own_call(mut self, session: Option<&str>) -> Self { self.own_call = session.filter(|s| !s.is_empty()).map(str::to_owned); self }
+
+    /// This store as one phone call sees it: every row written through it, however late, asks `gate` first.
+    pub fn with_gate(mut self, gate: Option<PostGate>) -> Self { self.gate = gate; self }
+
+    pub fn gate(&self) -> Option<&PostGate> { self.gate.as_ref() }
+
+    /// Refused when the call this store writes for no longer stands.
+    pub(crate) fn may_write(&self) -> Result<()> {
+        match &self.gate {
+            Some(gate) if !gate.open() => Err(ChatError::Unauthorized("the call is over; nothing was written".into())),
+            _ => Ok(()),
+        }
+    }
 
     /// The session this store's call is proved the seat's own run in ([`Self::with_own_call`]).
     pub fn own_call(&self) -> Option<&str> { self.own_call.as_deref() }
@@ -891,6 +918,7 @@ impl ChatStore {
         row: &mut ChatRow,
         sync: bool,
     ) -> Result<PathBuf> {
+        self.may_write()?;
         let shown = if row.text.as_deref().is_some_and(|s| s.contains('@') || s.contains("task/")) || row.extra.contains_key("dm") || row.rfrom.is_some() {
             serde_json::to_value(&*row)?.as_object().and_then(|m| crate::delivery::shown_answers(self, resolved, m))
         } else { None };

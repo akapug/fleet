@@ -134,6 +134,68 @@ impl Drop for World {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
 }
 
+/// danger: lost-data: a helper the wall cut and the wake does not name is left with its work half done.
+#[test]
+fn a_devin_walls_wake_names_the_helpers_the_wall_cut() {
+    // A store in the CLI's shape: `a1` reads as running, `a2` ended on this wall's limit, `a3` reported, `a0` on an earlier
+    // wall's.
+    let helper_store = |world: &World, wall: f64| {
+        let dir = world.duty.global_dir.join("seats/devin-shared/devin-cli/devin/cli");
+        fs::create_dir_all(&dir).unwrap();
+        let con = rusqlite::Connection::open(dir.join("sessions.db")).unwrap();
+        con.execute_batch(
+            "create table subagent_heads (session_id text, agent_id text, chain_node_id integer, updated_at real);
+             create table message_nodes (session_id text, node_id integer, parent_node_id integer, chat_message text, created_at real);
+             create table tool_call_state (session_id text, tool_call_id text, tool_call_json text);",
+        ).unwrap();
+        let node = |id: i64, at: f64, role: &str, content: String, call: &str| {
+            let msg = json!({"role": role, "content": content, "tool_call_id": call}).to_string();
+            con.execute("insert into message_nodes values ('s1', ?, null, ?, ?)", rusqlite::params![id, msg, at]).unwrap();
+        };
+        let limit = "[Error] Reached free model rate limit. Upgrade to Max for higher limits.";
+        let end = |agent: &str, report: &str| format!("<subagent_completion_notification>\n[Background subagent with agent_id={agent} completed]\n\n{report}\n</subagent_completion_notification>");
+        for (i, agent) in ["a0", "a1", "a2", "a3"].into_iter().enumerate() {
+            let i = i as i64;
+            node(1 + i, wall - 4000.0, "tool", format!("Background subagent started with agent_id={agent}."), agent);
+            con.execute("insert into tool_call_state values ('s1', ?, ?)", rusqlite::params![agent, json!({"rawInput": {"title": format!("piece {agent}"), "task": "read"}}).to_string()]).unwrap();
+            con.execute("insert into subagent_heads values ('s1', ?, ?, ?)", rusqlite::params![agent, 10 + i, wall]).unwrap();
+            node(10 + i, wall - 3000.0, "tool", "a call's answer".into(), "c");
+        }
+        node(20, wall - 3000.0, "system", end("a0", limit), "");
+        node(21, wall + 30.0, "system", end("a2", limit), "");
+        node(22, wall + 40.0, "system", end("a3", "the report names a rate limit"), "");
+    };
+    let typed = |store: &str| {
+        let (pane, now, reset) = swe21_now();
+        let world = World::new(&pane, None);
+        let register = world.duty.register();
+        let mut record = register.get_map(SEAT).unwrap().unwrap();
+        record.insert("session".into(), json!("s1"));
+        record::put_map(&register, SEAT, &mut record).unwrap();
+        world.pass(now);
+        match store {
+            "cut" => helper_store(&world, world.entry()["since"].as_f64().unwrap()),
+            "unread" => {
+                let dir = world.duty.global_dir.join("seats/devin-shared/devin-cli/devin/cli");
+                fs::create_dir_all(&dir).unwrap();
+                fs::write(dir.join("sessions.db"), "not a database").unwrap();
+            }
+            _ => {}
+        }
+        let host = TypingHost { sends: RefCell::new(Vec::new()) };
+        let said = world.wake(&host, reset + 120.0);
+        let sends = host.sends.borrow().clone();
+        assert_eq!(sends.len(), 1, "{store}: {said:?} {sends:?}");
+        sends[0].clone()
+    };
+    let (none, unread, cut) = (typed("none"), typed("unread"), typed("cut"));
+    assert_eq!(none.len(), unread.len(), "{unread}");
+    assert!(!none.contains("RESUME") && !unread.contains("RESUME"), "{none} / {unread}");
+    let part = &cut[cut.find(" The wall cut ").unwrap_or_else(|| panic!("{cut}"))..];
+    assert!(part.starts_with(" The wall cut 2 helper(s)") && part.ends_with("RESUME: a1 \"piece a1\"; a2 \"piece a2\";"), "{part}");
+    assert!(cut.len() - part.len() == none.len() && part.len() <= 601, "{cut}");
+}
+
 fn money(families: &[&str], reset: f64) -> Value {
     json!({"v": 1, "ts": "2026-12-13T21:13:45Z", "readings": [{"reader": "devin-user-status", "account": "81f91c4d", "status": "ok",
         "families": families, "windows": [{"label": "1d", "reset_at": reset, "seconds": 86400, "source": "measured", "used_percent": 100.0},

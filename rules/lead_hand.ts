@@ -394,8 +394,11 @@ export function judge(facts: Facts, host: Host): Verdict {
       const named = held.slice(0, 3).map((h) => `${h.row}${h.age ? ` (${h.age})` : ""}`);
       const helpers = named.length === 0 ? ""
         : ` Your headless helpers: ${named.join(", ")}${held.length > named.length ? ` +${held.length - named.length}` : ""}.`;
+      // Those that only wait for a job take no place (the spawn door's count), so they are said beside the free ones.
+      const parked = room.waiting ?? 0;
+      const waiting = parked > 0 ? `, ${parked} wait${parked === 1 ? "s" : ""} for a job` : "";
       const steer = filled(host, "lead.hand_steer", {
-        n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "), helpers,
+        n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "), helpers, waiting,
       });
       lines.push(steer);
       row.said = now;

@@ -55,7 +55,7 @@ pub(super) fn seat_state(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
         return CliAnswer::out(0, vec![json!({"seat": seat, "state": verdict.state, "reason": verdict.reason, "unresolved": verdict.unresolved, "seen": verdict.seen}).to_string()]);
     }
     let unresolved = verdict.unresolved.map(|n| format!(" (unresolved: {n})")).unwrap_or_default();
-    CliAnswer::out(0, vec![format!("{seat}: {}{unresolved} - {}", verdict.state, verdict.reason)])
+    CliAnswer::out(0, vec![format!("{seat}: {}{unresolved} - {}", super::roster::said(duty, &bound, verdict.state, &verdict.reason), verdict.reason)])
 }
 
 /// `fleet seat rest <seat> [because...] [--because TEXT] [--until T [--wall]] [--end] [--derived] [--reserve-check]` — live root for `wake::rest` and `wake::policy`.
@@ -383,6 +383,17 @@ pub(super) fn seat_rest(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let given = because_flag.is_some() || words.len() > 1;
     let because = because_flag.unwrap_or_else(|| if words.len() > 1 { words[1..].join(" ") } else { crate::wake::rest::UNSAID.to_owned() });
     let ends = ends_word.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| t.to_owned());
+    if !given && flags.is_empty() && until_word.is_none() && ends_word.is_none() {
+        let state = match crate::wake::read::rest_record(&duty.global_dir, seat) {
+            crate::wake::Reader::Read(standing) if !crate::wake::rest::over(&standing, now) => {
+                let until = standing.until.map_or_else(|| "no end named".to_owned(), |t| format!("until {}", crate::wake::rest::epoch_ts(t)));
+                format!("{seat} is resting since {}: {}, {until}", crate::wake::rest::epoch_ts(standing.at), standing.because)
+            }
+            crate::wake::Reader::Unknown(why) => format!("{seat}: its rest is UNKNOWN ({why})"),
+            _ => format!("{seat} is not resting"),
+        };
+        return CliAnswer::out(0, vec![state, format!("`fleet seat rest {seat} --because TEXT` sets a rest; `fleet seat rest {seat} --end` ends one.")]);
+    }
     if flags.contains("--reserve-check") {
         let (step, why) = duty.reserve_park_step(seat, words.get(1).map(String::as_str).unwrap_or("RESERVED"), false, false, now);
         return if step == "hold" { CliAnswer::refuse(1, format!("{step}: {why}")) } else { CliAnswer::out(0, vec![format!("{step}: {why}")]) };
@@ -604,6 +615,12 @@ pub(super) fn seat_close(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> 
     }
     let owners_own = before.as_ref().is_some_and(|rest| crate::wake::rest::owner_of(rest, &owners).is_some());
     let walled = duty.wall_rest_for(seat, &because, now).filter(|_| !owners_own || crate::wake::rest::is_owner_name(by, &owners));
+    let carried_ends = before.as_ref().and_then(|rest| rest.rest.get("ends").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned));
+    let test_end = crate::record::is_test_seat(&record).then(|| "over, a test agent".to_owned());
+    let ends = test_end.or(carried_ends);
+    if let Some(ends) = &ends {
+        closed.insert("ends".to_owned(), json!(ends));
+    }
     let rec = match crate::wake::rest::mark_with(&duty.global_dir, seat, &because, by, "owner", walled.as_ref().map(|(at, _)| *at), now, closed) {
         Ok(rec) => rec,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat close: {err}")),

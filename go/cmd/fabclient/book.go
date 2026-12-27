@@ -600,7 +600,13 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	}
 	cores, gb := fabclient.NumInt(book["cores"]), fabclient.NumInt(book["mem_gb"])
 	if cores > 0 {
-		fmt.Printf("  %d CPUs of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+		// Only --fixed holds: a booking's idle cores are lent, never given away (engine/booking_loan.rs), and a holder's
+		// job that names the booking takes them back. Saying they "leave fab's placement" told the holder they were gone.
+		if fixed {
+			fmt.Printf("  %d CPUs of %s leave fab's placement from now on; the rest of %s takes work\n", cores, host, host)
+		} else {
+			fmt.Printf("  %d CPUs of %s are yours when you need them; idle ones are lent to waiting jobs (--fixed keeps them empty, for timing runs)\n", cores, host)
+		}
 	}
 	fixedCoresSaid(host, book)
 	if asked, _ := fields["cores"].(int); fixed && int64(asked) != int64(cores) {
@@ -610,7 +616,13 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 		fmt.Printf("  fab lends them while they idle until you say fab book %s started --id %s, which names the CPUs\n", host, fabclient.Str(book["id"]))
 	}
 	if gb > 0 {
-		fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
+		// Memory is never lent (engine/admission_terms.rs takes the UNHELD part off free headroom), so the lent sentence
+		// is --fixed's alone; without it the booking is a hold on headroom and nothing else.
+		if fixed {
+			fmt.Printf("  %d GiB of %s's memory leave fab's placement from now on: it counts free memory as at most its RAM less them\n", gb, host)
+		} else {
+			fmt.Printf("  %d GiB of %s's memory are a hold on its free headroom: fab counts free memory as at most its RAM less them\n", gb, host)
+		}
 	}
 	// The full booking carries cards_only; zero cores and memory alone can mean a whole node.
 	booking, _ := reply["booking"].(map[string]any)
@@ -641,7 +653,11 @@ func bookSet(b *fabclient.Binding, host string, rest []string) int {
 	}
 	fmt.Printf("  jobs queued on %s: a movable one is placed elsewhere, a pinned one waits out the booking\n", host)
 	if state == "ACTIVE" {
-		fmt.Printf("  ACTIVE now, until %s\n", whenSaidUTC(holdUntilEpoch(reply)))
+		if len(jobs) > 0 {
+			fmt.Printf("  ACTIVE now, %d jobs still run here, until %s\n", len(jobs), whenSaidUTC(holdUntilEpoch(reply)))
+		} else {
+			fmt.Printf("  ACTIVE now, until %s\n", whenSaidUTC(holdUntilEpoch(reply)))
+		}
 	} else {
 		fmt.Printf("  ACTIVE once %s runs no fab job, and the %dh count from then; still busy at %s, the booking ends\n",
 			host, hours, whenSaidUTC(fabclient.NumInt(reply["drain_until"])))

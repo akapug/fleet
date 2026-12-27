@@ -145,7 +145,7 @@ pub fn pair_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> b
 }
 
 /// `hold_row`: a meld HOLD turn and nothing more urgent.
-pub fn hold_row(settings: &Settings, m: &Row, names: &[String]) -> bool {
+pub fn hold_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> bool {
     if !needs_act::known_names(names) {
         return false;
     }
@@ -162,7 +162,8 @@ pub fn hold_row(settings: &Settings, m: &Row, names: &[String]) -> bool {
             && !owner_message(m, settings)
             && sealed != RING;
     }
-    if m.get("meld_marker").and_then(|v| v.as_str()) != Some("HOLD") && !holding(body) {
+    let marked = m.get("meld_marker").and_then(|v| v.as_str()) == Some("HOLD");
+    if marked && pair_row(settings, m, room, names) || !marked && !holding(body) {
         return false;
     }
     if owner_message(m, settings)
@@ -171,8 +172,8 @@ pub fn hold_row(settings: &Settings, m: &Row, names: &[String]) -> bool {
     {
         return false;
     }
-    if body.contains('?') {
-        return false; // a typed question is an ask, whatever marker the row carries
+    if needs_act::has_question_or_ask(body) {
+        return false;
     }
     !needs_act::urgent_over_fyi(settings, m)
 }
@@ -202,7 +203,7 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
             return false;
         }
     }
-    if owner_message(m, settings) || truthy(m.get("dm")) || truthy(m.get("react")) {
+    if owner_message(m, settings) || truthy(m.get("dm")) || truthy(m.get("react")) || m.get("meld_marker").and_then(|v| v.as_str()) == Some("HOLD") {
         return false;
     }
     if let Some(sealed) = needs_act::sealed_form(settings, m, names) {
@@ -222,6 +223,9 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
         return false;
     };
     let body = &text[room_address(text)..];
+    if needs_act::has_question_or_ask(body) {
+        return false;
+    }
     if m.get("meld_marker").and_then(|v| v.as_str()) == Some("YIELD")
         || body.trim_end().ends_with("[YIELD]")
         || needs_act::mentions_any(body, names)

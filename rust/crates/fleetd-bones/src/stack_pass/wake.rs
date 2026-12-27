@@ -209,11 +209,11 @@ impl WakeSettings {
                 .map_or(String::new(), |s| s.trim().to_owned())
         };
         Self {
-            wake_min: wake_min.unwrap_or(10.0),
+            wake_min: wake_min.unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.wake_min")),
             seats: [text("stack.lead_seat"), text("seats.integrator_seat"), text("tasks.trunk_keeper.escalation_seat")],
             holders: Holders::read(values, now),
             land_owner: [text("land.late.path_seat"), text("land.meter.seat")].iter().map(|s| norm_seat(s)).find(|s| !s.is_empty()),
-            p50_page_min: values.get("stack.land.p50_page_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v)).unwrap_or(60.0),
+            p50_page_min: values.get("stack.land.p50_page_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v)).unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.land.p50_page_min")),
             breach: BreachSettings::from_values(values),
             card: FrameCardSettings::from_values(values),
         }

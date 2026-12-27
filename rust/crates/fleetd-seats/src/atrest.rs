@@ -143,6 +143,29 @@ pub fn turn_state(duty: &SeatsDuty, seat: &str, now: f64) -> (Option<&'static st
     (state, why)
 }
 
+/// Which of `seats` (name, record) are between two turns with no helper running, over one walk of the processes: Some(true)
+/// idle, Some(false) at work, None where that does not read, or where no process of the seat runs.
+pub(crate) fn idle_of<'a>(duty: &SeatsDuty, seats: &[(&'a str, &Map<String, Value>)], now: f64) -> BTreeMap<&'a str, Option<bool>> {
+    if seats.is_empty() { return BTreeMap::new(); }
+    let census = duty.walk_census();
+    seats.iter().map(|&(seat, record)| {
+        let idle = match turn_with(duty, seat, record, now, &census).0 {
+            Some("IDLE" | "ERRORED") => {
+                // A family whose helpers have no count of their own shows them as processes of the seat.
+                let beside = census.rows.iter().any(|r| r.seat.as_deref() == Some(seat) && (r.child || r.headless));
+                match duty.helpers_running_with_census(record, &census) {
+                    Some(n) => Some(n == 0 && !beside),
+                    None if crate::recipe::program_row(record).is_some_and(|f| matches!(f.name, "agy" | "devin")) => None,
+                    None => Some(!beside),
+                }
+            }
+            Some("stopped") | None => None,
+            Some(_) => Some(false),
+        };
+        (seat, idle)
+    }).collect()
+}
+
 /// One latch poll only. Construct inside the poll, never at mount. Only observations share
 /// the walk: an ended turn that could open a relaunch must stand on its own fresh read.
 pub fn latch_turns(duty: Arc<SeatsDuty>) -> impl Fn(&str, f64) -> (Option<&'static str>, String) {

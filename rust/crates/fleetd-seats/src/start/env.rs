@@ -16,7 +16,7 @@ pub const CARRY_PLUGIN_KEY: &str = "carry.plugin_dir";
 pub const ORCA_STATUS_KEY: &str = "seats.orca_status_hooks";
 /// The release estate root (fleetd-seats duty/settings `release_roots` reads the same key) and its shipped default, so the
 /// carry plugin resolves from the release the install runs.
-const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+use fleetd_infra::release_estate::ESTATE_ROOT_KEY;
 const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 const DEFAULT_ESTATE_ROOT: &str = "{global}/artifacts/fleet/runtime";
 pub const SUBAGENT_MODEL_ENV: &str = "CLAUDE_CODE_SUBAGENT_MODEL";

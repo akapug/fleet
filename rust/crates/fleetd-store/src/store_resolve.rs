@@ -3,8 +3,8 @@
 //!   - `link_gates`: the gate fold (each live entry naming a gate trades its id + keywords with it);
 //!   - `Lane::new`: JIT candidates + `_probes` + `_df_map`;
 //!   - `Lane::resolve`: `_probe_hits` (word-boundary, inflection-tolerant `_probe_re`, heuristic token
-//!   floor, specificity guard), `multi` (`distinct_support`), lone-word census hold (`LONE_COMMON`
-//!   over `promptcensus`), `whisper.rank_multi_over_single`, confidence x sum(1/df), recency, cap.
+//!     floor, specificity guard), `multi` (`distinct_support`), lone-word census hold (`LONE_COMMON`
+//!     over `promptcensus`), `whisper.rank_multi_over_single`, confidence x sum(1/df), recency, cap.
 
 use crate::store_cmd_read::parse_typed_id;
 use crate::store_model::{
@@ -231,7 +231,7 @@ mod census_cache_tests {
 /// `settings.get("whisper.rank_multi_over_single")`.
 pub fn rank_multi(state_root: &Path) -> bool {
     crate::settings::products::host_setting_bool(state_root, "whisper.rank_multi_over_single")
-        .unwrap_or(false)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("whisper.rank_multi_over_single"))
 }
 
 fn injectable(e: &StoreEntry) -> bool {

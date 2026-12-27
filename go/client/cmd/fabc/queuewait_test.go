@@ -40,7 +40,7 @@ func TestQueuedWaitReportsNativeUpdatesAndTerminalDeparture(t *testing.T) {
 		}
 	}
 	lines := strings.Split(strings.TrimSpace(stderr), "\n")
-	if len(lines) != 3 || strings.Contains(lines[2], "ETA") || !strings.Contains(lines[2], "SUCCEEDED") {
+	if len(lines) != 4 || strings.Contains(lines[2], "ETA") || !strings.Contains(lines[2], "SUCCEEDED") || lines[3] != "fab: job job ended: SUCCEEDED, exit 0" {
 		t.Fatalf("queue evidence survived departure: %q", stderr)
 	}
 	if len(s.Seen()) != 3 {

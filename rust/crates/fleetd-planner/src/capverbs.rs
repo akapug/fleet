@@ -8,7 +8,7 @@ use fleetd_store::settings::scoped::{BY_FAMILY, SCOPED_CAP};
 use fleetd_store::SettingsDuty;
 use serde_json::{json, Map, Value};
 
-pub const USAGE: &str = "capacity [board [--project P] [--all] [--json] | rules [--json] | \
+pub const USAGE: &str = "capacity [board [--seat NAME | --mine] [--project P] [--all] [--json] | rules [--json] | \
 probe [--dry] [--json] | lanes [--json] | standby [--json] [BATCH ROOT]... | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =
@@ -17,7 +17,7 @@ pub const STATED_USAGE: &str = "capacity stated [--json] | stated add --family F
 5h|daily|weekly|monthly --used PCT [--resets-at ISO | --resets-in \"16d 8h\"] [--seat S ...] [--source \
 owner|owner-paste|programmatic] [--read-at ISO] [--note T] | stated paste --family F --account A [--seat S ...] \
 [--read-at ISO] [--note T] [--text T] < console text";
-const WIDTH_RULE: &str = "the owner's rule, verbatim: \"i think as longas you see no 429s on your seat, you cna keep bumping \
+pub(crate) const WIDTH_RULE: &str = "the owner's rule, verbatim: \"i think as longas you see no 429s on your seat, you cna keep bumping \
 up\" — read YOUR seat's own line, never the key's AGGREGATE line over every seat and project";
 const AUTOROUTE: &str = "fleet capacity autoroute is consolidated into run-next: `fleet plan` prints \
 what to run next with the room each seat has, and the resident's hourly tick sends the project lead its top picks. \

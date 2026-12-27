@@ -182,6 +182,7 @@ pub(crate) fn vendor_cred_home(rec: &Map<String, Value>, culture: &Culture, open
     match vendor_cli_word(rec) {
         Some("agy") => effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".gemini")),
         Some("grok") => effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".grok")),
+        Some("codex") => launch_dir(rec, "CODEX_HOME").or_else(|| effective_home(rec, culture.user_home.as_deref()).map(|h| h.join(".codex"))),
         Some("opencode") => opencode.map(|h| h.data.clone()),
         // Devin keeps its login as `credentials.toml` in its data folder.
         Some("devin") => launch_dir(rec, "XDG_DATA_HOME")
@@ -248,6 +249,13 @@ impl Culture {
         guides.fault(&rec).map_or_else(|| Ok(guides.held(&rec)), Err)
     }
 
+    /// Whether a start writes this seat no guide, so that a relaunch brings none (fleetd_seats::guide `writes_none`).
+    pub(crate) fn writes_no_guide(&self, seat: &str, rec: &Map<String, Value>) -> bool {
+        let mut rec = rec.clone();
+        rec.entry("seat".to_owned()).or_insert_with(|| seat.into());
+        self.guides.as_ref().is_some_and(|guides| guides.writes_none(&rec))
+    }
+
     pub(crate) fn skills_home(&self, rec: &Map<String, Value>) -> Option<PathBuf> {
         let cli = vendor_cli_word(rec)?;
         let home = if cli == "agy" {
@@ -312,10 +320,10 @@ pub(crate) fn in_a_turn(state: Option<&str>) -> bool {
 pub(crate) fn eval_waiter(waiter: &WaiterState, rec: &Map<String, Value>, state: Option<&str>) -> Value {
     match waiter {
         WaiterState::Live(ids) if !ids.is_empty() => {
-            badge("green", format!("a waiter of this seat is running (pid {})", ids[0]))
+            badge("green", "a waiter of this seat is running")
         }
-        WaiterState::Unproven(pid, why) => {
-            badge("yellow", format!("a waiter of this seat (pid {pid}) could not be proven to wake it: {why}"))
+        WaiterState::Unproven(_, why) => {
+            badge("yellow", format!("a waiter of this seat could not be proven to wake it: {why}"))
         }
         WaiterState::Live(_) | WaiterState::None if fleetd_seats::recipe::hookless(str_opt(rec, "harness").unwrap_or(""), Some(rec)) => {
             badge("green", "only its pane wakes it: its rows are typed there, and no waiter is owed")
@@ -1103,7 +1111,7 @@ mod claude_json_held_tests {
     #[test]
     fn claude_json_names_holds_an_unsettled_file_by_stamp() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("fleet-demorb-claude-json-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-demosb-claude-json-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".claude.json");

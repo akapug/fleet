@@ -166,6 +166,7 @@ fn fmt_epoch_utc(epoch: i64) -> String {
 pub(crate) fn serve_review(
     store: &ChatStore, settings: &Settings, duty: &fleetd_seats::SeatsDuty,
     call: &fleetd_infra::duty::Call<'_>, args: &[String], rows: &crate::meld::review::ReadRows,
+    holds: &crate::meld::review::Holds,
 ) -> CliAnswer {
     let usage = format!("{SEATS_USAGE}\n{SEATS_FOR_USAGE}");
     if asks_help(args) {
@@ -184,7 +185,7 @@ pub(crate) fn serve_review(
     let Some(asked) = selector.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("--")) else {
         return CliAnswer::refuse(2, usage);
     };
-    crate::meld::review::view(store, settings, duty, call, asked, json, rows)
+    crate::meld::review::view(store, settings, duty, call, asked, json, (rows, holds))
 }
 
 /// Bare `fleet chat seats [--all] [--room R]`.
@@ -247,18 +248,24 @@ pub fn serve_seats(
     let mut hidden = 0usize;
     let empty_map = Map::new();
 
-    for seat in seat_names {
-        let row = rows.get(&seat).and_then(Value::as_object).unwrap_or(&empty_map);
-        if let Some(ref want_room) = room_filter {
+    let kept_names: Vec<String> = seat_names
+        .into_iter()
+        .filter(|seat| {
+            let Some(ref want_room) = room_filter else { return true };
+            let row = rows.get(seat).and_then(Value::as_object).unwrap_or(&empty_map);
             let hr = cell(row, "home_room");
-            if !hr.is_empty() && hr != *want_room {
-                continue;
-            }
-        }
-        let (state, reason) = match seats_side {
-            Some(side) => match side.seat_verdict(&seat) {
-                Ok(pair) => pair,
-                Err(why) => ("Unknown".to_owned(), why),
+            hr.is_empty() || hr == *want_room
+        })
+        .collect();
+    let mut verdicts = seats_side.map(|side| side.seat_verdict_pass(&kept_names));
+
+    for seat in kept_names {
+        let row = rows.get(&seat).and_then(Value::as_object).unwrap_or(&empty_map);
+        let (state, reason) = match verdicts.as_mut() {
+            Some(map) => match map.remove(&seat) {
+                Some(Ok(pair)) => pair,
+                Some(Err(why)) => ("Unknown".to_owned(), why),
+                None => ("Unknown".to_owned(), "seat verdict missing".to_owned()),
             },
             None => ("Unknown".to_owned(), "seat verdict unbound".to_owned()),
         };

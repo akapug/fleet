@@ -313,6 +313,22 @@ fn ttl_of(text: &str) -> Result<u64, Stop> {
     }
 }
 
+/// The ceiling on a wish (`work.claim_ttl_max_s`, 24 h by default): a `--ttl` longer than it is CUT to it and the
+/// claim's own note says so. Nothing is refused — a long wish is a seat asking for a long lane, and the answer that
+/// says what it was given is the whole cure (task/3167: the ceiling, not a nudge to the holder). A claim with no
+/// `--ttl` never comes here: it lives `work.lease_ttl_s` (4 h), which sits under the ceiling.
+fn ttl_capped(text: &str, max_s: u64, notes: &mut Vec<String>) -> Result<u64, Stop> {
+    let ttl = ttl_of(text)?;
+    if ttl <= max_s {
+        return Ok(ttl);
+    }
+    let until = crate::clock::iso((epoch_s(std::time::SystemTime::now()) + max_s as i64) as f64);
+    notes.push(format!(
+        "fab work: NOTE --ttl {text} is over the {max_s}s ceiling (work.claim_ttl_max_s), so it is cut to {max_s}s and this lease ends {until}; a longer lane needs the setting raised"
+    ));
+    Ok(max_s)
+}
+
 /// No work on a lane fits a shorter lease, so one is noted: a fact of the work, not of a machine, hence no setting.
 const SHORT_LEASE_S: u64 = 60;
 
@@ -471,7 +487,7 @@ fn claim(
         );
     }
     let ttl = match opts.get("--ttl") {
-        Some(text) => ttl_of(text)?,
+        Some(text) => ttl_capped(text, settings.claim_ttl_max_s, notes)?,
         None => settings.lease_ttl_s,
     };
     let root = root_of(&opts, cwd)?;
@@ -658,20 +674,23 @@ fn binding(
     session: Option<&str>,
 ) -> Option<String> {
     let word = |k: &str| grant.get(k).and_then(Value::as_str);
-    // The holder is asked FIRST, because it is the answer that decides whether the lease is asked at all:
+    let lease_ok = !lease.is_none_or(str::is_empty) && word("lease") == lease;
+    // The holder is asked FIRST, because it is the answer that decides whether a missing lease is allowed:
     // `fab work release LANE` works on the name alone when the seat releases its OWN lane, and never for
-    // another seat. The granting lease id was the one word standing between a seat and its own grant, and
-    // a seat cannot read it from its own room. A seat that does NOT hold the grant still needs the lease:
-    // there it is the only proof that such a seat was shown one, and without it the refusal would name the
-    // holder without ever having looked at what the caller presented.
+    // another seat. A seat that does NOT hold the grant still needs the lease first so the refusal does not
+    // name the holder without checking what the caller presented. When a lease id IS presented (e.g.
+    // `release --lease WRONG` or `give_back` rolling back a specific token), it must still match.
     if word("holder") != Some(seat) {
-        if lease.is_none_or(str::is_empty) || word("lease") != lease {
+        if !lease_ok {
             return Some("the granting lease id".into());
         }
         return Some(format!(
             "the holding seat ({})",
             word("holder").unwrap_or("None")
         ));
+    }
+    if lease.is_some() && !lease_ok {
+        return Some("the granting lease id".into());
     }
     match (word("session"), session) {
         (Some(held), Some(now)) if !held.is_empty() && held != now => {
@@ -1178,7 +1197,7 @@ fn claim_lane(
         return refused(format!("fab work claim: {} reads as the LANE, not a value for --part/--whole (both are booleans that take none); nothing claimed. Name the lane first: fab work claim <lane> --task task/N --part. A lane literally named {} is claimed with --task alone, no --part/--whole", repr(lane), repr(lane)), 2);
     }
     let ttl = match opts.get("--ttl") {
-        Some(text) => ttl_of(text)?,
+        Some(text) => ttl_capped(text, settings.claim_ttl_max_s, notes)?,
         None => settings.lease_ttl_s,
     };
     if (whole || part) && opts.get("--task").is_none() || whole && part {
@@ -1408,7 +1427,7 @@ fn claim_lane(
                         let mut blocking_by_tid: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
                         for (tid, other_lane) in candidates {
                             let still_blocking = blocking_by_tid.entry(tid.clone()).or_insert_with(|| {
-                                crate::resident::lanefill::blocking_lanes_for_row(&tasks.root, &g.rows, g.now, &tid, Some(seat), &mut cache)
+                                fleetd_infra::roomstatus::fresh(|| crate::resident::lanefill::blocking_lanes_for_row(&tasks.root, &g.rows, g.now, &tid, Some(seat), &mut cache))
                                     .into_iter()
                                     .map(|(l, _)| l)
                                     .collect()
@@ -1779,7 +1798,18 @@ fn release_lane(
         None => here()?,
     };
     let Some(lane) = lane.filter(|l| lane_ok(l) && pos.len() <= 2) else {
-        return refused(format!("{RELEASE_USAGE} (the lane infers only from inside its room; `fab work list` reprints your own lease id)"), 2);
+        let room = here().ok().flatten();
+        let wrong = if pos.len() > 2 {
+            format!("too many words: release takes one lane and got {}", pos.len())
+        } else if let Some(l) = pos.first().filter(|l| l.contains('/')) {
+            format!("{l:?} is not a lane name: the lane is the room's own name, without the branch's `lane/`")
+        } else if let Some(l) = pos.first() {
+            format!("{l:?} is not a lane name (letters, digits and . _ -, at most 64)")
+        } else {
+            "no lane named, and this folder is not a lane room".to_owned()
+        };
+        let works = room.map_or_else(|| "Name the lane: fab work release <lane> [--lease ID].".to_owned(), |h| format!("For this room: fab work release {h} [--lease ID]."));
+        return refused(format!("fab work release: {wrong}. {works}\n{RELEASE_USAGE} (the lane infers only from inside its room; `fab work list` reprints your own lease id)"), 2);
     };
     let (stale, gone, want, park) = (
         opts.contains_key("--stale"),
@@ -1903,7 +1933,11 @@ fn release_lane(
             lines.push(park_room(&git, &path, &lane)?);
         }
         let resident = held.get_or_insert_with(|| crate::board::Resident::new(settings));
-        landedness(resident, settings, &git, &root, &lane)
+        let doc = crate::workgc::land_doc_for(tasks.root());
+        let project = project_of_root(tasks.root(), &root);
+        let first = settings.land_record_first == "on";
+        let shadow = (!first).then(|| tasks.root().join(".state/land-record-shadow.jsonl"));
+        landedness(resident, settings, &git, &root, &lane, &doc, project.as_deref(), first, shadow.as_deref())
     };
     let landed = [crate::vcs::LANE_LANDED, crate::vcs::LANE_UNSTARTED].contains(&verdict.state);
     let tip = resolve_ref_fast(&git, &root, &format!("refs/heads/{branch}"));
@@ -2351,14 +2385,49 @@ fn park_room(git: &Git, path: &str, lane: &str) -> Result<String, Stop> {
     Ok(format!("fab work: parked WIP onto {}", onto.as_deref().unwrap_or("its HEAD")))
 }
 
-/// One lane's landedness, the board's judge over its kept answers (`vcs`); a checkout whose git directory does not read is
-/// UNKNOWN.
-fn landedness(resident: &mut crate::board::Resident, st: &Settings, git: &Git, root: &Path, lane: &str) -> crate::vcs::Verdict {
+fn project_of_root(state_root: &Path, root: &Path) -> Option<String> {
+    let root_text = root.to_str()?;
+    let doc: Value = fleetd_infra::fs::shared_target(&state_root.join("registry.json"))
+        .and_then(|p| fleetd_infra::fs::read_regular(&p))
+        .ok()
+        .and_then(|b| fleetd_infra::json::decode(&b).ok())?;
+    doc.get("projects")
+        .and_then(Value::as_object)
+        .and_then(|p| p.iter().find(|(_, r)| r.get("path").and_then(Value::as_str) == Some(root_text)).map(|(k, _)| k.clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn landedness(
+    resident: &mut crate::board::Resident,
+    st: &Settings,
+    git: &Git,
+    root: &Path,
+    lane: &str,
+    doc: &crate::workgc::LandDoc,
+    project: Option<&str>,
+    first: bool,
+    shadow: Option<&Path>,
+) -> crate::vcs::Verdict {
     let asked = std::collections::BTreeSet::from([lane.to_owned()]);
-    with_repo(resident, st, git, root, |repo| repo.lanes_landed(&asked, &crate::vcs::NoLandRows).remove(lane))
+    let verdict = with_repo(resident, st, git, root, |repo| repo.lanes_landed(&asked, doc, project, first, shadow).remove(lane))
         .ok()
         .flatten()
-        .unwrap_or(crate::vcs::Verdict { state: crate::vcs::LANE_UNKNOWN, proof: "landedness UNKNOWN".into() })
+        .unwrap_or(crate::vcs::Verdict { state: crate::vcs::LANE_UNKNOWN, proof: "landedness UNKNOWN".into() });
+    let record_unlanded = first
+        && resolve_ref_fast(git, root, &format!("refs/heads/lane/{lane}"))
+            .is_some_and(|tip| crate::vcs::record_word(doc, &tip, project) == crate::vcs::RecordWord::Unlanded);
+    if verdict.state == crate::vcs::LANE_UNLANDED && !record_unlanded {
+        let fetched = with_repo(resident, st, git, root, |repo| repo.fetch_trunk_once());
+        if matches!(fetched, Ok(Ok(()))) {
+            let asked = std::collections::BTreeSet::from([lane.to_owned()]);
+            if let Some(second) = with_repo(resident, st, git, root, |repo| repo.lanes_landed(&asked, doc, project, first, shadow).remove(lane)).ok().flatten() {
+                if second.state != crate::vcs::LANE_UNLANDED {
+                    return second;
+                }
+            }
+        }
+    }
+    verdict
 }
 
 #[allow(clippy::too_many_arguments)] // the release's request and the readings it already holds
@@ -2758,38 +2827,38 @@ mod tests {
             work_at(&crate::Tasks::open(&root), verb, &args, repo.to_str().unwrap(), &caller, &|| Ok(Default::default()), std::time::SystemTime::now())
                 .expect("the work door answers")
         };
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-14583-helper-count-agy-devin-1224"]).code, 0);
 
-        let second = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583"]);
+        let second = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14583"]);
         assert_ne!(second.code, 0, "second lane without --because must be refused");
         assert!(second.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", second.stderr());
         assert!(second.stderr().contains("task/24583"), "{}", second.stderr());
         assert!(second.stderr().contains("--because"), "{}", second.stderr());
-        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demodc-task-14583").exists());
+        assert!(!repo.with_file_name("proj-wt").join("helper-fleet-demofc-task-14583").exists());
 
-        assert_eq!(ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583", "--because", "   "]).code, 2);
+        assert_eq!(ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14583", "--because", "   "]).code, 2);
 
-        let sliced = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14583", "--because", "slice 2: docs"]);
+        let sliced = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14583", "--because", "slice 2: docs"]);
         assert_eq!(sliced.code, 0, "{}", sliced.stderr());
         assert!(sliced.stderr().contains("neon-14583-helper-count-agy-devin-1224"), "{}", sliced.stderr());
         assert!(sliced.stderr().contains("slice 2: docs"), "{}", sliced.stderr());
         let claims: Value = serde_json::from_slice(&std::fs::read(root.join("chat/.claims.json")).unwrap()).unwrap();
-        assert_eq!(claims["worktree:proj:helper-fleet-demodc-task-14583"]["because"], "slice 2: docs");
+        assert_eq!(claims["worktree:proj:helper-fleet-demofc-task-14583"]["because"], "slice 2: docs");
 
-        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
+        assert_eq!(ask("fleet-demojc-qwen-2", "claim", &["qwen2-14583-review"]).code, 0, "other seat allowed");
 
-        assert_eq!(ask("fleet-demodc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
-        let dup_task = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14582"]);
+        assert_eq!(ask("fleet-demofc", "claim", &["custom-slice", "--task", "task/24582"]).code, 0);
+        let dup_task = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14582"]);
         assert_ne!(dup_task.code, 0);
         assert!(dup_task.stderr().contains("custom-slice"), "{}", dup_task.stderr());
 
-        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["helper-fleet-demohc-qwen-2-task-14564"]).code, 0);
-        assert_eq!(ask("fleet-demohc-qwen-2", "claim", &["helper-fleet-demohc-qwen-2-task-14565"]).code, 0);
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-alpha-1224"]).code, 0);
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-beta-1224"]).code, 0);
+        assert_eq!(ask("fleet-demojc-qwen-2", "claim", &["helper-fleet-demojc-qwen-2-task-14564"]).code, 0);
+        assert_eq!(ask("fleet-demojc-qwen-2", "claim", &["helper-fleet-demojc-qwen-2-task-14565"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-alpha-1224"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-beta-1224"]).code, 0);
 
-        assert_eq!(ask("fleet-demodc", "release", &["custom-slice"]).code, 0);
-        assert_eq!(ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14582"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "release", &["custom-slice"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14582"]).code, 0);
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
@@ -2820,7 +2889,7 @@ mod tests {
             assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         };
 
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-14721-first"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-14721-first"]).code, 0);
         let room = repo.with_file_name("proj-wt").join("neon-14721-first");
         std::fs::write(room.join("done.txt"), b"done\n").unwrap();
         git_at_date(&room, &["add", "done.txt"]);
@@ -2828,22 +2897,22 @@ mod tests {
         git_at_date(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/neon-14721-first"]);
 
         // Follow-up helper lane for the same task must be admitted without --because.
-        let followup = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14721"]);
+        let followup = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14721"]);
         assert_eq!(followup.code, 0, "landed lane must not block follow-up claim: {}", followup.stderr());
 
         // A freshly cut lane with no commit yet must still block a second claim without --because.
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-14722-fresh"]).code, 0);
-        let blocked_fresh = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14722"]);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-14722-fresh"]).code, 0);
+        let blocked_fresh = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14722"]);
         assert_ne!(blocked_fresh.code, 0, "fresh lane without commits must still block duplicate claim");
         assert!(blocked_fresh.stderr().contains("neon-14722-fresh"), "{}", blocked_fresh.stderr());
 
         // An unlanded lane with a commit not on main must still block a second claim without --because.
-        assert_eq!(ask("fleet-demodc", "claim", &["neon-14723-wip"]).code, 0);
+        assert_eq!(ask("fleet-demofc", "claim", &["neon-14723-wip"]).code, 0);
         let wip_room = repo.with_file_name("proj-wt").join("neon-14723-wip");
         std::fs::write(wip_room.join("wip.txt"), b"wip\n").unwrap();
         git_at_date(&wip_room, &["add", "wip.txt"]);
         git_at_date(&wip_room, &["commit", "-q", "-m", "wip 14723"]);
-        let blocked_wip = ask("fleet-demodc", "claim", &["helper-fleet-demodc-task-14723"]);
+        let blocked_wip = ask("fleet-demofc", "claim", &["helper-fleet-demofc-task-14723"]);
         assert_ne!(blocked_wip.code, 0, "unlanded lane must still block duplicate claim");
         assert!(blocked_wip.stderr().contains("neon-14723-wip"), "{}", blocked_wip.stderr());
 
@@ -3191,6 +3260,35 @@ mod tests {
         assert!(err.contains("old lane, taken back"), "an old lane must print the taken-back line: {err}");
         assert!(err.contains("behind main"), "the line must say behind main: {err}");
         assert!(err.contains("commits not on main"), "the line must say commits not on main: {err}");
+    }
+
+    #[test]
+    fn the_release_judge_reads_the_land_record_over_git_when_a_tip_is_taken_out() {
+        let (root, repo) = estate("record-release");
+        assert_eq!(claim(&root, &repo).code, 0, "the lane claims");
+        let room = repo.with_file_name("proj-wt").join("lane-x");
+        std::fs::write(room.join("done.txt"), b"done\n").unwrap();
+        git_in(&room, &["add", "done.txt"]);
+        git_in(&room, &["commit", "-q", "-m", "done"]);
+        git_in(&repo, &["merge", "-q", "--no-ff", "--no-edit", "lane/lane-x"]);
+        let tip = git_in(&repo, &["rev-parse", "refs/heads/lane/lane-x"]).stdout;
+        let tip = std::str::from_utf8(&tip).unwrap().trim().to_owned();
+        let trunk = git_in(&repo, &["rev-parse", "main"]).stdout;
+        let trunk = std::str::from_utf8(&trunk).unwrap().trim().to_owned();
+        let settings = Settings::load(&root).expect("the estate reads its settings");
+        let git = Git { timeout: std::time::Duration::from_secs(60) };
+        let mut resident = crate::board::Resident::new(&settings);
+        let mut doc = crate::workgc::LandDoc::default();
+        doc.rows.insert(tip.clone(), serde_json::json!({"project": "proj", "lane": "lane/lane-x", "seat": "seat-me", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        assert_eq!(landedness(&mut resident, &settings, &git, &repo, "lane-x", &doc, Some("proj"), true, None).state, crate::vcs::LANE_LANDED, "the record holds the tip");
+        // Taken out while the tip is still an ancestor of main: git's ancestry alone would say landed.
+        assert!(git_in(&repo, &["merge-base", "--is-ancestor", &tip, "main"]).status.success(), "the tip must be an ancestor of main for this test");
+        doc.out.insert(tip.clone());
+        assert_eq!(landedness(&mut resident, &settings, &git, &repo, "lane-x", &doc, Some("proj"), true, None).state, crate::vcs::LANE_UNLANDED, "taken out reads not landed while the tip is still an ancestor");
+        // The same tip entered again: out cleared, the row stands.
+        doc.out.remove(&tip);
+        assert_eq!(landedness(&mut resident, &settings, &git, &repo, "lane-x", &doc, Some("proj"), true, None).state, crate::vcs::LANE_LANDED, "entered again reads landed");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 }
 
@@ -3555,4 +3653,35 @@ mod claim_occupancy_tests {
         assert!(crate::peek::index_issue(&g, &room).is_some(), "corrupt index must still fail closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn binding_checks_explicit_lease_for_holder_and_give_back() {
+        let mut grant = Grant::new();
+        grant.insert("holder".into(), json!("seat-me"));
+        grant.insert("lease".into(), json!("aaaa1111bbbb2222"));
+
+        // Holder without --lease succeeds; matching --lease succeeds; explicit wrong or empty --lease refuses
+        // (covers `release --lease WRONG` and `give_back` rolling back a stale token when holder holds a newer grant).
+        assert_eq!(binding(&grant, "seat-me", None, None), None);
+        assert_eq!(binding(&grant, "seat-me", Some("aaaa1111bbbb2222"), None), None);
+        assert_eq!(
+            binding(&grant, "seat-me", Some("0000000000000000"), None).as_deref(),
+            Some("the granting lease id")
+        );
+        assert_eq!(
+            binding(&grant, "seat-me", Some(""), None).as_deref(),
+            Some("the granting lease id")
+        );
+
+        // Non-holder always needs lease first, then holder refusal when lease matches.
+        assert_eq!(
+            binding(&grant, "seat-other", None, None).as_deref(),
+            Some("the granting lease id")
+        );
+        assert_eq!(
+            binding(&grant, "seat-other", Some("aaaa1111bbbb2222"), None).as_deref(),
+            Some("the holding seat (seat-me)")
+        );
+    }
+
 }

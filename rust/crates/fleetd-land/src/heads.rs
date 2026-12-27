@@ -55,6 +55,8 @@ struct CachedHeads {
     open: BTreeMap<ChangeId, Change>,
     head: Option<(u64, Oid)>,
     landed: u32,
+    /// Whether the log has ever recorded a flagged unread landing (a non-undo landing carrying dangers and marked unread).
+    had_flagged: bool,
     refused: u32,
     behind_beat: Option<String>,
     /// Since when the project's tests have been its own; a restart in between ends it not.
@@ -99,6 +101,7 @@ impl Default for CachedHeads {
             open: BTreeMap::new(),
             head: None,
             landed: 0,
+            had_flagged: false,
             refused: 0,
             behind_beat: None,
             own_since: None,
@@ -136,9 +139,14 @@ struct WatchHeads {
     silent: watch::SilentState,
     last_at_ms: Option<u64>,
     lands: crate::lands::Lands,
+    /// Non-undo landing count (`lands.landed.len()`) right after each landed commit (undo commits included).
+    landed_pos: HashMap<Oid, usize>,
     first_at_ms: Option<u64>,
     quiet: Vec<(u64, u64)>,
     behind_round: Option<(u64, behind::Tally, Ended)>,
+    behind_due_streak: u64,
+    behind_wait: Option<String>,
+    behind_own: bool,
     lints: crate::lints::Lints,
     now: crate::answered::Now,
     left: watch::LeftState,
@@ -162,9 +170,13 @@ impl Default for WatchHeads {
             silent: watch::SilentState::default(),
             last_at_ms: None,
             lands: crate::lands::Lands::default(),
+            landed_pos: HashMap::new(),
             first_at_ms: None,
             quiet: Vec::new(),
             behind_round: None,
+            behind_due_streak: 0,
+            behind_wait: None,
+            behind_own: false,
             lints: crate::lints::Lints::default(),
             now: crate::answered::Now::default(),
             left: watch::LeftState::default(),
@@ -202,10 +214,26 @@ impl WatchHeads {
             }
         }
         self.last_at_ms = Some(entry.at_ms);
-        if let Event::Beat { part, did, ended: Some(ended), .. } = &entry.event {
+        if let Event::Beat { part, did, ended, .. } = &entry.event {
             if part == behind::PART {
-                if let Some(t) = behind::tally(did) {
-                    self.behind_round = Some((entry.at_ms, t, *ended));
+                if did == behind::OWN || did == behind::OWN_BEFORE {
+                    self.behind_own = true;
+                } else if !did.starts_with("begins") {
+                    self.behind_own = false;
+                }
+                if let Some(ended) = ended {
+                    if let Some(t) = behind::tally(did) {
+                        // A round that was cut continues the streak: it answered fewer tests than it asked.
+                        // `due` is not that: a round that answered all it asked can still hold `due` tests (reds
+                        // waiting for their green, what became due meanwhile), and saying "time limit" there is false.
+                        self.behind_due_streak = if ended.answered < ended.asked { self.behind_due_streak.saturating_add(1) } else { 0 };
+                        self.behind_round = Some((entry.at_ms, t, *ended));
+                    }
+                }
+                if did.starts_with(behind::WAIT) {
+                    self.behind_wait = Some(did.clone());
+                } else {
+                    self.behind_wait = None;
                 }
             }
         }
@@ -221,6 +249,9 @@ impl WatchHeads {
         self.still.take(&entry);
         self.reds.read_deferred(one);
         self.lands.take(entry.clone());
+        if let Event::Landed(l) = &entry.event {
+            self.landed_pos.insert(l.place.commit.clone(), self.lands.landed.len());
+        }
         let asked_at_ms = match &entry.event {
             Event::Landed(l) if l.undoes.is_none() => self
                 .lands
@@ -238,6 +269,17 @@ impl WatchHeads {
         self.silent.take(&entry);
     }
 
+    fn round_lag(&self) -> RoundLag {
+        let total = self.lands.landed.len();
+        let (since, pos) = match &self.behind_round {
+            Some((_, tally, _)) => (Some(tally.head.clone()), self.landed_pos.get(&tally.head).copied().unwrap_or(0)),
+            None => (None, 0),
+        };
+        let landings = total.saturating_sub(pos);
+        let first_untested_ms = (landings > 0).then(|| self.lands.landed[pos].at_ms);
+        RoundLag { since, landings, first_untested_ms, own_tests: self.behind_own }
+    }
+
     fn approx_bytes(&self) -> u64 {
         std::mem::size_of::<Self>() as u64
             + self.catalog.approx_bytes()
@@ -246,11 +288,13 @@ impl WatchHeads {
             + self.silent.approx_bytes()
             + self.reds.approx_bytes()
             + self.lands.approx_bytes()
+            + (self.landed_pos.capacity() * std::mem::size_of::<(Oid, usize)>()) as u64
             + (self.quiet.capacity() * std::mem::size_of::<(u64, u64)>()) as u64
             + self.lints.approx_bytes()
             + self.now.approx_bytes()
             + self.left.approx_bytes()
             + (self.past_pushes.capacity() * std::mem::size_of::<PastPush>()) as u64
+            + self.behind_wait.as_ref().map_or(0, |s| s.capacity() as u64)
             + self.speed.approx_bytes()
     }
 }
@@ -287,9 +331,9 @@ impl CachedHeads {
         self.scans.read(one);
         self.pace.take(&entry);
         let in_lifecycle = matches!(
-            entry.event,
+            &entry.event,
             Event::Asked(_) | Event::Landed(_) | Event::Refused { .. } | Event::TakenOut { .. } | Event::Through { .. }
-        );
+        ) || matches!(&entry.event, Event::ReadAfter { fix, why, .. } if fix.is_some() || !why.trim().is_empty());
         if in_lifecycle {
             self.lifecycle.push(entry.clone());
         }
@@ -314,6 +358,9 @@ impl CachedHeads {
         match &entry.event {
             Event::Landed(l) => {
                 self.landed += 1;
+                if l.undoes.is_none() && l.unread && !l.touched.dangers.is_empty() {
+                    self.had_flagged = true;
+                }
                 self.head = Some((entry.seq, l.place.commit.clone()));
                 if self.seen.insert(l.place.commit.clone()) {
                     self.order.push(l.place.commit.clone());
@@ -388,7 +435,9 @@ impl CachedHeads {
         out.extend(self.builds.note(now_ms, Default::default()));
         out.extend(self.still.lines(now_ms));
         out.extend(late_from(&self.bad, &self.reds, now_ms));
-        out.push(crate::unread_book::last(log, now_ms));
+        if self.had_flagged || crate::unread_book::of(log).is_file() {
+            out.push(crate::unread_book::last(log, now_ms));
+        }
         out.extend(self.names.say());
         let own_tests = kept.map_or_else(|| self.behind_beat.as_deref() == Some(behind::OWN), |k| k.project.tests_behind == TestsBehind::Own);
         if own_tests {
@@ -404,6 +453,12 @@ impl CachedHeads {
                 .as_deref()
                 .filter(|did| did.starts_with(behind::NO_ROUND))
                 .map(|did| format!("RED the tests behind stand still: {did}")),
+        );
+        out.extend(
+            self.behind_beat
+                .as_deref()
+                .filter(|did| did.starts_with(behind::WAIT))
+                .map(str::to_owned),
         );
         let [asked, red, silent] = self.proofs_again;
         if asked > 0 {
@@ -437,7 +492,7 @@ impl CachedHeads {
         for red in self.reds.open() {
             let green = red.last_green.as_ref().map_or("never", short);
             let suspects: Vec<&str> = red.suspects.iter().map(|c| c.0.as_str()).collect();
-            let ended = hunted(red.ended.map(|(end, _)| end), red.guilty.is_some());
+            let ended = hunted(red.ended.map(|(end, _)| end), red.guilty.is_some(), red.kept_by.as_deref());
             let again = causeless.get(&red.test).map_or_else(String::new, |n| format!(", red without a cause found {n} times within a day"));
             out.push(format!("RED {}: last green {green}, first red {}, suspects {}, {ended}{again}", red.test, short(&red.first_red), suspects.join(" ")));
         }
@@ -714,6 +769,18 @@ pub struct Shown {
     pub shaky: Vec<(TestId, Oid, u64)>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoundLag {
+    /// Commit of the last ended whole round (`None` when no whole round has ended yet).
+    pub since: Option<Oid>,
+    /// Non-undo landings on main after `since` (all non-undo landings when `since` is `None` or predates the log).
+    pub landings: usize,
+    /// Timestamp (`at_ms`) of the first non-undo landing after `since`, when `landings > 0`.
+    pub first_untested_ms: Option<u64>,
+    /// True when the project runs its own tests (`behind::OWN` / `behind::OWN_BEFORE`), so the engine runs no rounds.
+    pub own_tests: bool,
+}
+
 /// Full watch state of one landing log, as land-watch holds it between looks.
 #[derive(Debug, Default)]
 pub struct WatchShown {
@@ -729,6 +796,9 @@ pub struct WatchShown {
     pub head_commit: Option<Oid>,
     pub head_stand: Option<crate::answered::Stand>,
     pub round: Option<(u64, behind::Tally, Ended)>,
+    pub round_due_streak: u64,
+    pub round_lag: RoundLag,
+    pub behind_wait: Option<String>,
     pub strange: Option<String>,
     pub left: Vec<(u64, Change, Refusal)>,
     pub speed: crate::speed::SpeedSamples,
@@ -773,6 +843,9 @@ pub fn show_watch(
                 shown.head_commit = state.now.commit().cloned();
                 shown.head_stand = state.now.stand();
                 shown.round = state.behind_round.clone();
+                shown.round_due_streak = state.behind_due_streak;
+                shown.round_lag = state.round_lag();
+                shown.behind_wait = state.behind_wait.clone();
                 shown.strange = log::say(&state.passed);
                 shown.speed = state.speed.snapshot();
                 shown.generation = state.generation;
@@ -859,6 +932,8 @@ fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
         undoes: l.undoes,
         unread: l.unread,
         none_owed: None,
+        reader_ms: 0,
+        lines: None,
     };
     Ok((seq, Some(Entry::new(seq, at_ms, Event::Landed(landed)))))
 }
@@ -1007,19 +1082,27 @@ impl Reds {
             self.clocks.read_deferred(std::slice::from_ref(e));
             match &e.event {
                 Event::Hunted { test, first_red, end, guilty, why } => {
-                    // Green once and still open is not over.
-                    if *end == Ending::Cured && guilty.is_none() && why.as_deref().is_some_and(|w| w.starts_with(GREEN_ON)) && self.clocks.of(test).is_none_or(|c| c.first_red().is_none()) {
-                        self.passed_alone(test, why.as_deref().and_then(|w| w.strip_prefix(GREEN_ON)), e.at_ms);
-                    }
                     let of = (test.clone(), first_red.clone());
-                    self.ends.insert(of.clone(), (*end, e.at_ms));
-                    match why {
-                        Some(why) => drop(self.kept_by.insert(of.clone(), why.clone())),
-                        None => drop(self.kept_by.remove(&of)),
+                    let took_out = self.ends.get(&of).is_some_and(|(prev, _)| *prev == Ending::TookOut)
+                        || self.failed.get(test).is_some_and(|cs| cs.iter().any(|c| self.ends.get(&(test.clone(), c.clone())).is_some_and(|(prev, _)| *prev == Ending::TookOut)));
+                    // Green once and still open is not over; a red already taken out is not without a cause.
+                    if *end == Ending::Cured && guilty.is_none() && why.as_deref().is_some_and(|w| w.starts_with(GREEN_ON)) && self.clocks.of(test).is_none_or(|c| c.first_red().is_none()) {
+                        if took_out {
+                            self.failed.remove(test);
+                        } else {
+                            self.passed_alone(test, why.as_deref().and_then(|w| w.strip_prefix(GREEN_ON)), e.at_ms);
+                        }
                     }
-                    match guilty {
-                        Some(change) => drop(self.guilty.insert(of, change.clone())),
-                        None => drop(self.guilty.remove(&of)),
+                    if !(took_out && *end == Ending::Cured) {
+                        self.ends.insert(of.clone(), (*end, e.at_ms));
+                        match why {
+                            Some(why) => drop(self.kept_by.insert(of.clone(), why.clone())),
+                            None => drop(self.kept_by.remove(&of)),
+                        }
+                        match guilty {
+                            Some(change) => drop(self.guilty.insert(of, change.clone())),
+                            None => drop(self.guilty.remove(&of)),
+                        }
                     }
                 }
                 Event::Shaky { test, commit } => drop(self.ends.entry((test.clone(), commit.clone())).or_insert((Ending::Unsteady, e.at_ms))),
@@ -1065,7 +1148,7 @@ impl Reds {
     fn passed_alone(&mut self, test: &TestId, on: Option<&str>, at_ms: u64) {
         let failed = self.failed.remove(test).unwrap_or_default();
         let at = |commit: &str| self.landed.iter().position(|(_, c, _)| c.as_str() == commit);
-        let green = on.and_then(|words| words.split_whitespace().next()).and_then(at);
+        let green = on.and_then(|words| words.split(|c: char| !c.is_ascii_hexdigit()).next()).and_then(at);
         let red = failed.iter().filter_map(|c| at(c.as_str())).max();
         match (red, green) {
             (Some(red), Some(green)) if green > red => {
@@ -1179,10 +1262,19 @@ impl Reds {
     }
 }
 
-/// The one line a red's own job says is wrong, its numbers folded so two reds of one cause read as one. None: its words are
-/// not to be had there, or they name no single cause. `green`: what [greens] has of that test.
-pub fn red_says(words: &str, green: &Green, test: &TestId) -> Option<String> {
-    crate::said::common(crate::said::reasons(words, green, test)).map(|reason| reason.line)
+/// What a red's own job says is wrong: the folded `line` people read, and (for a panicked `left == right`) the words
+/// that stand on one side only so naming suspects can rank them first without changing `line`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedWords {
+    pub line: String,
+    pub diff: BTreeSet<String>,
+}
+
+/// What a red's own job says is wrong: its folded human `line` (numbers folded so two reds of one cause read as one)
+/// and, for a panicked `left == right`, the words that stand on one side only. None: its words are not to be had there,
+/// or they name no single cause. `green`: what [greens] has of that test.
+pub fn red_says(words: &str, green: &Green, test: &TestId) -> Option<RedWords> {
+    crate::said::common(crate::said::reasons(words, green, test)).map(|reason| RedWords { line: reason.line, diff: reason.diff })
 }
 
 /// What each of these tests' newest job printed in which the test passed and nothing failed: what is said there is said when
@@ -1225,17 +1317,24 @@ pub fn greens(rows: &[Entry], tests: &BTreeSet<TestId>, words: &dyn Fn(&Proof) -
 }
 
 /// Up to `few` of these landed changes whose files the folded failure `line` names, the likeliest by the names their changed
-/// lines share with it: the ones whose paths it names first, then by rarest shared name. Indexes into `suspects`.
-pub fn named_by(line: &str, suspects: &[&Landed], trees: &dyn crate::take_out::Trees, few: usize) -> Vec<usize> {
-    use crate::said::{faults, likeliest, names, names_a_file_of};
+/// lines share with it: the ones whose paths it names first, then `first` (the words that differ between `left` and `right`
+/// of a panicked equality assert) ahead of the words of `line`, by rarest shared name. Indexes into `suspects`.
+pub fn named_by(
+    line: &str,
+    first: &BTreeSet<String>,
+    suspects: &[&Landed],
+    trees: &dyn crate::take_out::Trees,
+    few: usize,
+) -> Vec<usize> {
+    use crate::said::{likeliest_first, names_a_file_of, naming_words};
     let all: Vec<usize> = (0..suspects.len()).collect();
     let (touch, rest): (Vec<usize>, Vec<usize>) = all.into_iter().partition(|&n| names_a_file_of(line, &suspects[n].touched.paths));
-    let said = names(&faults(line));
+    let said = naming_words(line);
     let lines = |n: usize| trees.lines(suspects[n]);
     if touch.is_empty() {
-        likeliest(&said, rest.into_iter().map(|n| (n, lines(n))), few, false)
+        likeliest_first(first, &said, rest.into_iter().map(|n| (n, lines(n))), few, false)
     } else {
-        likeliest(&said, touch.into_iter().map(|n| (n, lines(n))), few, true)
+        likeliest_first(first, &said, touch.into_iter().map(|n| (n, lines(n))), few, true)
     }
 }
 
@@ -1249,9 +1348,10 @@ pub fn moved_file(line: &str, test: &TestId, l: &Landed) -> Option<String> {
 }
 
 /// The test's own file among these paths: a file that looks like a test's under the folder its program names (`./dir` or
-/// `dir/sub`, wherever the part keeps it), or the file a bare program names (`tests/<program>.rs`).
-fn own_file(test: &TestId, paths: &std::collections::BTreeSet<String>) -> Option<String> {
-    let [_, program, _]: [String; 3] = test.clone().into();
+/// `dir/sub`, wherever the part keeps it), the file a program names (`tests/<program>.rs`, or the program is its path), or
+/// one in the test's part that its name has as a word (a suite of many files: `suite` with `console_listeners::...`).
+pub(crate) fn own_file(test: &TestId, paths: &std::collections::BTreeSet<String>) -> Option<String> {
+    let [part, program, test_name]: [String; 3] = test.clone().into();
     let prog = program.trim_start_matches("./");
     let testish = |p: &str| {
         p.rsplit('/').next().is_some_and(|n| n.contains("_test") || n.starts_with("test") || n.contains(".test.")) || p.split('/').any(|at| at == "tests")
@@ -1260,7 +1360,10 @@ fn own_file(test: &TestId, paths: &std::collections::BTreeSet<String>) -> Option
         .iter()
         .find(|p| {
             let name = p.rsplit('/').next().unwrap_or(p);
-            (prog.contains('/') && (p.starts_with(&format!("{prog}/")) || p.contains(&format!("/{prog}/"))) && testish(p))
+            let stem = crate::choose::stem(p);
+            p.as_str() == prog
+                || (!["mod", "lib", "main"].contains(&stem) && crate::choose::stands_in(p, &part) && crate::choose::name_words(&test_name).any(|w| w == stem))
+                || (prog.contains('/') && (p.starts_with(&format!("{prog}/")) || p.contains(&format!("/{prog}/"))) && testish(p))
                 || (!prog.contains('/') && prog.len() > 2 && (name == prog || name.split('.').next() == Some(prog)))
         })
         .cloned()
@@ -1323,8 +1426,9 @@ fn late_from(bad: &Bad, reds: &Reds, now_ms: u64) -> Vec<String> {
     let named = bad.named().iter().map(|(change, (by, since_ms, why))| (*since_ms, format!("{} was named to go out by {by} {} min ago and is on main: {why}", change.0, age(*since_ms))));
     let reds = reds.open().into_iter().filter(|r| !matches!(r.ended, Some((Ending::Unsteady, _)))).map(|r| {
         let named = r.guilty.is_some();
+        let why = hunted(r.ended.map(|(end, _)| end), named, r.kept_by.as_deref());
         let kept = [r.guilty.map(|c| c.0), r.kept_by].into_iter().flatten().map(|s| format!(": {s}")).collect::<String>();
-        (r.since_ms, format!("{} is red on main for {} min since {}, {}{kept}", r.test, age(r.since_ms), short(&r.first_red), hunted(r.ended.map(|(end, _)| end), named)))
+        (r.since_ms, format!("{} is red on main for {} min since {}, {why}{kept}", r.test, age(r.since_ms), short(&r.first_red)))
     });
     let told = |mut all: Vec<(u64, String)>, what: &str| {
         all.retain(|(since_ms, _)| owed(*since_ms));
@@ -1336,13 +1440,16 @@ fn late_from(bad: &Bad, reds: &Reds, now_ms: u64) -> Vec<String> {
     [told(named.collect(), "named ones"), told(reds.collect(), "reds")].concat()
 }
 
-pub fn hunted(end: Option<Ending>, named: bool) -> &'static str {
+pub fn hunted(end: Option<Ending>, named: bool, why: Option<&str>) -> &'static str {
     match end {
         None => "still hunted",
         Some(Ending::TookOut) => "a change went out for it",
         Some(Ending::Cured) => "it passed again when it was hunted",
         Some(Ending::Unsteady) => "shaky: red and green on one head, nobody is accused",
         Some(Ending::NoChange) => "a true red, and no change turns it green",
+        Some(Ending::Held) if crate::take_out::engine_still_proving(Ending::Held, why) => {
+            "the engine is still proving it and takes it out by itself if it is proven"
+        }
         Some(Ending::Held) if !named => "another red hides whose change it is, and nobody is named: a person looks",
         Some(Ending::Held) => "its change is known and stays on main: its author and the lead decide",
         Some(Ending::NoAnswer) => "the last hunt got no answer",
@@ -1374,18 +1481,7 @@ mod tests {
         };
         let test_id = TestId::try_from(["part".into(), "prog".into(), "unit".into()]).unwrap();
         let write_land = |f: &mut std::fs::File, seq: u64, at_ms: u64, lane: &str, commit: &str, parent: &str| {
-            let e = Entry::new(seq, at_ms, Event::Landed(Landed {
-                change: ChangeId(lane.into()),
-                author: "seat-a".into(),
-                place: place(commit, parent),
-                touched: Touched::default(),
-                chosen: Vec::new(),
-                asked_at_ms: at_ms - 500,
-                waited: Vec::new(),
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            }));
+            let e = Entry::new(seq, at_ms, Event::Landed(Landed { chosen: Vec::new(), waited: Vec::new(), ..Landed::plain(ChangeId(lane.into()), "seat-a".into(), place(commit, parent), at_ms - 500) }));
             writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
         };
         let write_ans = |f: &mut std::fs::File, seq: u64, at_ms: u64, commit: &str, parent: &str, answer: Answer| {
@@ -1463,7 +1559,7 @@ mod tests {
     // danger: false-green: verdicts() and main_snapshot() miss a head turning judged when its passing tests arrive in PassedBatch
     #[test]
     fn verdicts_and_main_snapshot_advance_on_passed_batch_in_mixed_log() {
-        use crate::kinds::{ChangeId, Landed, Place, Touched};
+        use crate::kinds::{ChangeId, Landed, Place};
         use crate::log::{Log, PassedBatch, PassedTest, Rows};
         use std::io::Write;
 
@@ -1487,7 +1583,7 @@ mod tests {
             let mut f = std::fs::File::create(&log_path).unwrap();
             let seed = [
                 Entry::new(1, 1000, Event::Listed { place: place(c1, c0), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 1001, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place(c1, c0), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 900, waited: vec![], undoes: None, unread: false, none_owed: None })),
+                Entry::new(2, 1001, Event::Landed(Landed { chosen: vec![t1.clone()], ..Landed::plain(ChangeId("lane/legacy".into()), "a".into(), place(c1, c0), 900) })),
                 Entry::new(3, 1002, Event::Answered(Proof { check: Check::Test(t1.clone()), place: place(c1, c0), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j1".into(), started_ms: 1001, ended_ms: 1002, core_ms: 10 })),
             ];
             for e in &seed {
@@ -1501,7 +1597,7 @@ mod tests {
             log.append_all(
                 2000,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place(c2, c1), touched: Touched::default(), chosen: vec![t1.clone(), t2.clone()], asked_at_ms: 1900, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed { chosen: vec![t1.clone(), t2.clone()], ..Landed::plain(ChangeId("lane/compact".into()), "b".into(), place(c2, c1), 1900) }),
                     Event::PassedBatch(PassedBatch {
                         place: place(c2, c1),
                         runner: "box".into(),
@@ -1563,25 +1659,15 @@ mod tests {
         )
         .unwrap();
         let words = "crate: fleetd-front\n---- refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts stdout ----\n\nthread 'refusals_teach_live_commands::every_command_a_commit_refusal_teaches_is_one_its_verb_accepts' (17118) panicked at crates/fleetd-front/tests/refusals_teach_live_commands.rs:194:5:\na refusal teaches a command its verb refuses:\n/tmp/fab-sccache/src/rust/crates/fleetd-front/../../../rust/crates/fleetd-gates/src/commitguard/hooks.rs: `fab work install-guard --apply here, then $fab_way`: exit Some(2): fab work install-guard: here, is not a word of this verb, REFUSED rather than dropped\n\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n\ntest result: FAILED. 13 passed; 1 failed\n";
-        let line = red_says(words, &Green::default(), &test).expect("the red says its line");
+        let said = red_says(words, &Green::default(), &test).expect("the red says its line");
+        let line = said.line;
         assert!(line.contains("a refusal teaches a command its verb refuses:") && line.contains("commitguard/hooks.rs"), "{line}");
         assert!(line.chars().count() <= crate::said::MAX_LINE_CHARS, "{line}");
         // Six suspects landed since the last green; only one touched the file the line below names, and every diff
         // says words of the heading, so the heading alone cannot pick one.
         let oid = |n: u8| Oid::try_from(format!("{n:02x}").repeat(20)).unwrap();
         let parent = Oid::try_from("a".repeat(40)).unwrap();
-        let suspect = |lane: &str, n: u8, path: &str| Landed {
-            change: ChangeId(lane.into()),
-            author: "seat".into(),
-            place: Place { commit: oid(n), tree: oid(n), parent: parent.clone() },
-            touched: Touched { paths: BTreeSet::from([path.to_owned()]), ..Touched::default() },
-            chosen: vec![],
-            asked_at_ms: 0,
-            waited: vec![],
-            undoes: None,
-            unread: false,
-            none_owed: None,
-        };
+        let suspect = |lane: &str, n: u8, path: &str| Landed { touched: Touched { paths: BTreeSet::from([path.to_owned()]), ..Touched::default() }, ..Landed::plain(ChangeId(lane.into()), "seat".into(), Place { commit: oid(n), tree: oid(n), parent: parent.clone() }, 0) };
         let suspects = vec![
             suspect("lane/one", 1, "rust/crates/fleetd-land/src/one.rs"),
             suspect("lane/two", 2, "rust/crates/fleetd-land/src/two.rs"),
@@ -1597,7 +1683,26 @@ mod tests {
         diffs.insert("lane/hooks".into(), "+ // install-guard teaches its verb the words it refuses\n".to_owned());
         let trees = Lines(diffs);
         let refs: Vec<&Landed> = suspects.iter().collect();
-        assert_eq!(named_by(&line, &refs, &trees, 6), vec![3], "{line}");
+        assert_eq!(named_by(&line, &said.diff, &refs, &trees, 6), vec![3], "{line}");
+
+        let notary_test = TestId::try_from(["fleetd-front".to_owned(), "suite".to_owned(), "notary::status_and_digest".to_owned()]).unwrap();
+        let notary_words = "thread 'notary::status_and_digest' (281821) panicked at crates/fleetd-front/tests/notary.rs:657:9:\nassertion `left == right` failed: status_clean_json\n  left: [\"{\\\"seat\\\": \\\"seat-a\\\", \\\"standing_gap\\\": null}\"]\n right: [\"{\\\"seat\\\": \\\"seat-a\\\"}\"]\nnote: run with `RUST_BACKTRACE=1`\n";
+        let rw = red_says(notary_words, &Green::default(), &notary_test).expect("notary red_says");
+        assert_eq!(rw.line, "assertion `left == right` failed: status_clean_json");
+        let n_suspects = [
+            suspect("lane/stop-by-hand", 1, "rust/crates/fleetd-seats/src/stop.rs"),
+            suspect("lane/owed-ask", 2, "rust/crates/fleetd-land/src/ask.rs"),
+            suspect("lane/helper-notary", 3, "rust/crates/fleetd-front/src/notary.rs"),
+            suspect("lane/red-sign", 4, "rust/crates/fleetd-console/src/sign.rs"),
+        ];
+        let n_trees = Lines(BTreeMap::from([
+            ("lane/stop-by-hand".into(), "+// assertion right failed\n".to_owned()),
+            ("lane/owed-ask".into(), "+// unrelated\n".to_owned()),
+            ("lane/helper-notary".into(), "+pub standing_gap: Option<u64>,\n".to_owned()),
+            ("lane/red-sign".into(), "+// left failed\n".to_owned()),
+        ]));
+        let n_refs: Vec<&Landed> = n_suspects.iter().collect();
+        assert_eq!(named_by(&rw.line, &rw.diff, &n_refs, &n_trees, 6), vec![2]);
     }
 
     /// danger: false-green: a deploy script that takes this sha as proven would ship a head whose
@@ -1607,7 +1712,7 @@ mod tests {
     /// head whose round ended red is never named.
     #[test]
     fn whole_green_names_the_newest_head_whose_last_round_stood_clean() {
-        use crate::kinds::{ChangeId, Landed, Place, Touched};
+        use crate::kinds::{ChangeId, Landed, Place};
         use std::io::Write as _;
 
         let dir = std::env::temp_dir().join(format!("g5-heads-whole-{}", std::process::id()));
@@ -1620,18 +1725,7 @@ mod tests {
         let tree = oid("e".repeat(40));
         let place = |commit: &Oid, parent: &Oid| Place { commit: commit.clone(), tree: tree.clone(), parent: parent.clone() };
         let land = |seq: u64, at: u64, commit: &Oid, parent: &Oid| {
-            Entry::new(seq, at, Event::Landed(Landed {
-                change: ChangeId(format!("lane/{}", &commit.as_str()[..8])),
-                author: "a".into(),
-                place: place(commit, parent),
-                touched: Touched::default(),
-                chosen: vec![],
-                asked_at_ms: at - 1,
-                waited: vec![],
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            }))
+            Entry::new(seq, at, Event::Landed(Landed::plain(ChangeId(format!("lane/{}", &commit.as_str()[..8])), "a".into(), place(commit, parent), at - 1)))
         };
         let beat = |seq: u64, at: u64, did: String| {
             Entry::new(seq, at, Event::Beat { part: "behind".into(), round: seq, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) })
@@ -1721,18 +1815,7 @@ mod tests {
                 request: None,
                 read_first: false,
             }));
-            let landed = Entry::new(2, now_ms + 1000, Event::Landed(Landed {
-                change: ChangeId("lane/shared-one".into()),
-                author: "alice".into(),
-                place: Place { commit: c1, tree: t1, parent: base },
-                touched: Touched::default(),
-                chosen: vec![],
-                asked_at_ms: now_ms,
-                waited: vec![],
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            }));
+            let landed = Entry::new(2, now_ms + 1000, Event::Landed(Landed::plain(ChangeId("lane/shared-one".into()), "alice".into(), Place { commit: c1, tree: t1, parent: base }, now_ms)));
             writeln!(f, "{}", serde_json::to_string(&ask).unwrap()).unwrap();
             writeln!(f, "{}", serde_json::to_string(&landed).unwrap()).unwrap();
             let pad = "p".repeat(1024);
@@ -1879,6 +1962,53 @@ mod tests {
         let mut reds = Reds::default();
         reds.read(&log::Log::after(&log, 0, usize::MAX).unwrap());
         assert_eq!(reds.causeless(2).len(), 1);
+
+        let (dir, path) = scratch("heads-15537");
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let pl = |c: char, p: char| crate::kinds::Place { commit: oid(c), tree: oid(c), parent: oid(p) };
+        let tid = |n: &str| TestId::try_from(["demo", "tests", n].map(String::from)).unwrap();
+        let put = |log: &log::Rows, at: u64, ev: Event| log::Log::append(log, at, ev).unwrap();
+        let land = |id: &str, c: char, p: char, undoes: Option<&str>, unread: bool, dangers: BTreeSet<crate::kinds::Danger>| Event::Landed(Landed { touched: crate::kinds::Touched { dangers, ..Default::default() }, undoes: undoes.map(|u| ChangeId(u.into())), unread, ..Landed::plain(ChangeId(id.into()), "ann".into(), pl(c, p), 1) });
+        let ans = |t: &TestId, c: char, p: char, answer: Answer, at: u64| Event::Answered(Proof {
+            check: Check::Test(t.clone()), place: pl(c, p), answer, inputs: None, runner: "local".into(), job: format!("j{at}"), started_ms: at, ended_ms: at, core_ms: 1,
+        });
+        let (log, t_out, t_cure, t_flk) = (log::Rows::open(&path).unwrap(), tid("all"), tid("cured"), tid("flake"));
+        put(&log, 10, land("init", '1', '1', None, false, BTreeSet::new()));
+        put(&log, 11, Event::Listed { place: pl('1', '1'), reads: vec![(t_out.clone(), None), (t_cure.clone(), None), (t_flk.clone(), None)], guards: vec![], gone: vec![] });
+        for t in [&t_out, &t_cure, &t_flk] { put(&log, 12, ans(t, '1', '1', Answer::Passed, 12)); }
+        let s0 = say(&path, 20).unwrap();
+        assert!(!s0.iter().any(|l| l.contains("RED: what is unread was never counted")), "{s0:?}");
+
+        put(&log, 30, land("break-tax", '2', '1', None, false, BTreeSet::new()));
+        put(&log, 31, ans(&t_out, '2', '1', Answer::Failed, 31));
+        put(&log, 32, Event::Hunted { test: t_out.clone(), first_red: oid('2'), end: Ending::Held, guilty: Some(ChangeId("break-tax".into())), why: Some("red at one time only, it is asked again. The test says: FAIL".into()) });
+        put(&log, 33, ans(&t_cure, '2', '1', Answer::Failed, 33));
+        put(&log, 34, Event::Hunted { test: t_cure.clone(), first_red: oid('2'), end: Ending::Held, guilty: Some(ChangeId("break-tax".into())), why: Some("main does not build without it: x".into()) });
+        let s1 = say(&path, 40).unwrap();
+        let r_out = s1.iter().find(|l| l.starts_with("RED demo tests all:")).unwrap();
+        assert!(r_out.contains("the engine is still proving it and takes it out by itself if it is proven") && !r_out.contains("author and the lead decide"), "{r_out}");
+        let r_cure = s1.iter().find(|l| l.starts_with("RED demo tests cured:")).unwrap();
+        assert!(r_cure.contains("its change is known and stays on main: its author and the lead decide"), "{r_cure}");
+
+        put(&log, 50, land("undo break-tax", '3', '2', Some("break-tax"), false, BTreeSet::new()));
+        put(&log, 51, Event::TakenOut { change: ChangeId("break-tax".into()), commit: oid('3'), because: crate::kinds::Because::Test(t_out.clone()), reds: vec![] });
+        put(&log, 52, Event::Hunted { test: t_out.clone(), first_red: oid('2'), end: Ending::TookOut, guilty: None, why: None });
+        put(&log, 55, ans(&t_out, '3', '2', Answer::Passed, 55));
+        put(&log, 56, Event::Hunted { test: t_out.clone(), first_red: oid('2'), end: Ending::Cured, guilty: None, why: Some(format!("{GREEN_ON}{}, and again when asked at once: it is closed, and no cause was found", oid('3'))) });
+        put(&log, 60, land("cure-it", '4', '3', None, false, BTreeSet::new()));
+        put(&log, 61, ans(&t_cure, '4', '3', Answer::Passed, 61));
+        put(&log, 62, Event::Hunted { test: t_cure.clone(), first_red: oid('2'), end: Ending::Cured, guilty: None, why: Some(format!("{GREEN_ON}{}, and again when asked at once: it is closed, and no cause was found", oid('4'))) });
+        put(&log, 70, ans(&t_flk, '4', '3', Answer::Failed, 70));
+        put(&log, 71, ans(&t_flk, '4', '3', Answer::Passed, 71));
+        put(&log, 72, Event::Hunted { test: t_flk.clone(), first_red: oid('4'), end: Ending::Cured, guilty: None, why: Some(format!("{GREEN_ON}{}, and again when asked at once: it is closed, and no cause was found", oid('4'))) });
+        let s2 = say(&path, 80).unwrap();
+        assert!(!s2.iter().any(|l| l.contains("went red without a cause found: demo tests all") || l.contains("went red without a cause found: demo tests cured")), "{s2:?}");
+        assert!(s2.iter().any(|l| l.contains("went red without a cause found: demo tests flake, 1 times within a day")), "{s2:?}");
+
+        put(&log, 90, land("flagged", '5', '4', None, true, BTreeSet::from([crate::kinds::Danger::Deletes])));
+        let s3 = say(&path, 100).unwrap();
+        assert!(s3.iter().any(|l| l.contains("RED: what is unread was never counted")), "{s3:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// danger: stuck: told() cloning and sorting all lifecycle+failed entries on every Beat append burns clock CPU every minute even when no red or lifecycle row changed.
@@ -1892,18 +2022,7 @@ mod tests {
         let landed = Entry::new(
             1,
             1_700_000_000_000,
-            Event::Landed(Landed {
-                change: ChangeId("lane/init".into()),
-                author: "author-a".into(),
-                place: crate::kinds::Place { commit: commit.clone(), tree: commit.clone(), parent: commit.clone() },
-                touched: crate::kinds::Touched { paths: Default::default(), parts: Default::default(), dangers: Default::default(), unnamed: 0 },
-                chosen: Vec::new(),
-                asked_at_ms: 1_700_000_000_000,
-                waited: Vec::new(),
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            }),
+            Event::Landed(Landed { touched: crate::kinds::Touched::default(), chosen: Vec::new(), waited: Vec::new(), ..Landed::plain(ChangeId("lane/init".into()), "author-a".into(), crate::kinds::Place { commit: commit.clone(), tree: commit.clone(), parent: commit.clone() }, 1_700_000_000_000) }),
         );
         std::fs::write(&log_path, format!("{}\n", serde_json::to_string(&landed).unwrap())).unwrap();
 
@@ -1931,18 +2050,7 @@ mod tests {
             let landed2 = Entry::new(
                 22,
                 1_700_000_030_000,
-                Event::Landed(Landed {
-                    change: ChangeId("lane/next".into()),
-                    author: "author-a".into(),
-                    place: crate::kinds::Place { commit: Oid::try_from("b".repeat(40)).unwrap(), tree: commit.clone(), parent: commit },
-                    touched: crate::kinds::Touched { paths: Default::default(), parts: Default::default(), dangers: Default::default(), unnamed: 0 },
-                    chosen: Vec::new(),
-                    asked_at_ms: 1_700_000_029_000,
-                    waited: Vec::new(),
-                    undoes: None,
-                    unread: false,
-                    none_owed: None,
-                }),
+                Event::Landed(Landed { touched: crate::kinds::Touched::default(), chosen: Vec::new(), waited: Vec::new(), ..Landed::plain(ChangeId("lane/next".into()), "author-a".into(), crate::kinds::Place { commit: Oid::try_from("b".repeat(40)).unwrap(), tree: commit.clone(), parent: commit }, 1_700_000_029_000) }),
             );
             writeln!(f, "{}", serde_json::to_string(&landed2).unwrap()).unwrap();
         }

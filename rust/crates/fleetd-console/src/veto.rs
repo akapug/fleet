@@ -20,16 +20,19 @@ use fleetd_infra::child::capped;
 use fleetd_land::kinds::Danger;
 use fleetd_land::lands::Land;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const KEPT_REL: &str = "land/veto/kept.jsonl";
 const MAX_KEPT_BYTES: usize = 4 << 20;
 const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_CAP: usize = 64 * 1024;
+const SUBJECT_BATCH_CAP: usize = 2 << 20;
+const SUBJECT_BATCH_CHUNK: usize = 64;
+const SUBJECT_CACHE_MAX: usize = 2048;
 /// A flagged landing that another model family has read clean leaves the veto list after 24 hours;
 /// one unread (or with a finding), or live (or live-status-unknown) and a deletion, stays until KEEP or TAKE OUT.
 const AUTO_CLEAR_MS: u64 = 24 * 3_600 * 1_000;
@@ -165,32 +168,195 @@ fn project_repo(global: &Path, project: &str) -> Option<PathBuf> {
     if store.is_dir() { Some(store) } else { project_checkout(global, project) }
 }
 
+#[derive(Default)]
+struct SubjectCache {
+    tick: u64,
+    entries: BTreeMap<(PathBuf, String), (u64, Option<String>)>,
+}
+
+impl SubjectCache {
+    fn get(&mut self, repo: &Path, tip: &str) -> Option<Option<String>> {
+        let key = (repo.to_path_buf(), tip.to_owned());
+        if let Some((t, val)) = self.entries.get_mut(&key) {
+            self.tick = self.tick.wrapping_add(1);
+            *t = self.tick;
+            return Some(val.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, repo: &Path, tip: &str, val: Option<String>) {
+        let key = (repo.to_path_buf(), tip.to_owned());
+        // An older batch can finish after a fetch and a successful lookup.
+        if val.is_none() && matches!(self.entries.get(&key), Some((_, Some(_)))) {
+            return;
+        }
+        if !self.entries.contains_key(&key) && self.entries.len() >= SUBJECT_CACHE_MAX {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone()) {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(key, (tick, val));
+    }
+}
+
+static SUBJECT_CACHE: OnceLock<Mutex<SubjectCache>> = OnceLock::new();
+
+fn subject_cache() -> &'static Mutex<SubjectCache> {
+    SUBJECT_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![subject_cache_census()]));
+        Mutex::new(SubjectCache::default())
+    })
+}
+
+fn subject_cache_census() -> fleetd_infra::heap::Reading {
+    let r = fleetd_infra::heap::Reading::new(
+        "console.veto.subjects",
+        "veto.rs:SUBJECT_CACHE",
+        "SUBJECT_CACHE_MAX (2048) LRU commit subject cache",
+    )
+    .bound(SUBJECT_CACHE_MAX);
+    let Some(cache) = SUBJECT_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(cache, |r, st| {
+        let bytes: usize = st
+            .entries
+            .iter()
+            .map(|((p, s), (_, v))| {
+                p.as_os_str().len() + s.capacity() + v.as_ref().map_or(0, String::capacity) + 96
+            })
+            .sum();
+        r.entries(st.entries.len()).bytes(bytes as u64)
+    })
+}
+
+fn parse_commit_subject(body: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(body).ok()?;
+    let msg = text.split_once("\n\n")?.1;
+    msg.lines().next().map(str::to_owned).filter(|s| !s.is_empty())
+}
+
+/// Parse `git cat-file --batch` stdout for `tips` (in request order): handles missing objects without aborting.
+fn parse_cat_file_batch(raw: &[u8], tips: &[&str]) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::with_capacity(tips.len());
+    let mut pos = 0usize;
+    let mut idx = 0usize;
+    while pos < raw.len() && idx < tips.len() {
+        let Some(nl) = raw[pos..].iter().position(|&b| b == b'\n') else { break };
+        let header = std::str::from_utf8(&raw[pos..pos + nl]).unwrap_or("");
+        pos += nl + 1;
+        let tip = tips[idx].to_owned();
+        idx += 1;
+        let parts: Vec<&str> = header.split_whitespace().collect();
+        if parts.len() == 3 {
+            let kind = parts[1];
+            let Ok(size) = parts[2].parse::<usize>() else { break };
+            if pos.saturating_add(size) > raw.len() {
+                break;
+            }
+            let body = &raw[pos..pos + size];
+            pos = pos.saturating_add(size);
+            if pos < raw.len() && raw[pos] == b'\n' {
+                pos += 1;
+            }
+            let subj = (kind == "commit").then(|| parse_commit_subject(body)).flatten();
+            out.push((tip, subj));
+        } else {
+            // `<sha> missing` or `<sha> ambiguous`: negative-cache as None so we don't re-spawn git.
+            out.push((tip, None));
+        }
+    }
+    out
+}
+
+/// Batch-prefetch uncached commit subjects for `repo` using `git cat-file --batch` (1 process per 64 SHAs instead of
+/// 1 `git log` per commit, and negative-caches missing/empty commits).
+fn prefetch_subjects(repo: &Path, tips: &[&str]) {
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    {
+        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &tip in tips {
+            if tip.is_empty() || tip.contains('\n') || !seen.insert(tip) {
+                continue;
+            }
+            // A miss saves per-row retries in this draw, not the next batch after a fetch.
+            if cache.get(repo, tip).flatten().is_none() {
+                missing.push(tip);
+            }
+        }
+    }
+    for chunk in missing.chunks(SUBJECT_BATCH_CHUNK) {
+        let mut stdin = String::new();
+        for tip in chunk {
+            stdin.push_str(tip);
+            stdin.push('\n');
+        }
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let Ok(out) = capped(&mut cmd, Some(stdin.as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) else {
+            continue;
+        };
+        if !out.ok() {
+            continue;
+        }
+        let parsed = parse_cat_file_batch(&out.out, chunk);
+        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (tip, subj) in parsed {
+            let subj = subj.map(|s| plain_subject(&s)).filter(|s| !s.is_empty());
+            cache.insert(repo, &tip, subj);
+        }
+    }
+}
+
+/// The first line of the author's own commit of each of these landings, by its tip, in one git call for all projects:
+/// git walks the first project's repository and reads the others' objects beside it.
+pub(crate) fn first_lines(global: &Path, lands: &[(&str, &Land)]) -> BTreeMap<String, String> {
+    let projects: BTreeSet<&str> = lands.iter().map(|(project, _)| *project).collect();
+    let repos: Vec<PathBuf> = projects.into_iter().filter_map(|p| project_repo(global, p)).collect();
+    let Some((first, others)) = repos.split_first() else { return BTreeMap::new() };
+    let beside = others.iter().map(|r| if r.join(".git/objects").is_dir() { r.join(".git/objects") } else { r.join("objects") });
+    let tips: Vec<&str> = lands.iter().map(|(_, l)| tip_of(l)).filter(|t| !t.is_empty() && !t.contains('\n')).collect();
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(first).args(["cat-file", "--batch"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if let Ok(beside) = std::env::join_paths(beside) {
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", beside);
+    }
+    // A list cut at the cap keeps what was read whole.
+    match capped(&mut cmd, Some(format!("{}\n", tips.join("\n")).as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) {
+        Ok(out) if out.ok() => parse_cat_file_batch(&out.out, &tips).into_iter().filter_map(|(tip, s)| Some((tip, s?))).collect(),
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The commit a landing's author handed in: the key of [first_lines].
+pub(crate) fn tip_of(land: &Land) -> &str {
+    land.asked.as_ref().map_or(land.commit.as_str(), |(tip, _)| tip.as_str())
+}
+
 /// The subject of the author's own commit, without its `fix(x):` head and task number: what a change is about when
 /// its landing names no file.
 fn own_subject(global: &Path, project: &str, land: &Land) -> Option<String> {
-    // A commit's subject never changes, so git is asked for each once.
-    static READ: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
-    let tip = land.asked.as_ref().map_or(land.commit.as_str(), |(tip, _)| tip.as_str());
-    let held = || READ.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(known) = held().get(tip) {
-        return Some(known.clone());
+    let repo = project_repo(global, project)?;
+    let tip = tip_of(land);
+    if let Some(known) = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&repo, tip) {
+        return known;
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(project_repo(global, project)?).args(["log", "-1", "--format=%s", tip, "--"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
-    let out = capped(&mut cmd, None, GIT_TIMEOUT, GIT_CAP).ok()?;
-    if !out.ok() {
-        return None;
-    }
-    let subject = Some(plain_subject(&out.out_text())).filter(|s| !s.is_empty())?;
-    let mut read = held();
-    if read.len() >= 1000 {
-        read.clear();
-    }
-    read.insert(tip.to_owned(), subject.clone());
-    Some(subject)
+    prefetch_subjects(&repo, &[tip]);
+    subject_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&repo, tip)
+        .flatten()
 }
 
-fn plain_subject(subject: &str) -> String {
+pub(crate) fn plain_subject(subject: &str) -> String {
     let mut s = subject.trim();
     if let Some((head, rest)) = s.split_once(": ") {
         let kind = head.split(['(', '!']).next().unwrap_or("");
@@ -207,6 +373,28 @@ enum LiveStatus {
     NotLive,
     Live,
     Unknown,
+}
+
+fn prefetch_under_live(repo: &Path, live_sha: &str, commits: &[&str]) {
+    let full = |sha: &str| (sha.len() == 40 || sha.len() == 64) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    let held = |commit: &str| fleetd_infra::revlist_cache::is_ancestor(repo, commit, live_sha, || Err::<bool, ()>(())).is_ok();
+    let missing: Vec<&str> = commits.iter().copied().filter(|c| full(c) && !held(c)).collect();
+    if missing.is_empty() || !full(live_sha) {
+        return;
+    }
+    let stdin = format!("{}\n^{live_sha}\n", missing.join("\n"));
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo).args(["rev-list", "--stdin"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let Ok(out) = capped(&mut cmd, Some(stdin.as_bytes()), GIT_TIMEOUT, SUBJECT_BATCH_CAP) else { return };
+    // A list cut at the cap would read as "under" for what it left out.
+    if !out.ok() || out.out.len() >= SUBJECT_BATCH_CAP {
+        return;
+    }
+    let text = out.out_text();
+    let beyond: HashSet<&str> = text.lines().collect();
+    for commit in missing {
+        let _ = fleetd_infra::revlist_cache::is_ancestor(repo, commit, live_sha, || Ok::<bool, ()>(!beyond.contains(commit)));
+    }
 }
 
 fn landing_live_status(global: &Path, project: &str, landed_all: &[Land], idx: usize, live: Option<&LiveRelease>) -> LiveStatus {
@@ -226,29 +414,24 @@ fn landing_live_status(global: &Path, project: &str, landed_all: &[Land], idx: u
     }
     // Fallback: ask git merge-base --is-ancestor in the project's bare store or registered checkout.
     if let Some(repo) = project_repo(global, project) {
-        let mut cmd = Command::new("git");
-        cmd.args(["-C"]).arg(&repo).args(["merge-base", "--is-ancestor", commit, live_sha]).env("GIT_CONFIG_GLOBAL", "/dev/null");
-        if let Ok(out) = capped(&mut cmd, None, GIT_TIMEOUT, GIT_CAP) {
-            return match out.code() {
-                Some(0) => LiveStatus::Live,
-                Some(1) => LiveStatus::NotLive,
-                _ => LiveStatus::Unknown,
-            };
-        }
+        let held = fleetd_infra::revlist_cache::is_ancestor(&repo, commit, live_sha, || {
+            let mut cmd = Command::new("git");
+            cmd.args(["-C"]).arg(&repo).args(["merge-base", "--is-ancestor", commit, live_sha]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+            match capped(&mut cmd, None, GIT_TIMEOUT, GIT_CAP).map(|out| out.code()) {
+                Ok(Some(0)) => Ok(true),
+                Ok(Some(1)) => Ok(false),
+                _ => Err(()),
+            }
+        });
+        return held.map_or(LiveStatus::Unknown, |under| if under { LiveStatus::Live } else { LiveStatus::NotLive });
     }
     LiveStatus::Unknown
 }
 
-fn danger_word(d: Danger) -> &'static str {
-    match d {
-        Danger::Deletes => "deletes",
-        Danger::OneWayMigration => "one_way_migration",
-        Danger::Money => "money",
-        Danger::Login => "logins",
-        Danger::Public => "public",
-        Danger::Guard => "guard",
-        Danger::Door => "door",
-        Danger::Asked => "read_first",
+fn danger_label(land: &Land, d: Danger) -> String {
+    match land.danger_where.get(&d).map(String::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        Some(at) => format!("{}: {at}", d.name()),
+        None => d.name().to_owned(),
     }
 }
 
@@ -354,6 +537,11 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
     for proj in &projects {
         let live = read_live_release(global, &proj.name);
         let landed = &proj.said.landed;
+        let mut eligible: Vec<(usize, &Land, u8, bool, LiveStatus)> = Vec::new();
+        if let (Some(live), Some(repo)) = (live.as_ref(), project_repo(global, &proj.name)) {
+            let asked = landed.iter().filter(|l| l.out.is_none() && l.unread && !l.dangers.is_empty());
+            prefetch_under_live(&repo, &live.commit, &asked.map(|l| l.commit.as_str()).collect::<Vec<_>>());
+        }
         for (idx, l) in landed.iter().enumerate() {
             if l.out.is_some() || !l.unread || l.dangers.is_empty() {
                 continue;
@@ -367,6 +555,15 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
             if auto_cleared(l, status, is_deletion, now_ms) {
                 continue;
             }
+            eligible.push((idx, l, tier, is_deletion, status));
+        }
+        if !eligible.is_empty() {
+            if let Some(repo) = project_repo(global, &proj.name) {
+                let tips: Vec<&str> = eligible.iter().map(|(_, l, ..)| tip_of(l)).collect();
+                prefetch_subjects(&repo, &tips);
+            }
+        }
+        for (_, l, tier, is_deletion, status) in eligible {
             let live_text = running_sentence(status, live.as_ref().and_then(|r| r.flipped_at_s));
             let files = plain_sentence(l);
             let sentence = own_subject(global, &proj.name, l)
@@ -377,7 +574,9 @@ fn read_list_at(global: &Path, now_ms: u64) -> Value {
                 LiveStatus::Live => "live",
                 LiveStatus::Unknown => "unknown",
             };
-            let dangers: Vec<&str> = l.dangers.iter().copied().map(danger_word).collect();
+            let mut ordered: Vec<Danger> = l.dangers.iter().copied().collect();
+            ordered.sort_by_key(|d| d.veto_rank());
+            let dangers: Vec<String> = ordered.into_iter().map(|d| danger_label(l, d)).collect();
             let short = l.commit.as_str().get(..12).unwrap_or(l.commit.as_str());
             rows.push(Row {
                 tier,
@@ -436,8 +635,19 @@ fn card(item: &Value, multi_project: bool) -> String {
         press::form("/api/owner/land/keep", &format!("veto-keep:{project}:{short}"), &fixed),
         press::END
     );
+    let flags = item
+        .get("dangers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" <code>{}</code>", esc(s)))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
     format!(
-        r#"<div class="card seatcard"><p><b>{}</b>{proj_badge}</p><p>{}</p><p>By {}{when}. {} {}</p><p class="sub">{}</p><div class="acts">{take_out}{keep}</div><details><summary>Details</summary><p class="sub">{}<br>Commit <code>{}</code><br>Lane <code>{}</code><br>Change <code>{}</code></p></details></div>"#,
+        r#"<div class="card seatcard"><p><b>{}</b>{proj_badge}</p><p>{}{flags}</p><p>By {}{when}. {} {}</p><p class="sub">{}</p><div class="acts">{take_out}{keep}</div><details><summary>Details</summary><p class="sub">{}<br>Commit <code>{}</code><br>Lane <code>{}</code><br>Change <code>{}</code></p></details></div>"#,
         esc(text("sentence")),
         esc(text("why")),
         esc(text("author")),
@@ -624,14 +834,18 @@ mod tests {
         assert_eq!(plain_subject("Note: task/12 stays readable"), "Note: stays readable");
     }
 
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("{tag}-{}-{nanos}", std::process::id()))
+    }
+
     /// danger: lost-data: live release resolution must read `<global>/artifacts/fleet`
     /// so flagged deletions report live vs not-live accurately instead of failing to Unknown.
     #[test]
     fn read_live_release_finds_artifacts_fleet_release_link() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let root = std::env::temp_dir().join(format!("veto-live-rel-{}-{nanos}", std::process::id()));
+        let root = temp_root("veto-live-rel");
         let global = root.join("_global");
         let checkout = root.join("fleet-repo");
         let live_sha = "5b0139b37375eaf1883a280565676c76595657d6";
@@ -663,6 +877,180 @@ mod tests {
         assert_eq!(got.commit, live_sha);
         assert_eq!(got.flipped_at_s, Some(1_798_204_017));
         assert!(read_live_release(&global, "other-project").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The kept answer could be wrong: the one walk must say what `merge-base` says, and hold nothing when it fails.
+    #[test]
+    fn one_walk_holds_for_each_commit_what_merge_base_says() {
+        let repo = std::env::temp_dir().join(format!("veto-under-live-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null").output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let commit = |msg: &str| {
+            run_git(&["commit", "-q", "--allow-empty", "-m", msg]);
+            run_git(&["rev-parse", "HEAD"])
+        };
+        run_git(&["init", "-q"]);
+        let (old, live, after) = (commit("old"), commit("live"), commit("after"));
+        let held = |c: &str| fleetd_infra::revlist_cache::is_ancestor(&repo, c, &live, || Err::<bool, ()>(())).ok();
+        let lacked = "1111111111111111111111111111111111111111";
+        prefetch_under_live(&repo, &live, &[&old, lacked, &after]);
+        assert_eq!((held(&old), held(&after), held(lacked)), (None, None, None), "a failed walk holds nothing");
+        prefetch_under_live(&repo, &live, &[&old, &after]);
+        assert_eq!((held(&old), held(&after)), (Some(true), Some(false)));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    /// danger: stuck: veto::own_subject previously spawned one `git log` per commit (~272 spawns/min live)
+    /// and never negative-cached missing commits. Batch prefetch via `git cat-file --batch` resolves real
+    /// and missing SHAs in one process and caches both positive and negative results.
+    #[test]
+    fn prefetch_subjects_batches_real_and_missing_commits_and_caches_negatives() {
+        let repo = temp_root("veto-subj-batch");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "feat(console): keep veto subjects fast"]);
+        let sha1 = run_git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-q", "-m", "fix(land): guard deletion list"]);
+        let sha2 = run_git(&["rev-parse", "HEAD"]);
+        let missing = "0000000000000000000000000000000000000000";
+
+        prefetch_subjects(&repo, &[&sha1, missing, &sha2]);
+        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(cache.get(&repo, &sha1), Some(Some("keep veto subjects fast".to_owned())));
+        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        assert_eq!(cache.get(&repo, missing), Some(None));
+        // A previous render saw this tip before its object was available.
+        cache.entries.remove(&(repo.clone(), sha2.clone()));
+        cache.insert(&repo, &sha2, None);
+        drop(cache);
+        prefetch_subjects(&repo, &[&sha2]);
+        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        cache.insert(&repo, &sha2, None); // an older batch finishing late
+        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        drop(cache);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn owner_list_names_rule_and_path_or_line_and_degrades_on_legacy_rows() {
+        let root = temp_root("veto-danger-where");
+        let land_dir = root.join("land");
+        std::fs::create_dir_all(&land_dir).unwrap();
+        let row = |seq: u64, at_ms: u64, id: &str, commit: &str, parent: &str, touched: Value| {
+            json!({
+                "seq": seq,
+                "at_ms": at_ms,
+                "event": {
+                    "landed": {
+                        "change": id,
+                        "author": "seat-a",
+                        "place": {"commit": commit, "tree": "d".repeat(40), "parent": parent},
+                        "touched": touched,
+                        "chosen": [],
+                        "asked_at_ms": at_ms,
+                        "waited": [],
+                        "unread": true
+                    }
+                }
+            })
+            .to_string()
+        };
+        let rows = [
+            row(
+                1,
+                1_766_600_010_000,
+                "lane/mig-path",
+                &"1".repeat(40),
+                &"9".repeat(40),
+                json!({
+                    "paths": ["migrations/001_drop.sql"],
+                    "parts": [],
+                    "dangers": ["one_way_migration"],
+                    "danger_where": {"one_way_migration": "migrations/001_drop.sql"}
+                }),
+            ),
+            row(
+                2,
+                1_766_600_020_000,
+                "lane/mig-line",
+                &"2".repeat(40),
+                &"1".repeat(40),
+                json!({
+                    "paths": ["db/schema.txt"],
+                    "parts": [],
+                    "dangers": ["one_way_migration"],
+                    "danger_where": {"one_way_migration": "db/schema.txt:14"}
+                }),
+            ),
+            row(
+                3,
+                1_766_600_030_000,
+                "lane/mig-legacy",
+                &"3".repeat(40),
+                &"2".repeat(40),
+                json!({
+                    "paths": ["migrations/old.sql"],
+                    "parts": [],
+                    "dangers": ["one_way_migration"]
+                }),
+            ),
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(land_dir.join("shop.jsonl"), rows).unwrap();
+
+        let list = read_list_at(&root, 1_766_600_050_000);
+        let items = list["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 3, "all three landings must appear: {list}");
+        let dangers_of = |change: &str| -> Vec<String> {
+            items
+                .iter()
+                .find(|i| i["change"] == change)
+                .expect("item present")["dangers"]
+                .as_array()
+                .expect("dangers array")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(dangers_of("lane/mig-path"), vec!["one_way_migration: migrations/001_drop.sql"]);
+        assert_eq!(dangers_of("lane/mig-line"), vec!["one_way_migration: db/schema.txt:14"]);
+        assert_eq!(dangers_of("lane/mig-legacy"), vec!["one_way_migration"]);
+
+        let mut facts = Map::new();
+        facts.insert("veto".into(), list);
+        let html = draw_section(&facts, Some("http://127.0.0.1:7434"));
+        assert!(html.contains("<code>one_way_migration: migrations/001_drop.sql</code>"), "path flag missing from HTML: {html}");
+        assert!(html.contains("<code>one_way_migration: db/schema.txt:14</code>"), "line flag missing from HTML: {html}");
+        assert!(html.contains("<code>one_way_migration</code>"), "legacy bare rule missing from HTML: {html}");
 
         let _ = std::fs::remove_dir_all(&root);
     }

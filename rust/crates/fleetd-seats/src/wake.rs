@@ -316,9 +316,16 @@ pub mod waiters {
 
     pub const BEACON_DESCRIPTION: &str = "inbox beacon";
     pub const ONE_SHOT_EXPIRY: &str = "one-shot: a wake ends with exactly one live waiter; if the duplicate guard says one is live, that is the re-arm; never on NO RE-ARM DUE; never record its ID";
+    macro_rules! rearm_when {
+        () => {
+            "arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)"
+        };
+    }
+    /// When a follower is armed again, in the words every text that teaches it uses.
+    pub const REARM_WHEN: &str = rearm_when!();
     /// How a follower is re-armed: its rows reach the seat as Monitor events while it runs, so nothing re-arms per row,
     /// and only the Monitor's own timeout (the harness's lease, `beacons.lease_s`) ends it.
-    pub const WARM_EXPIRY: &str = "WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; arm the same Monitor again only when it reports its timeout; after a timeout that brought almost no events, run the same command without --follow in the background instead, which ends only when a row comes; never record its ID";
+    pub const WARM_EXPIRY: &str = concat!("WARM: each row reaches you as a Monitor event while it runs, so nothing re-arms per row; ", rearm_when!(), "; after a timeout that brought almost no events, run the same command without --follow in the background instead, which ends only when a row comes; never record its ID");
 
     /// Whether an arm command follows (`--follow` without `--once`): it prints each row and keeps waiting, so only a
     /// streaming reader (Claude Code's Monitor) holds it; a background task read on exit never would (the wait refuses it,
@@ -351,15 +358,23 @@ pub mod waiters {
             arm_said(&self.command)
         }
 
-        /// What a seat whose Monitor just timed out after `rows` rows is told: a quiet one waits in the background until its next row, because each Monitor timeout costs it a turn and the background wait has none.
-        pub fn quiet(&self, rows: usize) -> Option<String> {
+        /// The one-shot background command (`--follow` removed) when this warm seat's Monitor just timed out after a quiet
+        /// window (`rows <= self.quiet_rows`); None for a busy window or a seat that arms no follower. Shared by the
+        /// `UserPromptSubmit` quiet note ([`Arm::quiet`]) and the `Stop` beacon hold so both hooks agree on the same turn.
+        pub fn quiet_command(&self, rows: usize) -> Option<String> {
             if !self.warm || i64::try_from(rows).map_or(true, |rows| rows > self.quiet_rows) {
                 return None;
             }
             let command: Vec<&str> = self.command.split_whitespace().filter(|w| *w != "--follow").collect();
-            let (command, s) = (command.join(" "), if rows == 1 { "" } else { "s" });
+            Some(command.join(" "))
+        }
+
+        /// What a seat whose Monitor just timed out after `rows` rows is told: a quiet one waits in the background until its next row, because each Monitor timeout costs it a turn and the background wait has none.
+        pub fn quiet(&self, rows: usize) -> Option<String> {
+            let command = self.quiet_command(rows)?;
+            let s = if rows == 1 { "" } else { "s" };
             Some(format!(
-                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends only when a row comes, so a \"still running\" notice about it needs nothing. When it ends, arm the Monitor again."
+                "[fleet beacon] Quiet: that Monitor brought {rows} row{s}. Do not arm it again now; run `{command}` in the background instead: Bash with run_in_background: true, or, only in a REPL, which refuses that, await $`{command}`.timeout(3000), which moves it there and leaves it running. It ends when a row comes, or when a newer wait of this seat takes over, so a \"still running\" notice about it needs nothing. Arm the Monitor again only when that background wait ends with a row; when that background wait ends without one, a newer wait of this seat already has the rows: do nothing."
             ))
         }
     }
@@ -368,7 +383,7 @@ pub mod waiters {
     /// wait refuses it, no_reader); any other exits to wake its seat, so a background task holds it.
     pub fn arm_said(command: &str) -> String {
         if arm_follows(command) {
-            format!("`{command}` as a Monitor (each row arrives as its event, so it is re-armed only when the Monitor reports its timeout)")
+            format!("`{command}` as a Monitor (each row arrives as its event; {REARM_WHEN})")
         } else {
             format!("`{command}` in background (it stays up through working turns and exits only to wake the seat idle, so it is armed once per wake)")
         }
@@ -415,7 +430,7 @@ pub mod waiters {
     }
 
     pub fn renew_in_turn(arm: &Arm) -> String {
-        format!("renew your inbox watch beside your next tool call: {}", arm.call)
+        format!("renew your inbox watch beside your next tool call: {} (the running one ends soon; this saves an empty turn)", arm.call)
     }
 
     /// A reader that cannot answer is UNKNOWN, not "no waiter".
@@ -720,6 +735,14 @@ pub mod rest {
     /// walled, empty or at its hard reserve carries none: a whole rest.
     pub const ANSWERS_ONLY: &str = "answers_only";
 
+    /// The field beside it on the rest of a seat with nothing left to do (crate::nothingleft): any message rings it, not asks alone.
+    pub const ANY_WORD: &str = "any_word";
+
+    /// Whether any message rings the seat at this rest ([`ANY_WORD`]): to all who write to it, it is there.
+    pub fn any_word(record: &RestRecord) -> bool {
+        answers_only(record) && record.rest.get(ANY_WORD).and_then(Value::as_bool) == Some(true)
+    }
+
     /// Whether `record` is a rest whose seat answers asks only ([`ANSWERS_ONLY`]).
     pub fn answers_only(record: &RestRecord) -> bool {
         record.rest.get(ANSWERS_ONLY).and_then(Value::as_bool) == Some(true)
@@ -732,7 +755,8 @@ pub mod rest {
     /// a rest that holds the seat whole. The one place that names it.
     pub fn answers_words(record: &RestRecord) -> Option<String> {
         let until = record.until.map(|until| format!(" until {}", epoch_ts(until))).unwrap_or_default();
-        answers_only(record).then(|| format!("{ANSWERS_HEAD}{until} (past its pace)"))
+        let why = if any_word(record) { "nothing is left to do, and any message wakes it" } else { "past its pace" };
+        answers_only(record).then(|| format!("{ANSWERS_HEAD}{until} ({why})"))
     }
 
     /// Whether `why`, a rest's words as [`phrase_named`] or a holder's "it is ..." says them, tells of a seat that answers asks.
@@ -1016,7 +1040,7 @@ pub mod policy {
         match rest {
             Reader::Unknown(why) => ResumeHold::Refused { why: format!("rest UNKNOWN: {why}"), unreadable: true },
             Reader::Absent => ResumeHold::Admitted,
-            Reader::Read(record) if rest::over(record, now) => ResumeHold::Admitted,
+            Reader::Read(record) if rest::over(record, now) || rest::any_word(record) => ResumeHold::Admitted,
             Reader::Read(record) => ResumeHold::Refused { why: rest::phrase_named(record, owners), unreadable: false },
         }
     }
@@ -1029,7 +1053,7 @@ pub mod policy {
         match rest {
             Reader::Unknown(why) => Some(format!("the rest record for {seat} will not read ({why})")),
             Reader::Absent => None,
-            Reader::Read(record) if rest::over(record, now) => None,
+            Reader::Read(record) if rest::over(record, now) || rest::any_word(record) => None,
             Reader::Read(record) if keep_rest && record.role.as_deref() == Some("derived") && record.kind.is_none() => None,
             Reader::Read(record) => Some(format!(
                 "{seat} is {}; `fleet seat rest {seat} --end` ends it{}",
@@ -1044,8 +1068,13 @@ pub mod policy {
         rest::down_of(record).map(|down| format!("{seat} is {}; `fleet seat up {seat}` clears it", rest::describe_down(&down)))
     }
 
-    pub fn rests(rest: &Reader<RestRecord>, now: f64) -> bool {
+    pub fn at_rest(rest: &Reader<RestRecord>, now: f64) -> bool {
         matches!(rest, Reader::Read(record) if !rest::over(record, now))
+    }
+
+    /// Whether a rest keeps the seat from who writes to it: any that stands, but for one that any message ends.
+    pub fn rests(rest: &Reader<RestRecord>, now: f64) -> bool {
+        at_rest(rest, now) && !matches!(rest, Reader::Read(record) if rest::any_word(record))
     }
     impl ResumeHold { pub fn admits(&self) -> bool { matches!(self, ResumeHold::Admitted) } }
 
@@ -1065,7 +1094,8 @@ pub mod policy {
         match rest {
             Reader::Unknown(_) => ("UNPROVEN", "rest record UNKNOWN".to_owned()),
             Reader::Absent => ("", String::new()),
-            Reader::Read(record) if rest::over(record, now) => ("", String::new()),
+            // Whoever writes to it must reach it, so its watch is judged as any seat's.
+            Reader::Read(record) if rest::over(record, now) || rest::any_word(record) => ("", String::new()),
             Reader::Read(record) => ("RESTING", rest::phrase_named(record, owners)),
         }
     }
@@ -2147,6 +2177,9 @@ pub mod panewake {
         // with `reads_composer()`, defer `Missing` to the one-key `box_probe` right after `prove_pane`/`ended`/`hold_gate`,
         // matching `foldresume.rs:1020,1071` (`continue_delivery` never trusts `Missing` without probing).
         let probe_allowed = host.reads_composer() && !crate::host::draft_counts(harness);
+        // A host that reads the screen and not the composer (tmux, herdr) may be shown no box at all: that is not known, and
+        // not known holds no ordinary line, or nobody wakes the seat. Text it does read still does.
+        let must_prove = host.reads_composer();
         let draft_refusal = || match host.draft(handle) {
             Some(Ok((t, crate::host::DraftState::String))) if refused.as_ref().is_some_and(|r| *r == bare(&t)) => {
                 resend.set(true);
@@ -2156,8 +2189,8 @@ pub mod panewake {
             _ if resend.get() => (Some(out("held", "its input box changed while it was read; nothing was typed".into())), false),
             Some(Ok((t, crate::host::DraftState::String))) if !t.trim().is_empty() => (Some(out("held", "its input box holds a draft; nothing was typed".into())), false),
             Some(Ok((_, crate::host::DraftState::Missing))) if probe_allowed => (None, true),
-            Some(Ok((_, state))) if !state.is_string() => (Some(out("held", format!("its input box is not proved empty ({state:?}); nothing was typed"))), false),
-            Some(Err(err)) => (Some(out("held", format!("its input box did not read ({err})"))), false),
+            Some(Ok((_, state))) if must_prove && !state.is_string() => (Some(out("held", format!("its input box is not proved empty ({state:?}); nothing was typed"))), false),
+            Some(Err(err)) if must_prove => (Some(out("held", format!("its input box did not read ({err})"))), false),
             _ => (None, false),
         };
         let prove_pane = || {
@@ -2455,7 +2488,10 @@ pub mod relaunch {
         }
         let hex = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<6>().unwrap_or([0; 6]));
         let path = records_dir.join(format!("{seat}.{hex}{PENDING}"));
-        let doc = json!({"seat": seat, "args": args, "by": by, "at": now_ts(), "how": if now_mode { "now" } else { "drain" }, "resident": {"pid": resident.pid, "born": resident.born}});
+        // One restart has one beginning and one asker: a start the waker fires for a typed queue carries the queue's, not its own.
+        let typed = crate::relaunchqueue::read(records_dir, seat).and_then(|q| Some((crate::record::epoch_ts(q.get(crate::relaunchqueue::TYPED_AT)?.as_f64()?)?, q.get("by")?.as_str()?.to_owned())));
+        let (at, by) = typed.unwrap_or_else(|| (now_ts(), by.to_owned()));
+        let doc = json!({"seat": seat, "args": args, "by": by, "at": at, "how": if now_mode { "now" } else { "drain" }, "resident": {"pid": resident.pid, "born": resident.born}});
         super::write_atomic_json(&path, &doc).inspect_err(|why| append_log(records_dir, seat, &format!("relaunch intent not written ({why}); if this resident stops before it ends, nothing finishes it")))?;
         Ok(path)
     }
@@ -2541,6 +2577,29 @@ pub mod relaunch {
             let at = fleetd_infra::time::parse_ts_epoch(doc.get("at").and_then(Value::as_str)?)?;
             Some((at, doc.get("by").and_then(Value::as_str).unwrap_or("unknown").to_owned()))
         })
+    }
+
+    /// The record field that keeps a restart past its start, until the new process answers (crate::duty `restart_fact`).
+    pub(crate) const RESTARTED: &str = "restarted";
+
+    /// The restart `intent` names, put on the record its start was just published to.
+    pub(crate) fn note_restarted(register: &Register, records_dir: &Path, seat: &str, intent: &Path) {
+        let Some(name) = intent.file_name().map(|n| n.to_string_lossy().into_owned()) else { return };
+        let Some((since, by)) = intent_of(records_dir, &[name], seat) else { return };
+        if let Err(why) = register.update_map(seat, |rec| {
+            let started = rec.get("started_at").cloned().unwrap_or(Value::Null);
+            rec.insert(RESTARTED.into(), json!({"since": since, "by": by, "started": started}));
+            true
+        }) {
+            append_log(records_dir, seat, &format!("its record does not say that this start ends a restart ({why}); until its program is read it may read Unknown"));
+        }
+    }
+
+    /// The restart whose start is the one `record` names -> when it was asked for, by whom, and when the start was.
+    pub(crate) fn restarted_of(record: &Map<String, Value>) -> Option<(f64, String, f64)> {
+        let m = record.get(RESTARTED)?;
+        let started = m.get("started")?.as_f64().filter(|at| record.get("started_at").and_then(Value::as_f64) == Some(*at))?;
+        Some((m.get("since")?.as_f64()?, m.get("by")?.as_str()?.to_owned(), started))
     }
 
     // writes: fleet's own

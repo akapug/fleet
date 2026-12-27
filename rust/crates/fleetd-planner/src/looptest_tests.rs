@@ -212,7 +212,7 @@ fn a_projects_name_inside_another_path_is_not_the_project() {
     let scope = |homed: bool| Scope { projects: vec!["acme".into()], seats: vec!["acme-claude".into()], paths: Arc::new(paths.clone()), homed };
     let theirs = ["-srv-dev-acme-community", "-srv-dev-acme-community-app", "-srv-dev-acme-community-wt-lane-1", "-srv-dev-other-wt-seats-acme-claude",
                   "acme-claude", "-tmp-claude-1000--srv-dev-acme-community-0a1b"];
-    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demorb-claude", "acme-claude-2", ""];
+    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demosb-claude", "acme-claude-2", ""];
     for (places, own) in [(&theirs[..], true), (&not[..], false)] {
         for place in places {
             assert!(scope(true).holds(place) == own && scope(false).holds(place) != own, "{place}");

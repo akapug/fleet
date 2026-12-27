@@ -26,6 +26,7 @@ Most "wins" and "regressions" in inference tuning are measurement errors. Each c
 ## Noise
 
 - **Run the same setup against itself first.** That spread is your noise. A rule like "keep if not slower" lets a change that does nothing pass half the time; ask that every on/off pair gains, or that the gain is larger than the spread.
+- **A gain smaller than the judge's noise is not "no gain".** Time the part you changed, off and on, not the whole run. Keep the item open with its size, or judge several such parts together. Four prompt kernels went 21.2 → 19.1 s in a 386 s round, same tokens: 0.5%, under a judge that sees 2%. It was closed as "no gain seen" and the switch stayed off for four days.
 - Expect ±5–10% run-to-run: thermals, clocks, power source (battery or a balanced profile ran 8–10% slower), background CPU load (a laptop RTX 4080 went 107 → 75 tok/s), prompt content.
 - ≥6 decode samples, median, on a fixed seeded prompt panel; random prompts moved acceptance 2.4 → 3.7 and made c1 comparisons noise.
 - **Interleave** control, candidate, control; compare only neighbours. One config measured 53.8, then 49.5 an hour later.

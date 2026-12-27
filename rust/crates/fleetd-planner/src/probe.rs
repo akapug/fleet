@@ -253,7 +253,7 @@ fn window_reset(rule: &Value, rows: &[Value], now: f64) -> Option<f64> {
 }
 
 fn until_day(verb: &Verb, s: &Settings) -> String {
-    let days = s.number("capacity.rule_word_days").unwrap_or(0.0).max(0.0) as i64;
+    let days = s.number("capacity.rule_word_days").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.rule_word_days")).max(0.0) as i64;
     let zone = (Path::new(&s.text("clock.zoneinfo_dir")).to_path_buf(), s.text("clock.zone"));
     let today = crate::clock::Clock::new(verb.now, &zone.0, &zone.1);
     if days == 0 {

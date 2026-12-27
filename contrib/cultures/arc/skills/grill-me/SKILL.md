@@ -9,11 +9,11 @@ metadata:
 
 # /grill-me - surface context cruxes while building
 
-The human may hold context the agent cannot derive from the repo or fleet's
-live state.
+The human may hold context the agent cannot derive from the repo or the live
+state of the work around it (Fleet's chat and claims, with Fleet).
 `/grill-me` extracts those cruxes so work does not rest on a false premise. It
 is about information, not permission: decide and act on tractable substrate, but
-ask for the facts only the human can know. A first build is cheap (`/build`), so the questions travel
+ask for the facts only the human can know. A first build is cheap (`/build` with Fleet), so the questions travel
 WITH the build: start the reversible v1 on the recommended default and fold the
 answer in when it comes. Only a crux that touches an owner-only gate (public
 push, money, logins, destruction) or an irreversible step holds that step.
@@ -25,8 +25,8 @@ push, money, logins, destruction) or an irreversible step holds that step.
 - When the user invokes `/grill-me`.
 
 Do not use it for discoverable facts. Find environment, path, version, wiring,
-ownership, claim, or delivery facts through local files, git, `fleet who`,
-`fab work list`, `fleet chat claims`, and `fleet chat read`.
+ownership, claim, or delivery facts through local files, git, and — with Fleet —
+`fleet who`, `fab work list`, `fleet chat claims`, and `fleet chat read`.
 
 ## Question Filter
 
@@ -38,7 +38,7 @@ Ask the question when all are true:
 
 Do not ask when:
 
-- The fact is discoverable locally or from fleet's live state.
+- The fact is discoverable locally or in live coordination state.
 - The issue is a logic/design premise a cross-family reviewer can refute.
 - The detail is non-load-bearing; choose a conservative default and proceed.
 
@@ -48,7 +48,8 @@ Do not ask when:
    changes if it is false.
 2. **Ask crisply.** Use plain language, include the real consequence, and give a
    recommended default if useful.
-3. **Build on the default.** Return to `/build` on the recommended default; do
+3. **Build on the default.** Return to the build loop (`/build` with Fleet) on
+   the recommended default; do
    not wait for the reply on reversible work.
 4. **Fold immediately.** When an answer arrives, update the plan, task, premise
    or PRD and redirect the build if it refuted a crux.

@@ -5,7 +5,7 @@ For Linux on ARM64, for an Intel Mac, or because you want to. The [install guide
 You need:
 
 - Linux (x86-64 or ARM64), or macOS (Apple silicon or Intel).
-- git, a C compiler, OpenSSH and curl.
+- Git 2.41 or newer, a C compiler, OpenSSH, curl and Python 3.
 - Current stable Rust and Go 1.23 or later. The [release build](../scripts/release-built-with) uses Rust 1.100.0 and Go 1.27.1.
 - A few GB of free disk for the first build.
 
@@ -27,9 +27,19 @@ git clone https://github.com/akapug/fleet.git && cd fleet
 ( cd rust && cargo build --locked --features fleetd-infra/text-compiled-in -p fleetd-front --bin fleetd -p fleetd-fab --bin fabd -p fleetd-gates --bin fleet-land )
 ```
 
-The first build downloads Rust packages from crates.io. It takes two to four minutes on a large machine and longer on a laptop. The Go command line needs no downloads.
+The first build downloads Rust packages from crates.io. It takes several minutes. The Go command line needs no downloads.
 
 **If the first build seems stuck:** on a cold cache it takes several minutes and can stay quiet. Press Ctrl-C, check that you can reach crates.io and that your C/C++ compiler works, and repeat the command above with `--verbose` after `cargo build`.
+
+## Run the tests
+
+They need more programs than the build: `cc`, `curl`, `git`, `go`, `jq`, `node` (Node.js), `python3` and `ssh-keygen`. On Ubuntu:
+
+```sh
+sudo apt-get install -y build-essential curl git golang-go jq nodejs python3 openssh-client
+```
+
+Without Node.js many tests fail, and none of them for the code. The tests that pack for a Mac or for ARM64 also need `zig`.
 
 ## Put them in place
 
@@ -64,12 +74,12 @@ Then paste these lines into both terminals, and [start the server](../README.md#
 ```sh
 export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"
 export PATH="$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$PATH"
-export FLEETD_KEY_FILE="$HOME/.fleet/_global/fleetd-front/admin-key.json"
+export FLEETD_KEY_FILE="${FLEETD_KEY_FILE:-$HOME/.fleet/_global/fleetd-front/admin-key.json}"
 ```
 
 ## Pack your own release
 
-`sh scripts/package-release TAG OUT` builds the Linux x86-64 release from this repository: `fleet-linux-x86_64.tar.gz`, `install` and `SHA256SUMS`. It needs musl (`musl-gcc`), Rust's `x86_64-unknown-linux-musl` target and Python 3.11 or newer for the packaging check. For a `TAG` of ours it stops unless your compilers are those in `scripts/release-built-with`; with `FLEET_RELEASE_URL` set to a page of your own it takes yours.
+`sh scripts/package-release TAG OUT` builds the Linux x86-64 release from this repository: `fleet-linux-x86_64.tar.gz`, `install` and `SHA256SUMS`. It runs on Linux and needs musl (`musl-gcc`), Rust's `x86_64-unknown-linux-musl` target and Python 3.11 or newer for the packaging check; the [container below](#check-a-release-yourself) has all it needs. For a `TAG` of ours it stops unless your compilers are those in `scripts/release-built-with`; with `FLEET_RELEASE_URL` set to a page of your own it takes yours.
 
 You can pack more platforms than the release page offers:
 
@@ -82,7 +92,7 @@ The packer builds `THIRD-PARTY-LICENSES` from [reviewed inputs](../scripts/relea
 
 ## Check a release yourself
 
-You don't have to trust the published files: the same commit packs to the same bytes. The release names the compilers it was built with in `BUILT-WITH`; a container with the same ones is enough. For Linux x86-64, check out the release tag in a clean clone. If `git describe --tags --exact-match` fails, fetch the tags with `git fetch --tags` and check out the published tag before continuing:
+You don't have to trust the published files: the same commit, packed with the same compilers, gives the same bytes. The release names those compilers in `BUILT-WITH`; a container with the same ones is enough. For Linux x86-64, check out the release tag in a clean clone. If `git describe --tags --exact-match` fails, fetch the tags with `git fetch --tags` and check out the published tag before continuing:
 
 ```sh
 docker run --rm -v "$PWD":/src:ro ubuntu:26.04 bash -ec '

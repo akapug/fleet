@@ -9,6 +9,8 @@ Claude Code compacts a conversation by replacing most of it with a summary. This
 
 Both are limited to a share of the window, and half of the window always stays free. If the person's words do not all fit, the newest ones go in, and one line names the file that holds the rest.
 
+Under the words stands a short list of what the agent said and ran last. For an agent whose memory profile sizes that list (`compaction.profiles` with `compaction.powercompact_tail_tokens`), whatever the kept turns already hold is left out of it.
+
 The words open with the standing permissions the person has given, when there are any. After them the plugin adds a table of the other agents on the team, when Fleet has written one. A fact Fleet does not have reads `UNKNOWN`.
 
 If the plugin cannot add the current carry, it keeps the compacted conversation except for old plugin messages containing standing grants or rules. Those may have been withdrawn. Each run is recorded in `<session>.carry.plugin.json` beside the session's file.

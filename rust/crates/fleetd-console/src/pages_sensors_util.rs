@@ -139,7 +139,7 @@ fn picker_body(doc: &Value, query: &Map<String, Value>) -> String {
     if rows.is_empty() {
         return r#"<p class="notice">No seats registered.</p>"#.to_owned();
     }
-    let mut out = asked.map_or_else(String::new, |(_, label)| format!(r#"<p>Pick a seat to see {label}.</p>"#));
+    let mut out = asked.map_or_else(|| "<p>Choose an agent to see its latest checks and limits.</p>".to_owned(), |(_, label)| format!(r#"<p>Choose an agent to see its {label}.</p>"#));
     out.push_str(r#"<p class="sub">Most recently fed:</p><div class="chips">"#);
     for (seat, _, _) in rows.iter().take(8) {
         let _ = write!(out, r#"<a class="pill" href="/sensors/{}{tab}">{}</a>"#, esc(&qenc(seat)), esc(seat));
@@ -163,19 +163,20 @@ fn picker_body(doc: &Value, query: &Map<String, Value>) -> String {
 fn feed_meta(doc: &Value) -> String {
     let b = doc.get("binding");
     let feed = doc.get("feed");
-    let feedline = meta_pairs(&[
+    let technical = meta_pairs(&[
         ("session", b.and_then(|x| x.get("session")).map(val_str)),
         ("transcript", b.and_then(|x| x.get("transcript")).map(val_str)),
-        ("read so far", feed.and_then(|x| x.get("read_bytes")).and_then(Value::as_u64).map(size_str)),
-        ("items held", feed.and_then(|x| x.get("items_held")).map(val_str)),
+        ("read so far", feed.and_then(|x| size_of(x, "read_bytes"))),
     ]);
+    let feedline = meta_pairs(&[("items held", feed.and_then(|x| x.get("items_held")).map(val_str))]);
     let said: Vec<&str> = [b.and_then(|x| x.get("why")).and_then(Value::as_str), feed.and_then(|x| x.get("why")).and_then(Value::as_str)]
         .into_iter().flatten().filter(|s| !s.is_empty()).collect();
-    if feedline.is_empty() && said.is_empty() { return String::new(); }
+    let under = if technical.is_empty() { String::new() } else { format!(r#"<details class="meta"><summary>Technical details</summary>{technical}</details>"#) };
+    if feedline.is_empty() && said.is_empty() { return under; }
     let mut out = format!(r#"<p class="meta">{feedline}"#);
     if !said.is_empty() { let _ = write!(out, r#" <span class="why">{}</span>"#, esc(&said.join(" "))); }
     out.push_str("</p>");
-    out
+    out + &under
 }
 
 /// Now: what the seat was last fed, the bytes each hook point put in, the rules its turns sent and held, and the
@@ -203,16 +204,18 @@ fn now_body(doc: &Value, now: f64) -> String {
     );
     if !hooks.is_empty() {
         let mut rows = String::new();
+        let sized = hooks.iter().any(|h| h.get("bytes").is_some());
         for h in hooks {
             let last = h.get("last_at").and_then(Value::as_f64);
             let _ = write!(
                 rows,
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-                esc(sv(h, "event")), uopt(h, "count").unwrap_or(0), size_str(uopt(h, "bytes").unwrap_or(0)),
+                "<tr><td>{}</td><td>{}</td>{}<td>{}</td></tr>",
+                esc(sv(h, "event")), uopt(h, "count").unwrap_or(0), if sized { format!("<td>{}</td>", size_of(h, "bytes").unwrap_or_default()) } else { String::new() },
                 last.map_or_else(|| "-".into(), |t| format!("{} ago", ago_words((now - t).max(0.0) as u64)))
             );
         }
-        out.push_str(r#"<h2>Bytes by hook <small>what each hook point put into the context, in the items held</small></h2><div class="scroll"><table class="cols"><tr><th>Hook</th><th>Items</th><th>Bytes</th><th>Last</th></tr>"#);
+        let (head, column) = if sized { ("Bytes by hook", "<th>Bytes</th>") } else { ("Items by hook", "") };
+        let _ = write!(out, r#"<h2>{head} <small>what each hook point put into the context, in the items held</small></h2><div class="scroll"><table class="cols"><tr><th>Hook</th><th>Items</th>{column}<th>Last</th></tr>"#);
         out.push_str(&rows);
         out.push_str("</table></div>");
     }
@@ -389,7 +392,7 @@ fn keep_ch(only: &str, cat: &str, cls: &str) -> bool {
 fn draw_ladder(hooks: &[Value]) -> String {
     let rows: Vec<(&str, u64)> = hooks.iter().filter_map(|h| {
         let ev = h.get("event").and_then(Value::as_str)?;
-        HOOK_ORDER.contains(&ev).then_some((ev, h.get("bytes").and_then(Value::as_u64).unwrap_or(0)))
+        HOOK_ORDER.contains(&ev).then_some((ev, h.get("bytes").and_then(Value::as_u64)?))
     }).collect();
     if rows.is_empty() { return String::new(); }
     let top = rows.iter().map(|&(_, n)| n).max().unwrap_or(1).max(1);
@@ -461,15 +464,15 @@ fn hook_channel(h: &Value, now: f64) -> (String, String) {
         let at = it.get("at").and_then(Value::as_f64);
         let new_cls = if at.is_some_and(|t| now - t < 20.0) { " new" } else { "" };
         let name = it.get("name").and_then(Value::as_str).unwrap_or(ev);
-        let bytes = it.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let size = size_after(it);
         let elided = it.get("elided").and_then(Value::as_u64).filter(|&n| n > 0)
             .map(|n| format!(", hook command elided ({})", size_str(n))).unwrap_or_default();
         let cut = if it.get("cut").and_then(Value::as_bool) == Some(true) {
             format!(", cut at {} when held", size_str(ITEM_TEXT_CAP))
         } else { String::new() };
         let text = it.get("text").and_then(Value::as_str).unwrap_or("");
-        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{} {} ago, {}{elided}{cut}</p>{}"#,
-            esc(name), sensor_ago(now, at), size_str(bytes), pre_box(text, DRAW_CAP));
+        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{} {} ago{size}{elided}{cut}</p>{}"#,
+            esc(name), sensor_ago(now, at), pre_box(text, DRAW_CAP));
         for pt in it.get("parts").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]) {
             if let Some(a) = pt.as_array() {
                 let tag = a.first().and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("(untagged)");
@@ -484,10 +487,9 @@ fn hook_channel(h: &Value, now: f64) -> (String, String) {
     }
     if body.is_empty() { body = r#"<p class="meta">nothing from this hook point in the items held</p>"#.into(); }
     let count = h.get("count").and_then(Value::as_u64).unwrap_or(0);
-    let bytes = h.get("bytes").and_then(Value::as_u64).unwrap_or(0);
     let meta = meta_pairs(&[
         ("body", h.get("producer").map(val_str)),
-        ("held", Some(format!("{count}, {}", size_str(bytes)))),
+        ("held", Some(format!("{count}{}", size_after(h)))),
     ]);
     let cls = match h.get("status").and_then(Value::as_str) {
         Some("stale") => "stale",
@@ -505,12 +507,12 @@ fn chat_channel(rows: &[Value], now: f64) -> (String, String) {
         let via = if c.get("sealed").and_then(Value::as_bool) == Some(true) {
             String::new()
         } else {
-            format!("carried by {}, ", esc(c.get("wake").and_then(Value::as_str).unwrap_or("")))
+            format!(", carried by {}", esc(c.get("wake").and_then(Value::as_str).unwrap_or("")))
         };
-        let bytes = c.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let size = size_after(c);
         let text = c.get("text").and_then(Value::as_str).unwrap_or("");
-        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{} ago, {via}{}</p>{}</div>"#,
-            sensor_ago(now, at), size_str(bytes), pre_box(text, DRAW_CAP));
+        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{} ago{via}{size}</p>{}</div>"#,
+            sensor_ago(now, at), pre_box(text, DRAW_CAP));
     }
     if body.is_empty() { body = r#"<p class="meta">no chat row in the items held</p>"#.into(); }
     let last = rows.last().and_then(|c| c.get("at")).and_then(Value::as_f64);
@@ -524,10 +526,10 @@ fn items_channel(title: &str, who: &str, items: &[Value], now: f64) -> (String, 
         let at = i.get("at").and_then(Value::as_f64);
         let new_cls = if at.is_some_and(|t| now - t < 20.0) { " new" } else { "" };
         let name = i.get("name").and_then(Value::as_str).unwrap_or("");
-        let bytes = i.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let size = size_after(i);
         let text = i.get("text").and_then(Value::as_str).unwrap_or("");
-        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{}, {} ago, {}</p>{}</div>"#,
-            esc(name), sensor_ago(now, at), size_str(bytes), pre_box(text, NOTICE_CAP));
+        let _ = write!(body, r#"<div class="item{new_cls}"><p class="meta">{}, {} ago{size}</p>{}</div>"#,
+            esc(name), sensor_ago(now, at), pre_box(text, NOTICE_CAP));
     }
     if body.is_empty() { body = r#"<p class="meta">none in the items held</p>"#.into(); }
     let last = items.last().and_then(|i| i.get("at")).and_then(Value::as_f64);
@@ -676,6 +678,11 @@ fn pre_box(text: &str, cap: usize) -> String {
 fn size_str(n: u64) -> String {
     if n < 2048 { format!("{n} B") } else { format!("{:.1} KB", n as f64 / 1024.0) }
 }
+
+fn size_of(v: &Value, key: &str) -> Option<String> { v.get(key).and_then(Value::as_u64).map(size_str) }
+
+/// ", 1.2 KB" after a row's age; nothing where the count is withheld.
+fn size_after(v: &Value) -> String { size_of(v, "bytes").map_or_else(String::new, |s| format!(", {s}")) }
 
 fn sensor_ago(now: f64, at: Option<f64>) -> String {
     let Some(t) = at else { return "never".into() };

@@ -32,6 +32,9 @@ pub trait TaskDoor: Send + Sync {
     }
     /// The row's state as duty 8 records it (`open`, `active`, `done`, ...); None when it cannot be read.
     fn state(&self, id: &str) -> Option<String>;
+    fn row_project(&self, _id: &str) -> Option<String> {
+        None
+    }
     fn report(&self, filing: &Filing) -> Result<String, String>;
     fn observed(&self, id: &str, text: &str, close: bool, repo: Option<&std::path::Path>) -> Result<(), String>;
     /// LEDGER FOLLOW-ON ITEM (2): the land meter's daily sweep of rows a dead seat holds (`fleetd_tasks::handoff::

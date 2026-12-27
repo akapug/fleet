@@ -57,7 +57,7 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
     use FlagKind::{One, Rest, Switch};
     use TailPolicy::{Guarded, Literal, None as NoTail};
     let s = match cmd {
-        "list" => spec(&[("--all", Switch), ("--candidates", Switch), ("--retire-queue", Switch), ("--type", One)], 0, NoTail),
+        "list" => spec(&[("--all", Switch), ("--candidates", Switch), ("--retire-queue", Switch), ("--type", One), ("--unread", Switch)], 0, NoTail),
         "get" => spec(&[], 1, NoTail),
         "resolve" => spec(&[("--act", Switch)], 0, Literal),
         "pinned" => spec(&[("--stats", Switch)], 0, NoTail),
@@ -79,7 +79,7 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
         "noise" => spec(&[("--all", Switch), ("--json", Switch)], 0, NoTail),
         "whispers" => spec(&[("--hours", One), ("--json", Switch), ("--seat", One), ("--stats", Switch)], 0, NoTail),
         "coverage" => spec(&[("--json", Switch), ("--store", Switch)], 0, NoTail),
-        "revise" => spec(&[("--record-existing", Switch), ("--type", One)], 1, Guarded),
+        "revise" => spec(&[("--drop", Switch), ("--record-existing", Switch), ("--seen-on", One), ("--type", One), ("--undo", Switch)], 1, Guarded),
         "confirm" => spec(&[("--edit", Rest), ("--force-new", Switch), ("--rescope", Switch), ("--type", One)], 1, NoTail),
         "reject" => spec(&[("--type", One)], 1, Literal),
         "xrev-clear" => spec(&[("--by", One), ("--force-new", Switch), ("--type", One)], 1, NoTail),
@@ -91,6 +91,21 @@ pub(crate) fn verb_spec(cmd: &str) -> Option<VerbSpec> {
         "demote" => spec(&[("--undo", Switch)], 1, Literal),
         "pin" => spec(&[], 1, Literal),
         "rescope" => spec(&[("--type", One)], 2, NoTail),
+        "share" => spec(
+            &[
+                ("--as", One),
+                ("--because", One),
+                ("--census", Switch),
+                ("--fires", One),
+                ("--folder", One),
+                ("--force", Switch),
+                ("--json", Switch),
+                ("--keywords", One),
+                ("--quiet", One),
+            ],
+            1,
+            NoTail,
+        ),
         _ => return None,
     };
     Some(s)
@@ -119,6 +134,7 @@ pub(crate) fn usage(cmd: &str) -> Option<String> {
         "supersede" => &["<ts>", "<old-id>", "<new-id>"],
         "retire" | "retract" => &["<ts>", "<id>"],
         "rescope" => &["<id>", "<project|*|->"],
+        "share" => &["<memory-lesson|path>"],
         _ if spec.pos == 1 => &["<id>"],
         _ => &[],
     };
@@ -316,7 +332,7 @@ pub(crate) fn writes(args: &[&str]) -> bool {
         let end = header_end(cmd, rest);
         return rest[..end].iter().any(|f| matches!(*f, "--set" | "--clear"));
     }
-    if !is_writecmd_verb(cmd) && !matches!(cmd, "keywords" | "gates" | "doctor") {
+    if !is_writecmd_verb(cmd) && !matches!(cmd, "keywords" | "gates" | "doctor" | "share") {
         return false;
     }
     let Ok(ns) = parse_argv(cmd, rest) else {
@@ -325,6 +341,7 @@ pub(crate) fn writes(args: &[&str]) -> bool {
     match cmd {
         "doctor" => ns.has("--fix"),
         "practice" => ns.has("--write"),
+        "share" => !ns.has("--census"),
         "gates" => ["--add", "--remove", "--set"].iter().any(|f| ns.has(f)),
         "warrant" => !ns.tail.trim().is_empty(),
         "keywords" => {

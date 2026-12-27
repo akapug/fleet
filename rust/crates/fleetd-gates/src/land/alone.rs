@@ -94,8 +94,16 @@ fn is_archived_in_book(global: &Path, seat: &str) -> bool {
     matches!(doc.get("ended"), None | Some(serde_json::Value::Null))
 }
 
+/// `seat`'s front seat record (`fleetd-front/seats/<seat>.json`), or None when it is not there or does not read.
+pub(super) fn seat_record(global: &Path, seat: &str) -> Option<serde_json::Value> {
+    let path = global.join("fleetd-front/seats").join(format!("{seat}.json"));
+    // fail-open-allow: an unreadable or non-JSON seat file names no record.
+    let (raw, _) = fleetd_infra::fs::read_no_follow(&path, 1 << 20, false).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
 /// Whether `seat` has a readable front seat record that is neither retired nor archived (in its record or archive book).
-fn is_seat_active(global: &Path, seat: &str) -> bool {
+pub(super) fn is_seat_active(global: &Path, seat: &str) -> bool {
     if seat.is_empty() || seat.starts_with('.') || seat.contains('/') {
         return false;
     }
@@ -197,6 +205,77 @@ pub(super) fn project(name: &str, entry: &Entry, fleet_home: &Path, facts: &Fact
     let row = json!({"name": name, "url": entry.url, "trunk": entry.branch, "secrets": [KEYS], "types": [GATE, gate.command, asks], "test": [], "parts": [],
         "dangers": dangers, "dangers_mode": dangers_mode, "door_core_ms": 0, "chosen_core_ms": 0, "guard": guard, "joined": "door"});
     serde_json::from_value(row).map_err(|e| Fault(format!("project {name}: {e}")))
+}
+
+/// Encodes `@` and `{` so `project::command` never expands `{name}`, `{part}`, `{commit}`, `{parent}`, or `{program}` inside a user's command.
+fn literal(command: &str) -> String {
+    command.replace('@', "@a").replace('{', "@b")
+}
+
+/// Runs a project's quick command as typed under `bash -c` with stdin closed.
+const MADE_TYPES: &str = r#"c=${1//@b/{}; c=${c//@a/@}
+exec bash -c "$c" </dev/null"#;
+
+/// Runs a project's one test command under `bash -c`, sanitizing any `{"test"` lines it prints so child output cannot spoof a pass.
+const MADE_TEST: &str = r#"c=${1//@b/{}; c=${c//@a/@}
+bash -c "$c" </dev/null 2>&1 | sed 's/{"test"/{ "test"/g'
+rc=${PIPESTATUS[0]}
+[ "$rc" -eq 0 ] && printf '\n%s}\n' "$2"
+exit "$rc""#;
+
+/// Lists the one test of a project that brought no lister: its whole test command. Arguments: the encoded command, the test's name as
+/// JSON, then as `--run N FILE`, which FILE names no other test than that one.
+const ONE_TEST: &str = r#"c=${1//@b/{}; c=${c//@a/@}
+row="{\"test\":$2"
+[ "$3" = --run ] || { printf '\n%s}\n' "$row"; exit 0; }
+n=$4
+while [ "$n" -gt 0 ]; do n=$((n-1)); bash -c "$c" </dev/null 2>&1 | sed 's/{"test"/{ "test"/g'; if [ "${PIPESTATUS[0]}" -eq 0 ]; then ok=true; else ok=false; fi; printf '\n%s,"passed":%s}\n' "$row" "$ok"; done"#;
+
+/// The row an engine stands by where nobody wrote one: that of [project], with its commands as jobs. Its tests behind main
+/// are the project's one test command as ONE test. With it: how long that command may run.
+pub(super) fn engine_project(name: &str, entry: &Entry, fleet_home: &Path, facts: &Facts) -> Result<(Project, u64), Fault> {
+    let root = &entry.root;
+    let Some(gate) = policy(root, fleet_home, facts.fab_home).map_err(Fault)? else {
+        return Err(Fault(format!("{name} has no test command, so an engine would have nothing to test behind main. Next: fleet projects add {} --name {name} --test COMMAND --apply", root.display())));
+    };
+    let quick = own(root, fleet_home, facts.fab_home, QUICK).map_err(Fault)?;
+    let quick = quick.as_str().map(str::trim).filter(|q| !q.is_empty());
+    let mut made = project(name, entry, fleet_home, facts)?;
+    let id = json!([name, "tests", "all"]).to_string();
+    let passed = [r#"{"test":"#, &id, r#","passed":true"#].concat();
+    let gate_lit = literal(&gate.command);
+    let words = |all: &[&str]| all.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>();
+    made.secrets = words(&[KEYS]);
+    made.types = quick.map(|q| words(&["bash", "-c", MADE_TYPES, "types", &literal(q)])).unwrap_or_default();
+    made.test = words(&["bash", "-c", MADE_TEST, "test", &gate_lit, &passed]);
+    made.tests = words(&["bash", "-c", ONE_TEST, "tests", &gate_lit, &id]);
+    made.proof = passed;
+    made.joined = Default::default();
+    (made.door_core_ms, made.chosen_core_ms) = (60_000, 60_000);
+    Ok((made, gate.budget_s.saturating_mul(1000) as u64))
+}
+
+/// Whether the look for keys of this project is this process's own, no command of the project.
+pub(super) fn keys_here(project: &Project) -> bool {
+    project.secrets.first().is_some_and(|word| word == KEYS)
+}
+
+/// That look, of a change whose commits are in this engine's store (or a lane on `--dry`).
+pub(super) fn look_for_keys(store: &Path, fleet_home: &Path, fab_home: &Path, ask: &Ask) -> Proof {
+    // An engine store lives under <fleet_home>/_global/land/<name>; a dry look runs in the lane (which may be a git worktree whose `.git` is a file) and keeps its words inside its resolved git-dir, not beside the lane.
+    let kept = if !fleet_home.as_os_str().is_empty() && store.starts_with(fleet_home.join(desk::DIR)) {
+        store.to_owned()
+    } else {
+        let ran = git::run(store, &["rev-parse", "--path-format=absolute", "--git-dir"], FETCH, &[]);
+        if ran.ok() && !ran.out.trim().is_empty() {
+            PathBuf::from(ran.out.trim()).join("land-dry")
+        } else {
+            store.join(".git/land-dry")
+        }
+    };
+    let fab_home = if fab_home.as_os_str().is_empty() { fleetd_infra::fabhome::beside(fleet_home) } else { fab_home.to_owned() };
+    let by = ByGate { root: store.to_owned(), store: kept, fleet_home: fleet_home.to_owned(), fab_home, url: String::new() };
+    by.keys(ask)
 }
 
 /// The hooks folder of a project that has no pre-push of its own.
@@ -359,16 +438,17 @@ pub(super) fn said(project: &Project, entered: &Entered, trusted_paths: bool, mu
                 lines.push("no land.gate_trusted_paths is set, so this lane's own copies of the test files ran and edits to test files were not held for a reader".into());
             }
             let before = match asks {
-                Asks::Tests => "its test command was green before it went in",
+                Asks::Tests => "your tests ran before it went in, and they are green",
                 Asks::Quick => "no tests ran, for it has no test command: only its merge and its quick check were good",
                 Asks::Merge => "no tests ran, for it has no test command and no quick check: only its merge was good",
             };
             if asks != Asks::Tests {
                 lines.push(format!("to give {name} a test command: fleet projects add CHECKOUT --name {name} --test COMMAND --apply"));
             }
+            lines.insert(lines.len().min(1), before.into());
             lines.push(format!(
-                "landed as {}; no tests run behind it, for no engine stands for {name}: {before}. To undo it: fleet land undo {} WHY. For an engine, which tests behind every landing and takes a bad one out: give {name} its row in {} and its name in {}, then keep fleet-land run {name} running",
-                l.place.commit, l.change.0, fleetd_land::project::PROJECTS, fleetd_land::project::ON
+                "landed as {}; no tests run behind it, for no engine stands for {name}. To undo it: fleet land undo {} WHY. For an engine, which tests behind every landing and takes a bad one out: keep fleet-land run {name} running, and: fleet settings set {} --add {name} --because TEXT",
+                l.place.commit, l.change.0, fleetd_land::project::ON
             ));
         }
     }

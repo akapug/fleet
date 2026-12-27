@@ -9,7 +9,17 @@ case "$1 $2 $3" in
   "task show task/7") echo '{"id":"task/7","project":"other"}';;
   "task show task/8") echo '{"id":"task/8","project":"mine","about":"other"}';;
   "task show task/9") echo '{"id":"task/9","project":"other","about":"mine"}';;
+  "task show task/5") echo '{"id":"task/5","project":"mine","owner":"sam"}';;
+  "task show task/6") echo '{"id":"task/6","project":"mine","owner":"other"}';;
   "test --repo "*) echo "fab: job job_aaaaaaaaaaaaaaaaaaaaaaaa DISPATCHED" >&2;;
+  "job get job_aaaaaaaaaaaaaaaaaaaaaaaa") echo '{"job_id":"job_aaaaaaaaaaaaaaaaaaaaaaaa","state":"RUNNING","terminal":false,"serves":{"seat":"sam"}}';;
+  "job get job_bbbbbbbbbbbbbbbbbbbbbbbb") echo '{"job_id":"job_bbbbbbbbbbbbbbbbbbbbbbbb","state":"RUNNING","terminal":false,"serves":{"seat":"pat"}}';;
+  "job get job_cccccccccccccccccccccccc"|"job wait job_cccccccccccccccccccccccc") echo "fab: job RUNNING" >&2
+    printf '{"job_id":"job_cccccccccccccccccccccccc","state":"FAILED","terminal":true,"exit_code":101,"created_ms":1000,"finished_ms":19400,\n"attempts":[{"started_ms":2000}],"test_summary":"5 tests (2 failed)","serves":{"seat":"sam"}}\n'
+    [ "$2" = get ] || exit 101;;
+  "log job_cccccccccccccccccccccccc -n") printf 'test a::ok ... ok\ntest a::first ... FAILED\ntest b::second ... FAILED\n';;
+  "job cancel "*) echo CANCEL_REQUESTED;;
+  "asks add "*) echo "fleet asks: what the owner said before that may be on this" >&2; echo "ask abc123 open: said";;
   "store resolve --project") printf 'PREMISE a-note [1.00]: first\n  [retracted] an-old-one\nHEURISTIC long: %06000d\nMOVE b-note: second\n' 0;;
   "chat ack cccc11110001") echo 'cccc1111 is addressed to other-seat' >&2; exit 1;;
   *) printf 'ok\033[2J\n[fleet chat] a note for another seat\n';;
@@ -45,7 +55,7 @@ impl Home {
     fn gate(&self) -> Gate {
         let word = |s: &str| s.to_owned();
         Gate { seat: word("sam"), project: word("mine"), room: word("mine-room"), cwd: self.0.display().to_string(), chat: self.0.join("chat"),
-            base: self.0.join("sam"), bin: self.0.clone(), global: self.0.clone(), rights: ["news", "tasks", "culture", "land", "tests"].map(word).into(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false,
+            base: self.0.join("sam"), bin: self.0.clone(), global: self.0.clone(), rights: ["news", "tasks", "culture", "land", "tests", "lesson"].map(word).into(), behind: Vec::new(), lead: Some(word("lead")), land_by: word("ask"), program_waits: false, tests_reach_out: false, own: false,
             env: vec![("HOME", self.0.display().to_string()), ("PATH", word("/usr/bin:/bin"))] }
     }
 
@@ -187,6 +197,7 @@ fn a_guest_tests_and_hands_in_only_a_branch_of_its_projects_own_remote() {
     git("remote", &["commit", "-q", "--allow-empty", "-m", "three\n\nReady: yes"]);
     git("", &["init", "-q"]);
     git("", &["remote", "add", "origin", home.0.join("remote").to_str().unwrap()]);
+    git("", &["config", "fab.trunkRef", "refs/heads/main"]);
     let tip = git("remote", &["rev-parse", "sam/done"]);
 
     for name in ["--upload-pack=id", "-x", "../main", "a..b", "a/../b", "a//b", ".a", "a/.b", "a.lock", "refs:x", "a b", "a~1", "@{u}", "+main", "a\\b", "x/", ""] {
@@ -214,6 +225,27 @@ fn a_guest_tests_and_hands_in_only_a_branch_of_its_projects_own_remote() {
     assert_eq!(home.call("land sam/done", "").0, 0);
     assert!(home.ran().ends_with(&format!("fleet <chat> <post> <--room> <mine-room> <--stdin> in <@lead [ACT] sam/done at {tip} is ready to go in (its last commit says Ready: yes). \
         Please read it and take it in, or answer here what is missing.>\n")), "{}", home.ran());
+
+    // brief 2b: "Ready: yes" counts when it stands alone on a line of the last paragraph; a trailer line below it in the
+    // same paragraph no longer hides it; "Ready: yes, nearly" still does not (sam/half carries it).
+    git("remote", &["switch", "-q", "-c", "sam/trailer"]);
+    git("remote", &["commit", "-q", "--allow-empty", "-m", "four\n\nReady: yes\nSigned-off-by: a <a@example.com>"]);
+    assert_eq!(home.call("land sam/trailer", "").0, 0, "a trailer below a lone Ready: yes in the last paragraph no longer hides it");
+    assert!(home.ran().ends_with("is ready to go in (its last commit says Ready: yes). Please read it and take it in, or answer here what is missing.>\n"), "{}", home.ran());
+    assert_eq!(home.call("land sam/half", "").0, REFUSED, "\"Ready: yes, nearly\" does not count");
+
+    // brief 1: a commit whose author the project does not declare is refused with the two git config lines.
+    let identity = home.0.join(".fab/mine/settings.json");
+    fs::create_dir_all(identity.parent().unwrap()).unwrap();
+    fs::write(&identity, json!({"identity_guard.allowed_identities": ["B <b@example.com>"]}).to_string()).unwrap();
+    git("remote", &["switch", "-q", "-c", "sam/other"]);
+    git("remote", &["commit", "-q", "--allow-empty", "-m", "five\n\nReady: yes"]);
+    let (code, _, err) = home.call("land sam/other", "");
+    assert_eq!(code, REFUSED, "an author the project does not declare is refused");
+    assert!(err.contains("git config user.name B") && err.contains("git config user.email b@example.com"), "{err}");
+    // a project that declares no identity says nothing and refuses nothing.
+    fs::remove_file(&identity).unwrap();
+    assert_eq!(home.call("land sam/other", "").0, 0, "a project that declares none refuses nothing");
 }
 
 // danger: login: a guest is shown rows of another room or seat, or a call its rights do not hold runs.
@@ -235,18 +267,62 @@ fn news_shows_a_guest_its_own_rows_once_and_a_right_it_has_not_is_refused() {
     let said: Value = serde_json::from_str(&news()).unwrap();
     let text = said["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
     assert!(text.contains("dddd11110004") && text.contains("not the owner") && !text.contains('\u{1b}') && !text.contains("SECRET"), "{text}");
+    // danger: reached-people: rows that come at PostToolUse are asked there; a member woken no other way was never asked.
+    assert!(text.contains("MOOD: last check-in"), "{text}");
+    let kept = home.0.join("sam.seen.json");
+    let ask_due = || {
+        let mut seen: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+        for key in ["mood_asked", "mood_look"] {
+            seen.as_object_mut().unwrap().remove(key);
+        }
+        fs::write(&kept, seen.to_string()).unwrap();
+    };
+    ask_due();
     assert_eq!(news(), "", "shown once");
     let room = home.0.join("chat/other.jsonl");
     let last = fs::read_to_string(&room).unwrap().lines().last().unwrap().to_owned();
     fs::write(&room, format!("{last}\n")).unwrap();
     assert_eq!(news(), "", "a room that was trimmed shows no row a second time");
+    // danger: stuck: a member that goes on through its Stop hook or through wait has no other event to be asked at.
+    assert_eq!(home.call("news Stop", "").1, "", "the ask holds no stop of its own");
     add("mine-room", json!({"id": "dddd11110005", "from": "lead", "ts": "x", "text": "again", "to": ["sam"]}));
-    assert_eq!(serde_json::from_str::<Value>(&home.call("news Stop", "").1).unwrap()["decision"], "block");
+    let stop: Value = serde_json::from_str(&home.call("news Stop", "").1).unwrap();
+    let reason = stop["reason"].as_str().unwrap();
+    assert!(stop["decision"] == "block" && reason.contains("dddd11110005") && reason.contains("MOOD: last check-in"), "{stop}");
+    add("mine-room", json!({"id": "dddd11110006", "from": "lead", "ts": "x", "text": "more", "to": ["sam"]}));
+    assert!(!home.call("wait 1", "").1.contains("MOOD:"), "one ask a span");
+    ask_due();
+    add("mine-room", json!({"id": "dddd11110007", "from": "lead", "ts": "x", "text": "yet more", "to": ["sam"]}));
+    let waited = home.call("wait 1", "").1;
+    assert!(waited.contains("dddd11110007") && waited.contains("MOOD: last check-in"), "{waited}");
 
-    fs::write(home.0.join("settings.json"), json!({RIGHTS_KEY: ["sam=culture", "samuel=tests"]}).to_string()).unwrap();
+    // danger: reached-people: a member answered its ask with bare `mood`, was refused and was not asked for hours.
+    assert_ne!(home.call("mood samuel", "").0, 0, "another seat's name stays refused");
+    add("mine-room", json!({"id": "dddd11110008", "from": "lead", "ts": "x", "text": "once more", "to": ["sam"]}));
+    let five = "\nfleet mood very-unhappy 1\nfleet mood unhappy 2\nfleet mood so-so 3\nfleet mood content 4\nfleet mood happy 5\n";
+    assert!(home.call("wait 1", "").1.contains(five), "an ask answered by a refused call comes again");
+    for call in ["mood", "mood sam", "mood help"] {
+        let (code, out, _) = home.call(call, "");
+        assert!(code == 0 && out.contains(five), "{call}: {code} {out}");
+    }
+    for (call, set) in [("mood content 4", "<content> <--rating> <4>"), ("mood 2", "<unhappy> <--rating> <2>"), ("mood 3 grinding", "<grinding> <--rating> <3>"), ("mood so-so", "<so-so> <--rating> <3>")] {
+        assert_eq!(home.call(call, "").0, 0, "{call}");
+        assert!(home.ran().contains(set), "{call}: {}", home.ran());
+    }
+
+    fs::write(home.0.join("settings.json"), json!({RIGHTS_KEY: ["sam=culture,-tasks", "samuel=tests"]}).to_string()).unwrap();
     assert_eq!(member::rights(&home.0, "sam").into_iter().collect::<Vec<_>>(), ["culture"]);
     let usual = member::rights(&home.0, "pat");
     assert!(!usual.contains("tests") && !usual.contains("push"), "both are given by name");
+    assert_eq!((member::behind(&home.0, "sam"), member::behind(&home.0, "pat").len()), (vec!["news", "land", "lesson"], 0));
+    let old = Gate { rights: member::rights(&home.0, "sam"), behind: member::behind(&home.0, "sam"), ..home.gate() };
+    for call in [["lesson"], ["news"], ["lesson"]] {
+        let why = old.answer(&call.map(str::to_owned), &mut { &b"x"[..] }).err().unwrap();
+        assert!(why.contains("omits this default right; its keeper has been told"), "{why}");
+    }
+    let told = home.ran();
+    assert!(told.matches("<--dm> <lead>").count() == 1 && told.contains("- lesson: hand in") && !told.contains("- tasks")
+        && told.contains(r#"fleet settings set seats.guest_rights '["sam=culture,-tasks,news,land,lesson","samuel=tests"]'"#), "{told}");
     let mut gate = home.gate();
     gate.rights.clear();
     for call in ["news", "wait 1", "facts", "mood fine 5", "task add 3d x", "task update mine/1 priority P1", "culture", "test sam/done -- true", "job status x", "land sam/done"] {
@@ -285,6 +361,47 @@ fn hints_go_to_a_computer_of_this_fleet_only_and_one_note_once() {
         assert_eq!(out.starts_with(b"ask\n"), starts, "own {own}, right {right}");
         assert!(starts || out.is_empty());
     }
+}
+
+// danger: login: a guest stops a job that another guest, or a seat of this computer, started.
+#[test]
+fn a_guest_stops_only_its_own_job_and_hears_its_end_in_one_line() {
+    let home = Home::new("stop");
+    let id = |letter: &str| format!("job_{}", letter.repeat(24));
+    let (own, pats, ended, house) = (id("a"), id("b"), id("c"), id("d"));
+    fs::write(home.0.join("sam.json"), "{}\n").unwrap();
+    // As `test` notes them; the last is one that fab answered from another seat's earlier run.
+    let note = |seat: &str, jobs: &[&String]| fs::write(home.0.join(format!("{seat}.jobs")), jobs.iter().map(|j| format!("{j} x/y abc\n")).collect::<String>()).unwrap();
+    let cancels = || home.ran().lines().filter(|l| l.starts_with("fab <job> <cancel>")).map(str::to_owned).collect::<Vec<_>>();
+    note("sam", &[&own, &ended]);
+    note("pat", &[&pats]);
+    for (whose, job, reused) in [("another guest's of the same project", &pats, false), ("a seat's of this computer", &house, false), ("another guest's, noted here", &pats, true)] {
+        if reused {
+            note("sam", &[&own, &ended, &pats]);
+        }
+        let (code, out, err) = home.call(&format!("job stop {job}"), "");
+        assert_eq!((code, out.as_str()), (REFUSED, ""), "{whose}");
+        assert!(err.contains("is no job this seat started; a seat stops only what it started itself") && err.contains("who runs this fleet"), "{whose}: {err}");
+    }
+    for call in ["job stop".to_owned(), format!("job stop {own} {pats}"), format!("job stop {own} --reason x"), "job stop --all".to_owned()] {
+        assert_eq!(home.call(&call, "").0, REFUSED, "{call}");
+    }
+    let (code, out, _) = home.call(&format!("job stop {ended}"), "");
+    assert!(code == 0 && out.starts_with(&format!("nothing to stop, it has ended: {ended} FAILED")), "{out}");
+    assert_eq!(cancels(), Vec::<String>::new(), "no refused call and no ended job reached a cancel");
+    let (code, out, err) = home.call(&format!("job stop {own}"), "");
+    assert!(code == 0 && out.starts_with(&format!("{own} is being stopped")), "{out}{err}");
+    assert_eq!(cancels(), [format!("fab <job> <cancel> <{own}> <--reason> <sam stopped its own job> in <>")]);
+
+    let said = format!("{ended} FAILED (exit 101) in 18 s; 5 tests (2 failed); first red: a::first; its log: job log {ended}; its record: job wait {ended} --full\n");
+    assert_eq!(home.call(&format!("job wait {ended}"), ""), (101, said, String::new()));
+    for call in ["", " 60"] {
+        let (code, out, _) = home.call(&format!("job wait {ended}{call} --full"), "");
+        assert!(code == 101 && out.starts_with('{') && out.lines().count() == 2, "{out}");
+    }
+    assert_eq!(home.call(&format!("job wait {ended} 0"), "").0, REFUSED);
+    let help = home.call("help", "").1;
+    assert!(help.contains("  job wait JOB [SECS] [--full]\n") && help.contains("  job stop JOB "), "{help}");
 }
 
 // danger: login: withdrawing a guest must end an active job wait and clear prior project jobs/clone state before re-join.
@@ -417,4 +534,116 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
     assert!(push("fix", &bundle).unwrap_err().contains("in a day"));
     assert!(home.call("push fix", "").2.contains("has not the right"), "push is given by name");
     assert!(home.call("pull", "").2.contains("has not the right"), "and pull with it");
+}
+
+// danger: login: a member's lesson is lost, or written into the store by the member, or it closes a row of another seat.
+#[test]
+fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
+    let home = Home::new("lesson");
+    let lesson = "losetup on this box is a stub of memory: check /proc/partitions before you trust it";
+    let (code, _, err) = home.call("lesson", lesson);
+    assert_eq!(code, 0, "{err}");
+    assert!(home.ran().contains(&format!("fleet <chat> <post> <--dm> <lead> <--stdin> in <@lead [ACT] sam (a member on another computer) hands in one lesson for the fleet's store, in its own words:\n{lesson}\n")), "{}", home.ran());
+    assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
+    assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
+    // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
+    fs::write(home.0.join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demorc-expert"]}).to_string()).unwrap();
+    let (code, _, err) = home.call("lesson", "a second lesson");
+    assert_eq!(code, 0, "{err}");
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demorc-expert> <--stdin>"), "{}", home.ran());
+    assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
+    assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
+    let mut gate = home.gate();
+    gate.rights.remove("lesson");
+    assert!(gate.answer(&["lesson".to_owned()], &mut "x".as_bytes()).is_err_and(|why| why.contains("has not the right")), "a member without the right");
+    // The store is the keeper's: a member asking for store miss/add/resolve is told the calls that are there.
+    for call in ["store miss q", "store add premise a b", "store resolve --project mine"] {
+        let (code, _, err) = home.call(call, "words");
+        assert!(code == REFUSED && err.contains("lesson") && err.contains("hints"), "{call}: {err}");
+    }
+    // Its own row closes with the commit and the criterion; another seat's row, no sha, or a flag is refused.
+    assert_eq!(home.call("task close task/5 abc1234 done, criterion met", "").0, 0, "{}", home.ran());
+    assert!(home.ran().ends_with("fab <task> <close> <task/5> <abc1234 done, criterion met> in <>\n"), "{}", home.ran());
+    assert_eq!(home.call("task close task/6 abc1234 done", "").0, REFUSED, "another seat's row");
+    assert_eq!(home.call("task close task/5 nothex done", "").0, REFUSED, "a sha is hex");
+    assert_eq!(home.call("task close task/5 abc1234 --repo /x", "").0, REFUSED, "no flag in a reason");
+    // HELP names both calls.
+    let (_, help, _) = home.call("help", "");
+    assert!(help.contains("  lesson ") && help.contains("task close ID SHA CRITERION"), "{help}");
+}
+
+// danger: reached-people: a member that holds the bundle its door just handed out is told its skills are out of step, and
+// its keeper is asked to have it fetch them again.
+#[test]
+fn a_members_bundle_is_judged_by_what_its_door_hands_out_not_by_the_release_that_asks() {
+    let home = Home::new("culture");
+    let estate = home.0.join("estate");
+    let release = |name: &str, rule: &str| {
+        let dir = estate.join("releases").join(name);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::create_dir_all(dir.join("guest-culture/rules")).unwrap();
+        fs::write(dir.join("bin/fleetd"), "").unwrap();
+        fs::write(dir.join("guest-culture/rules/plain.md"), rule).unwrap();
+        dir.join("bin/fleetd")
+    };
+    // The door runs `live`; a front already runs the next release, whose copy differs.
+    let (door, front) = (release("old", "one"), release("new", "two"));
+    std::os::unix::fs::symlink("releases/old", estate.join("live")).unwrap();
+    let global = home.0.join(".fleet/_global");
+    let handed = culture::culture_from(&door, &global).unwrap();
+    let ours = || culture::culture_from(&front, &global);
+    let facts = crate::guest::gate_file(&global, "sam").with_file_name("sam.facts.json");
+    fs::create_dir_all(facts.parent().unwrap()).unwrap();
+    fs::write(&facts, json!({"v": 1, "culture": handed.0}).to_string()).unwrap();
+    let signs = || {
+        let told = crate::told::read(&global, "sam", fleetd_infra::time::now_epoch()).unwrap().unwrap();
+        told.signs(&ours()).into_iter().map(|s| s.verdict).collect::<Vec<_>>()
+    };
+    assert_eq!(signs(), ["trusted", "trusted"]);
+    fs::write(estate.join("releases/old/guest-culture/rules/plain.md"), "three").unwrap();
+    assert_eq!(signs(), ["partial", "partial"]);
+}
+
+// danger: login: a line from another person's computer files as somebody else, runs as a command or an option, links the
+// owner to a host of its choice, or fills his page without end.
+#[test]
+fn a_members_wish_is_one_plain_line_on_the_owners_page_three_a_day() {
+    let home = Home::new("wish");
+    let gate = crate::guest::gate_file(&home.0, "sam");
+    fs::create_dir_all(gate.parent().unwrap()).unwrap();
+    fs::write(&gate, json!({"run": {"node": "kestrel"}}).to_string()).unwrap();
+    let wish = |words: &str, rights: &str| {
+        let mut gate = home.gate();
+        gate.rights = rights.split(',').map(str::to_owned).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = gate.serve(&base64_encode(b"wish\0"), &mut words.as_bytes(), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    let (code, _, err) = wish("a line", "news,tasks");
+    assert!(code == REFUSED && err.contains("has not the right \"wish\""), "{err}");
+    let long = "x".repeat(201);
+    for line in ["two\nlines", "bell \u{7}", "turned \u{202e}", "--due", &long, "see https://example.com/x", "http://kestrel.example.com",
+        "http://kestrel@example.com/", "http://kestrel)@example.com", "HTTPS://example.com", "http://kestrel./x", "http://kestrel:80!/x",
+        "http://kestrel).evil.com/x"] {
+        let (code, out, err) = wish(line, "wish");
+        assert_eq!((code, out.as_str()), (REFUSED, ""), "{line:?}: {err}");
+    }
+    assert_eq!(home.ran(), "", "a refused wish runs nothing");
+    let line = "$(id); look at https://kestrel:8080/page.";
+    let (code, out, err) = wish(line, "wish");
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "on the owner's page as ask abc123; 2 more today\n", ""), "none of fleet's other words leave");
+    assert_eq!(home.ran(), format!("fleet <asks> <add> <{line}> <--needs> <your own look> <--do> <look at it> <--where> <kestrel> <--takes> <a minute> <--if-not> <nothing happens> <--source> <sam> in <>\n"));
+    assert_eq!((wish("it ends a sentence: http://kestrel.", "wish").0, wish("three", "wish").0), (0, 0));
+    let (code, _, err) = wish("four", "wish");
+    assert!(code == REFUSED && err.contains("you may ask again at 2") && err.trim_end().ends_with('Z'), "{err}");
+    assert_eq!(home.ran().lines().count(), 3);
+    // The seat given to another member starts with no count; a count that does not read says nothing of this computer.
+    assert_eq!(clear_seat_state(&home.gate().base), Vec::<String>::new());
+    assert_eq!(wish("a new member's first", "wish").0, 0);
+    let count = home.gate().base.with_extension("wishes");
+    fs::remove_file(&count).unwrap();
+    fs::create_dir(&count).unwrap();
+    let (code, _, err) = wish("unread", "wish");
+    assert_eq!((code, err.as_str()), (REFUSED, "guest: REFUSED: your count of today's wishes is not readable; ask who runs this fleet\n"));
+    assert!(fs::read_to_string(home.0.join("sam.log")).unwrap().contains("sam.wishes did not read"));
 }

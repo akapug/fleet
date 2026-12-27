@@ -2,12 +2,12 @@
 //! seat-health api fold's retained rows — an incremental cursor, never a ledger rescan), count requests, successes and
 //! failures by class. A request fleet's own key gate answered is neither (the limiter doing its job).
 //!   - WALL: at least `seats.proxy_dead_min_requests` requests, none succeeded, and the vendor's rate-limit or overload
-//!   answers (`is_upstream_overload`) outnumber every other failure class at a floor — a tenth of the request minimum,
-//!   at least 3 — so one stray 429 in a window of cancels is thin evidence, not a wall. A client cancel (499) is
-//!   neither for nor against: it is the harness timing out a request the proxy was still retrying.
+//!     answers (`is_upstream_overload`) outnumber every other failure class at a floor — a tenth of the request minimum,
+//!     at least 3 — so one stray 429 in a window of cancels is thin evidence, not a wall. A client cancel (499) is
+//!     neither for nor against: it is the harness timing out a request the proxy was still retrying.
 //!   - DEAD: as many requests, none succeeded, and the failures are another class (or the overload answers are too few
-//!   or do not dominate). Said on the seat's api reading, never stated: a wall says "the account or service refuses
-//!   it", which a 400 is not.
+//!     or do not dominate). Said on the seat's api reading, never stated: a wall says "the account or service refuses
+//!     it", which a 400 is not.
 //!   - None otherwise: too few requests, or one went through.
 //!
 //! THE HOLD: a provider can throttle by HOLDING a request open (keepalives, no token) instead of answering 429. One

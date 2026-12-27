@@ -24,9 +24,22 @@ pub const ELSEWHERE: &str = "On another computer";
 pub const RESTARTING: &str = "Restarting";
 /// [`Facts::restart`]'s word while that restart is inside its time; any other word says it did not come back.
 pub const RESTART_UNDER_WAY: &str = "under way";
+/// The words a restart that did not come back is said in (crate::relaunchqueue `owed_restart`); the Agents page finds them.
+pub const NOT_BACK: &str = "did not come back";
 
 pub fn proven_stopped(state: &str) -> bool {
     [GONE, ASLEEP, SAVED_ONLY, CRASHED].iter().any(|word| word.eq_ignore_ascii_case(state.trim()))
+}
+
+pub fn shown(state: &str) -> &str {
+    match state {
+        WORKING => "Burning",
+        LISTENING => "Idle",
+        NOT_LISTENING => "Deaf",
+        PAUSED | ASLEEP => "At rest",
+        SAVED_ONLY | CRASHED | GONE => "Down",
+        other => other,
+    }
 }
 
 pub const RUNNING: &str = "running";
@@ -331,6 +344,11 @@ impl Facts {
             take(&mut seen, "elsewhere", &self.elsewhere);
             return at!(ELSEWHERE, det.get("elsewhere").cloned().unwrap_or_else(|| "it runs on another computer".to_owned()));
         }
+        // In the seconds where the new process is born and not yet told apart, the restart explains the unread program.
+        if matches!(self.program, Fact::Unknown) && self.restart.as_word() == Some(RESTART_UNDER_WAY) {
+            take(&mut seen, "restart", &self.restart);
+            return at!(RESTARTING, det.get("restart").cloned().unwrap_or_default());
+        }
         if unread(take(&mut seen, "program", &self.program)) {
             return unresolved!("program");
         }
@@ -510,7 +528,7 @@ impl Facts {
         if is_true(&self.hookless) {
             return at!(
                 NOT_LISTENING,
-                det.get("unreachable").cloned().unwrap_or_else(|| "no hook: woken only by a pane line".to_owned())
+                det.get("unreachable").cloned().unwrap_or_else(|| "normal for a program with no hooks: Fleet types a message into its window".to_owned())
             );
         }
         if let Some(broken) = det.get("beaconless") {

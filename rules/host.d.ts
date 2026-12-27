@@ -386,8 +386,9 @@ export interface FactTable {
   /** The pane/seat facts the typing and custody rungs read. */
   "pane.state": { args: [handle: string]; answer: { text: string; dead: boolean } | null };
   /** `_pane.target(program, words)`: the pane a send names, or why it names none (`pane_facts.rs`). A rule treats
-   *  `{not_moved}` as a deferral; no reader sends it today. */
-  "pane.target": { args: [program: string, words: readonly string[]]; answer: { handle: string | null; why: string | null; readonly not_moved?: string } };
+   *  `{not_moved}` as a deferral; no reader sends it today. `text_at` comes only of a host whose sends carry their text
+   *  as plain words (herdr): the places of those words in `words`, none for a send that presses keys. */
+  "pane.target": { args: [program: string, words: readonly string[]]; answer: { handle: string | null; why: string | null; readonly text_at?: readonly number[]; readonly not_moved?: string } };
   /** `_pane.agent(program, handle)`: the agent the pane host names in the pane, or null when it cannot say. */
   "pane.agent": { args: [program: string, handle: string]; answer: string | null };
   /** `_pane.composer(program, handle)`: the pane's input-box text and why it cannot be read ("" with a why then). */
@@ -480,6 +481,7 @@ export interface FactTable {
   "lane.stop_ordered": { args: []; answer: string | null };
   /** Stop-hook context and the inbox and beacon checks supplied by the host for hosted Stop rules. */
   "stop.context": { args: []; answer: StopContext };
+  "stop.turn_owner": { args: []; answer: boolean | null };
   "chat.inbox": { args: []; answer: StopCheck<EffectTable["inbox_latch"]> };
   "chat.beacon": { args: []; answer: StopCheck<EffectTable["beacon_latch"]> };
   /** Pure world-state snapshot for hosted `reply_resolve` in `stop_clean.ts`: the `arrival.reply` index (Python's published one
@@ -548,6 +550,7 @@ export interface FactTable {
    * (`seats.name_families`), absent when none resolves. */
   "seat.record": { args: [seat: string]; answer: Json };
   "capacity.seat_record": { args: [seat: string]; answer: Json };
+  "capacity.sendable": { args: [ask: { readonly seat: string; readonly names: readonly string[] }]; answer: { readonly cheap: boolean; readonly names: readonly string[] } };
   /** The role names a seat may be addressed by: the selected culture's role catalog (`spawn_budget.ROLES`), in the
    * catalog's order, [] when it carries none. `{not_moved}` for a culture installed in the fleet home, which the host does
    * not read. */
@@ -655,7 +658,7 @@ export interface FactTable {
   "subagents.resumes": { args: []; answer: boolean };
   /** The finished helper a message wakes, when it holds `subagent_cap.full_share` of its window: what it held at its last answer
    * and its seat's window, in tokens; null under that, for a seat no word names and for what did not read. */
-  "subagents.full": { args: [seat: string]; answer: { readonly held: number; readonly window: number } | null };
+  "subagents.full": { args: [seat: string]; answer: { readonly held: number; readonly window: number; readonly end: number } | null };
   /** `subagent_cap.limit_and_source(seat)`: the authorization limit (null uncapped) and which layer said it, or what the
    * read raised. */
   "subagent_cap.limit": { args: [seat: string]; answer: CapLimit };
@@ -825,6 +828,8 @@ export interface SessionState {
 export interface WidthRoom {
   readonly width: number;
   readonly running: number;
+  /** Those of `running` that only wait for a job: they take no place. */
+  readonly waiting?: number;
   readonly free: number;
   readonly ready: readonly string[];
   /** Those of `ready` whose priority is P0 or P1, so the starter can leave one place free while they wait. */
@@ -1315,7 +1320,7 @@ export interface CompactShellCommandObj {
   readonly p?: string;
   readonly o?: string;
   readonly c?: string | null;
-  readonly cs?: readonly (string | null)[] | null;
+  readonly cs?: readonly string[] | null;
   readonly no?: CompactShellWord;
   readonly s?: readonly [string, boolean];
 }

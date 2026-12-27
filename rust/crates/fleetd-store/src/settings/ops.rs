@@ -151,6 +151,7 @@ impl<'a> Server<'a> {
         let (product, project) = self.resolve(request, None)?;
         let keys = parse_keys(request, "settings.get_many", true)?;
         let mut entries = Vec::with_capacity(keys.len());
+        let mut out = Vec::with_capacity(keys.len());
         for key in &keys {
             let Some((value, source)) = product.lookup(key, project.as_deref()) else {
                 return Err(unknown_key(product, key, project.as_deref()));
@@ -159,8 +160,15 @@ impl<'a> Server<'a> {
                 key.clone(),
                 val::map(vec![("value", value), ("source", Value::Str(source))]),
             ));
+            out.extend(cli::get_lines(product, key, project.as_deref()));
         }
-        ok_answer(product, vec![("entries", Value::Object(entries))])
+        ok_answer(
+            product,
+            vec![
+                ("entries", Value::Object(entries)),
+                ("out", Value::Array(out.into_iter().map(Value::Str).collect())),
+            ],
+        )
     }
 
     fn op_snapshot(&self, request: &Value) -> Result<Value, Value> {

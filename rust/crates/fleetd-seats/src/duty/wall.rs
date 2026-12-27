@@ -367,6 +367,8 @@ impl crate::walldoor::Waker for DutyWaker<'_> {
         let refused = own_end(&record).and_then(|end| end.prompt);
         let (line, helpers_told): (String, Box<dyn FnOnce() + Send>) = if self.asking.is_some() {
             (line.to_owned(), Box::new(|| ()))
+        } else if let Some(cut) = self.duty.devin_cut(&record, key, self.settings) {
+            (format!("{line} {cut}"), Box::new(|| ()))
         } else {
             self.duty.with_helpers(seat, &record, line)
         };
@@ -396,10 +398,51 @@ impl crate::walldoor::Waker for DutyWaker<'_> {
     }
 }
 
+/// The most a wall's wake adds to its line for the helpers the wall cut.
+const CUT_MAX_CHARS: usize = 600;
+
+/// What a wall's wake says of the Devin helpers the wall cut ([`crate::devinlive::cut_of`]), so that one turn brings all
+/// back: each id, its title, and the git tree its brief names. None when none was cut. One line, at most
+/// [`CUT_MAX_CHARS`]; fleet starts none.
+fn cut_line(cut: &crate::devinlive::Briefs) -> Option<String> {
+    let briefs = cut.briefs.iter().map(|b| {
+        let title: String = b.title.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect();
+        let about = [(!title.is_empty()).then(|| format!(" \"{title}\"")), crate::helperdoor::tree_named(&b.task).map(|tree| format!(" in {tree}"))];
+        (b.agent.as_str(), about.into_iter().flatten().collect::<String>())
+    });
+    let all: Vec<(&str, String)> = briefs.chain(cut.unread.iter().map(|id| (id.as_str(), String::new()))).collect();
+    if all.is_empty() { return None; }
+    let mut line = format!("The wall cut {} helper(s) of yours; fleet started none. Bring all back now, each with run_subagent resume=ID is_background=true, prompt: check git status in its folder, continue your brief. RESUME:", all.len());
+    // Room kept for the count of those that do not fit.
+    let room = CUT_MAX_CHARS - 20;
+    let mut left = 0;
+    for (id, about) in &all {
+        let fits = |part: &str| line.chars().count() + part.chars().count() <= room;
+        let (full, bare) = (format!(" {id}{about};"), format!(" {id};"));
+        if fits(&full) { line.push_str(&full); } else if fits(&bare) { line.push_str(&bare); } else { left += 1; }
+    }
+    if left > 0 { line.push_str(&format!(" and {left} more.")); }
+    Some(line)
+}
+
 impl SeatsDuty {
     /// Share the mounted door's task notices and ticket census. Only its tick resumes seats.
     pub fn bind_pane_door(&self, door: crate::walldoor::Door, landfast: PathBuf) -> Result<(), String> {
         self.pane_door.set((door, landfast)).map_err(|_| "wall door already bound".to_owned())
+    }
+
+    /// What the wake typed under `key` says of the Devin helpers its wall cut ([`crate::helperdoor::cut_line`]). None for
+    /// any other line, for a seat with no cut helper, and for a store that does not read.
+    fn devin_cut(&self, record: &Map<String, Value>, key: &str, settings: &dyn crate::recipe::Settings) -> Option<String> {
+        // A door's key carries when its wall began; an owed turn's the reset, at most an hour after it for a free model.
+        let (rest, back) = key.strip_prefix("wall-door/").map(|k| (k, 0.0)).or_else(|| key.strip_prefix("wall-turn/").map(|k| (k, 3600.0)))?;
+        let wall = rest.split_once('@')?.1.split('/').next()?.parse::<f64>().ok()? - back;
+        let store = crate::devinstore::store_of(record)?;
+        let session = record.get("session").and_then(Value::as_str)?;
+        let words = fleetd_infra::regex::python(&crate::recipe::wall_regex(record, settings).ok()??).ok()?;
+        let since = record.get("started_at").and_then(Value::as_f64);
+        let cut = crate::devinlive::cut_of(&store, session, since, wall, &|line| words.is_match(line)).ok()?;
+        cut_line(&cut)
     }
 
     /// The wall `seat`'s own CLI store states ([`crate::opencodestore::wall`]); None: read its screen.
@@ -911,9 +954,12 @@ impl SeatsDuty {
         lines.extend(self.walls_run_past(door, &register, now));
         // A hand's lapsed rest may be the first due entry. Bind the waker for the same set tick will see.
         if hands_on {
-            lines.extend(self.standing_wall_rests(door, &register));
+            lines.extend(self.standing_wall_rests(door, &register, now));
             lines.extend(self.lapsed_walls(door, &register, &rsettings, grace_s, num(crate::walldoor::LOOK_KEY, 60.0), now));
         }
+        // A full meter makes a wall rest (the door's own, or a hand's when seats.wall_rest_resume is on) due before its
+        // date, so this too runs before the waker is bound.
+        lines.extend(door.refilled_for(seams, hands_on, now));
         let seat_home = |seat: &str| {
             register.get_map(seat).ok().flatten()
                 .and_then(|r| r.get("config_home").and_then(Value::as_str).map(|s| s.trim().to_owned()))
@@ -1102,15 +1148,33 @@ impl SeatsDuty {
         lines
     }
 
-    fn standing_wall_rests(&self, door: &crate::walldoor::Door, register: &Register) -> Vec<String> {
+    fn standing_wall_rests(&self, door: &crate::walldoor::Door, register: &Register, now: f64) -> Vec<String> {
         use crate::wake::{read, rest, Reader};
         let Ok(names) = register.names() else { return Vec::new() };
         let mut lines = Vec::new();
         for seat in names {
             let Reader::Read(standing) = read::rest_record(&self.global_dir, &seat) else { continue };
-            if standing.ended.is_some() || standing.until.is_some() || !wall_rest(&standing) || crate::reservepark::ours(&standing)
+            if standing.ended.is_some() || !wall_rest(&standing) || crate::reservepark::ours(&standing)
                 || standing.rest.contains_key(crate::nodedrain::MAINTENANCE)
             {
+                continue;
+            }
+            // A hand's close cannot date the owner's pause underneath it (seat_close). A wall the owner named still ends.
+            let owners = rest::owner_names(&self.global_dir);
+            let by_owner = rest::is_owner_name(&standing.by, &owners);
+            if !by_owner && rest::owner_of(&standing, &owners).is_some() {
+                continue;
+            }
+            if let Some(until) = standing.until {
+                if until <= now || standing.by == crate::walldoor::BY || by_owner
+                    || door.held().is_some_and(|held| held.get(&seat).and_then(|e| e.get("rest_at")).and_then(Value::as_f64) == Some(standing.at))
+                {
+                    continue;
+                }
+                lines.push(match door.adopt(&seat, &standing) {
+                    Ok(()) => format!("{seat}: wall door took its wall rest by {} to {}", standing.by, rest::epoch_ts(until)),
+                    Err(err) => format!("{seat}: the wall door could not take its wall rest: {err}"),
+                });
                 continue;
             }
             let Some((until, why)) = self.wall_rest_for(&seat, &standing.because, standing.at) else { continue };

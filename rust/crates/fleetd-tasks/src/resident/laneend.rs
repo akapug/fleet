@@ -165,15 +165,23 @@ impl Body for Tick {
             self.last_unread = false;
             return Outcome::Unchanged;
         }
-        // Sync cursors BEFORE both reads so any concurrent append is inspected on the next wake.
-        for (path, cursor) in &mut self.cursors {
-            cursor.sync(path);
+        let (_, cursor_spent) = fleetd_bones::clock::Spent::of(|| {
+            for (path, cursor) in &mut self.cursors {
+                cursor.sync(path);
+            }
+        });
+        if let Some(bytes) = cursor_spent.read {
+            ctx.note_read("cursor_sync", bytes);
         }
         self.synced = true;
-        // The census, then the rows: a row is written before a lane that names it, so rows read after the census hold it.
-        // Read the other way, a row and lane both written between the two reads came out UNKNOWN ("does not hold").
-        let census_res = (self.read)();
-        let rows = (self.rows)();
+        let (census_res, census_spent) = fleetd_bones::clock::Spent::of(|| (self.read)());
+        if let Some(bytes) = census_spent.read {
+            ctx.note_read("lane_census", bytes);
+        }
+        let (rows, rows_spent) = fleetd_bones::clock::Spent::of(|| (self.rows)());
+        if let Some(bytes) = rows_spent.read {
+            ctx.note_read("task_rows", bytes);
+        }
         self.last_unread = rows.is_err() || census_res.is_err();
         let census = census_res.unwrap_or_default();
         let mut out = Vec::new();

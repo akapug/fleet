@@ -27,7 +27,7 @@ const LEGACY_ASIDE: &str = "rest.imported";
 /// The why the page writes on a rest he gave no reason for (assets/console_seats.js, crate::look_seats::more): no reason.
 const UNSAID: &str = "Rested from the console";
 
-/// A standing rest's line ([`rest::phrase_named`]) in the words of a page: "resting since T, by you". Its times stay stamps,
+/// A standing rest's line ([`rest::phrase_named`]) in the words of a page: "at rest since T, by you". Its times stay stamps,
 /// which the page draws in the reader's zone. None when `phrase` is no such line.
 pub(crate) fn plain(phrase: &str) -> Option<String> {
     if rest::says_answers(phrase) { return phrase.split_once(": \"").map(|(words, _)| words.to_owned()); }
@@ -41,7 +41,7 @@ pub(crate) fn plain(phrase: &str) -> Option<String> {
     };
     let until = line.trim_end_matches(')').rsplit_once("; until ").map(|(_, t)| format!(", until {t}")).unwrap_or_default();
     let why = if because.is_empty() || because == UNSAID { String::new() } else { format!(": \"{because}\"") };
-    Some(format!("resting since {at}, {who}{until}{why}"))
+    Some(format!("at rest since {at}, {who}{until}{why}"))
 }
 
 /// Verify that every path component from `root` down to `dir` is a real directory (never a symlink).

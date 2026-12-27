@@ -88,7 +88,7 @@ pub fn q(t: &Tasks, st: &Settings, book: &str, args: &[String]) -> CliAnswer {
     }
     let at = crate::clock::now();
     if book == "saiddone" {
-        return saiddone_book(t, args, at);
+        return saiddone_book(t, st, args, at);
     }
     if book == "acts" {
         return acts_book(t, args, at);
@@ -159,7 +159,11 @@ fn fmt_median(m: Option<f64>) -> String {
     }
 }
 
-fn saiddone_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
+/// `fleet q saiddone [--seat S]` or `fleet q saiddone --plans [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--file PATH] [--repo PATH]`.
+fn saiddone_book(t: &Tasks, st: &Settings, args: &[String], at: f64) -> CliAnswer {
+    if args.iter().any(|a| a == "--plans" || a == "--plan") {
+        return saiddone_plans_book(t, st, args);
+    }
     let vals = crate::resident::values(t.root());
     let days = vals
         .get("saiddone.window_days")
@@ -330,6 +334,24 @@ fn saiddone_book(t: &Tasks, args: &[String], at: f64) -> CliAnswer {
         out.push(format!("  {why}"));
     }
     CliAnswer::out(0, out)
+}
+
+fn saiddone_plans_book(t: &Tasks, st: &Settings, args: &[String]) -> CliAnswer {
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).map(String::as_str);
+    let Some(path) = flag("--file")
+        .or_else(|| flag("--plans").filter(|v| !v.starts_with("--")))
+        .or_else(|| flag("--plan").filter(|v| !v.starts_with("--")))
+    else {
+        return CliAnswer::refuse(2, "usage: fleet q saiddone --plans PLAN".into());
+    };
+    let union = match t.union_rows(st) {
+        Ok(u) => u,
+        Err(why) => return CliAnswer::refuse(1, format!("fleet q saiddone --plans: task rows did not read ({why})")),
+    };
+    match crate::resident::planparts::audit_plan(Path::new(path), &union.rows) {
+        Ok(lines) => CliAnswer::out(0, lines),
+        Err(why) => CliAnswer::refuse(1, format!("fleet q saiddone --plans: {why}")),
+    }
 }
 
 fn cites_task_id(text: &str) -> bool {

@@ -91,15 +91,20 @@ pub(crate) fn elsewhere(facts: &mut crate::state::Facts, words: Option<Value>, n
         Ok(None) => "runs on another computer".to_owned(),
         Err(why) => format!("runs on another computer (its gate file would not say which: {why})"),
     };
+    let told = names.iter().find_map(|seat| crate::told::read(global_dir, seat, now).transpose());
+    // Its own fresh word that it waits: a session of it stands there, whatever its day count allows fleet to start.
     let how = if day == 0 {
         "its sessions are started there, never here, and it reads its messages itself"
+    } else if matches!(&told, Some(Ok(t)) if t.fresh && t.word("state") == Some("waiting")) {
+        "it reads its messages itself; if it is gone, a message starts a session of it"
     } else {
         "it has no window there: a session of it starts only when a message comes for it"
     };
-    let says = names.iter().find_map(|seat| match crate::told::read(global_dir, seat, now) {
-        Ok(told) => told.map(|t| format!("; it says: {}", t.note())),
-        Err(why) => Some(format!("; {why}")),
-    }).unwrap_or_default();
+    let says = match told {
+        Some(Ok(t)) => format!("; it says: {}", t.note()),
+        Some(Err(why)) => format!("; {why}"),
+        None => String::new(),
+    };
     facts.elsewhere = crate::Fact::Bool(true);
     facts.details.insert("elsewhere".into(), format!("{on}; {how}; {heard}{says}"));
 }

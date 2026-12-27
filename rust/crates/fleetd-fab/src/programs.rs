@@ -23,7 +23,7 @@ const NAMELESS: &str = "echo printf set cd pushd popd export umask ulimit unset 
 const RUNNERS: [&str; 14] = ["exec", "time", "nohup", "command", "setsid", "nice", "ionice", "stdbuf", "builtin", "xargs", "chrt", "unbuffer", "timeout", "taskset"];
 /// Programs whose own work is no Rust build (compile_no_rust). A Go test may still start cargo itself: it then builds in its
 /// job's room, from nothing.
-const COMPILES_NO_RUST: [&str; 8] = ["go", "gofmt", "git", "mount", "curl", "tar", "gzip", "zstd"];
+const COMPILES_NO_RUST: [&str; 9] = ["go", "gofmt", "git", "mount", "curl", "tar", "gzip", "zstd", "tsc"];
 const FAMILY_WORDS: usize = 3;
 const WHOLE_MAX: usize = 160;
 const MAX_DEPTH: usize = 4;
@@ -62,7 +62,7 @@ impl Programs {
     pub(crate) fn compile_no_rust(argv: &[&str]) -> bool {
         if argv.is_empty() || argv.iter().any(|w| ["cargo", "rustc", "`", "-exec", "system("].iter().any(|may| w.contains(may))) { return false; }
         let known = |argv: &[&str]| {
-            let programs = Self::of(&argv.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+            let programs = Self::of(&argv.iter().map(|w| without_substitutions(w)).collect::<Vec<_>>());
             !programs.unread && programs.names.iter().all(|n| COMPILES_NO_RUST.contains(&n.split(' ').next().unwrap_or_default()))
         };
         known(argv) && argv.iter().all(|w| w.match_indices("$(").all(|(at, _)| substitution(&w[at + 2..]).is_some_and(|script| known(&["sh", "-c", script]))))
@@ -173,6 +173,18 @@ fn with_operands(word: String, operands: &[&str]) -> Vec<String> {
     let from = match word.as_str() { "$@" | "$*" => Some(1), w => w.strip_prefix("${@:").and_then(|w| w.strip_suffix('}')).and_then(|n| n.parse::<usize>().ok()) };
     if let Some(from) = from { return operands.get(from.max(1) - 1..).unwrap_or_default().iter().map(|w| (*w).to_owned()).collect(); }
     vec![(1..=9).fold(word, |w, n| match operands.get(n - 1) { Some(value) => w.replace(&format!("${{{n}}}"), value).replace(&format!("${n}"), value), None => w })]
+}
+
+/// `word` with each command substitution that holds no quote or backslash as one word no program has, the innermost first:
+/// read whole, the words around a nested one look like programs of their own (`/pids.max` of `$(cat /x$(cut ..)/pids.max)`).
+/// What a substitution runs is read on its own (compile_no_rust); one with quotes stays, where its end is not sure.
+fn without_substitutions(word: &str) -> String {
+    let mut out = word.to_owned();
+    while let Some(at) = out.rfind("$(") {
+        let Some(inner) = substitution(&out[at + 2..]).filter(|s| !s.contains(['\'', '"', '\\'])) else { break };
+        out.replace_range(at..at + inner.len() + 3, "_sub_");
+    }
+    out
 }
 
 /// The text of a command substitution from past its `$(` to the bracket that closes it; None when none does.

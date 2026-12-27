@@ -2,12 +2,11 @@
 //! `seats.guest_culture` says which of its skills go. [culture_of] is what "in step" means on both sides: the digest it gives is
 //! the digest of the bytes sent.
 
-use super::entry_points;
 use crate::duty::settings::setting_or_shipped;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const CULTURE_KEY: &str = "seats.guest_culture";
 const FILES_MAX: usize = 2000;
@@ -35,12 +34,18 @@ fn gather(dir: &Path, rel: &str, files: &mut Files) -> Result<(), String> {
     Ok(())
 }
 
-/// The bundle and how many skills it holds.
-fn files(global: &Path) -> Result<(Files, usize), String> {
-    let root = entry_points()?.with_file_name("guest-culture");
-    if !root.is_dir() {
+fn own_exe() -> Result<PathBuf, String> {
+    fleetd_infra::proc::own_program().map(PathBuf::from)
+}
+
+/// The bundle and how many skills it holds, as the door hands them out: from the release the key lines name
+/// (`<estate>/live`), whatever release the asking program `exe` runs from. A front that runs a newer release than
+/// the door judged every member by a bundle no door had handed out.
+fn files(exe: &Path, global: &Path) -> Result<(Files, usize), String> {
+    let door = super::stable_of(exe);
+    let Some(root) = door.ancestors().nth(2).map(|release| release.join("guest-culture")).filter(|dir| dir.is_dir()) else {
         return Err("this release carries no guest culture".into());
-    }
+    };
     let names = setting_or_shipped(global, CULTURE_KEY)?;
     let (mut files, mut skills) = (Vec::new(), 0);
     gather(&root.join("rules"), "rules", &mut files)?;
@@ -65,13 +70,17 @@ fn digest(files: &Files) -> String {
 
 /// The digest of what a guest is sent now, and how many skills are in it.
 pub fn culture_of(global: &Path) -> Result<(String, usize), String> {
-    files(global).map(|(files, skills)| (digest(&files), skills))
+    culture_from(&own_exe()?, global)
+}
+
+pub(super) fn culture_from(exe: &Path, global: &Path) -> Result<(String, usize), String> {
+    files(exe, global).map(|(files, skills)| (digest(&files), skills))
 }
 
 /// The bundle as a tar: plain files, 0644, no owner and no date, so the same texts give the same bytes.
 pub(super) fn tar(global: &Path) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    for (rel, bytes) in files(global)?.0 {
+    for (rel, bytes) in files(&own_exe()?, global)?.0 {
         let cut = if rel.len() <= 100 { 0 } else { rel.char_indices().map(|(at, _)| at).find(|at| rel.as_bytes()[*at] == b'/' && rel.len() - at - 1 <= 100).unwrap_or(0) };
         if (cut == 0 && rel.len() > 100) || cut > 155 {
             return Err(format!("{rel} has too long a name for the bundle"));

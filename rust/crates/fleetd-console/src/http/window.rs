@@ -1,14 +1,79 @@
 //! The hub gets a narrow, per-tab capability, never an owner session. The
 //! comparison code and request id are public labels; neither admits a write.
 use super::*;
-use crate::sessions::windows::{Approved, APPROVED_MAX};
+use crate::sessions::windows::{Approved, WindowKind, Windows, APPROVED_MAX};
 use crate::settings::WINDOW_TTL;
 use fleetd_chat::owner_cards::{By, WINDOW_DOOR, WINDOW_REFUSAL};
 use serde_json::json;
 
 const HEADER: &str = "x-fleet-window";
 const VERDICT: &str = "/api/decisions/verdict";
-const CHAT: &[&str] = &["/api/owner/chat", "/api/owner/reply", "/api/owner/dm", "/api/owner/react"];
+const DM: &str = "/api/owner/dm";
+const CHAT: &[&str] = &["/api/owner/chat", "/api/owner/reply", DM, "/api/owner/react"];
+
+/// All that a window of kind Call writes. `console.write_routes` can take one away and adds none. `DM` goes to the voice front's
+/// lane alone, and all of it stands only while no agent of the roster has the voice front's name ([`ChatPage::front_seat`]).
+const CALL_WRITES: &[&str] = &[DM, VOICE_WARM_PATH, VOICE_CALL_PATH, VOICE_STT_PATH, VOICE_EOT_PATH, VOICE_TTS_PATH];
+/// All that it reads is one address ([`Console::call_reads`]), asked with these alone; any other is answered as to a visitor.
+const CALL_QUERY: &[&str] = &["stream", "said", "max_events"];
+/// What of that page's facts it is drawn: the lane and the voice, never the list of rooms and lanes or the agents' names.
+const CALL_FACTS: &[&str] = &["room", "write", "voice", "window", "status"];
+
+pub(super) fn call_page(facts: &mut Map<String, Value>) {
+    facts.retain(|key, _| CALL_FACTS.contains(&key.as_str()));
+    if let Some(room) = facts.get_mut("room").and_then(Value::as_object_mut) {
+        room.retain(|key, _| !matches!(key.as_str(), "sent_from" | "presence" | "said"));
+    }
+}
+
+/// What the look behind a window needs, owned: a turn or a stream asks the same question long after its request.
+#[derive(Clone)]
+pub(super) struct Door {
+    pub(super) windows: Arc<Windows>,
+    enrolment: Arc<enrolment::Ledger>,
+    global: PathBuf,
+    max_bytes: usize,
+    pub(super) lookup: device::Lookup,
+    pub(super) fills: std::sync::Weak<FillPool>,
+    pub(super) timeout: Duration,
+    /// Whether there are calls at all: windows, and a program that speaks them. Without, a Call window left from before opens
+    /// nothing and what a call left behind is told to nobody.
+    calls: bool,
+}
+
+impl Door {
+    /// End every window whose approving device the owner took off his list since, also when it is back on it. False: his lists
+    /// or their history did not read, so no window may write until they do, and none is ended.
+    fn end_untrusted(&self, time: u64) -> bool {
+        self.enrolment.read(&self.global, self.max_bytes)
+            .is_ok_and(|lists| self.windows.end_gone(time, |binding, since| lists.gone(binding, since)).is_ok())
+    }
+
+    /// The window `find` finds, while its device is still at the address it approved from, and his.
+    pub(super) fn stands(&self, find: impl Fn(u64) -> io::Result<Option<Approved>>) -> Option<Approved> {
+        if !self.end_untrusted(now()?) {
+            return None;
+        }
+        let saved = find(now()?).ok()?.filter(|w| self.calls || w.kind == WindowKind::Tab)?;
+        match device::look_up(&self.lookup, &*self.fills.upgrade()?, self.timeout, saved.peer)? {
+            DeviceMatch::Verified(current) if current.binding == saved.binding => {}
+            // The daemon and the lists both read: another device is at that address, or this one is not the owner's.
+            DeviceMatch::Verified(_) | DeviceMatch::NotEnrolled => {
+                let _ = self.windows.sign_out(&saved.binding, now()?);
+                return None;
+            }
+            // Nobody knows just now: refused, and nothing ends.
+            DeviceMatch::MissingWorker(_) | DeviceMatch::Unidentified(_) => return None,
+        }
+        // A concurrent End or expiry while the lookup ran wins.
+        find(now()?).ok()?.filter(|a| a.id == saved.id)
+    }
+
+    fn call_gate(&self, id: &str) -> PostGate {
+        let (door, id) = (self.clone(), id.to_owned());
+        PostGate::new(move || door.stands(|now| Ok(door.windows.call(now)?.filter(|w| w.id == id))).is_some())
+    }
+}
 
 pub(super) fn now() -> Option<u64> {
     UtcTimestamp::now()?.unix_parts().0.try_into().ok()
@@ -58,12 +123,18 @@ impl Console {
         settings.window_ttl_s
     }
 
-    /// End every window whose approving device the owner took off his list since, also when it is back on it. False: his lists
-    /// or their history did not read, so no window may write until they do, and none is ended.
-    fn end_untrusted(&self, time: u64) -> bool {
-        let global = self.decisions.as_ref().map_or_else(|| self.store.global_dir(), |d| d.global_dir().to_path_buf());
-        self.enrolment.read(&global, self.settings.max_json_document_bytes)
-            .is_ok_and(|lists| self.windows.end_gone(time, |binding, since| lists.gone(binding, since)).is_ok())
+    /// None where nobody looks a device up, so no window writes.
+    pub(super) fn door(&self) -> Option<Door> {
+        Some(Door {
+            windows: Arc::clone(&self.windows),
+            enrolment: Arc::clone(&self.enrolment),
+            global: self.decisions.as_ref().map_or_else(|| self.store.global_dir(), |d| d.global_dir().to_path_buf()),
+            max_bytes: self.settings.max_json_document_bytes,
+            lookup: Arc::clone(self.owner_device.as_ref()?),
+            fills: Arc::downgrade(&self.fills),
+            timeout: self.settings.request_timeout(),
+            calls: self.windows_enabled() && !self.settings.call_program.is_empty(),
+        })
     }
 
     // Look up the original approving peer again using the same current enrollment
@@ -73,25 +144,64 @@ impl Console {
         if !self.windows_enabled() {
             return None;
         }
-        if !self.end_untrusted(now()?) {
-            return None;
-        }
-        let saved = self.windows.active(token, now()?).ok()??;
-        match self.lookup_device(saved.peer)? {
-            DeviceMatch::Verified(current) if current.binding == saved.binding => {}
-            // The daemon and the lists both read: another device is at that address, or this one is not the owner's.
-            DeviceMatch::Verified(_) | DeviceMatch::NotEnrolled => {
-                let _ = self.windows.sign_out(&saved.binding, now()?);
-                return None;
+        let door = self.door()?;
+        door.stands(|now| door.windows.active(token, now))
+    }
+
+    /// Whether the Call window `id` stands, asked anew at each use: by a turn before each row, by a stream while it runs, and by
+    /// what tells the lead of a call that is over.
+    pub(super) fn call_gate(&self, id: &str) -> Option<PostGate> {
+        self.door().map(|door| door.call_gate(id))
+    }
+
+    /// At the start of a listener, before any request; the first one counts. What a call left behind asks the windows, and the
+    /// end of a Call window, whatever ended it ([`Windows::on_call_over`]), ends the call here. This is the one place to stop
+    /// more of it. Where nobody looks a device up, no call stands.
+    pub(crate) fn bind_calls(&self) {
+        let Some(chat) = &self.chat else { return };
+        let door = self.door();
+        chat.bind_calls(Arc::new(move |id: &str| door.as_ref().map_or_else(|| PostGate::new(|| false), |door| door.call_gate(id))));
+        let (chat, line) = (Arc::downgrade(chat), Arc::clone(&self.calls));
+        self.windows.on_call_over(move || {
+            line.ring();
+            if let Some(chat) = chat.upgrade() {
+                chat.call_over();
             }
-            // Nobody knows just now: refused, and nothing ends.
-            DeviceMatch::MissingWorker(_) | DeviceMatch::Unidentified(_) => return None,
+        });
+    }
+
+    /// Whether a Call window may read `target`: the voice front's own lane as its page draws it, and the live stream of it.
+    pub(super) fn call_reads(&self, target: &Target) -> bool {
+        let lane = self.chat.as_ref().and_then(|chat| chat.front_seat()).map(|seat| format!("/chat/{}", fleetd_chat::store::dm_room(&seat)));
+        lane.is_some_and(|lane| lane == target.path) && target.query.keys().all(|key| CALL_QUERY.contains(&key.as_str()))
+    }
+
+    /// Everything a Call window writes ([`CALL_WRITES`]).
+    fn call_post<S: Read>(&self, path: &str, request: &HttpRequest, stream: &mut S) -> HttpResponse {
+        let named = CALL_WRITES.contains(&path) && self.settings.write_routes.contains(path);
+        let chat = self.chat.as_ref().filter(|chat| named && token_equal(request.header("x-fleet-page").unwrap_or(""), &self.write_token) && chat.front_seat().is_some());
+        let (Some(chat), Some(active)) = (chat, self.active_window(request).filter(|w| w.kind == WindowKind::Call)) else {
+            drain_content_length(stream, request, self.settings.max_request_bytes);
+            return denied();
+        };
+        if path != DM {
+            self.sweep_voice_recordings();
         }
-        // A concurrent End or expiry while the lookup ran wins.
-        self.windows
-            .active(token, now()?)
-            .ok()?
-            .filter(|a| a.id == saved.id)
+        let response = match path {
+            VOICE_STT_PATH => self.answer_voice_stt(request, stream),
+            VOICE_EOT_PATH => self.answer_voice_eot(request, stream),
+            _ => match self.write_payload(request, stream) {
+                Err(response) => return response,
+                Ok(Value::Object(fields)) if path == DM => {
+                    let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);
+                    let (status, body) = chat.call_dm(&fields, &active.id);
+                    HttpResponse::json(status, body)
+                }
+                Ok(Value::Object(fields)) => self.answer_voice(path, &fields),
+                Ok(_) => return HttpResponse::json(400, json!({"error":"Expected a JSON object."})),
+            },
+        };
+        self.with_write_receipt(path, response, &format!("phone call {} · {}", active.id, active.binding))
     }
 
     pub(super) fn window_post<S: Read>(
@@ -120,6 +230,10 @@ impl Console {
             drain_content_length(stream, request, self.settings.max_request_bytes);
             return denied();
         }
+        let held = header.filter(|_| local).and_then(|token| self.windows.active(token, now()?).ok()?);
+        if held.is_some_and(|w| w.kind == WindowKind::Call) {
+            return self.call_post(path, request, stream);
+        }
         let mut payload = match self.write_payload(request, stream) {
             Ok(body) => body,
             Err(response) => return response,
@@ -140,7 +254,9 @@ impl Console {
                 return denied();
             };
             let id = fields.get("id").and_then(Value::as_str).unwrap_or("");
-            self.end_untrusted(time);
+            if let Some(door) = self.door() {
+                door.end_untrusted(time);
+            }
             let mut response = match action {
                 Some("list") => result(self.windows.list(time)),
                 Some("approve") => match self.windows.approve(id, &d.binding, &d.name, addr, time, self.window_ttl()) {
@@ -149,9 +265,26 @@ impl Console {
                 },
                 Some("decline") => result(self.windows.decline(id, time)),
                 Some("end") => result(self.windows.end(id, time)),
+                // The line his phone calls in on. "call-on" is a press on the phone itself, and gives that one device the one Call
+                // window, in the place of the one before. The hub's own address never is a phone.
+                Some("call") => result(self.calls_state(d, addr, time)),
+                Some("call-on") => {
+                    if self.settings.call_program.is_empty() || self.drawn_on_hub(listener, peer) || !self.is_phone(addr, d) {
+                        return HttpResponse::json(403, json!({"error":"Press this on the phone that will call."}));
+                    }
+                    let granted = self.windows.grant_call(&d.binding, &d.name, addr, time, self.window_ttl());
+                    self.calls.ring();
+                    result(granted.and_then(|()| self.calls_state(d, addr, time)))
+                }
+                Some("call-off") => {
+                    let ended = self.windows.call(time).and_then(|w| w.map_or(Ok(Value::Null), |w| self.windows.end(&w.id, time)));
+                    result(ended.and_then(|_| self.calls_state(d, addr, time)))
+                }
                 _ => return denied(),
             };
-            if action != Some("list") {
+            if matches!(action, Some("call-on" | "call-off")) {
+                response = self.with_write_receipt(path, response, &format!("{} · calls", d.binding));
+            } else if !matches!(action, Some("list" | "call")) {
                 let label = format!(
                     "{} · hub window {}",
                     d.binding,
@@ -218,7 +351,7 @@ impl Console {
         {
             return denied();
         }
-        let Some(active) = self.active_window(request) else {
+        let Some(active) = self.active_window(request).filter(|w| w.kind == WindowKind::Tab) else {
             return HttpResponse::json(403, json!({"error":"This window is not approved now. Nothing was recorded."}));
         };
         let _invalidator = PostWriteInvalidator::new(Arc::clone(&self.cache), path);

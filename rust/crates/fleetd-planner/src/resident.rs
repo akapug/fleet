@@ -89,6 +89,16 @@ impl Held {
                 }),
             ));
         }
+        // The native door reads no pool: where Door B acts, each round tells it whose pool reading it may not trust.
+        if let (Ok(s), Ok(seats)) = (&inputs.settings, &inputs.register) {
+            if crate::doorb::Mode::On.anywhere(s) {
+                inputs.pool_unsure = seats.iter().filter_map(|(name, seat)| {
+                    let family = seat.family.as_deref().ok()?;
+                    let why = crate::doorb::pool_reading_uncertain(&room, family, seat.project.as_deref(), publication_fresh_until, at, s)?;
+                    Some((name.clone(), why))
+                }).collect();
+            }
+        }
         Held { at, inputs, knobs, pace, room, publication_fresh_until }
     }
 
@@ -315,6 +325,16 @@ impl Resident {
         self.shared.held()
     }
 
+    pub fn seat_px(&self, args: &Value) -> Option<f64> {
+        let seat = args
+            .as_str()
+            .or_else(|| args.get("seat").and_then(Value::as_str))
+            .unwrap_or_default();
+        let held = self.held();
+        held.inputs.settings.as_ref().ok()
+            .map(|s| crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref()))
+    }
+
     /// How many rounds have run (round 0 included).
     pub fn rounds(&self) -> u64 {
         self.shared.rounds.load(Ordering::SeqCst)
@@ -397,12 +417,39 @@ impl Resident {
             return Ok((own.max(0) + self.helpers(seat)?, memo.waiting.unwrap_or(0)));
         }
         let payload = json!({"session_id": devin.unwrap_or(session), "transcript_path": memo.transcript_path});
-        let census = self.lanes_live(&self.held(), seat, &payload, None, at);
+        self.alive_and_waiting(&self.held(), seat, &payload, at)
+    }
+
+    fn alive_and_waiting(&self, held: &Held, seat: &str, payload: &Value, at: f64) -> Result<(i64, i64), String> {
+        let census = self.lanes_live(held, seat, payload, None, at);
         let alive = census["live"].as_i64().ok_or_else(|| {
             let why = |k: &str| census["why"][k].as_str().unwrap_or("the census");
             format!("{} {}", why("what"), why("how"))
         })?;
         Ok((alive, census["parts"]["waiting"].as_i64().unwrap_or(0)))
+    }
+
+    /// The hook chain's own state root, `<global>/.state/hooks` (fleetd-hooks hubcost `trap_root`, the root `hubcost.trap_env` hands the rules), where the spawn door keeps its book of starts.
+    fn hooks_state_root(&self) -> std::path::PathBuf {
+        self.shared.root.join(".state/hooks")
+    }
+
+    /// The places `seat` had taken when its agent's call `payload` asked to start a helper, as the native door counts them:
+    /// the helpers alive then and the starts still on their way, this one and any later one left out.
+    pub fn taken_before(&self, held: &Held, seat: &str, payload: &Value, at: f64) -> Result<i64, String> {
+        let s = held.inputs.settings.as_ref().map_err(Clone::clone)?;
+        let (alive, waiting) = self.alive_and_waiting(held, seat, payload, at)?;
+        let parked_x = crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref());
+        let cap = held.inputs.limit_today(seat).ok().and_then(|cap| cap.lanes()).map(|n| n as i64);
+        // The hook chain keeps its book under its own state root, by `hooks_state_root` alone.
+        let ttl = s.number(fleetd_infra::spawnreserve::TTL_KEY).unwrap_or(120.0);
+        let takes = fleetd_infra::spawnreserve::takes(&self.hooks_state_root(), ttl, at)?;
+        let own = payload["tool_use_id"].as_str();
+        let asked = takes.iter().find(|take| Some(take.id.as_str()) == own).map_or(at, |take| take.at);
+        let ahead = takes.iter().filter(|take| {
+            Some(take.id.as_str()) != own && take.at <= asked && take.belongs_to(payload["session_id"].as_str(), Some(seat))
+        });
+        Ok(crate::ceilings::places_taken(cap, alive, Some(waiting), parked_x) + ahead.count() as i64)
     }
 
     /// One door fact by name, from the held reading, with its age; the live census is counted at the call, for the
@@ -435,6 +482,8 @@ impl Resident {
             return Some(Ok(self.nearly_full(&held, seat, canonical_census_payload(&held, "", payload, at).as_ref()).unwrap_or(Value::Null)));
         }
         let k = &held.knobs;
+        let seat_px = held.inputs.settings.as_ref().ok()
+            .map(|s| crate::ceilings::parked_x(s, Some(seat), held.inputs.family_of(seat).ok().as_deref()));
         let answer = match name {
             facts::PACE => pace::pace(&held.pace.held, seat, now(), k),
             facts::READING => pace::reading(&held.pace, seat, now(), k),
@@ -442,7 +491,7 @@ impl Resident {
             facts::SUMMARY => Value::from(pace::summary(args)),
             facts::TOKENS => Value::from(pace::tokens(args)),
             facts::ERROR_PRESSURE => Value::from(pace::error_pressure(&args["own"], &args["tokens"], k)),
-            facts::CAPACITY_LINE => Value::from(reading::line(args)),
+            facts::CAPACITY_LINE => Value::from(reading::line(args, seat_px)),
             facts::HOMED_WASTE => facts::homed_waste_for(&held.inputs, &held.room, seat, now())
                 .map_or(Value::Null, Value::String),
             facts::SEAT_RECORD => held.inputs.register.as_ref().ok().and_then(|r| r.get(seat)?.record.clone()).unwrap_or_default(),
@@ -451,8 +500,7 @@ impl Resident {
         Some(Ok(answer))
     }
 
-    /// `{held, window}` when the helper the message wakes holds `subagent_cap.full_share` of its seat's window less the
-    /// 20,000 tokens Claude Code keeps for a reply. None for any other seat, one no word names, and what does not read.
+    /// `{held, window, end}` when the helper the message wakes holds `subagent_cap.full_share` of its seat's window less the 20,000 tokens Claude Code keeps for a reply.
     fn nearly_full(&self, held: &Held, seat: &str, payload: &Value) -> Option<Value> {
         let settings = held.inputs.settings.as_ref().ok()?;
         let record = held.inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?.as_object()?;
@@ -464,7 +512,9 @@ impl Resident {
         let share = fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction)?;
         let tokens = crate::census::Census::held_tokens(payload, &Knobs::of(settings))?;
         let (window, _) = fleetd_seats::duty::window_said(&self.shared.root, record, seat)?;
-        (tokens as f64 >= share * (window - 20_000) as f64).then(|| json!({"held": tokens, "window": window}))
+        let end = (share * (window - 20_000) as f64) as i64;
+        (tokens as f64 >= share * (window - 20_000) as f64)
+            .then(|| json!({"held": tokens, "window": window, "end": end}))
     }
 
     /// The session's live subagents by the spawn door's own count (`subagents.live`, under the held settings), and how
@@ -475,7 +525,7 @@ impl Resident {
         let s = held.inputs.settings.as_ref().ok()?;
         let at = now();
         let effective = canonical_census_payload(&held, "", payload, at);
-        let mut k = Knobs::of(s).reserving(&self.shared.root);
+        let mut k = Knobs::of(s).reserving(&self.hooks_state_root());
         k.shell_snapshot_s = k
             .shell_snapshot_s
             .max(s.number("stopguard.slots_shell_snapshot_s").unwrap_or_default());
@@ -792,7 +842,7 @@ mod tests {
         }
         let r = Resident::start(&root);
         let full = |seat: &str, to: &str| r.fact(facts::FULL, &json!(seat), &json!({"transcript_path": root.join("chat/s1.jsonl"), "session_id": "s1", "tool_input": {"to": to}})).unwrap().unwrap();
-        assert_eq!(full("seat-q", "full"), json!({"held": 120_000, "window": 220_000}), "0.60 of the window less 20,000 is 120,000");
+        assert_eq!(full("seat-q", "full"), json!({"held": 120_000, "window": 220_000, "end": 120_000}), "0.60 of the window less 20,000 is 120,000");
         assert_eq!([full("seat-q", "half"), full("seat-q", "gone"), full("seat-c", "full")], [Value::Null, Value::Null, Value::Null], "under it, not read, a Claude seat");
         r.stop();
         let _ = fs::remove_dir_all(root);
@@ -967,7 +1017,7 @@ mod tests {
         fs::write(root.join("settings.json"), fleetd_infra::json::encode(&json!({"subagent_cap.reservation_ttl_s": 120})).unwrap()).unwrap();
         let r = Resident::start(&root);
         assert_eq!(r.live_split(&payload).map(|n| n.live), Some(0), "nothing on disk, no take held");
-        let path = fleetd_infra::spawnreserve::path(&root);
+        let path = fleetd_infra::spawnreserve::path(&root.join(".state/hooks"));
         let take = fleetd_infra::spawnreserve::Take {
             id: "toolu_r1".into(),
             at: now(),

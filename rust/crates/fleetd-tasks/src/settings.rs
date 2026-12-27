@@ -169,6 +169,14 @@ pub struct Goalloop {
 }
 
 #[derive(Clone, Debug)]
+pub struct Liveseen {
+    /// `tasks.liveseen.look_timeout_s`: one look's bound; past it the look is a failed run and its reason is opened.
+    pub look_timeout_s: u64,
+    /// `tasks.liveseen.look_max_rows`: the most looks one liveseen pass runs. Overflow rows are looked on a later pass.
+    pub look_max_rows: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct AutoMeld {
     pub enabled: bool,
     /// `meld.auto_open_peers`: cross-family seats invited alongside the actor and row owner.
@@ -272,6 +280,7 @@ pub struct Settings {
     pub gc_trash_keep: usize,
     /// `work.gc_land_record`: the folder of the landing logs (fleetd-land `desk::DIR` under the fleet home), which say that a lane ENDED.
     pub gc_land_record: String,
+    pub land_record_first: String,
     /// `work.gc_names_since`: from when a landed lane's branch goes with its room (an ISO time; empty keeps every name).
     pub gc_names_since: String,
     /// `work.gc_pins_since`: from when a pin whose commit the trunk or another pin holds goes (an ISO time; empty only says).
@@ -327,6 +336,9 @@ pub struct Settings {
     pub custody_lease_grace_s: u64,
     pub override_force_by: Vec<String>,
     pub lease_ttl_s: u64,
+    /// `work.claim_ttl_max_s`: the ceiling on a `--ttl` wish. A wish over it is CUT to it and the claim's note says
+    /// so; nothing is refused. The bound is on the one lease that would never end, not on today's (task/3167).
+    pub claim_ttl_max_s: u64,
     pub git_timeout: Duration,
     /// `work.config_lock_wait_s`: how long `fab work claim` waits for another git's hold on the checkout's
     /// `.git/config.lock` to lift before its config write refuses, naming the lock and its age.
@@ -354,6 +366,7 @@ pub struct Settings {
     pub report_since_s: u64,
     pub check_inputs_max: usize,
     pub goalloop: Goalloop,
+    pub liveseen: Liveseen,
     pub places_projects: Vec<String>,
     pub places_briefs: Vec<String>,
     pub strong_families: Vec<String>,
@@ -573,6 +586,7 @@ impl Settings {
                 _ => crate::override_door::DEFAULT.iter().map(|d| d.to_string()).collect(),
             },
             lease_ttl_s: count(v, "work.lease_ttl_s", 14_400, 60, 604_800)?,
+            claim_ttl_max_s: count(v, "work.claim_ttl_max_s", 86_400, 60, 604_800)?,
             git_timeout: Duration::from_secs(count(v, "work.lease_git_timeout_s", 60, 1, 600)?),
             config_lock_wait: Duration::from_secs(count(v, "work.config_lock_wait_s", 30, 0, 600)?),
             index_read_wait: Duration::from_secs(count(v, "work.index_read_wait_s", 5, 0, 600)?),
@@ -664,6 +678,7 @@ impl Settings {
             gc_per_pass: count(v, "work.gc_per_pass", 32, 0, 10_000)? as usize,
             gc_trash_keep: count(v, "work.gc_trash_keep", 256, 0, 1_000_000)? as usize,
             gc_land_record: text(v, "work.gc_land_record", "~/.fleet/_global/land")?,
+            land_record_first: choice(v, "tasks.land_record_first", "shadow", &["shadow", "on"])?,
             gc_names_since: text(v, "work.gc_names_since", "")?,
             gc_pins_since: text(v, "work.gc_pins_since", "")?,
             gc_names_remotes: list(v, "work.gc_names_remotes", &[])?,
@@ -730,6 +745,10 @@ impl Settings {
                 input_head_bytes: count(v, "goalloop.input_head_bytes", 16 << 20, 4096, 256 << 20)?,
                 stage_dir: under_root(v, "goalloop.stage_dir", "goalloop-stage")?,
                 metric_marker: text(v, "goalloop.metric_marker", "GOAL_METRIC=")?,
+            },
+            liveseen: Liveseen {
+                look_timeout_s: count(v, "tasks.liveseen.look_timeout_s", 60, 5, 3600)?,
+                look_max_rows: count(v, "tasks.liveseen.look_max_rows", 8, 1, 64)? as usize,
             },
             places_projects: list(v, "places.projects", &[])?,
             places_briefs: list(v, "places.briefs", &[])?,
@@ -801,6 +820,15 @@ impl Settings {
             git_bin: None,
         })
     }
+}
+
+pub(crate) fn measured_checkout(st: &Settings) -> Option<std::path::PathBuf> {
+    let named = st.measured_repo.trim();
+    if !named.is_empty() {
+        return Some(std::path::PathBuf::from(named));
+    }
+    fleetd_seats::oldcopy::measured_repo(&|_| None, fleetd_seats::identity::running_release_root().as_deref())
+        .map(std::path::PathBuf::from)
 }
 
 pub(crate) fn count(
@@ -895,44 +923,16 @@ pub(crate) fn list(v: &Map<String, Value>, key: &str, default: &[&str]) -> Resul
     }
 }
 
-fn by_word(values: &mut Map<String, Value>) {
+pub(crate) fn by_word(values: &mut Map<String, Value>) {
     if values.is_empty() {
         return;
     }
-    let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
-    for (key, over) in values.iter_mut() {
-        let Some(base) = keyed_base(key) else { continue };
-        let Some(over_words) = words(over) else { continue };
-        *over = Value::Array(
-            fleetd_infra::settings_keyed::merge_words(&base, &over_words)
-                .into_iter()
-                .map(Value::String)
-                .collect(),
-        );
+    for catalog in [
+        fleetd_infra::settings_read::shipped_fleet_json(),
+        fleetd_infra::tree_text!(include_str!("../../fleetd-store/src/settings/shipped_fab.json")),
+    ] {
+        fleetd_infra::settings_keyed::merge_shipped(values, catalog);
     }
-}
-
-/// The shipped base words of a keyed setting, or None when the catalog does not hold `key` as a keyed list. Built
-/// once per process over the cached catalog's Arcs (a shallow, shared borrow), never a per-call deep clone: the
-/// catalog holds duty 11's own value type (PyJson), not serde_json's, so its two fields are read through it.
-fn keyed_base(key: &str) -> Option<Vec<String>> {
-    static BASES: std::sync::OnceLock<std::collections::HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
-    let bases = BASES.get_or_init(|| {
-        let (fleet, _) = fleetd_store::settings::catalog::Catalog::shipped_merged_arcs();
-        let mut out = std::collections::HashMap::new();
-        for (k, entry) in &fleet.keys {
-            if entry.get("keyed") != Some(&fleetd_store::settings::val::Value::Bool(true)) {
-                continue;
-            }
-            let Some(fleetd_store::settings::val::Value::Array(xs)) = entry.get("default") else { continue };
-            out.insert(
-                k.clone(),
-                xs.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect(),
-            );
-        }
-        out
-    });
-    bases.get(key).cloned()
 }
 
 pub(crate) fn text(v: &Map<String, Value>, key: &str, default: &str) -> Result<String, String> {
@@ -1035,6 +1035,11 @@ mod tests {
         }
         std::fs::write(&fab, "{").unwrap();
         assert!(Settings::load(&root).expect_err("a torn file was read as no settings").contains("fab/_global/settings.json"));
+        // A list kept as a difference reads merged through the passes' raw map too; an empty tier list stays off.
+        let root = root_with("delta", r#"{"door.hook_homes": {"add":["~/x"],"drop":[]}, "tasks.tier_briefs": []}"#, false);
+        let values = crate::resident::values_arc(&root);
+        assert_eq!(Settings::from_values(&values).unwrap().hook_homes, [&HOOK_HOMES[..], &["~/x"]].concat());
+        assert!(crate::brief::tier_brief_words(&values).is_empty());
     }
 
     #[test]

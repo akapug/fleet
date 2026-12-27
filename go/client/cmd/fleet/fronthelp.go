@@ -529,6 +529,8 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	}
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
+	} else if theirs := otherProducts(table, product, commandWords); unknown && theirs != "" {
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a %s command, so type `%s %s`. Nothing changed.\n", product, strings.Join(words, " "), theirs, theirs, strings.Join(words, " "))
 	} else if unknown {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
 		nearestHint(next)
@@ -542,6 +544,18 @@ func diagnose(table *routeTable, release, product string, args []string) {
 		fmt.Fprint(os.Stderr, text)
 	}
 	os.Exit(3)
+}
+
+// otherProducts is "fleet" for a `fab` call whose words only fleet serves, "fab" the other way round, and "" for the rest.
+func otherProducts(table *routeTable, product string, words []string) string {
+	other := map[string]string{"fleet": "fab", "fab": "fleet"}[product]
+	if other == "" {
+		return ""
+	}
+	if verb, route := table.route(other, words); verb == "" || route != routeNew {
+		return ""
+	}
+	return other
 }
 
 // helpless is words without their help flags: the group a `--help` was asked of.

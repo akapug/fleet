@@ -46,8 +46,11 @@ mod admission_terms;
 mod booking_loan;
 mod call_back;
 mod fixed_booking;
-pub(crate) use fixed_booking::{shut_cpus, BOOK_HOLDS_KEY};
+pub(crate) use fixed_booking::{live_fixed_booking_cpus, shut_cpus, BOOK_HOLDS_KEY};
+mod idle_cap;
+pub(crate) use idle_cap::CAP_IDLE_FLOOR_PCT;
 pub(crate) mod idle_claims;
+mod keep_none;
 mod land_disk;
 mod land_reserve;
 mod node_charge;
@@ -61,6 +64,7 @@ pub mod round_share;
 #[cfg(test)]
 mod stale_attempt_tests;
 mod unplaced;
+pub(crate) use booking_notice::said;
 pub(crate) use unplaced::provider;
 mod log_says;
 mod box_requeue;
@@ -170,8 +174,15 @@ fn draws_booking(b: &NodeBooking, actor: &str, named: Option<&str>) -> bool {
     (b.owner == actor || named.is_some() && b.made_by(actor)) && b.book_id().map_or(!b.is_fixed(), |id| named == Some(id))
 }
 
-fn job_draws_booking(b: &NodeBooking, j: &JobRecord) -> bool {
+pub(crate) fn job_draws_booking(b: &NodeBooking, j: &JobRecord) -> bool {
     draws_booking(b, &j.submitted_by, j.extra.get(BOOKING_KEY).and_then(Value::as_str))
+}
+
+fn booking_own_words(snap: &StoreSnapshot, host: &str, actor: &str, named: Option<&str>, booking: &NodeBooking, now: u64) -> Option<String> {
+    let id = booking.book_id()?;
+    if booking.owner != actor || named.is_some() { return None; }
+    (snap.bookings.holding(host, now).filter(|b| b.is_whole()).count() == 1)
+        .then(|| format!("{host} is booked whole: this booking is yours, send the job with --booking {id}"))
 }
 
 /// When a re-asked gate began waiting for a calm node: its first ask's calm_since (reask_carry).
@@ -426,6 +437,7 @@ impl ClaimWait {
 pub struct QueueBlocker {
     pub reason: String, pub host: Option<String>, pub required_cores: u32, pub available_cores: u32,
     pub blocking_jobs: Vec<String>, pub hold_holder: Option<String>, pub booking_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub booking_own: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub disk_refusal: Option<Value>,
     /// A refusal for free RAM alone, as `{host, free_bytes, required_bytes}`: kept on the waiting job as `placement_memory`.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub memory_refusal: Option<Value>,
@@ -487,7 +499,7 @@ impl FinishHold {
 
 impl QueueBlocker {
     fn for_node(reason: impl Into<String>, host: &str, required_cores: u32, available_cores: u32, blocking_jobs: Vec<String>) -> Self {
-        Self { reason: reason.into(), host: Some(host.to_owned()), required_cores, available_cores, blocking_jobs, hold_holder: None, booking_owner: None, disk_refusal: None, memory_refusal: None, cores_short: false, finish_capacity: 0, deficit: 0, reclaim: 0, reclaim_uncovered_only: false, claims_short: Vec::new(), grant_debt: BTreeSet::new(), pass_overs: Vec::new(), finish_hold: None, other_refusals: Vec::new() }
+        Self { reason: reason.into(), host: Some(host.to_owned()), required_cores, available_cores, blocking_jobs, hold_holder: None, booking_owner: None, booking_own: None, disk_refusal: None, memory_refusal: None, cores_short: false, finish_capacity: 0, deficit: 0, reclaim: 0, reclaim_uncovered_only: false, claims_short: Vec::new(), grant_debt: BTreeSet::new(), pass_overs: Vec::new(), finish_hold: None, other_refusals: Vec::new() }
     }
     fn for_want(host: &str, wanted: u32, avail: u32, min: u32, jobs: Vec<String>) -> Self {
         // No cores_short or deficit: outside demand alone must not cause shrink or preemption. The caller adds them when
@@ -502,7 +514,7 @@ impl QueueBlocker {
         (self.host.clone(), rule, short)
     }
     fn bare(reason: impl Into<String>, host: Option<String>, required_cores: u32) -> Self {
-        Self { reason: reason.into(), host, required_cores, available_cores: 0, blocking_jobs: Vec::new(), hold_holder: None, booking_owner: None, disk_refusal: None, memory_refusal: None, cores_short: false, finish_capacity: 0, deficit: 0, reclaim: 0, reclaim_uncovered_only: false, claims_short: Vec::new(), grant_debt: BTreeSet::new(), pass_overs: Vec::new(), finish_hold: None, other_refusals: Vec::new() }
+        Self { reason: reason.into(), host, required_cores, available_cores: 0, blocking_jobs: Vec::new(), hold_holder: None, booking_owner: None, booking_own: None, disk_refusal: None, memory_refusal: None, cores_short: false, finish_capacity: 0, deficit: 0, reclaim: 0, reclaim_uncovered_only: false, claims_short: Vec::new(), grant_debt: BTreeSet::new(), pass_overs: Vec::new(), finish_hold: None, other_refusals: Vec::new() }
     }
     /// The figures of each refusal for disk this placement made.
     fn disk_refusals(&self) -> Vec<&Value> { std::iter::once(self).chain(&self.other_refusals).filter_map(|b| b.disk_refusal.as_ref()).collect() }
@@ -819,6 +831,9 @@ pub const REFUSE_UNPLACEABLE: &str = "placement.refuse_unplaceable";
 pub const UNASKED_MAX_CORES: &str = "dispatch.unasked_max_cores";
 /// The record field holding the ceiling a submit took from UNASKED_MAX_CORES.
 const UNASKED_CEILING_KEY: &str = "unasked_max_cores";
+/// The most cores a job pinned to this computer itself may ask while another box can take jobs, read live at submit and
+/// preview; 0 is no bound (`JobEngine::local_bound`).
+pub const LOCAL_MAX_CORES: &str = "dispatch.local_max_cores";
 
 /// The cores a job waits to start on, and how long from its queueing (its kind's start_share and start_wait_s, JobEngine::start_width).
 #[derive(Clone, Copy)]
@@ -860,6 +875,13 @@ pub const RUSTC_RAM_TEMPS: &str = "job.rustc_ram_temps_min_gb";
 pub const DEFAULT_RUSTC_RAM_TEMPS_MIN_GB: u64 = 8;
 /// The env pair that hands SANDBOX_SH that figure: the engine's alone, dropped from a submitter's env.
 pub const RUSTC_RAM_TEMPS_ENV: &str = "FAB_RUSTC_RAM_GB";
+/// node.spare_checkouts_max (default 8, 0 off): the checkouts of ended jobs a node keeps, all repos together, for
+/// the next jobs to start from (node_runner CHECKOUT_WT_SH, SPARE_CHECKOUT_SH). A checkout of 12,283 files written
+/// anew was 350 MB on the drive and 2.6 s; the same made from a kept one 60 commits older 13 to 24 MB and 1.6 s. A
+/// job that may leave a process outside its own cgroup (docker, a user manager, no sandbox) neither takes nor
+/// leaves one.
+pub const SPARE_CHECKOUTS: &str = "node.spare_checkouts_max";
+pub const DEFAULT_SPARE_CHECKOUTS: u64 = 8;
 fn format_stall_pct(pct: f64) -> String { if pct.fract().abs() < 1e-9 { format!("{pct:.0}%") } else { format!("{pct:.1}%") } }
 
 pub(crate) fn declared_tmp_tmpfs_mb(node: &NodeRecord) -> Option<u64> {
@@ -966,10 +988,14 @@ struct PlacementNeeds<'a> {
     /// The job's kind (TEST, BUILD, LAND, ...) and whether it builds Rust: what a light node's profile takes (crate::light_node).
     job_kind: Option<&'a str>,
     rust: bool,
+    /// The one node its caller holds it to (`--strict`): such a job is not refused there for what it may not need.
+    held_to: Option<&'a str>,
     /// Its ask named no core count, so its most is fab's own default ceiling (`CORES_UNASKED_KEY`): a note never calls that
     /// the job's ask.
     cores_unasked: bool,
     booking: Option<&'a str>,
+    /// Judged on a full node by what its CPUWeight wins there (`JobEngine::crowds`).
+    crowds: Option<admission_terms::Weighed>,
 }
 
 /// What the strict pins waiting past node.pin_patience_s for one node are kept there while they wait: what they START on,
@@ -988,6 +1014,10 @@ struct PinsWithin { land: u32, booking: u32, floors: Vec<u32>, rest: u32 }
 
 /// The phrase of every refusal a `PinHold` makes (pass_overs::rule_key reads it).
 pub(crate) const KEPT_FOR_PIN: &str = "kept for strict pin";
+/// The phrase of every refusal when cores are held for a running job reclaiming its asked least (pass_overs::rule_key reads it).
+pub(crate) const KEPT_FOR_OWED: &str = "owed to running work reclaiming its least";
+/// The phrase of the one that counts the cores left beside it (`PinHold::cores_refusal`).
+const BESIDE_PIN: &str = "free beside them, under ask";
 
 impl PinHold {
     fn for_whom(&self) -> String {
@@ -1016,7 +1046,7 @@ impl PinHold {
     /// The refusal of a job the cores left beside the hold do not fit. No `cores_short`: shrinking running grants for it
     /// would free cores for the pin, not for it.
     fn cores_refusal(&self, host: &str, avail: u32, min: u32, jobs: Vec<String>) -> QueueBlocker {
-        QueueBlocker::for_node(format!("{host} has {} cores {}: {avail} free beside them, under ask {min}", self.cores, self.for_whom()), host, min, avail, jobs)
+        QueueBlocker::for_node(format!("{host} has {} cores {}: {avail} {BESIDE_PIN} {min}", self.cores, self.for_whom()), host, min, avail, jobs)
     }
 }
 
@@ -1035,9 +1065,13 @@ enum PinSide<'a> {
 #[derive(Default)]
 struct OnLoan { claimed: u32, least: u32, busy: f64 }
 
+/// Growth room on a job's node (`JobEngine::grow_room_plan`), separating non-borrowed room from lendable reserve cores
+/// available solely to reclaim `owed_least`.
+struct GrowRoom { cores: u32, base_cores: u32, land_lent: u32, project_lent: u32, borrowed_least: bool }
+
 impl<'a> PlacementNeeds<'a> {
     fn from_scratch(scratch: u64, elastic: bool) -> Self {
-        Self { light_io_bar: None, scratch_ask: scratch, scratch_need: scratch, scratch_family: None, scratch_unseen: false, mem_ask: 0, mem_need: 0, mem_family: None, exclude_key: "", tmp_ask: JobTmpAsk { scratch_ask_bytes: scratch, ..JobTmpAsk::default() }, min_core_speed_milli: None, floor_hard: false, waited_s: 0, calm_waited_s: 0, requires: &[], avoid: &[], pin_waited_ms: 0, land_work: false, owns_land: false, kind: job_kinds::Needs::OTHER, finish: None, quiet: false, scratch_by_host: None, elastic, restartable: false, least_not_lent_on: &[], executor: None, drain_canary: None, learned: None, pin: PinSide::Neither, job_kind: None, rust: false, cores_unasked: false, booking: None }
+        Self { crowds: None, light_io_bar: None, scratch_ask: scratch, scratch_need: scratch, scratch_family: None, scratch_unseen: false, mem_ask: 0, mem_need: 0, mem_family: None, exclude_key: "", tmp_ask: JobTmpAsk { scratch_ask_bytes: scratch, ..JobTmpAsk::default() }, min_core_speed_milli: None, floor_hard: false, waited_s: 0, calm_waited_s: 0, requires: &[], avoid: &[], pin_waited_ms: 0, land_work: false, owns_land: false, kind: job_kinds::Needs::OTHER, finish: None, quiet: false, scratch_by_host: None, elastic, restartable: false, least_not_lent_on: &[], executor: None, drain_canary: None, learned: None, pin: PinSide::Neither, job_kind: None, rust: false, held_to: None, cores_unasked: false, booking: None }
     }
 
     /// The I/O bar above the shared `stall_bar` this work is judged by, if it has one.
@@ -1147,6 +1181,11 @@ pub const OVERFLOW_HEALTH_FILE: &str = "placement.overflow_health_file";
 /// placement.overflow_health_max_age_s: a reading older than this is stale, and its volume takes no new room.
 pub const OVERFLOW_HEALTH_MAX_AGE_S: &str = "placement.overflow_health_max_age_s";
 pub const DEFAULT_OVERFLOW_HEALTH_MAX_AGE_S: u64 = 900;
+/// placement.disk_stall_fsync_ms: while a node's hot disk answers a 4 KiB write with fsync at or under this (the p50 of its
+/// newest OVERFLOW_FSYNC_RECENT samples in placement.overflow_health_file), one job's I/O stall holds no other job back
+/// (JobEngine::one_jobs_stall). 0, no such file, or no fresh reading of that disk: the slice's stall is judged as it reads.
+pub const DISK_STALL_FSYNC_MS: &str = "placement.disk_stall_fsync_ms";
+pub const DEFAULT_DISK_STALL_FSYNC_MS: f64 = 30.0;
 /// How many of a volume's newest fsync samples its p50 is taken over: one spike on a healthy volume (35-59 ms on a calm
 /// root disk) never refuses it, three slow ticks running do.
 pub const OVERFLOW_FSYNC_RECENT: usize = 3;
@@ -1210,8 +1249,18 @@ pub(crate) fn overflow_health(bars: &OverflowBars, host: &str, work: Option<&Val
         return Err(format!("its mount point is unread, so no 4 KiB + fsync reading in placement.overflow_health_file {} names it", bars.file));
     };
     let key = format!("{host}:{mount}");
+    let (mid, count) = recent_fsync(bars, &key, now_ms)?;
+    if mid > fsync_bar {
+        return Err(format!("its 4 KiB + fsync p50 over its last {} samples ({key}) is {mid} ms, past placement.overflow_max_fsync_ms {fsync_bar}", count));
+    }
+    Ok(())
+}
+
+/// The p50 in ms and the count of `key`'s newest OVERFLOW_FSYNC_RECENT 4 KiB + fsync samples in the readings file, or why
+/// it is unread or stale.
+fn recent_fsync(bars: &OverflowBars, key: &str, now_ms: u64) -> Result<(f64, usize), String> {
     let doc = health_readings(&bars.file).map_err(|e| format!("placement.overflow_health_file {} does not read ({e}), so its 4 KiB + fsync is unread", bars.file))?;
-    let Some(entry) = doc.get(&key) else {
+    let Some(entry) = doc.get(key) else {
         return Err(format!("placement.overflow_health_file {} holds no 4 KiB + fsync reading of {key}", bars.file));
     };
     let now_s = now_ms / 1000;
@@ -1228,7 +1277,8 @@ pub(crate) fn overflow_health(bars: &OverflowBars, host: &str, work: Option<&Val
     let raw_recent = &arr[arr.len().saturating_sub(OVERFLOW_FSYNC_RECENT)..];
     let mut recent = Vec::with_capacity(raw_recent.len());
     for v in raw_recent {
-        let Some(ms) = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0) else {
+        // A sample is its milliseconds, or an object that carries them as `ms` beside the load it was taken at.
+        let Some(ms) = v.as_f64().or_else(|| v.get("ms")?.as_f64()).filter(|x| x.is_finite() && *x >= 0.0) else {
             return Err(format!("its 4 KiB + fsync reading ({key} in {}) holds an unreadable or negative sample", bars.file));
         };
         recent.push(ms);
@@ -1236,10 +1286,7 @@ pub(crate) fn overflow_health(bars: &OverflowBars, host: &str, work: Option<&Val
     let Some(mid) = p50(&recent) else {
         return Err(format!("its 4 KiB + fsync reading ({key} in {}) holds no samples", bars.file));
     };
-    if mid > fsync_bar {
-        return Err(format!("its 4 KiB + fsync p50 over its last {} samples ({key}) is {mid} ms, past placement.overflow_max_fsync_ms {fsync_bar}", recent.len()));
-    }
-    Ok(())
+    Ok((mid, recent.len()))
 }
 
 /// What config.set holds for `key` now, else what fabd started with (`started`).
@@ -1367,20 +1414,17 @@ impl Placement {
                 if borrowed_least { ", stopped and requeued if a shrink cannot" } else { ", shrinking toward its least" })
         });
         let spilled = spill.map(|_| format!("its room goes on {host}'s overflow volume: its hot store cannot hold it (placement.disk_overflow)"));
-        let note = [note, short_reason, lent, spilled].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+        let unquiet = calm.as_ref().and_then(crate::gate_calm::CalmResult::why_not_quiet);
+        let note = [note, unquiet, short_reason, lent, spilled].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
         let borrow = (!borrowed.is_empty()).then_some((borrowed, borrowed_least));
         Self { decision: PlacementDecision::Selected { host, cores }, note, calm, borrow, spill, hot_spare, tmp }
-    }
-
-    /// A pin or the local fallback places without the calm gate: a quiet ask placed so is recorded unmeasured.
-    fn ungated(host: String, fit: NodeFit, needs: &PlacementNeeds<'_>) -> Self {
-        let calm = needs.quiet.then(|| crate::gate_calm::CalmResult::ungated(&host, needs.calm_waited_s));
-        Self::selected(host, fit, None, calm)
     }
 }
 
 /// The reason an attempt the executor stopped past its timeout ends with (`JobEngine::try_overrun_requeue`).
 pub const OVERRUN_REASON: &str = "overrun_timeout";
+/// On an ended attempt: the cores its last two readings showed it using (`JobEngine::idle_net_of_ended`).
+const END_CORES_KEY: &str = "end_cores";
 /// `JobEngine::recover_orphans`: why a job the last process left reads as it does after a restart.
 pub const RESTART_PRIOR_ATTEMPT_REASON: &str = "restart_prior_attempt_unseen: a prior daemon placed this job and fabd can neither read nor stop its attempt; job.reconcile requeues it once that process is gone";
 pub const RESTART_PRIOR_STOPPED_REASON: &str = "restart_prior_attempt_stopped: a prior daemon placed this job and fabd stopped its attempt at startup; claim freed for job.reconcile";
@@ -1640,6 +1684,12 @@ pub(crate) const LEARN_BY_TESTS: &str = "placement.learn_by_tests";
 const DEFAULT_LEARN_BY_TESTS: bool = true;
 const TESTS_KEY: &str = "tests_of";
 const DEFAULT_LEARNED_CLAIM_MARGIN_CORES: u64 = 1;
+/// placement.spill_finish_gain: how much sooner, as a share of the best earlier node's expected finish, an overflow node
+/// (`spill_lpc` over 0) must end a job to take it while an earlier node has room; 1 keeps it out whatever the finish.
+pub(crate) const SPILL_FINISH_GAIN: &str = "placement.spill_finish_gain";
+const DEFAULT_SPILL_FINISH_GAIN: f64 = 0.25;
+/// The share `v` names, or None when it is no number from 0 to 1.
+pub(crate) fn spill_finish_gain(v: &Value) -> Option<f64> { v.as_f64().filter(|f| (0.0..=1.0).contains(f)) }
 const DEFAULT_LEARNED_CLAIM_PRIOR_RUNS: u64 = 0;
 pub(crate) const DEFAULT_LEARNED_CLAIM_PRIOR_FRESH_S: u64 = 21_600;
 
@@ -1822,6 +1872,10 @@ pub trait Executor: Send + Sync {
     /// asks it again at every later resize of a held attempt, so a grant the round grows lifts the cap with it. An executor
     /// that caps nothing resizes.
     fn hold_attempt(&self, attempt_id: &str, cores: u32) -> Result<u32, FabError> { self.resize_attempt(attempt_id, cores) }
+    /// Let a running attempt of `cores` use up to `cap` CPUs (or `None` to restore its exact base quota), its grant and weight as they are (`JobEngine::idle_cap_round`).
+    fn cap_attempt(&self, _attempt_id: &str, _cores: u32, _cap: Option<u32>) -> Result<(), FabError> {
+        Err(FabError::new(ErrorCode::Unavailable, "this executor caps no attempt".to_owned()))
+    }
     /// The ask a running attempt's resize door (`$FAB_RESIZE`) holds unanswered, as this executor's last
     /// `observe_attempt` of it read; taking it clears it here. None when there is none or this executor has no door.
     fn door_ask(&self, _attempt_id: &str) -> Option<DoorAsk> { None }
@@ -1831,6 +1885,8 @@ pub trait Executor: Send + Sync {
     }
     /// `host` is a computer this executor visits (crate::visit): its settings name it, whatever any record says.
     fn owns_host(&self, _host: &str) -> bool { false }
+    /// Whether this executor has any machine to run on now: the one that dials nodes has none on a fabd of one machine.
+    fn dials_any(&self) -> bool { true }
     /// The attempt ended with `host`'s "not now", no verdict: why, and for how many ms it is left alone. Told once.
     fn asked_to_wait(&self, _host: &str, _attempt_id: &str) -> Option<(String, u64)> { None }
     /// What the reason of a job that has waited `waited_ms` for `host` adds, once that is long.
@@ -1869,14 +1925,17 @@ pub trait Executor: Send + Sync {
     }
     /// Stream a finished attempt's collected artifact tar from `host` at an optional verified cold output root
     /// (`root == None` reads the origin fast output directory `$HOME/fab/out/<attempt_key>`).
+    /// `only`: the manifest and the one file of this path under `tree/` ("" for the manifest alone), never the whole output;
+    /// the caller has found the path in that manifest.
     fn fetch_artifacts_tar_at(
         &self,
         host: &str,
         attempt_key: &str,
         root: Option<&str>,
+        only: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        if root.is_some() { return Ok(None); }
+        if root.is_some() || only.is_some() { return Ok(None); }
         self.fetch_artifacts_tar(host, attempt_key, max_bytes)
     }
     /// Marks `attempt_key`'s output on `host` as received whole, while its manifest's sha256 still is `manifest`. Returns
@@ -2184,7 +2243,8 @@ fn process_tree_cpu_usec(pgid: u32, cgroup: Option<&Path>) -> Option<(u64, bool)
 }
 
 /// What a job that serves until it is stopped writes to $FAB_JOB_SCRATCH/expect in place of minutes: the silence watch lets
-/// it be until it did nothing for job.silence_declared_max_s, and its wall ends it. The node's probe spells the word out (node_runner REMOTE_OBSERVE_SH).
+/// it be until it did nothing for job.silence_declared_max_s, or on a node that waits for its jobs to end
+/// (node_drain::waits_out) for job.service_idle_held_s, and its wall ends it. The node's probe spells the word out (node_runner REMOTE_OBSERVE_SH).
 pub const EXPECT_SERVICE: &str = "service";
 
 /// The first word of $FAB_JOB_SCRATCH/expect: the minutes a job expects to be quiet, or EXPECT_SERVICE.
@@ -2204,11 +2264,134 @@ fn proc_text_lossy(pid: u32, name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&raw[..raw.len().min(65_536)]).into_owned())
 }
 
+/// How much of one process's command line a snapshot prints.
+const SNAPSHOT_ARGV_MAX: usize = 300;
+
 fn proc_argv(pid: u32) -> String {
-    proc_text_lossy(pid, "cmdline")
-        .map(|s| s.trim_end_matches('\0').split('\0').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "))
+    let joined = proc_text_lossy(pid, "cmdline")
+        .map(|s| {
+            s.trim_end_matches('\0')
+                .split(['\0', '\n', '\r'])
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "?".to_owned())
+        .unwrap_or_else(|| "?".to_owned());
+    if joined.len() > SNAPSHOT_ARGV_MAX {
+        // Cut at a character boundary: a command line over the clip with a multibyte character across byte 300 would
+        // otherwise panic here, and a panic in the snapshot kills the silence watchdog that calls it.
+        let mut end = SNAPSHOT_ARGV_MAX;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &joined[..end])
+    } else {
+        joined
+    }
+}
+
+/// Each process with its parent and start, so the snapshot can print the deepest of a job's processes first: a hung
+/// job's own work stands in its deepest process, and the cap cuts the tail. A process whose stat cannot be read gets
+/// no depth and keeps its place at the end, as before.
+fn proc_depths(pids: &[u32]) -> HashMap<u32, (u32, u64)> {
+    let mut out = HashMap::new();
+    for pid in pids {
+        // fail-open-allow: /proc/<pid>/stat may vanish mid-snapshot; a process with no stat is simply not ordered.
+        let Some(stat) = proc_text_lossy(*pid, "stat") else { continue };
+        let Some(rest) = stat.rsplit_once(')') else { continue };
+        let fields: Vec<&str> = rest.1.split_whitespace().collect();
+        let (Some(ppid), Some(start)) = (fields.get(1).and_then(|s| s.parse().ok()), fields.get(19).and_then(|s| s.parse().ok()))
+        else {
+            continue;
+        };
+        out.insert(*pid, (ppid, start));
+    }
+    out
+}
+
+/// The job's processes, deepest first and newest first among equals: the deepest is where a hung job's work stands,
+/// so it is the first one the snapshot names and the last thing the cap cuts.
+fn snapshot_order(pids: &[u32], depths: &HashMap<u32, (u32, u64)>) -> Vec<u32> {
+    let depth_of = |pid: &u32| {
+        let mut d = 0;
+        let mut cur = *pid;
+        let mut seen = std::collections::HashSet::new();
+        while d < 64 && seen.insert(cur) {
+            match depths.get(&cur).map(|(p, _)| *p) {
+                Some(p) if depths.contains_key(&p) => {
+                    d += 1;
+                    cur = p;
+                }
+                _ => break,
+            }
+        }
+        d
+    };
+    let mut keyed: Vec<(u32, std::cmp::Reverse<u64>, u32)> = pids
+        .iter()
+        .map(|pid| (depth_of(pid), std::cmp::Reverse(depths.get(pid).map(|(_, s)| *s).unwrap_or(0)), *pid))
+        .collect();
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(_, _, pid)| pid).collect()
+}
+
+/// The newest processes of a job, at most `n`: a hung job's own work stands in its newest processes, and gdb is held
+/// to a few so a snapshot never pays for hundreds of threads it did not ask for.
+fn newest_pids(pids: &[u32], n: usize) -> Vec<u32> {
+    let mut with_start: Vec<(u64, u32)> = pids.iter().filter_map(|pid| {
+        let stat = proc_text_lossy(*pid, "stat")?;
+        // stat field 22 (starttime, clock ticks since boot) sits at index 19 once the comm prefix is cut.
+        let start: u64 = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("").split_whitespace().nth(19)?.parse().ok()?;
+        Some((start, *pid))
+    }).collect();
+    with_start.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    with_start.into_iter().take(n).map(|(_, p)| p).collect()
+}
+
+/// gdb's user stacks of one process's threads (`thread apply all bt 12`), held to 20 s: where a hung test stands,
+/// by its own function names. None when gdb is not on the box, ptrace is closed there, or the process is gone.
+fn gdb_thread_stacks(pid: u32) -> Option<String> {
+    // fail-open-allow: a box without gdb, or with ptrace closed, falls back to the wchan of each thread below.
+    let mut child = Command::new("gdb")
+        .args(["-batch", "-p", &pid.to_string(), "-ex", "thread apply all bt 12"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    }
+    use std::io::Read;
+    let mut buf = Vec::new();
+    stdout.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf).trim().to_owned();
+    // Only real backtrace frames count: a line starting with "#" is a frame ("#0  0x... in func ()"). gdb's
+    // "Could not attach to process" (ptrace closed there) has none, and reads as no thread names.
+    text.lines().any(|l| l.starts_with('#')).then_some(text)
+}
+
+/// Each thread of one process and its wait channel: the kernel side of where every thread stands, when gdb is not
+/// on the box. Empty when the process is gone.
+fn thread_wchans(pid: u32) -> Vec<(String, String)> {
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/task")) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let tid = entry.file_name().to_string_lossy().into_owned();
+        // fail-open-allow: a thread's wchan may be EACCES/ENOENT mid-snapshot; it reads as "-".
+        let wchan = fs::read(format!("/proc/{pid}/task/{tid}/wchan"))
+            .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+            .unwrap_or_default();
+        out.push((tid, if wchan.is_empty() { "-".to_owned() } else { wchan }));
+    }
+    out.sort();
+    out
 }
 
 fn collect_lock_files(roots: &[PathBuf], cap: usize) -> HashMap<(u64, u64, u64), String> {
@@ -2240,17 +2423,27 @@ pub fn capture_process_snapshot(pids: &[u32], roots: &[PathBuf], cap: usize, why
     let mut sorted: Vec<u32> = pids.to_vec();
     sorted.sort_unstable();
     sorted.dedup();
+    // Where the job's threads stand: gdb's user stacks of its newest processes (at most 3), else each thread's wchan.
+    let gdb_pids = newest_pids(&sorted, 3);
+    let depths = proc_depths(&sorted);
+    let ordered = snapshot_order(&sorted, &depths);
     let mut lines = vec![format!("fab-node: process snapshot of {} processes{}, {}ms", sorted.len(), why, now_ms())];
-    for pid in &sorted {
+    let mut deepest = false;
+    for pid in &ordered {
         let Some(stat) = proc_text_lossy(*pid, "stat") else {
             lines.push(format!("pid {pid}: gone"));
             continue;
         };
+        let argv = proc_argv(*pid);
+        if !deepest {
+            deepest = true;
+            lines.push(format!("deepest: pid {pid} argv {argv}"));
+        }
         let rest: Vec<&str> = stat.rsplit_once(')').map(|(_, r)| r).unwrap_or("").split_whitespace().collect();
         let state = rest.first().copied().unwrap_or("?");
         let ppid = rest.get(1).copied().unwrap_or("?");
         let wchan = proc_text_lossy(*pid, "wchan").map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "-".to_owned());
-        lines.push(format!("pid {pid} ppid {ppid} state {state} wchan {wchan} argv {}", proc_argv(*pid)));
+        lines.push(format!("pid {pid} ppid {ppid} state {state} wchan {wchan} argv {argv}"));
         let stack = match proc_text_lossy(*pid, "stack") {
             None => "unreadable".to_owned(),
             Some(s) => {
@@ -2259,6 +2452,24 @@ pub fn capture_process_snapshot(pids: &[u32], roots: &[PathBuf], cap: usize, why
             }
         };
         lines.push(format!("  stack: {stack}"));
+        let mut gdb_ran = false;
+        if gdb_pids.contains(pid) {
+            if let Some(stacks) = gdb_thread_stacks(*pid) {
+                gdb_ran = true;
+                lines.push(format!("  threads of {pid} (gdb, thread apply all bt 12):"));
+                lines.extend(stacks.lines().map(|l| format!("    {l}")));
+            }
+        }
+        let threads = thread_wchans(*pid);
+        if !threads.is_empty() {
+            let list = threads.iter().map(|(tid, w)| format!("{tid}:{w}")).collect::<Vec<_>>().join(" ");
+            lines.push(format!("  threads of {pid}: {list}"));
+        }
+        // Where gdb is not on the box or ptrace is closed there, say so in words beside the thread numbers and
+        // wchan: a snapshot that is silent about its own missing thread names reads as if there were none to read.
+        if !gdb_ran {
+            lines.push(format!("  no thread names: no gdb on {pid}"));
+        }
     }
     let files = collect_lock_files(roots, 20_000);
     let mut held = Vec::new();
@@ -2317,13 +2528,13 @@ fn waits_on_anothers_lock(pids: &[u32]) -> bool {
     })
 }
 
-pub fn silent_reason_text(base_s: u64, declared_max_s: u64, expect_min: Option<u64>) -> String {
+pub fn silent_reason_text(base_s: u64, declared_max_s: u64, expect_min: Option<u64>, job_id: &str) -> String {
     let limit = silence_limit_s(base_s, declared_max_s, expect_min);
     let suffix = match expect_min.filter(|&m| m > 0 && base_s > 0) {
         Some(m) => format!(" (it declared {m} min)"),
         None => String::new(),
     };
-    format!("{}: no output and no CPU for {limit}s{suffix}; its log's last line is in the job's log. A job that is quiet on purpose says so in $FAB_JOB_SCRATCH/expect: the minutes, or the word {EXPECT_SERVICE}", crate::SILENT_REASON_PREFIX)
+    format!("{}: no output and no CPU for {limit}s{suffix}; its log's last line is in the job's log. A job that is quiet on purpose says so in $FAB_JOB_SCRATCH/expect: the minutes, or the word {EXPECT_SERVICE}. Its process snapshot is kept: `fab job artifacts {job_id}` fetches it to .fab-artifacts/{job_id}/{}", crate::SILENT_REASON_PREFIX, crate::SNAPSHOT_ARTIFACT)
 }
 
 struct CoreReservation {
@@ -2386,8 +2597,11 @@ pub struct LocalProcessExecutor {
     local_cgroup_root: Option<PathBuf>,
     local_host_only: Option<String>,
     artifact_error_exit: i32,
+    tasks_max: u64,
     reserved_cores: Arc<Mutex<BTreeSet<u32>>>,
     active: Arc<Mutex<HashMap<String, RunningChild>>>,
+    /// Terminal cgroup records kept until `settled` (for `pids.events` hits on `local_cgroup_root`).
+    terminal_records: Arc<Mutex<HashMap<String, TerminalResources>>>,
     /// The attempts in their launch window (`expect_launch` until `execute` spawns, or `settled`), each with whether a
     /// cancel came in it: `execute` takes its attempt out and, cancelled, starts nothing. A cancel for an attempt not here
     /// (already ended, or never launched on this executor) keeps nothing, so the map holds only attempts in flight.
@@ -2409,8 +2623,10 @@ impl LocalProcessExecutor {
             local_cgroup_root: None,
             local_host_only: None,
             artifact_error_exit: crate::DEFAULT_ARTIFACT_ERROR_EXIT,
+            tasks_max: node_runner::DEFAULT_TASKS_MAX,
             reserved_cores: Arc::new(Mutex::new(BTreeSet::new())),
             active: Arc::new(Mutex::new(HashMap::new())),
+            terminal_records: Arc::new(Mutex::new(HashMap::new())),
             launching: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -2462,6 +2678,12 @@ impl LocalProcessExecutor {
         self
     }
 
+    /// Per-job cgroup `pids.max` ceiling (`job.tasks_max`; 0 writes `max`).
+    pub fn with_tasks_max(mut self, max: u64) -> Self {
+        self.tasks_max = max.min(node_runner::MAX_TASKS_MAX);
+        self
+    }
+
     fn effective_cpu_set(&self) -> Result<Vec<u32>, FabError> {
         if let Some(cg_root) = &self.local_cgroup_root {
             let eff_path = cg_root.join("cpuset.cpus.effective");
@@ -2483,9 +2705,9 @@ impl LocalProcessExecutor {
         resolve_effective_cpus(fleetd_infra::isolation::effective_cpus())
     }
 
-    /// -> the job cgroup's CPU-seconds (`cpu.stat` usage_usec, read once every process in it is gone and before it is
-    /// removed), or None with no cgroup or none read.
-    fn terminate_and_drain_group(&self, pgid: u32, job_cgroup: Option<&PathBuf>) -> Option<f64> {
+    /// -> the job cgroup's CPU-seconds (`cpu.stat` usage_usec) and `pids.events` `max` count (if > 0), read once every
+    /// process in it is gone and before the cgroup is removed.
+    fn terminate_and_drain_group(&self, pgid: u32, job_cgroup: Option<&PathBuf>) -> (Option<f64>, Option<u64>) {
         if let Some(cg) = job_cgroup {
             let kill_file = cg.join("cgroup.kill");
             if kill_file.exists() {
@@ -2499,10 +2721,25 @@ impl LocalProcessExecutor {
             thread::sleep(self.poll);
         }
         let cpu = job_cgroup.and_then(|cg| cgroup_cpu_s(cg));
+        let pids_events = job_cgroup.and_then(|cg| {
+            // fail-open-allow: a cgroup without the pids controller or tearing down has no pids.events; unreadable means no bound hit observed.
+            let text = fs::read_to_string(cg.join("pids.events")).ok()?;
+            text.lines().find_map(|l| l.strip_prefix("max ").and_then(|v| v.trim().parse::<u64>().ok())).filter(|&n| n > 0)
+        });
         if let Some(cg) = job_cgroup {
             let _ = fs::remove_dir(cg);
         }
-        cpu
+        (cpu, pids_events)
+    }
+
+    /// The job's input at `scratch`/input, from this domain's store (`<data>/inputs`). False: cancelled meanwhile.
+    fn lay_out_input(&self, req: &ExecutionRequest, scratch: &Path) -> Result<bool, FabError> {
+        let timeout = Duration::from_secs(req.timeout_secs.unwrap_or(self.timeout_secs).clamp(1, 300));
+        let cancelled = || self.launching.lock().is_ok_and(|l| l.get(&req.attempt_id) == Some(&true));
+        let inputs = self.results_dir.with_file_name("inputs");
+        // "input-" names it to the engine: nothing of the job ran, so it is no verdict on it (input_not_laid_out).
+        node_runner::lay_out_input_here(&inputs, req, scratch, timeout, self.poll, &cancelled).map_err(|e| FabError::internal(format!(
+            "input-lay-out: the input of this job could not be laid out on {}, so its command never ran: {}", req.host, e.message)))
     }
 
     fn prepare_with_git(&self, req: &ExecutionRequest, git_exe: &str) -> Result<(), FabError> {
@@ -2583,6 +2820,30 @@ impl LocalProcessExecutor {
     }
 }
 
+/// An attempt's input folder, removed when the attempt ends, however it ends.
+struct AttemptInput(PathBuf);
+
+/// The input an earlier process of fabd left for an attempt (a SIGKILL drops nothing): removed only when its command's
+/// group is gone, or no spawn was begun. A layout script outliving that process reads end of input and ends.
+fn clear_left_input(scratch: &Path) {
+    match fleetd_infra::fs::read_regular(&scratch.with_extension("pgid")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(raw) if String::from_utf8_lossy(&raw).trim().parse::<u32>().is_ok_and(|g| g > 1 && !fleetd_infra::isolation::process_group_alive(g)) => {}
+        _ => return,
+    }
+    drop(AttemptInput(scratch.to_path_buf()));
+}
+
+impl Drop for AttemptInput {
+    fn drop(&mut self) {
+        for dir in ["input", "lay"] {
+            if let Err(e) = fs::remove_dir_all(self.0.join(dir)) {
+                if e.kind() != std::io::ErrorKind::NotFound { eprintln!("fabd: {} stays: {e}", self.0.join(dir).display()); }
+            }
+        }
+    }
+}
+
 impl Executor for LocalProcessExecutor {
     fn bind_wall_lookup(&self, lookup: WallLookup) { let _ = self.walls.set(lookup); }
 
@@ -2618,8 +2879,22 @@ impl Executor for LocalProcessExecutor {
         let err_file = log_file.try_clone()?;
 
         // `prepare` checked the tip out into the job's work tree; ensure scratch exists for FAB_JOB_SCRATCH (`expect`).
-        let scratch_dir = job_dir.join("scratch");
+        // An attempt with an input has a scratch of its own, so no other attempt of the job touches what it reads.
+        let scratch_dir = match req.input {
+            Some(_) => job_dir.join(format!("scratch-{}", req.attempt_id)),
+            None => job_dir.join("scratch"),
+        };
         let _ = fs::create_dir_all(&scratch_dir);
+        let _input = match req.input {
+            Some(_) => {
+                let room = AttemptInput(scratch_dir.clone());
+                if !self.lay_out_input(req, &scratch_dir)? {
+                    return Ok(ExecutionOutput { exit_code: -1, log_path: log_path.to_string_lossy().into_owned(), cancelled: true, overrun: false, reserved_cpus: Vec::new(), cpu_s: None });
+                }
+                Some(room)
+            }
+            None => None,
+        };
         let effective_workdir = match (&req.workdir, &req.tip) {
             (Some(dir), _) => Some(PathBuf::from(dir)),
             (None, Some(_)) => Some(job_dir.join("wt")),
@@ -2645,8 +2920,16 @@ impl Executor for LocalProcessExecutor {
             .and_then(|raw| raw.parse::<i32>().ok())
             .filter(|code| (1..=254).contains(code))
             .unwrap_or(self.artifact_error_exit);
+        let tasks_max = req
+            .env
+            .get(node_runner::INTERNAL_TASKS_MAX_ENV)
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&n| n <= node_runner::MAX_TASKS_MAX)
+            .unwrap_or(self.tasks_max);
         for (k, v) in &req.env {
-            if k.as_str() != node_runner::INTERNAL_ARTIFACT_ERROR_EXIT_ENV { cmd.env(k, v); }
+            if !matches!(k.as_str(), node_runner::INTERNAL_ARTIFACT_ERROR_EXIT_ENV | node_runner::INTERNAL_TASKS_MAX_ENV) {
+                cmd.env(k, v);
+            }
         }
         let effective_cpus = self.effective_cpu_set()?;
         let core_guard =
@@ -2686,6 +2969,17 @@ impl Executor for LocalProcessExecutor {
                     job_cg.display()
                 ))
             })?;
+            let pids_max_path = job_cg.join("pids.max");
+            if pids_max_path.exists() {
+                let val = if tasks_max == 0 { "max\n".to_owned() } else { format!("{tasks_max}\n") };
+                fs::write(&pids_max_path, val).map_err(|e| {
+                    let _ = fs::remove_dir(&job_cg);
+                    FabError::internal(format!(
+                        "isolation cgroup pids.max write failed in {}: {e}",
+                        job_cg.display()
+                    ))
+                })?;
+            }
             // Opened here, written by the child itself before exec (fleetd_infra::isolation), so nothing the
             // job forks can start outside the cgroup the way a post-spawn pid write lets it.
             cgroup_procs = Some(
@@ -2717,6 +3011,11 @@ impl Executor for LocalProcessExecutor {
         }
         if !req.memory_props.is_empty() {
             cmd.env("FAB_MEMORY_PROPS", req.memory_props.join(","));
+        }
+        if let Some((_, ref digest)) = req.input {
+            cmd.env("FAB_INPUT_DIR", scratch_dir.join("input/data"));
+            cmd.env("FAB_INPUT_MANIFEST", scratch_dir.join("input/manifest.json"));
+            cmd.env("FAB_INPUT_MANIFEST_SHA256", digest);
         }
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::from(log_file));
@@ -2761,6 +3060,9 @@ impl Executor for LocalProcessExecutor {
                     cpu_s: None,
                 });
             }
+            // Beside an input: empty while the spawn is under way, then its group (clear_left_input reads it).
+            let group_file = _input.as_ref().map(|_| scratch_dir.with_extension("pgid"));
+            if let Some(f) = &group_file { fs::write(f, "")?; }
             fleetd_infra::nofile::restore_in_child(&mut cmd);
             let child = cmd.spawn().map_err(|e| {
                 if let Some(ref cg) = job_cgroup {
@@ -2769,6 +3071,9 @@ impl Executor for LocalProcessExecutor {
                 FabError::internal(format!("failed to spawn '{}': {e}", req.command[0]))
             })?;
             let pgid = child.id();
+            if let Some(f) = &group_file {
+                if let Err(e) = fs::write(f, pgid.to_string()) { eprintln!("fabd: {} is not written, so a restart keeps this input: {e}", f.display()); }
+            }
             guard.insert(
                 req.attempt_id.clone(),
                 RunningChild {
@@ -2837,7 +3142,25 @@ impl Executor for LocalProcessExecutor {
 
         // Wait for EVERY descendant in the job's process group / cgroup to exit BEFORE
         // releasing `core_guard` (`CoreReservation`) and returning control to the engine.
-        let cgroup_cpu = self.terminate_and_drain_group(pgid, job_cgroup.as_ref());
+        let (cgroup_cpu, pids_max_events) = self.terminate_and_drain_group(pgid, job_cgroup.as_ref());
+        if let Some(events) = pids_max_events {
+            if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&log_path, fs::OpenOptions::new().append(true), false) {
+                let note = if tasks_max > 0 {
+                    format!("\nfabd-node: this job met its task bound of {tasks_max} (the greater of job.tasks_max and job.tasks_per_core x its cores; pids.events max {events}): new processes or threads were refused.\n")
+                } else {
+                    format!("\nfabd-node: this job met its task bound (job.tasks_max, job.tasks_per_core; pids.events max {events}): new processes or threads were refused.\n")
+                };
+                let _ = f.write_all(note.as_bytes());
+            }
+            if let Ok(mut recs) = self.terminal_records.lock() {
+                recs.insert(req.attempt_id.clone(), TerminalResources {
+                    memory_bytes: None, scratch_bytes: None, scratch_target: None, unmetered: false, hot_disk: None,
+                    cgroup_empty: true, slot: None, cpu_usec: None, stopped_by: None, steps: Vec::new(), tmp: None,
+                    oom: None, incremental: false, cargo: None, view: None,
+                    pids_max: Some(node_runner::PidsMaxHit { limit: tasks_max, events }),
+                });
+            }
+        }
 
         if overrun {
             if let Ok(mut f) = fleetd_infra::fs::open_no_follow(&log_path, fs::OpenOptions::new().append(true), false) {
@@ -2937,6 +3260,13 @@ impl Executor for LocalProcessExecutor {
         if let Ok(mut launching) = self.launching.lock() {
             launching.remove(attempt_id);
         }
+        if let Ok(mut recs) = self.terminal_records.lock() {
+            recs.remove(attempt_id);
+        }
+    }
+
+    fn terminal_resources(&self, _host: &str, attempt_id: &str) -> Option<TerminalResources> {
+        self.terminal_records.lock().ok()?.get(attempt_id).cloned()
     }
 
     fn is_attempt_alive(&self, attempt_id: &str) -> Option<bool> {
@@ -3410,13 +3740,23 @@ pub struct JobEngine {
     compiler_catalog: CompilerUseCatalog,
     /// Slice C (`grant_release`): elastic grant-release round state and CPU usage samples.
     grant_tracker: Arc<Mutex<GrantRoundTracker>>,
+    /// Hosts whose live claims or blocks dropped (job exit, cancel, shrink, booking end, or hold clear) since the
+    /// last grant round, paired with each placed job's host so `unplace_job_claims` can record the host without
+    /// taking the store lock: clears `!ok` grow backoff on that host immediately when cores come free.
+    freed_hosts: Arc<Mutex<FreedHosts>>,
+    /// Jobs whose node refused a GROW (`return_grow`), mapped to when it was refused: while in backoff
+    /// (`grant_release_interval_s`), `owed_least` does not hold cores the node itself refused to give.
+    refused_grows: Mutex<BTreeMap<String, u64>>,
     /// `job.kinds` as last read, beside the setting it was read from (`JobEngine::job_kinds`).
     kinds: Mutex<(Option<Value>, Arc<job_kinds::Table>)>,
+    reserves: crate::reserves::PolicyCache,
     /// The families a job's command shows (`families_shown`), by job: a command never changes, and a placement round asks
     /// for each live job once per queued job and node, so a 100 KB script was parsed hundreds of times a round.
     families: Mutex<BTreeMap<String, Arc<[String]>>>,
     grant_states: Arc<Mutex<BTreeMap<String, RunningJobGrantState>>>,
     cpu_samples: Arc<Mutex<BTreeMap<String, Vec<CpuSample>>>>,
+    /// The attempts whose cap stands past its own, on CPUs their nodes leave idle (`idle_cap_round`). Taken after `cpu_samples`.
+    idle_caps: Mutex<BTreeMap<String, u32>>,
     /// What each kind's runs use while they start (`ramp_of` reads it). Taken after `cpu_samples` where both are held.
     start_use: Arc<Mutex<StartBook>>,
     /// Which scopes burst past their grants, as the node runner starts them (fabd's loaded policy).
@@ -3465,6 +3805,9 @@ pub struct JobEngine {
     /// What each project was told it asks and nothing reads (`tell_unread`): once per fabd run, not once per job.
     told_unread: Mutex<BTreeSet<String>>,
 }
+
+/// Placed job -> host index paired with hosts freed since the last grant round.
+type FreedHosts = (BTreeMap<String, String>, BTreeSet<String>);
 
 /// Holds one attempt in `JobEngine::attempts_in_flight` for its attempt thread; dropping it (the thread's end, or an
 /// unwind) lets the attempt go.
@@ -3562,6 +3905,7 @@ impl JobEngine {
                 &config.data_dir.join("demand"), (now_ms() / 1000) as i64, config.node_lifecycle.demand_ttl_s,
             )),
             cpu_share: node_runner::CpuShare::read(&config),
+            reserves: crate::reserves::PolicyCache::new(&config.extra),
             config, store, executor,
             job_feed,
             dispatch_wake: Arc::new(DispatchWake::default()),
@@ -3572,10 +3916,13 @@ impl JobEngine {
             disk_policy: Arc::new(Mutex::new(dp)),
             compiler_catalog: CompilerUseCatalog::default(),
             grant_tracker: Arc::new(Mutex::new(GrantRoundTracker::new())),
+            freed_hosts: Arc::new(Mutex::default()),
+            refused_grows: Mutex::default(),
             kinds: Mutex::new((None, Arc::new(job_kinds::Table::shipped()))),
             families: Mutex::default(),
             grant_states: Arc::new(Mutex::new(BTreeMap::new())),
             cpu_samples: Arc::new(Mutex::new(BTreeMap::new())),
+            idle_caps: Mutex::default(),
             start_use: Arc::new(Mutex::new(start_use)),
             draining: Arc::new(AtomicBool::new(false)),
             dispatch_lease: Arc::new(Mutex::new(boot_lease)),
@@ -4006,12 +4353,13 @@ impl JobEngine {
     fn uncovered_cores(&self, snap: &StoreSnapshot, host: &str, measured_at_ms: Option<u64>, exclude_key: &str) -> f64 {
         let Some(at) = measured_at_ms else { return 0.0 };
         let live = self.live_job_ids(snap);
+        // With no floors to count them, a job whose node is chosen and that has not been sent there yet counts here.
+        let keeps_none = self.keeps_none(snap);
         // undrawn_cores already removes attributed grants from the reservation. Until a reading includes
         // their starts, count them here too: the earlier reading can be entirely outside work.
         live.iter(snap)
-            .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key
-                && matches!(j.state, JobState::Dispatched | JobState::Running))
-            .filter(|j| Self::uncovered_start(snap, j, at))
+            .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key)
+            .filter(|j| match j.state { JobState::Dispatched | JobState::Running => Self::uncovered_start(snap, j, at), _ => keeps_none })
             .map(|j| f64::from(j.allocated_cores)).sum::<f64>() + 0.0 // an empty f64 sum is -0.0, and a refusal printed it
     }
 
@@ -4047,9 +4395,18 @@ impl JobEngine {
         let samples = samples.unwrap_or(&[]);
         let readings = grant_release::node_readings(samples);
         let age_s = (at - started) as f64 / 1000.0;
-        let read = grant_release::latest_rate(samples).or_else(|| grant_release::window_rate(readings))
+        let mut read = grant_release::latest_rate(samples).or_else(|| grant_release::window_rate(readings))
             .filter(|r| r.is_finite()).map(|r| r.max(0.0));
-        let learned = |now: Option<f64>| self.start_use.lock().ok().and_then(|b| b.share(job_kinds::kind_of(job), age_s, now, &StartRules::read(|k| self.live_setting(snap, k))));
+        let mut rules = StartRules::read(|k| self.live_setting(snap, k));
+        if self.keeps_none(snap) {
+            rules.pct = 1; // what the lightest runs of its kind use
+            // An old reading says nothing of its use now: it counts as one never read, unless it has ramped or its time is up.
+            if read.is_some() && !self.read_lately(samples, now_ms()) {
+                if age_s >= busy_window_s as f64 || grant_release::peak_rate(samples).is_some_and(|peak| peak + 1e-9 >= grant) { return None; }
+                read = None;
+            }
+        }
+        let learned = |now: Option<f64>| self.start_use.lock().ok().and_then(|b| b.share(job_kinds::kind_of(job), age_s, now, &rules));
         let kept;
         let cores = match read {
             None => {
@@ -4080,7 +4437,7 @@ impl JobEngine {
                 let counted = if Self::uncovered_start(snap, j, at) { f64::from(j.allocated_cores) }
                     else { ramps.iter().find(|r| r.job_id == j.job_id).map_or(0.0, |r| r.cores) };
                 if counted <= 0.0 { return 0.0; }
-                let stops = owner && crate::reserves::borrow_of(&j.extra).is_some_and(|(on, kinds, least)| on == host && least && kinds.contains_key(&crate::reserves::Kind::Land))
+                let stops = owner && self.loans_of(snap, j).is_some_and(|(on, kinds, least)| on == host && least && kinds.contains_key(&crate::reserves::Kind::Land))
                     && self.restartable(snap, j);
                 let gives = if stops { j.allocated_cores } else {
                     self.elastic_least(self.kind_needs(snap, j), j, &policy).map_or(0, |least| j.allocated_cores.saturating_sub(least))
@@ -4152,17 +4509,13 @@ impl JobEngine {
     fn burst_given_back(&self, snap: &StoreSnapshot, host: &str, at: Option<u64>, busy: f64, exclude_key: &str, now: u64) -> BurstBack {
         let Some(at) = at else { return BurstBack::default() };
         let (Ok(states), Ok(samples)) = (self.grant_states.lock(), self.cpu_samples.lock()) else { return BurstBack::default() };
-        let fresh = |s: &[CpuSample]| s.last().is_some_and(|last| {
-            let age_ms = now as f64 - last.when_s * 1000.0;
-            age_ms.is_finite() && (self.config.reading_max_age_ms == 0 || age_ms <= self.config.reading_max_age_ms as f64)
-        });
         let (mut back, mut within) = (BurstBack::default(), 0.0f64);
         let policy = self.grant_policy(snap);
         let live = self.live_job_ids(snap);
         for job in live.iter(snap).filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key
             && matches!(j.state, JobState::Dispatched | JobState::Running) && !Self::uncovered_start(snap, j, at))
         {
-            let Some(s) = samples.get(&job.job_id).filter(|s| fresh(s)) else { continue };
+            let Some(s) = samples.get(&job.job_id).filter(|s| self.read_lately(s, now)) else { continue };
             let Some(rate) = grant_release::window_rate(grant_release::node_readings(s)).zip(grant_release::latest_rate(s)).map(|(w, l)| w.min(l)) else { continue };
             if !self.cpu_share.bursts(&self.cpu_claim(snap, job, &policy)) { continue; }
             let grant = f64::from(job.allocated_cores);
@@ -4176,6 +4529,14 @@ impl JobEngine {
         back.cores = back.cores.min((busy - within).max(0.0));
         back.shrunk = back.shrunk.min(back.cores);
         back
+    }
+
+    /// Whether a job's newest CPU reading is as fresh as a node's own must be (placement.reading_max_age_ms).
+    fn read_lately(&self, samples: &[CpuSample], now: u64) -> bool {
+        samples.last().is_some_and(|last| {
+            let age_ms = now as f64 - last.when_s * 1000.0;
+            age_ms.is_finite() && (self.config.reading_max_age_ms == 0 || age_ms <= self.config.reading_max_age_ms as f64)
+        })
     }
 
     fn uncovered_start(snap: &StoreSnapshot, job: &JobRecord, at: u64) -> bool {
@@ -4212,6 +4573,10 @@ impl JobEngine {
             *kept = (live.cloned(), Arc::new(job_kinds::Table::read(live).unwrap_or_else(|_| job_kinds::Table::shipped())));
         }
         Arc::clone(&kept.1)
+    }
+
+    fn reserves_policy(&self, snap: &StoreSnapshot) -> Arc<crate::reserves::Policy> {
+        self.reserves.read(&snap.settings, &self.config.extra)
     }
 
     /// What a job shows of its kind, from its record or its submit's fields. A record whose kept nature still exists in
@@ -4261,14 +4626,22 @@ impl JobEngine {
             (n, None) => n,
         };
         let Some(ceiling) = extra.get(UNASKED_CEILING_KEY).and_then(Value::as_u64) else { return note; };
-        let words = format!("no cores named: at most {ceiling} ({UNASKED_MAX_CORES}); --cores N asks for more");
+        let words = extra.get(small_box::LOCAL_BOUND_NOTE_KEY).and_then(Value::as_str).map_or_else(
+            || format!("no cores named: at most {ceiling} ({UNASKED_MAX_CORES}); --cores N asks for more"), str::to_owned);
         Some(match note { Some(n) => format!("{words}; {n}"), None => words })
     }
 
     /// What a recorded job's kind needs.
     fn kind_needs(&self, snap: &StoreSnapshot, job: &JobRecord) -> job_kinds::Needs {
-        let table = self.job_kinds(snap);
-        table.needs(&self.kind_signs_with(&table, &self.grant_policy(snap), job.land_priority, &job.priority, &job.extra, || self.families_of(job)))
+        let (table, policy) = (self.job_kinds(snap), self.grant_policy(snap));
+        let word = job_kinds::word_of(&job.extra);
+        let fam = (!(job.extra.contains_key(job_kinds::KIND_KEY) && word.is_some_and(|w| table.has_kind(w)))).then(|| self.families_of(job));
+        table.needs(&job_kinds::Signs {
+            word, class: self.job_class_of(job.land_priority, &job.extra), gate: Self::declared_gate(&policy, &job.extra),
+            quiet: crate::gate_calm::asks_quiet(&job.extra), verb: job.extra.get("kind").and_then(Value::as_str),
+            requires: job.extra.get("requires").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect(),
+            families: fam.as_deref().map_or_else(Vec::new, |fs| fs.iter().map(|f| Cow::Borrowed(f.as_str())).collect()), priority: &job.priority,
+        })
     }
 
     /// guaranteed_of's last arm: the least an elastic grant is guaranteed (its min_cores, at least
@@ -4315,28 +4688,89 @@ impl JobEngine {
             .filter(|n| *n >= 1).unwrap_or(self.config.gate_min_cores)
     }
 
+    /// Urgency tier matching strict-pin holds (`pin_drains`): land/reserve classes first, then priority rank.
+    fn urgency_tier(land: bool, priority: &str) -> (u8, usize) {
+        (u8::from(!land), crate::priority_rank(priority))
+    }
+
+    fn job_urgency_tier(&self, job: &JobRecord) -> (u8, usize) {
+        Self::urgency_tier(job.land_priority || self.job_class(job) != "bulk", &job.priority)
+    }
+
+    /// Record that `host` freed cores (booking/hold end, shrink, exit, etc.) so any clamped job clears `!ok` backoff.
+    pub(crate) fn note_host_freed(&self, host: &str) {
+        if let Ok(mut fh) = self.freed_hosts.lock() { fh.1.insert(host.to_owned()); }
+    }
+
     /// The guaranteed claims of the live jobs on `host` but `exclude_key` (JobEngine::guaranteed_of).
-    fn guaranteed_on_host(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str) -> u32 {
+    /// When `for_tier` is set, a running job's owed-least debt only counts against work of the same or lower urgency
+    /// (`job_tier <= for_tier`), so more urgent work (e.g. p0 or land) still comes first.
+    fn guaranteed_on_host_for(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str, for_tier: Option<(u8, usize)>) -> u32 {
+        self.guaranteed_on_host_for_at(snap, host, exclude_key, for_tier, None)
+    }
+
+    fn guaranteed_on_host_for_at(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str, for_tier: Option<(u8, usize)>, now_s: Option<f64>) -> u32 {
         let (gate_min, policy) = (self.gate_minimum(snap), self.grant_policy(snap));
         let live = self.live_job_ids(snap);
+        let keeps_none = self.keeps_none(snap) && !self.lends_part(snap, host);
         live.iter(snap)
             .filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key)
-            .map(|j| self.owed_least(snap, j, &policy).unwrap_or_else(|| self.floor_in_use(snap, j, self.guaranteed_of(snap, j, gate_min, &policy), &policy)))
+            .filter(|j| !keeps_none || self.holds_cores(snap, j))
+            .map(|j| {
+                let owed = for_tier.is_none_or(|mine| self.job_urgency_tier(j) <= mine)
+                    .then(|| self.owed_least_at(snap, j, &policy, now_s))
+                    .flatten();
+                owed.unwrap_or_else(|| self.floor_in_use(snap, j, self.guaranteed_of(snap, j, gate_min, &policy), &policy))
+            })
             .fold(0u32, u32::saturating_add)
     }
 
+    /// Total additional cores owed to running jobs on `host` of same or higher urgency than `for_tier` that were shrunk
+    /// under their asked least while idle and now use their whole claim (`least - allocated_cores`).
+    fn owed_debt_on_host(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str, for_tier: (u8, usize)) -> (u32, Vec<String>) {
+        self.owed_debt_on_host_at(snap, host, exclude_key, for_tier, None)
+    }
+
+    fn owed_debt_on_host_at(&self, snap: &StoreSnapshot, host: &str, exclude_key: &str, for_tier: (u8, usize), now_s: Option<f64>) -> (u32, Vec<String>) {
+        let policy = self.grant_policy(snap);
+        let live = self.live_job_ids(snap);
+        let (mut debt, mut jobs) = (0u32, Vec::new());
+        for j in live.iter(snap).filter(|j| j.assigned_host.as_deref() == Some(host) && j.job_id != exclude_key) {
+            if self.job_urgency_tier(j) > for_tier { continue; }
+            if let Some(least) = self.owed_least_at(snap, j, &policy, now_s) {
+                let owe = least.saturating_sub(j.allocated_cores);
+                if owe > 0 {
+                    debt = debt.saturating_add(owe);
+                    jobs.push(j.job_id.clone());
+                }
+            }
+        }
+        (debt, jobs)
+    }
+
     /// The least of a running elastic job that lent some of it away while idle and now uses all it holds: a debt.
-    /// Admission counts it whole, so no new start takes the cores first, and the grant round grows the job back to it
-    /// past the elastic cores others hold above their own leasts (`grow_room`). None for a size a principal or the job
-    /// itself set, and for one a reserve is stopping.
-    fn owed_least(&self, snap: &StoreSnapshot, job: &JobRecord, policy: &GrantReleasePolicy) -> Option<u32> {
+    /// Admission counts it whole (and subtracts the unpaid debt from free room for same or lower urgency), so no new
+    /// start takes the cores first, and the grant round grows the job back to it past the elastic cores others hold
+    /// above their own leasts (`grow_room`). None for a size a principal or the job itself set, and for one a reserve
+    /// is stopping.
+    fn owed_least_at(&self, snap: &StoreSnapshot, job: &JobRecord, policy: &GrantReleasePolicy, now_s: Option<f64>) -> Option<u32> {
         if job.state != JobState::Running || job.allocated_cores >= job.min_cores || job.extra.contains_key(crate::reserves::YIELD_KEY) { return None; }
+        let backoff_ms = policy.grant_release_interval_s.saturating_mul(1000);
+        if backoff_ms > 0 && self.refused_grows.lock().ok().is_some_and(|m| m.get(&job.job_id).is_some_and(|&at| now_ms().saturating_sub(at) < backoff_ms)) {
+            return None;
+        }
         let least = self.elastic_least(self.kind_needs(snap, job), job, policy)?;
         let (states, samples) = (self.grant_states.lock().ok()?, self.cpu_samples.lock().ok()?);
         let state = states.get(&job.job_id).filter(|s| s.grant_by.is_none())?;
-        let least = least.min(grant_release::grow_ceiling(state)).min(grant_release::placed_cores(state));
-        let rate = grant_release::latest_rate(samples.get(&job.job_id)?)?;
-        (least > job.allocated_cores && rate >= policy.grant_release_grow_share * f64::from(job.allocated_cores)).then_some(least)
+        let job_samples = samples.get(&job.job_id)?;
+        let rate = grant_release::latest_rate(job_samples)?;
+        let effective_now = now_s.unwrap_or_else(|| job_samples.last().map_or(f64::NAN, |s| s.when_s));
+        if grant_release::in_unused_grow_backoff(state, effective_now, policy) { return None; }
+        let mut least = least.min(grant_release::grow_ceiling(state)).min(grant_release::placed_cores(state));
+        if let Some(cap) = grant_release::effective_grow_cap(state, job_samples, effective_now, policy) {
+            least = least.min(cap);
+        }
+        (least > job.allocated_cores && rate >= grant_release::grow_share(state, policy) * f64::from(job.allocated_cores)).then_some(least)
     }
 
     /// placement.preferred_pin_respects_calm, live from the settings store over the fabd policy (default true).
@@ -4528,16 +4962,19 @@ impl JobEngine {
         let (pool, _) = self.finish_pool(snap, f)?;
         let runs_min = self.finish_runs_min(snap);
         let scaled = |wall: f64, c: u32, used: Option<f64>| wall * Self::lean_ratio(lean, used, c, cores);
-        let runs: Vec<WallRun> = match pool {
+        let src = match pool {
             WallPool::Kind(kind) => snap.wall_samples.of_kind(f.project, f.repo, kind),
             WallPool::Family(family) => snap.wall_samples.of_family(f.project, f.repo, family),
-        }.by_node().flat_map(|(_, runs)| self.finish_runs(runs)).collect();
-        let own: Vec<f64> = runs.iter().filter(|r| r.0 == host).map(|&(_, wall, c, used)| scaled(wall, c, used)).collect();
+        };
+        let own: Vec<f64> = self.finish_runs(src.on_node(host)).map(|(_, wall, c, used)| scaled(wall, c, used)).collect();
         if own.len() >= runs_min {
             return Some(of(own));
         }
         let declared = |h: &str| snap.nodes.get(h).and_then(|n| n.catalog_speed_milli).filter(|&c| c > 0).map_or(1.0, |c| f64::from(c) / 1000.0);
-        let pooled: Vec<f64> = runs.iter().map(|&(h, wall, c, used)| scaled(wall, c, used) * declared(h)).collect();
+        let pooled: Vec<f64> = src.by_node().flat_map(|(h, runs)| {
+            let dec = declared(h);
+            self.finish_runs(runs).map(move |(_, wall, c, used)| scaled(wall, c, used) * dec)
+        }).collect();
         (pooled.len() >= runs_min && speed > 0.0).then(|| of(pooled) / speed)
     }
 
@@ -4576,7 +5013,7 @@ impl JobEngine {
     /// finish_wall_s, by `of` the retained runs it reads: their median ranks nodes, their longest bounds a loan (ends_within).
     #[allow(clippy::too_many_arguments)]
     fn finish_wall_of(&self, snap: &StoreSnapshot, f: &FinishOf<'_>, lean: FamilyLean, host: &str, cores: u32, speed: f64, of: WallOf) -> Option<(f64, Option<usize>)> {
-        if self.node_class_prefers(snap) {
+        if self.node_class_prefers(snap) && f.kind.is_some_and(|k| !snap.wall_samples.of_kind(f.project, f.repo, k).is_empty()) {
             if let Some(node) = snap.nodes.get(host) {
                 let class = self.node_class(snap, node);
                 if let Some((s, runs)) = self.class_finish_s(snap, f, lean, &class, host, cores, of) {
@@ -4701,7 +5138,7 @@ impl JobEngine {
         // finish that much sooner (the land record's call_back_gain).
         let mut called = false;
         if needs.owns_land {
-            let policy = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+            let policy = self.reserves_policy(snap);
             for (host, free, cap, speed) in full.iter().filter(|(host, ..)| prior.as_ref().is_none_or(|h| h.host == *host)) {
                 let back = self.land_loans_back(snap, &policy, host, now);
                 if back.is_empty() { continue; }
@@ -4778,7 +5215,7 @@ impl JobEngine {
         for hold in crate::node_drain::holds_on(store.snapshot(), &node.host, now) {
             // A game hold is a reserve (crate::reserves): its node lends the player's idle threads to work fab may stop,
             // and evaluate_node_with_needs refuses the rest. With placement.reserves_lend false it fences whole, as before.
-            let reserves = crate::reserves::Policy::read(&store.snapshot().settings, &self.config.extra);
+            let reserves = self.reserves_policy(store.snapshot());
             let game_reserve = reserves.lend && reserves.is_game_hold(hold);
             if !game_reserve && crate::node_drain::fences(hold, canary, land, now) {
                 let mut b = QueueBlocker::for_node(format!("node_held: {}", Self::format_hold_until(hold)), &node.host, min_cores, 0, Vec::new());
@@ -4789,6 +5226,7 @@ impl JobEngine {
         if let Some(booking) = store.snapshot().bookings.holding(&node.host, now).find(|b| b.is_whole() && !draws_booking(b, actor, named)) {
             let mut b = QueueBlocker::for_node("node_booked", &node.host, min_cores, 0, Vec::new());
             b.booking_owner = Some(booking.owner.clone());
+            b.booking_own = booking_own_words(store.snapshot(), &node.host, actor, named, booking, now);
             return Some(b);
         }
         None
@@ -5111,6 +5549,8 @@ impl JobEngine {
         let now = now_ms();
         let pin_hold = match needs.pin { PinSide::Beside(h) => Some(h), _ => None };
         let kept = pin_hold.map_or(0, |h| h.cores);
+        let mine_tier = Self::urgency_tier(land_priority || needs.land_work, priority);
+        let (owed_debt, owed_jobs) = self.owed_debt_on_host(store.snapshot(), &node.host, needs.exclude_key, mine_tier);
         let (mut borrowed, mut borrowed_least) = (BTreeMap::new(), false);
         let is_reserve = land_priority || needs.owns_land;
         let local_process = self.is_local_process_node(node);
@@ -5131,9 +5571,15 @@ impl JobEngine {
             } else {
                 let local_reserve = self.local_reserve_threads();
                 let capacity = node.total_cores.saturating_sub(local_reserve).max(1).saturating_sub(booked_cores);
-                let avail = capacity.saturating_sub(used).saturating_sub(wanted).saturating_sub(kept);
+                let avail = capacity.saturating_sub(used).saturating_sub(wanted).saturating_sub(kept).saturating_sub(owed_debt);
                 if avail < min_cores {
                     if let Some(h) = pin_hold { return Err(h.cores_refusal(&node.host, avail, min_cores, blocking_jobs)); }
+                    if owed_debt > 0 && capacity.saturating_sub(used).saturating_sub(wanted).saturating_sub(kept) >= min_cores {
+                        return Err(QueueBlocker::for_node(
+                            format!("{} has {owed_debt} cores {KEPT_FOR_OWED} ({}): {avail} free beside them, under ask {min_cores}", node.host, owed_jobs.join(", ")),
+                            &node.host, min_cores, avail, blocking_jobs,
+                        ));
+                    }
                     if wanted > 0 {
                         return Err(QueueBlocker::for_want(&node.host, wanted, avail, min_cores, blocking_jobs));
                     }
@@ -5187,13 +5633,13 @@ impl JobEngine {
             let threads = f64::from(node.total_cores);
             let whole = !needs.elastic || land_priority || needs.kind.held();
             let cpu_at = crate::probe::idle_window_covered_at_ms(node);
-            let busy = fresh.and(node.measured_idle_pct).filter(|p| p.is_finite()).map(|idle| (100.0 - idle.clamp(0.0, 100.0)) / 100.0 * threads);
+            let busy = fresh.and(Self::idle_net_of_ended(store.snapshot(), node)).map(|idle| (100.0 - idle) / 100.0 * threads);
             let back = self.yielding_burst(store.snapshot(), node, &needs, whole, busy, now);
             let busy_words = busy.map_or(String::new(), |b| if back.cores > 0.0 {
                 format!("{b:.1} busy ({:.1} of it fab's own jobs past their grants, given back by CPUWeight)", back.cores)
             } else { format!("{b:.1} busy") });
             if let (true, false, Some(age_ms)) = (self.config.measured_gate_enabled, window, fresh) {
-                if let Some(idle) = node.measured_idle_pct.filter(|&idle| idle + 100.0 * back.cores / threads.max(1.0) < self.config.min_measured_idle_pct) {
+                if let Some(idle) = Self::idle_net_of_ended(store.snapshot(), node).filter(|&idle| idle + 100.0 * back.cores / threads.max(1.0) < self.config.min_measured_idle_pct) {
                     let given = if back.cores > 0.0 { format!(", {busy_words}") } else { String::new() };
                     return Err(QueueBlocker::for_node(format!("measured_busy: idle={idle:.1}% (<{:.1}%), age={age_ms}ms{given}", self.config.min_measured_idle_pct), &node.host, min_cores, 0, blocking_jobs));
                 }
@@ -5206,7 +5652,7 @@ impl JobEngine {
             let sched_reserve = if is_scheduler_host { self.config.effective_scheduler_reserve().min(node.total_cores) } else { 0 };
             let node_reserve = Self::node_reserve_threads(node).min(node.total_cores);
             // What admission counts as used: the reading less the bursts given back.
-            let load = busy.map(|b| b - back.cores);
+            let load = busy.map(|b| (b - back.cores - needs.crowds.map_or(0.0, |w| w.wins)).max(0.0));
             let uncovered = self.uncovered_cores(store.snapshot(), &node.host, cpu_at, needs.exclude_key);
             // The starts the reading saw but that have not ramped yet (job.kinds ramp_s): what of their grant it misses.
             let ramps = self.ramping_on(store.snapshot(), &node.host, cpu_at, needs.exclude_key);
@@ -5225,7 +5671,7 @@ impl JobEngine {
             } else if !stalls.is_empty() {
                 Some(format!("{} is past {}", stalls.join(" and "), stall_words(io_bar, stall_bar, false)))
             } else { None };
-            let policy = crate::reserves::Policy::read(&store.snapshot().settings, &self.config.extra);
+            let policy = self.reserves_policy(snap);
             // What the land reserve holds against this job: what landing work does not use of it, grown to the least of a
             // landing job waiting short here, and beside it the cores kept for a p0 or long-waiting job (new work, so nothing running answers for it). Land work below a reserve
             // priority takes the reserve as its owner, but holds back from the least of a land job at a reserve priority
@@ -5263,6 +5709,15 @@ impl JobEngine {
                 .map_or(0.0, |b| (b - self.fab_busy_on_host(store.snapshot(), &node.host, cpu_at, |_| true)).max(0.0));
             let booking_busy = held_busy.min(f64::from(booked_by_anyone));
             let want_busy = (held_busy - booking_busy).min(f64::from(wanted));
+            // A p0 land ask counts the load that is neither fab's nor booked only up to what its cgroup weight keeps against
+            // fab's: past that share it gives way the moment fab's job runs. No weights read, or a player's node: it counts
+            // whole.
+            let gives_way = busy.filter(|_| priority == "p0" && (needs.land_work || land_priority) && !whole_owner)
+                .zip(Self::outside_share_cap(node)).map_or(0.0, |(b, cap)| {
+                    ((b - self.fab_busy_on_host(store.snapshot(), &node.host, cpu_at, |_| true)).max(0.0) - booking_busy - want_busy - cap).max(0.0)
+                });
+            let load = load.map(|l| l - gives_way);
+            let busy_words = if gives_way > 0.0 { format!("{busy_words}, {gives_way:.1} of it outside load that gives way by cpu.weight") } else { busy_words };
             let (land_lent, booking_lent) = if land_borrower {
                 let land = if waits_hold.cores == 0 {
                     crate::reserves::lendable(self.land_reserve_on(snap, &node.host), f64::from(land_held), policy.share(crate::reserves::Kind::Land)).min(land_reserve)
@@ -5345,7 +5800,7 @@ impl JobEngine {
                 let idle_booked = (f64::from(booked_cores) - booking_busy - f64::from(booking_lent)).max(f64::from(pins.booking));
                 // A borrower's load is credited only against cores this side still keeps for the reserves it borrows from.
                 let on_loan_busy = loan.busy.min(f64::from(keep.saturating_sub(sched_and_guard)) + idle_booked + f64::from(floors_hold));
-                let free = load.map(|b| (threads - f64::from(keep).max(held_free) - idle_booked - f64::from(floors_hold) - f64::from(pins.rest) - (f64::from(wanted) - want_busy) - b - starts + on_loan_busy - f64::from(shut)).max(0.0));
+                let free = load.map(|b| (threads - f64::from(keep).max(held_free) - idle_booked - f64::from(floors_hold) - f64::from(pins.rest) - f64::from(owed_debt) - (f64::from(wanted) - want_busy) - b - starts + on_loan_busy - f64::from(shut)).max(0.0));
                 (keep, schedulable, free)
             };
             let (keep, schedulable, measured_free) = room_of(land_lent, booking_lent, project_lent, whole_owner.then_some(game_lent), uncovered + ramping);
@@ -5354,7 +5809,8 @@ impl JobEngine {
             // beside it, this node gives back as any other does: a grant above its least by a shrink, and a reserve's loan of a
             // job's least to that reserve's owner by a stop (reserve_yield_round).
             measured = by_claims.is_none();
-            if wanted > 0 { want_limit = schedulable.saturating_sub(granted); }
+            let claimed = granted.saturating_add(owed_debt);
+            if wanted > 0 { want_limit = schedulable.saturating_sub(claimed); }
             if want_limit < min_cores {
                 let avail = want_limit;
                 if let Some(h) = pin_hold { return Err(h.cores_refusal(&node.host, avail, min_cores, blocking_jobs)); }
@@ -5367,13 +5823,13 @@ impl JobEngine {
                 let after = if given > 0.0 { room_of(land_lent, booking_lent, project_lent, whole_owner.then_some(game_lent), (uncovered + ramping - given).max(0.0)).2 } else { measured_free };
                 if schedulable >= min_cores && after.is_none_or(|free| free * overcommit_max + 1e-9 >= f64::from(min_cores)) {
                     b.cores_short = true;
-                    b.deficit = granted.saturating_sub(schedulable - min_cores);
+                    b.deficit = claimed.saturating_sub(schedulable - min_cores);
                     b.reclaim = b.deficit;
                     if by_claims.is_some() { b.grant_debt.insert(node.host.clone()); }
                 }
                 return Err(b);
             }
-            let guaranteed = self.guaranteed_on_host(store.snapshot(), &node.host, needs.exclude_key).saturating_sub(loan.least);
+            let guaranteed = self.guaranteed_on_host_for(store.snapshot(), &node.host, needs.exclude_key, Some(mine_tier)).saturating_sub(loan.least);
             // Beside a pin's hold the measured free threads already leave out the cores it keeps (pins.rest), so the rest
             // is admitted as any node's is, at placement.pin_hold_overcommit (default placement.admit_overcommit_max).
             let overcommit = match snap.settings.get(PIN_HOLD_OVERCOMMIT) {
@@ -5399,11 +5855,11 @@ impl JobEngine {
                         let room = ((free - floor).max(0.0) * overcommit).min(f64::from(cap));
                         (guaranteed, room)
                     }
-                    _ => (granted, measured_free.map_or(f64::from(schedulable.saturating_sub(granted)), |free| free.min(f64::from(schedulable.saturating_sub(granted))))),
+                    _ => (claimed, measured_free.map_or(f64::from(schedulable.saturating_sub(claimed)), |free| free.min(f64::from(schedulable.saturating_sub(claimed))))),
                 }
             };
             let (counted, free_f) = admit(keep, schedulable, measured_free, whole_owner.then_some(game_lent));
-            let mut avail = (free_f + 1e-9).floor().max(0.0) as u32;
+            let mut avail = (free_f.min(needs.crowds.map_or(f64::MAX, |w| w.share)) + 1e-9).floor().max(0.0) as u32;
             // A strict pin past its patience starts on its least where only later starts' growth is in its way.
             let mut starts = uncovered + ramping;
             if matches!(needs.pin, PinSide::Aged) && avail < min_cores {
@@ -5492,6 +5948,13 @@ impl JobEngine {
                     project_words()
                 } else if land_reserve > land_lent && node.total_cores.saturating_sub(counted).saturating_sub(own_reserve) >= min_cores {
                     land_words()
+                } else if owed_debt > 0 && avail.saturating_add(owed_debt) >= min_cores {
+                    // Cores coming free on this node belong first to the running job reclaiming its asked least:
+                    // no `cores_short`, so a younger waiter does not contest running jobs for cores owed elsewhere.
+                    return Err(QueueBlocker::for_node(
+                        format!("{} has {owed_debt} cores {KEPT_FOR_OWED} ({}): {avail} free beside them, under ask {min_cores}", node.host, owed_jobs.join(", ")),
+                        &node.host, min_cores, avail, blocking_jobs,
+                    ));
                 } else if over_claims {
                     let words = match (&by_claims, whole) {
                         (Some(why), _) => format!("{granted} claimed (every grant whole: {why})"),
@@ -5546,6 +6009,7 @@ impl JobEngine {
                 ),
             });
             let short_reason = short_reason.map(|why| shut_said.as_ref().map_or_else(|| why.clone(), |s| format!("{why}; {s}")));
+            let short_reason = short_reason.map(|why| if owed_debt > 0 { format!("{why}, beside {owed_debt} cores {KEPT_FOR_OWED} ({})", owed_jobs.join(", ")) } else { why });
             (avail, short_reason.map(|why| pin_hold.map_or_else(|| why.clone(), |h| format!("{why}, beside {} cores {}", h.cores, h.for_whom()))))
         };
         Ok(CpuFit { free, measured, want_limit, short_reason, borrowed, borrowed_least, blocking_jobs, now, is_reserve,
@@ -5559,7 +6023,7 @@ impl JobEngine {
         // pinned or ranked alike, as every path to a node comes through here.
         let light = crate::light_node::profile(node);
         if let Some(p) = &light {
-            let lend = crate::reserves::Policy::read(&store.snapshot().settings, &self.config.extra).lend;
+            let lend = self.reserves_policy(store.snapshot()).lend;
             let ask = crate::light_node::Ask {
                 kind: needs.job_kind, cores: max_cores, mem_need: crate::light_node::known_need(needs.mem_need, needs.mem_family).max(needs.mem_ask),
                 held_whole: needs.kind.held() || land_priority || priority == "p0",
@@ -5585,7 +6049,7 @@ impl JobEngine {
         // jobs sent back at its start (reserve_yield_round) do not come straight back.
         if let Some(hold) = store.snapshot().node_holds.get(&node.host).filter(|h| crate::node_drain::live(h, now_ms())) {
             let snap = store.snapshot();
-            let policy = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+            let policy = self.reserves_policy(snap);
             if policy.lend && policy.is_game_hold(hold) {
                 let (jobs, mem) = self.live_job_ids(snap).iter(snap)
                     .filter(|j| j.assigned_host.as_deref() == Some(node.host.as_str()) && j.job_id != needs.exclude_key)
@@ -5594,6 +6058,10 @@ impl JobEngine {
                     return Err(QueueBlocker::for_node(format!("{} is in game mode (a game hold): with this one, {why} (placement.reserves)", node.host), &node.host, min_cores, 0, Vec::new()));
                 }
             }
+        }
+        // A machine lent for a time takes only the projects it was joined for (crate::lent).
+        if let Some(why) = self.config.node_contact.lent(&node.host).and_then(|row| crate::lent::refusal(&row, needs.finish.map(|f| f.project), || needs.rust && needs.held_to != Some(node.host.as_str()) && crate::lent::no_rust(node))) {
+            return Err(QueueBlocker::for_node(why, &node.host, min_cores, 0, Vec::new()));
         }
         let pin_hold = match needs.pin { PinSide::Beside(h) => Some(h), _ => None };
         let disk_unread = node.extra.get(crate::probe::DISK_UNREAD_KEY).and_then(Value::as_bool) == Some(true);
@@ -5943,7 +6411,7 @@ impl JobEngine {
         let land_priority = Self::effective_land_priority(job);
         let land = land_priority || self.job_class(job) != "bulk";
         let p0_land_gate = land && job.extra.contains_key(WALL_KEY) && (land_priority || job.priority == "p0");
-        let reserves = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+        let reserves = self.reserves_policy(snap);
         let own = Self::own_floor_milli(&job.extra);
         let gate = job.extra.contains_key(WALL_KEY)
             || crate::gate_calm::effective_config(&self.config.gate_calm, &snap.settings).exact_p0(&job.priority, job.min_cores, job.max_cores);
@@ -6008,9 +6476,8 @@ impl JobEngine {
             let pin_stall = match &pinned {
                 Ok(_) if self.preferred_pin_respects_calm(snapshot) && !self.is_local_process_node(node) => {
                     let stall_bar = self.stall_bar(snapshot);
-                    let gcfg = crate::gate_calm::effective_config(&self.config.gate_calm, &snapshot.settings);
                     let gate = priority == "p0" && needs.land_work;
-                    let io_bar = if gate { gcfg.gate_io_pressure_max_pct } else { needs.light_bar(stall_bar).unwrap_or(stall_bar) };
+                    let io_bar = self.io_bar(snapshot, priority, &needs);
                     let stalls = node_stalls(node, io_bar, stall_bar);
                     (!stalls.is_empty()).then(|| format!("{host} is stalled ({}, full avg60) past {}: a {} pin {} (placement.preferred_pin_respects_calm)",
                         stalls.join(" and "),
@@ -6021,7 +6488,7 @@ impl JobEngine {
                 _ => None,
             };
             match pinned {
-                Ok(fit) if pin_stall.is_none() => return Placement::ungated(host.to_owned(), fit, &needs),
+                Ok(fit) if pin_stall.is_none() => return self.ungated_placement(snapshot, host.to_owned(), fit, priority, &needs),
                 Ok(_) if strict => return Placement::blocked(QueueBlocker::bare(pin_stall.unwrap_or_default(), Some(host.to_owned()), min_cores)),
                 Ok(_) => pin_fallback = pin_stall,
                 Err(mut blocker) if strict || needs.pin_waited_ms < patience_ms => {
@@ -6045,7 +6512,7 @@ impl JobEngine {
             let local_node = self.synthetic_local_node();
             if let Some(blocker) = requirement_blocker(&local_node) { return Placement::blocked(blocker); }
             return match self.evaluate_node_with_needs(store, &local_node, actor, min_cores, max_cores, land_priority, priority, needs) {
-                Ok(fit) => Placement::ungated(local_node.host, fit, &needs),
+                Ok(fit) => self.ungated_placement(snapshot, local_node.host, fit, priority, &needs),
                 Err(blocker) => Placement::blocked(blocker),
             };
         }
@@ -6066,7 +6533,7 @@ impl JobEngine {
         // has no finish estimate on any node it may use: with one, its wall decides (below). A soft floor relaxes after placement.land.floor_patience_s. Any other job keeps
         // its own floor, as own_floor_terms says.
         let land = needs.land_work || land_priority;
-        let reserves = crate::reserves::Policy::read(&snapshot.settings, &self.config.extra);
+        let reserves = self.reserves_policy(snapshot);
         let own_floor = needs.min_core_speed_milli.filter(|&f| f > 0);
         let estimate = land && learn.is_some_and(|f| nodes.values()
             .filter(|n| !exclude_hosts.iter().any(|h| h == &n.host) && Self::node_auto_place(n) && !Self::too_small(n, min_cores))
@@ -6103,10 +6570,12 @@ impl JobEngine {
         // placement.gate_io_pressure_max_pct (crate::gate_calm): a p0 land gate reads I/O stall against its own, higher
         // bar, and a kind that hardly writes its own (placement.write_light_io_max_pct); memory and every other job keep
         // placement.admit_io_pressure_max_pct.
-        let io_bar = if p0_land_gate { gcfg.gate_io_pressure_max_pct } else { needs.light_bar(stall_bar).unwrap_or(stall_bar) };
+        let io_bar = self.io_bar(snapshot, priority, &needs);
         let bar_words = stall_words(io_bar, stall_bar, p0_land_gate);
         let io_settle_ms = self.live_setting(snapshot, "placement.io_settle_s").and_then(Value::as_u64).unwrap_or(DEFAULT_IO_SETTLE_S).saturating_mul(1000);
-        let runq_set = if exact_p0 { gcfg.gate_max_runq_per_core } else { needs.kind.load_bar(gcfg.gate_max_runq_per_core, own_floor.is_some() || declared_wall) };
+        // A quiet ask has its own bar (placement.timing_max_load_per_thread), gate or no gate.
+        let gate_bar = if needs.quiet { Some(gcfg.timing_max_load_per_thread) } else { gcfg.gate_max_runq_per_core };
+        let runq_set = if exact_p0 { gate_bar } else { needs.kind.load_bar(gate_bar, own_floor.is_some() || declared_wall) };
         let runq_lapsed = runq_set.filter(|_| needs.calm_waited_s >= gcfg.timing_patience_s);
         let runq = runq_set.filter(|_| runq_lapsed.is_none());
         let (mut short_of, mut hold_blocker, mut runq_read) = (Vec::<Short>::new(), None::<QueueBlocker>, BTreeMap::<String, f64>::new());
@@ -6115,9 +6584,11 @@ impl JobEngine {
             let tier = |land: bool, p: &str| (u8::from(!land), crate::priority_rank(p));
             let mine = tier(land_priority || needs.land_work, priority);
             let live = self.live_job_ids(snapshot);
+            let keeps_none = self.keeps_none(snapshot);
             for j in live.iter(snapshot) {
                 let Some(h) = j.pin_host.as_deref().filter(|_| self.pin_hard(snapshot, j.strict, &j.extra)) else { continue };
                 if j.job_id == needs.exclude_key || j.state != JobState::Accepted || j.assigned_host.is_some() { continue; }
+                if keeps_none && !self.lands(j) { continue; }
                 let waited = now.saturating_sub(j.queued_ms);
                 if j.queued_ms == 0 || waited < drain.patience_ms || drain.ended(waited) { continue; }
                 if tier(j.land_priority || self.job_class(j) != "bulk", &j.priority) > mine { continue; }
@@ -6179,6 +6650,7 @@ impl JobEngine {
         // Nodes full now whose expected release the job may hold for (finish_hold): host, free, grant cap, speed.
         let mut full: Vec<(String, u32, u32, f64)> = Vec::new();
         let mut eligible: Vec<Candidate> = Vec::new();
+        let mut crowded: BTreeMap<String, admission_terms::Weighed> = BTreeMap::new();
         let mut unmet = None;
         // Every node a requirement refused, for the pass-over table; the reason still leads with the first (`unmet`).
         let mut unmet_all: Vec<QueueBlocker> = Vec::new();
@@ -6306,12 +6778,16 @@ impl JobEngine {
                     continue;
                 }
             }
-            if let (Some(bound), Some(raw)) = (runq.or(runq_lapsed), Self::busy_per_thread(&self.config, node, now).filter(|_| !Self::too_small(node, min_cores))) {
-                let per_thread = self.gate_runq_net(snapshot, node, raw, needs.land_work);
+            let read = if needs.quiet { Self::quiet_per_thread(&self.config, node, now) } else { Self::busy_per_thread(&self.config, node, now) };
+            if let (Some(bound), Some(raw)) = (runq.or(runq_lapsed), read.filter(|_| !Self::too_small(node, min_cores))) {
+                // A quiet ask reads the node as it runs now: what land work gets back there later still runs beside the job.
+                let per_thread = if needs.quiet { raw } else { self.gate_runq_net(snapshot, node, raw, needs.land_work) };
                 runq_read.insert(node.host.clone(), per_thread);
                 if runq.is_some() && per_thread > bound {
-                    let words = if !exact_p0 && needs.kind.load_bar_from_kind(gcfg.gate_max_runq_per_core, own_floor.is_some() || declared_wall) {
+                    let words = if !exact_p0 && needs.kind.load_bar_from_kind(gate_bar, own_floor.is_some() || declared_wall) {
                         format!("{} runs {per_thread:.2} busy cores per thread, past {bound}, its kind's bar (job.kinds load_max)", node.host)
+                    } else if needs.quiet {
+                        crate::gate_calm::quiet_refusal(&node.host, per_thread, bound)
                     } else {
                         crate::gate_calm::runq_refusal(&node.host, per_thread, bound)
                     };
@@ -6350,7 +6826,17 @@ impl JobEngine {
                     }
                 }
             }
-            match self.evaluate_node_with_needs(store, node, actor, min_cores, max_cores, land_priority, priority, needs) {
+            let mut verdict = self.evaluate_node_with_needs(store, node, actor, min_cores, max_cores, land_priority, priority, needs);
+            // Too busy for a wide p0 job, it may still end soonest there, on its share.
+            if let (Some(f), Some(w)) = (learn, verdict.as_ref().err().filter(|b| b.reason.starts_with("node_loaded")).and_then(|_| self.crowds(snapshot, node, (min_cores, max_cores), priority, &needs))) {
+                if let Ok(fit) = self.evaluate_node_with_needs(store, node, actor, min_cores, max_cores, land_priority, priority, PlacementNeeds { crowds: Some(w), ..needs }) {
+                    if self.finish_wall_s(snapshot, &f, lean, &node.host, fit.cores, self.node_speed_now(snapshot, node, now)).is_some() {
+                        crowded.insert(node.host.clone(), w);
+                        verdict = Ok(fit);
+                    }
+                }
+            }
+            match verdict {
                 Ok(fit) => {
                     let cores = fit.cores;
                     let fresh = Self::reading_age(&self.config, node, now).is_ok();
@@ -6400,6 +6886,12 @@ impl JobEngine {
             }
         }
 
+        // On a full node it slows the others: only where no node with room ends it as soon.
+        let roomy: Vec<Option<f64>> = eligible.iter().filter(|c| !crowded.contains_key(&c.host)).map(|c| c.finish_s).collect();
+        if !roomy.is_empty() {
+            let best = roomy.into_iter().flatten().min_by(f64::total_cmp);
+            eligible.retain(|c| !crowded.contains_key(&c.host) || c.finish_s.zip(best).is_some_and(|(there, here)| there <= here));
+        }
         let grant_debt = || refusals.iter().flat_map(|b| b.grant_debt.iter().cloned()).collect();
         let ever_wall_hosts = |f: &FinishOf<'_>| -> Vec<(f64, &str)> {
             nodes.values().filter(|n| could_ever_take(n) && (f.retry || takes_soon(n))).filter_map(|n| {
@@ -6442,9 +6934,13 @@ impl JobEngine {
         } else {
             eligible.iter().collect()
         };
+        let gain = snapshot.settings.get(SPILL_FINISH_GAIN).or_else(|| self.config.extra.get(SPILL_FINISH_GAIN)).and_then(spill_finish_gain).unwrap_or(DEFAULT_SPILL_FINISH_GAIN);
         let open: Vec<&Candidate> = ranked.iter().copied().filter(|c| {
-            c.spill_lpc <= 0.0 || !ranked.iter().any(|p| p.spill_lpc < c.spill_lpc && p.lpc_hundredths < c.spill_lpc)
+            c.spill_lpc <= 0.0 || !ranked.iter().any(|p| p.spill_lpc < c.spill_lpc && p.lpc_hundredths < c.spill_lpc
+                && !c.finish_s.zip(p.finish_s).is_some_and(|(there, here)| there < here * (1.0 - gain)))
         }).collect();
+        let kept_back: Vec<(String, f64)> = ranked.iter().filter(|c| !open.is_empty() && !open.iter().any(|o| o.host == c.host))
+            .filter_map(|c| Some((c.host.clone(), c.finish_s?))).collect();
         // The fit tier (crate::light_node::FitTier, placement.fit_tier.*): a small job that a light node finishes within its
         // wall goes there while bigger work waits, so the build nodes stay free for it; with none waiting it ranks by finish.
         let tier = crate::light_node::FitTier::read(&snapshot.settings, &self.config.extra);
@@ -6590,10 +7086,10 @@ impl JobEngine {
         } else {
             (best, None)
         };
-        let lapse = runq_lapsed.zip(runq_read.get(&pick.host).copied()).filter(|(bound, read)| read > bound).map(|(bound, read)| format!(
-            "{} at {read:.2} busy cores per thread, past placement.gate_max_runq_per_core {bound}: a calm node not required after {}s (placement.timing_patience_s)",
-            pick.host, needs.waited_s
-        ));
+        // A quiet ask's reason is its calm record's own (`CalmResult::why_not_quiet`).
+        let lapse = runq_lapsed.filter(|_| !needs.quiet).zip(runq_read.get(&pick.host).copied()).filter(|(bound, read)| read > bound).map(|(bound, read)|
+            format!("{} at {read:.2} busy cores per thread, past placement.gate_max_runq_per_core {bound}: a calm node not required after {}s (placement.timing_patience_s)",
+                pick.host, needs.waited_s));
         let under_floor = relaxed_floor.filter(|_| !pick.meets_floor).map(|fl| {
             let declared = nodes.get(&pick.host).map(&floor_speed).filter(|s| s.factor.is_some() || s.catalog.is_some()).map_or_else(|| "an undeclared speed".to_owned(), |s| s.words());
             let how = relax_now.clone().unwrap_or_else(|| format!("relaxed after {}s ({patience_key} {floor_patience_s})", needs.waited_s));
@@ -6629,15 +7125,23 @@ impl JobEngine {
             format!("ran on {}, not {pin} as asked, because {why} (waited {} s, node.pin_patience_s {}); {}",
                 pick.host, needs.pin_waited_ms / 1000, patience_ms / 1000, hold_it_there(pin))
         });
-        // Every node refused here that its own expected finish puts before the pick, and the rule that refused it: a job that
+        // Every node refused here that its expected finish on the cores it would get there (cores_there) puts before the pick,
+        // and the rule that refused it: a job that
         // starts at once keeps no waited_on, so without this its record shows a slower node and never why.
         let sooner: Vec<String> = learn.zip(pick.finish_s).map_or_else(Vec::new, |(f, here)| refusals.iter().filter_map(|b| {
             let (host, rule, short) = b.pass_over();
             let node = nodes.get(&host?)?;
-            let (there, _) = self.finish_wall_s(snapshot, &f, lean, &node.host, max_cores.min(node.total_cores).max(1), self.node_speed_now(snapshot, node, now))?;
-            let cores = if short > 0 { format!(" ({short} cores short)") } else { String::new() };
-            (there < here).then(|| format!("{} in {} s: {rule}{cores}", node.host, there.ceil()))
+            // Beside a pin's hold the short is the node's own, not the hold's alone.
+            let beside = b.reason.contains(BESIDE_PIN);
+            let short = if beside { min_cores.saturating_sub(b.available_cores) } else { short };
+            let free = (b.cores_short || beside).then_some(b.available_cores);
+            let cores = self.cores_there(snapshot, node, needs.exclude_key, free, (min_cores, max_cores), land_priority || priority == "p0");
+            let (there, _) = self.finish_wall_s(snapshot, &f, lean, &node.host, cores, self.node_speed_now(snapshot, node, now))?;
+            let words = if short > 0 { format!(" ({short} cores short)") } else { String::new() };
+            (there < here).then(|| format!("{} in {} s on {cores} cores: {rule}{words}", node.host, there.ceil()))
         }).collect());
+        let kept_back = (!kept_back.is_empty() && !kept_back.iter().any(|(h, _)| *h == pick.host)).then(|| format!("overflow kept back ({SPILL_FINISH_GAIN} {gain}): {}",
+            kept_back.iter().map(|(h, s)| format!("{h} in {} s", s.ceil())).collect::<Vec<_>>().join(", ")));
         let sooner = (!sooner.is_empty()).then(|| format!("sooner but refused: {}", sooner.join(", ")));
         let refused = (land && (!refusals.is_empty() || !unmet_all.is_empty())).then(|| {
             let reasons: Vec<_> = refusals.iter().chain(&unmet_all).filter_map(|b| {
@@ -6647,13 +7151,16 @@ impl JobEngine {
             format!("refused [{}]", reasons.join(", "))
         });
         let filters = (!filtered.is_empty()).then(|| format!("filtered [{}]", filtered.join(", ")));
-        let note = [fit_note, pin_note, finish_note, sooner, note, lapse, under_floor, refused, filters].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+        let crowd_note = crowded.get(&pick.host).map(|w| format!("let in on a full node by its CPUWeight: {} of {} there, {:.1} of its {} cores, CPU pressure {}", w.mine, w.mine + w.others, w.share, w.cpus,
+            nodes.get(&pick.host).and_then(|n| n.cpu_pressure_some_pct).map_or("unread".to_owned(), |p| format!("{p:.0}%"))));
+        let note = [crowd_note, fit_note, pin_note, finish_note, sooner, kept_back, note, lapse, under_floor, refused, filters].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
         // The calm gate's outcome on the node it chose: applied only on a fresh sample it judged (never on a missing one).
         let calm = runq_set.map(|bound| {
             let node = nodes.get(&pick.host);
             let sample = runq_read.get(&pick.host).copied().zip(node.and_then(|n| Self::reading_age(&self.config, n, now).ok()));
             let io = node.filter(|n| Self::reading_age(&self.config, n, now).is_ok()).and_then(|n| n.io_pressure_full_pct);
-            crate::gate_calm::CalmResult::judged(&pick.host, bound, io_bar, runq_lapsed.is_some(), sample, io, needs.calm_waited_s, gcfg.timing_patience_s)
+            let judged = crate::gate_calm::CalmResult::judged(&pick.host, bound, io_bar, runq_lapsed.is_some(), sample, io, needs.calm_waited_s, gcfg.timing_patience_s);
+            if needs.quiet { crate::gate_calm::CalmResult { gate: crate::gate_calm::TIMING_LOAD_KEY, ..judged } } else { judged }
         });
         Placement::selected(pick.host.clone(), pick.fit.clone(), note, calm)
     }
@@ -6669,7 +7176,7 @@ impl JobEngine {
             .map(|j| {
                 let yielding = j.extra.get(crate::reserves::YIELD_KEY).is_some_and(|y| y.get("attempt").and_then(Value::as_str) == j.current_attempt_id.as_deref());
                 if yielding { return j.allocated_cores; }
-                crate::reserves::borrow_of(&j.extra).filter(|(h, _, _)| h == host)
+                self.loans_of(snap, j).filter(|(h, _, _)| h == host)
                     .and_then(|(_, kinds, _)| kinds.get(&crate::reserves::Kind::Land).copied()).unwrap_or(0)
             }).sum();
         live.saturating_add(Self::ended_since_reading(snap, node)).min(node.total_cores)
@@ -6680,7 +7187,28 @@ impl JobEngine {
     /// the reserve yield round asks no borrower for them again.
     fn ended_since_reading(snap: &StoreSnapshot, node: &NodeRecord) -> u32 {
         let at = node.measured_at_ms.unwrap_or(0);
-        snap.attempts.values().filter(|a| a.host == node.host && a.started_ms <= at && a.finished_ms.is_some_and(|f| f > at)).map(|a| a.cores).sum()
+        snap.attempts.values().filter(|a| a.finished_ms.is_some_and(|f| f > at) && a.started_ms <= at && a.host == node.host).map(|a| a.cores).sum()
+    }
+
+    /// The node's measured idle percent, less what its reading still shows of jobs that have ended since its CPU window
+    /// began: the last use each was measured at (`END_CORES_KEY`), never its grant, and never past a wholly idle node,
+    /// so load that is no fab job's stays counted. A reading lasts until the next probe answers (6.5 to 9 s seen), and
+    /// without this a start 5 s after a job's end read its cores as still busy.
+    pub(crate) fn idle_net_of_ended(snap: &StoreSnapshot, node: &NodeRecord) -> Option<f64> {
+        let idle = node.measured_idle_pct.filter(|p| p.is_finite())?.clamp(0.0, 100.0);
+        let Some(at) = crate::probe::idle_window_covered_at_ms(node).filter(|_| node.total_cores > 0) else { return Some(idle) };
+        let used: f64 = snap.attempts.values()
+            .filter(|a| a.finished_ms.is_some_and(|f| f > at) && a.started_ms <= at && a.host == node.host)
+            .filter_map(|a| a.extra.get(END_CORES_KEY).and_then(Value::as_f64))
+            .filter(|c| c.is_finite() && *c > 0.0).sum();
+        Some((idle + 100.0 * used / f64::from(node.total_cores)).min(100.0))
+    }
+
+    /// The most busy threads of `node` the load beside fab's can keep while fab wants the CPU: its threads times its
+    /// share of the two weights the node's probe read where the slices part (`crate::probe::CPU_WEIGHTS_KEY`).
+    fn outside_share_cap(node: &NodeRecord) -> Option<f64> {
+        let (fab, other) = serde_json::from_value::<(u32, u32)>(node.extra.get(crate::probe::CPU_WEIGHTS_KEY)?.clone()).ok()?;
+        (fab > 0 && other > 0).then(|| f64::from(node.total_cores) * f64::from(other) / (f64::from(fab) + f64::from(other)))
     }
 
     /// The use a gate's holds took back on `node` since its last reading (`gate_reclaim_round`), which that reading still
@@ -6720,11 +7248,16 @@ impl JobEngine {
         // most one patience, then no node is held until older waits leave the window.
         let window_start = now.saturating_sub(patience_ms.saturating_mul(CALM_HOLD_WINDOWS));
         let mut spans: Vec<(u64, u64)> = snap.jobs.values()
-            .filter(|j| land_gate(j) && j.job_id != asking)
             .filter_map(|j| {
-                let from = calm_since(j);
-                let held_ms = if j.state == JobState::Accepted && j.assigned_host.is_none() { now.saturating_sub(from) } else {
-                    j.extra.get(crate::gate_calm::CALM_KEY).and_then(|c| c.get("waited_s")).and_then(Value::as_u64)?.saturating_mul(1000)
+                if j.job_id == asking { return None; }
+                let (from, held_ms) = if j.state == JobState::Accepted && j.assigned_host.is_none() {
+                    if !land_gate(j) { return None; }
+                    let from = calm_since(j);
+                    (from, now.saturating_sub(from))
+                } else {
+                    let waited_s = j.extra.get(crate::gate_calm::CALM_KEY)?.get("waited_s")?.as_u64()?;
+                    if !land_gate(j) { return None; }
+                    (calm_since(j), waited_s.saturating_mul(1000))
                 };
                 let to = from.saturating_add(held_ms.min(patience_ms)).min(now);
                 (to > window_start && to > from).then(|| (from.max(window_start), to))
@@ -6763,7 +7296,8 @@ impl JobEngine {
             let back = self.land_gives_back(snap, node);
             let read = (busy - (f64::from(back) + self.gate_held_back(snap, node)) / threads).max(0.0);
             // A calm node whose cores are all claimed is no node the gate can start on.
-            let claims_lacks = gate.min_cores.saturating_sub(node.total_cores.saturating_sub(self.guaranteed_on_host(snap, &node.host, &gate.job_id).saturating_sub(back)));
+            let gate_tier = self.job_urgency_tier(gate);
+            let claims_lacks = gate.min_cores.saturating_sub(node.total_cores.saturating_sub(self.guaranteed_on_host_for(snap, &node.host, &gate.job_id, Some(gate_tier)).saturating_sub(back)));
             // What the free-core count found it short there by the reading (its claim wait, `ClaimWait::shorts`), less what
             // was given it since: a calm node whose reading cannot seat it keeps what it frees too.
             let measured = waits.get(&node.host).copied().unwrap_or(0);
@@ -6856,7 +7390,7 @@ impl JobEngine {
             let snap = store.snapshot();
             let gcfg = crate::gate_calm::effective_config(&self.config.gate_calm, &snap.settings);
             if !gcfg.gate_reclaim_lent || gcfg.gate_reclaim_max_cores == 0 { return (None, false); }
-            let land_floor = crate::reserves::Policy::read(&snap.settings, &self.config.extra).land_floor_milli;
+            let land_floor = self.reserves_policy(snap).land_floor_milli;
             let Some(keep) = self.calm_hold(store, &snap.nodes, &gcfg, land_floor, self.stall_bar(snap), false, false, "", now) else { return (None, false) };
             // A local-process node runs its jobs in no scope a hold can cap.
             let Some(threads) = snap.nodes.get(&keep.host).filter(|n| !self.is_local_process_node(n)).map(|n| f64::from(n.total_cores.max(1))) else { return (None, false) };
@@ -6866,10 +7400,6 @@ impl JobEngine {
             let mut budget = f64::from(gcfg.gate_reclaim_max_cores);
             let policy = self.grant_policy(snap);
             let (Ok(states), Ok(samples)) = (self.grant_states.lock(), self.cpu_samples.lock()) else { return (Some(keep.host), false) };
-            let fresh = |s: &[CpuSample]| s.last().is_some_and(|last| {
-                let age_ms = now as f64 - last.when_s * 1000.0;
-                age_ms.is_finite() && (self.config.reading_max_age_ms == 0 || age_ms <= self.config.reading_max_age_ms as f64)
-            });
             // (job, attempt, its grant, its claim, its use): ordinary work running there with fresh readings of its own.
             let live = self.live_job_ids(snap);
             let open: Vec<(String, String, u32, u32, f64)> = live.iter(snap)
@@ -6877,7 +7407,7 @@ impl JobEngine {
                     && !j.extra.contains_key(crate::reserves::YIELD_KEY) && self.gate_may_hold(snap, j))
                 .filter_map(|j| {
                     let att = j.current_attempt_id.clone()?;
-                    let s = samples.get(&j.job_id).filter(|s| fresh(s))?;
+                    let s = samples.get(&j.job_id).filter(|s| self.read_lately(s, now))?;
                     let used = grant_release::window_rate(grant_release::node_readings(s)).zip(grant_release::latest_rate(s)).map(|(w, l)| w.min(l))?;
                     let held = j.allocated_cores.max(1);
                     let claim = states.get(&j.job_id).filter(|st| st.grant_by.is_none())
@@ -6931,7 +7461,10 @@ impl JobEngine {
                 // A waiter's shrink: its return is published to the gate's claim wait (`asked`, admission's credit).
                 if !self.commit_grant(&job, Some(&att), applied, &why, ShrinkFor::Waiter(&keep.gate)) { continue; }
                 if let Ok(mut states) = self.grant_states.lock() {
-                    if let Some(st) = states.get_mut(&job) { grant_release::move_claim(st, applied, moment_s); }
+                    if let Some(st) = states.get_mut(&job) {
+                        grant_release::move_claim(st, applied, moment_s);
+                        grant_release::record_forced_shrink(st, applied);
+                    }
                 }
             }
             let freed = (used - f64::from(applied) * per_core).max(0.0);
@@ -6981,12 +7514,31 @@ impl JobEngine {
 
     /// Claim the cores a running attempt grows to, before its node is asked without the store lock: no start takes them
     /// meanwhile. `return_grow` gives them back when the node refuses or answers too late.
-    fn claim_grow(&self, store: &mut dyn FabStore, job_id: &str, cores: u32, why: Option<&str>) -> Result<ClaimedGrow, FabError> {
+    fn claim_grow(&self, store: &mut dyn FabStore, job_id: &str, cores: u32, why: Option<&str>, extra_borrow: Option<(&BTreeMap<crate::reserves::Kind, u32>, bool)>) -> Result<ClaimedGrow, FabError> {
         const TOUCHED: [&str; 3] = [crate::reserves::BORROW_KEY, "claimed_cores", "grant_move_why"];
         let gate_min = self.gate_minimum(store.snapshot());
         let job = store.snapshot_mut().jobs.get_mut(job_id).ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
         let grow = ClaimedGrow { attempt: job.current_attempt_id.clone(), held: job.allocated_cores, cores, extra: TOUCHED.map(|k| (k, job.extra.get(k).cloned())) };
         Self::apply_grant_resize(job, cores, None, gate_min);
+        if let (Some((added, add_least)), Some(host)) = (extra_borrow, job.assigned_host.clone()) {
+            use crate::reserves::{borrow_doc, borrow_of, BORROW_KEY};
+            let (mut kinds, mut least) = borrow_of(&job.extra)
+                .filter(|(h, _, _)| *h == host)
+                .map(|(_, k, l)| (k, l))
+                .unwrap_or_default();
+            let mut room = cores.saturating_sub(kinds.iter().filter(|(k, _)| !k.whole_node()).map(|(_, n)| *n).sum::<u32>());
+            for (&kind, &n) in added {
+                let take = n.min(room);
+                if take > 0 {
+                    *kinds.entry(kind).or_default() += take;
+                    room -= take;
+                }
+            }
+            least |= add_least;
+            if !kinds.is_empty() {
+                job.extra.insert(BORROW_KEY.to_owned(), borrow_doc(&host, &kinds, least));
+            }
+        }
         if let Some(why) = why {
             job.extra.insert("claimed_cores".to_owned(), json!(cores));
             job.extra.insert("grant_move_why".to_owned(), json!(why));
@@ -7016,12 +7568,51 @@ impl JobEngine {
         }
         if let Some(a) = grow.attempt.as_ref().and_then(|id| store.snapshot_mut().attempts.get_mut(id)) { a.cores = grow.held; }
         if let Err(e) = self.commit_store(store) { eprintln!("fabd: {job_id} keeps the claim of {} cores its node did not give: {}", grow.cores, e.message); }
+        if let Ok(mut m) = self.refused_grows.lock() { m.insert(job_id.to_owned(), now_ms()); }
         self.ring_dispatch();
     }
 
     /// A resize of a running attempt, held to its cores where a gate held it (`Executor::hold_attempt`).
     fn resize_or_hold(&self, held: bool, attempt_id: &str, cores: u32) -> Result<u32, FabError> {
+        // Either sets the cap of its own claim again: the next round asks anew.
+        if let Ok(mut caps) = self.idle_caps.lock() { caps.remove(attempt_id); }
         if held { self.executor.hold_attempt(attempt_id, cores) } else { self.executor.resize_attempt(attempt_id, cores) }
+    }
+
+    /// A pin's or the local fallback's placement, which passes no calm gate: a quiet ask so placed is recorded unmeasured,
+    /// with its bars and what its node read.
+    fn ungated_placement(&self, snap: &StoreSnapshot, host: String, fit: NodeFit, priority: &str, needs: &PlacementNeeds<'_>) -> Placement {
+        let calm = needs.quiet.then(|| {
+            let bound = crate::gate_calm::effective_config(&self.config.gate_calm, &snap.settings).timing_max_load_per_thread;
+            let node = snap.nodes.get(&host);
+            let age = node.and_then(|n| Self::reading_age(&self.config, n, now_ms()).ok());
+            let sample = node.and_then(|n| Self::quiet_per_thread(&self.config, n, now_ms())).zip(age);
+            let io = node.filter(|_| age.is_some()).and_then(|n| n.io_pressure_full_pct);
+            let io_bar = self.io_bar(snap, priority, needs);
+            crate::gate_calm::CalmResult {
+                gate: crate::gate_calm::TIMING_LOAD_KEY, outcome: "unmeasured", patience_s: None,
+                ..crate::gate_calm::CalmResult::judged(&host, bound, io_bar, false, sample, io, needs.calm_waited_s, 0)
+            }
+        });
+        Placement::selected(host, fit, None, calm)
+    }
+
+    /// The I/O stall bar a placement reads against: a p0 land gate its own (placement.gate_io_pressure_max_pct), else the
+    /// kind's light bar or the shared one.
+    fn io_bar(&self, snap: &StoreSnapshot, priority: &str, needs: &PlacementNeeds<'_>) -> f64 {
+        if priority == "p0" && needs.land_work {
+            return crate::gate_calm::effective_config(&self.config.gate_calm, &snap.settings).gate_io_pressure_max_pct;
+        }
+        let stall_bar = self.stall_bar(snap);
+        needs.light_bar(stall_bar).unwrap_or(stall_bar)
+    }
+
+    /// What a quiet ask reads of a node: the busier of its busy cores (busy_per_thread) and its 1-minute load, per
+    /// thread. Tasks queued on a disk leave the CPUs idle and still slow a timing job.
+    fn quiet_per_thread(config: &FabConfig, node: &NodeRecord, now: u64) -> Option<f64> {
+        let busy = Self::busy_per_thread(config, node, now)?;
+        let load = node.measured_load_1m.filter(|l| l.is_finite()).map_or(0.0, |l| l / f64::from(node.total_cores));
+        Some(busy.max(load))
     }
 
     fn busy_per_thread(config: &FabConfig, node: &NodeRecord, now: u64) -> Option<f64> {
@@ -7068,7 +7659,7 @@ impl JobEngine {
             mountinfo_path: extra.get("mountinfo_path").and_then(Value::as_str).map(PathBuf::from),
             memory_bytes_asked: ask,
             isolated_memory_bytes: Self::isolated_memory_on(extra, node),
-            tmp_tmpfs_mb: tmp.map(|t| t.ram_mb).or_else(|| node.and_then(declared_tmp_tmpfs_mb)).or_else(|| extra.get("tmp_tmpfs_mb").and_then(Value::as_u64)).or(Some(0)),
+            tmp_tmpfs_mb: tmp.map(|t| t.ram_mb + t.cache.as_ref().map_or(0, |c| c.mb)).or_else(|| node.and_then(declared_tmp_tmpfs_mb)).or_else(|| extra.get("tmp_tmpfs_mb").and_then(Value::as_u64)).or(Some(0)),
             unsandboxed: requirements::effective_unsandboxed(extra),
             user_manager: requirements::effective_user_manager(extra),
             ..MemoryPropsDoc::default()
@@ -7232,13 +7823,17 @@ impl JobEngine {
         // launch moves it again in `spawn_attempt`). Read from adoption, every fabd restart made every job young for a window.
         let now_s = job.current_attempt_id.as_deref().and_then(|a| Self::launched_s(snap, a)).filter(|s| *s <= ts_ms as f64 / 1000.0)
             .unwrap_or(ts_ms as f64 / 1000.0);
+        let docker_grow = extra.get("docker").and_then(Value::as_bool) == Some(true)
+            && extra.get(CORES_UNASKED_KEY).and_then(Value::as_bool) != Some(true);
         if let Ok(mut states) = self.grant_states.lock() {
             states.insert(job_id.to_owned(), RunningJobGrantState {
                 ask, granted: Some(allocated_cores), claim_placed: Some(placed), claim_ceiling: None, idle_floor: 0,
                 claim_core_s: None, claim_since_s: Some(now_s), running_since_s: Some(now_s),
-                grant_by: None, unmetered: Vec::new(), docker_metered: false,
+                grant_by: None, unmetered: Vec::new(), docker_metered: false, docker_grow,
+                unused_grow: grant_release::UnusedGrowState::default(),
             });
         }
+        if let Ok(mut fh) = self.freed_hosts.lock() { fh.0.insert(job_id.to_owned(), host.to_owned()); }
     }
 
     /// An attempt's launch record (`queue_waits::RUNNING_MS_KEY`, the engine's first sight of it running), in seconds.
@@ -7248,9 +7843,9 @@ impl JobEngine {
 
     /// The RAM tmp of a job just placed on `host` (or re-adopted there), in that node's memory claims.
     fn claim_tmp(&self, host: &str, job_id: &str, tmp: Option<&crate::job_tmp::JobTmp>) {
-        let Some(t) = tmp.filter(|t| t.ram_mb > 0) else { return };
+        let Some(t) = tmp.filter(|t| t.ram_mb > 0 || t.cache.is_some()) else { return };
         if let Ok(mut claims) = self.memory_claims.lock() {
-            claims.tmp.insert(job_id.to_owned(), node_runner::TmpClaim { host: host.to_owned(), hold_bytes: t.hold_mb.saturating_mul(compiler_use::MIB), used_bytes: 0 });
+            claims.tmp.insert(job_id.to_owned(), node_runner::TmpClaim { host: host.to_owned(), hold_bytes: t.hold_mb.saturating_mul(compiler_use::MIB), used_bytes: 0, cache: t.cache.clone() });
         }
     }
 
@@ -7265,10 +7860,19 @@ impl JobEngine {
         job.extra.insert("cpu_s_from".to_owned(), json!("last reading"));
     }
 
+    fn keep_last_grant(job: &mut JobRecord, ran_with: u32) {
+        if ran_with == 0 || job.allocated_cores == 0 { return; }
+        job.allocated_cores = job.allocated_cores.max(ran_with);
+    }
+
     fn unplace_job_claims(&self, job_id: &str) {
         if let Ok(mut c) = self.memory_claims.lock() { c.unplace(job_id); }
         if let Ok(mut g) = self.grant_states.lock() { g.remove(job_id); }
         if let Ok(mut s) = self.cpu_samples.lock() { s.remove(job_id); }
+        if let Ok(mut fh) = self.freed_hosts.lock() {
+            if let Some(host) = fh.0.remove(job_id) { fh.1.insert(host); }
+        }
+        if let Ok(mut m) = self.refused_grows.lock() { m.remove(job_id); }
     }
 
     /// Update live placement toggle switches on the active claim tracker / resource book.
@@ -7426,16 +8030,22 @@ impl JobEngine {
         let held_mb = self.live_job_ids(snap).iter(snap)
             .filter(|j| j.assigned_host.as_deref() == Some(node.host.as_str()) && j.job_id != needs.exclude_key)
             .filter_map(|j| JobTmp::of(j, j.current_attempt_id.as_deref())).map(|t| t.hold_mb).sum();
-        let left = |shown: &job_tmp::Shown| mem.map(|m| self.memory_claims_now(snap, node).map_or(0, |c| c.tmp_room_bytes(&node.host, needs.exclude_key, m.need, m.effective_avail, m.slice_budget, m.floor, shown)));
+        let left = |shown: &job_tmp::Shown| mem.map(|m| self.memory_claims_now(snap, node).map_or_else(|_| Default::default(), |c| c.tmp_room_bytes(&node.host, needs.exclude_key, m.need, m.effective_avail, m.slice_budget, m.floor, shown)));
         // What the jobs there have shown is read only where their whole claims leave less than the largest tmp.
-        let free_bytes = left(&job_tmp::Shown::default()).map(|b| if b / compiler_use::MIB < rules.max_mb { left(&self.shown_memory(snap, node, now_ms())).unwrap_or(b) } else { b });
+        let free = left(&job_tmp::Shown::default()).map(|r| if r.bytes / compiler_use::MIB < rules.max_mb { left(&self.shown_memory(snap, node, now_ms())).unwrap_or(r) } else { r });
         let own_limit = needs.tmp_ask.isolated_memory_bytes.filter(|&b| b > 0);
         let limit_bytes = own_limit.into_iter().chain(light.map(|p| p.job_memory_max_bytes)).min();
         let declared_mb = declared_tmp_tmpfs_mb(node).filter(|&mb| mb > 0 || !(needs.tmp_ask.spilled && crate::node_gc::memory_backed(node)));
         let stated_bytes = if needs.tmp_ask.spilled && learned.peak_bytes.is_some() { 0 } else { needs.tmp_ask.scratch_ask_bytes };
-        job_tmp::choose(&rules,
+        let mut tmp = job_tmp::choose(&rules,
             &Ask { stated_bytes, grant_bytes: needs.mem_ask.max(needs.mem_need), learned, never },
-            &Room { declared_mb, ram_bytes: node.memory_total_bytes, held_mb, free_bytes, limit_bytes })
+            &Room { declared_mb, ram_bytes: node.memory_total_bytes, held_mb, free, limit_bytes });
+        // Its project's folder in this node's memory gets what its tmp leaves; a job held to a limit of its own has none.
+        if sandboxed && !needs.tmp_ask.user_manager && !self.is_local_process_node(node) && limit_bytes.is_none() {
+            let room_mb = free.map_or(0, |r| (r.bytes / compiler_use::MIB).saturating_sub(tmp.ram_mb));
+            tmp.cache = needs.finish.filter(|_| room_mb > 0).and_then(|f| crate::cache_ram::CacheRam::of(snap, f.project, room_mb));
+        }
+        tmp
     }
 
     /// Whether this ask's pin binds hard (pin_binds_hard, placement.verb_pin_is_preference live): every placement reader
@@ -7456,6 +8066,17 @@ impl JobEngine {
                 None => (j.state == JobState::Dispatched).then_some(now),
             })
             .max()
+    }
+
+    /// The I/O stall `host` is judged by in place of the one its probe read, with the small synced write's wait: the second-most stalled job's (`next_job_stall`), while its hot disk answers small synced writes quickly (placement.disk_stall_fsync_ms).
+    pub(crate) fn one_jobs_stall(&self, snap: &StoreSnapshot, host: &str, answer: &crate::probe::RemoteAnswer, now_ms: u64) -> Option<(f64, f64)> {
+        let next = answer.io_next_job_pct.filter(|_| answer.stall_source.as_deref() == Some("fab"))?;
+        if answer.io_pressure_full_pct? <= next { return None; }
+        let bar = self.live_setting(snap, DISK_STALL_FSYNC_MS).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(DEFAULT_DISK_STALL_FSYNC_MS);
+        let bars = overflow_bars(&self.config.extra, self.config.reading_max_age_ms, snap);
+        if bar <= 0.0 || bars.file.is_empty() { return None; }
+        let (fsync_ms, _) = recent_fsync(&bars, &format!("{host}:{}", answer.hot_disk_mount.as_deref()?), now_ms).ok()?;
+        (fsync_ms <= bar).then_some((next, fsync_ms))
     }
 
     /// placement.admit_io_pressure_max_pct as it stands now: the value config.set wrote (validated 0..=100 there), else
@@ -8069,17 +8690,25 @@ impl JobEngine {
         })
     }
 
-    fn sample_busy(&self, job_id: &str, when_s: f64, cpu_usec: u64, window_s: u64, launched_s: Option<f64>) -> Result<(), FabError> {
-        let window = window_s as f64;
-        let mut all = self.cpu_samples.lock().map_err(|_| FabError::internal("cpu samples lock poisoned"))?;
-        let first = !all.contains_key(job_id);
-        let samples = all.entry(job_id.to_owned()).or_default();
-        if let Some(at) = launched_s.filter(|at| first && at.is_finite() && *at >= 0.0 && *at < when_s) {
-            samples.push(CpuSample { when_s: at, cpu_usec: 0, launch: true });
+    fn sample_busy(&self, job_id: &str, when_s: f64, cpu_usec: u64, policy: &GrantReleasePolicy, launched_s: Option<f64>) -> Result<(), FabError> {
+        let window = policy.busy_window_s as f64;
+        let readings = {
+            let mut all = self.cpu_samples.lock().map_err(|_| FabError::internal("cpu samples lock poisoned"))?;
+            let first = !all.contains_key(job_id);
+            let samples = all.entry(job_id.to_owned()).or_default();
+            if let Some(at) = launched_s.filter(|at| first && at.is_finite() && *at >= 0.0 && *at < when_s) {
+                samples.push(CpuSample { when_s: at, cpu_usec: 0, launch: true });
+            }
+            if samples.last().is_some_and(|last| when_s <= last.when_s || cpu_usec < last.cpu_usec) { samples.clear(); }
+            samples.push(CpuSample::read(when_s, cpu_usec));
+            while samples.len() > 2 && when_s - samples[1].when_s >= window { samples.remove(0); }
+            (samples.len() >= 2).then(|| samples.clone())
+        };
+        if let (Some(readings), Ok(mut states)) = (readings, self.grant_states.lock()) {
+            if let Some(st) = states.get_mut(job_id) {
+                grant_release::observe_samples(st, &readings, policy);
+            }
         }
-        if samples.last().is_some_and(|last| when_s <= last.when_s || cpu_usec < last.cpu_usec) { samples.clear(); }
-        samples.push(CpuSample::read(when_s, cpu_usec));
-        while samples.len() > 2 && when_s - samples[1].when_s >= window { samples.remove(0); }
         Ok(())
     }
 
@@ -8093,7 +8722,10 @@ impl JobEngine {
         let Ok(mut states) = self.grant_states.lock() else { return };
         let Some(st) = states.get_mut(job_id) else { return };
         let before = st.unmetered.len();
-        for m in marks { if !st.unmetered.contains(m) { st.unmetered.push(m.clone()); } }
+        for m in marks {
+            if m == "docker" { st.docker_metered = false; }
+            if !st.unmetered.contains(m) { st.unmetered.push(m.clone()); }
+        }
         if st.unmetered.len() != before {
             st.unmetered.sort();
             eprintln!("fabd: {job_id} is unmetered ({}): its CPU readings miss work it launched outside its cgroup, so no grant round or idle claim moves its grant", st.unmetered.join(", "));
@@ -8102,12 +8734,12 @@ impl JobEngine {
 
     /// Record a live CPU usage sample for `job_id` (the `job.cpu_sample` RPC) into the busy window `sample_busy` keeps.
     pub fn record_job_cpu_sample(&self, job_id: &str, when_s: f64, cpu_usec: u64, running_since_s: Option<f64>) -> Result<(), FabError> {
-        let window_s = {
+        let policy = {
             let guard = self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
             if !guard.snapshot().jobs.contains_key(job_id) { return Err(FabError::not_found(format!("job '{job_id}' not found"))); }
-            self.grant_policy(guard.snapshot()).busy_window_s
+            self.grant_policy(guard.snapshot()).into_owned()
         };
-        self.sample_busy(job_id, when_s, cpu_usec, window_s, None)?;
+        self.sample_busy(job_id, when_s, cpu_usec, &policy, None)?;
         if let Some(since) = running_since_s {
             if let Ok(mut states) = self.grant_states.lock() {
                 if let Some(st) = states.get_mut(job_id) { st.running_since_s = Some(since); st.claim_since_s = Some(since); }
@@ -8146,29 +8778,44 @@ impl JobEngine {
         // The node kept for a waiting land gate takes back what ordinary work there uses past its claim (crate::gate_calm).
         let (gate_kept, gate_took) = self.gate_reclaim_round(moment_s);
         if made_room || yielded || gate_took { self.ring_dispatch(); }
-        // Each running job's host and urgency, and the waiters for cores: (rank, id, priority, short hosts, the node that holds cores for it), most urgent first.
-        let (live, waiters, policy): (BTreeMap<_, _>, Vec<CoreWaiter>, _) = {
+        type OwedContestant = (usize, String, String, String);
+        type GrantWork = (String, String, RunningJobGrantState, Vec<CpuSample>, Option<String>);
+        // Each running job's host and urgency, the waiters for cores: (rank, id, priority, short hosts, the node that holds cores for it),
+        // and running jobs reclaiming their owed least (which also contest idle peers on their own node), most urgent first.
+        let (live, waiters, owed_contestants, policy): (BTreeMap<_, _>, Vec<CoreWaiter>, Vec<OwedContestant>, _) = {
             let guard = self.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
             let snap = guard.snapshot();
             let gate_min = self.gate_minimum(snap);
+            let policy = self.grant_policy(snap);
             let live_ids = self.live_job_ids(snap);
+            let mut owed_contestants = Vec::new();
             let live = live_ids.iter(snap)
                 .filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running))
                 .map(|j| {
                     let kind = self.kind_needs(snap, j);
-                    (j.job_id.clone(), (j.assigned_host.clone().unwrap_or_default(), crate::priority_rank(&j.priority), Self::idle_floor(kind, j, gate_min)))
+                    let host = j.assigned_host.clone().unwrap_or_default();
+                    let rank = crate::priority_rank(&j.priority);
+                    if !host.is_empty() && self.owed_least_at(snap, j, &policy, Some(now_mono_s)).is_some() {
+                        owed_contestants.push((rank, j.job_id.clone(), j.priority.clone(), host.clone()));
+                    }
+                    (j.job_id.clone(), (host, rank, Self::idle_floor(kind, j, gate_min)))
                 }).collect();
+            owed_contestants.sort();
             let mut waiters: Vec<(usize, u64, CoreWaiter)> = self.claim_waits.lock().map(|w| w.iter()
                 .filter(|(id, _)| snap.jobs.get(*id).is_some_and(|j| j.state == JobState::Accepted && j.assigned_host.is_none()))
                 .map(|(id, w)| (w.rank, w.line_since_ms, (w.rank, id.clone(), w.priority.clone(), w.shorts.iter().map(|s| s.host.clone()).collect(),
                     match &w.hold { Some(h) => WaiterHold::On(h.host.clone()), None if w.long => WaiterHold::WaitedLong, None => WaiterHold::Nowhere })))
                 .collect()).unwrap_or_default();
             waiters.sort();
-            (live, waiters.into_iter().map(|(.., w)| w).collect(), self.grant_policy(snap))
+            (live, waiters.into_iter().map(|(.., w)| w).collect(), owed_contestants, policy)
         };
-        // The most urgent waiter short on `host` no less urgent than `rank`.
-        let waiter_on = |host: &str, rank: usize| waiters.iter().find(|(r, _, _, hosts, _)| *r <= rank && hosts.iter().any(|h| h == host))
-            .map(|(_, id, p, ..)| format!("{id} ({p}) waiting for cores on {host}"));
+        // The most urgent waiter (or running job reclaiming its owed least) on `host` no less urgent than `rank`.
+        let waiter_on = |host: &str, rank: usize, job_id: &str| waiters.iter()
+            .find(|(r, _, _, hosts, _)| *r <= rank && hosts.iter().any(|h| h == host))
+            .map(|(_, id, p, ..)| format!("{id} ({p}) waiting for cores on {host}"))
+            .or_else(|| owed_contestants.iter()
+                .find(|(r, id, _, h)| *r <= rank && h == host && id != job_id)
+                .map(|(_, id, p, _)| format!("{id} ({p}) reclaiming its least on {host}")));
         // The waiter whose wait stops a growth past the placed grant there, and the cause it counts under. One of equal urgency
         // that has cores held on another node waits for those; one that waited long (placement.hold_after_wait_s) and holds none
         // stops no growth, or it would keep every node's jobs small for a turn that comes on one node.
@@ -8179,23 +8826,34 @@ impl JobEngine {
                     _ if *r < rank => "a more urgent waiter held nowhere", _ => "an equal waiter held nowhere" };
                 (cause, format!("{id} ({p}) waiting for cores on {host}"))
             });
-        let mut work: Vec<(String, RunningJobGrantState, Vec<CpuSample>, Option<String>)> = {
+        let mut work: Vec<GrantWork> = {
             let states = self.grant_states.lock().map_err(|_| FabError::internal("grant states lock poisoned"))?;
             let samples = self.cpu_samples.lock().map_err(|_| FabError::internal("cpu samples lock poisoned"))?;
             live.into_iter().filter_map(|(id, (host, rank, floor))| {
                 let mut state = states.get(&id)?.clone();
                 state.idle_floor = floor;
                 let readings = samples.get(&id).cloned().unwrap_or_default();
-                Some((id, state, readings, waiter_on(&host, rank)))
+                let contested = waiter_on(&host, rank, &id);
+                Some((id, host, state, readings, contested))
             }).collect()
         };
         // Jobs that use what they hold and grew no wider this round, by what stopped them.
         let mut held_back: BTreeMap<&str, u32> = BTreeMap::new();
-        for cause in work.iter().filter_map(|(_, st, samples, _)| grant_release::sized_by_hand(st, samples, &policy)) { *held_back.entry(cause).or_default() += 1; }
+        for cause in work.iter().filter_map(|(_, _, st, samples, _)| grant_release::sized_by_hand(st, samples, &policy)) { *held_back.entry(cause).or_default() += 1; }
+        let freed_since = self.freed_hosts.lock().map(|mut fh| std::mem::take(&mut fh.1)).unwrap_or_default();
         let applied = {
             let mut tracker = self.grant_tracker.lock().map_err(|_| FabError::internal("grant tracker lock poisoned"))?;
+            if !freed_since.is_empty() {
+                for (id, host, ..) in &work {
+                    if freed_since.contains(host) {
+                        if let Some(prev) = tracker.memory.get_mut(id).filter(|p| !p.ok) {
+                            prev.at_mono_s = f64::NEG_INFINITY;
+                        }
+                    }
+                }
+            }
             let mut refs: Vec<(&str, &mut RunningJobGrantState, &[CpuSample], Option<&str>)> =
-                work.iter_mut().map(|(k, st, s, w)| (k.as_str(), st, s.as_slice(), w.as_deref())).collect();
+                work.iter_mut().map(|(k, _, st, s, w)| (k.as_str(), st, s.as_slice(), w.as_deref())).collect();
             // A kind can gain enough completed runs after placement. Consult the same bounded
             // history only on demand, never for a dispatched job or work exempt at placement.
             let prior = |id: &str| {
@@ -8215,11 +8873,14 @@ impl JobEngine {
                 // Do not commit a resize planned under a different gate-width classification.
                 if self.grant_policy(guard.snapshot()).gate_keeps_width != policy.gate_keeps_width { return false; }
                 // The watchdog may have marked this job since the round took its snapshot.
-                if self.grant_states.lock().ok().and_then(|states| {
-                    grant_release::movable_least(states.get(job_id)?, &policy)
-                }).is_none() { return false; }
+                if self.grant_states.lock().ok().is_none_or(|states| {
+                    let Some(st) = states.get(job_id) else { return true };
+                    grant_release::movable_least(st, &policy).is_none()
+                        && !(mv.direction == GrantDirection::Grow && grant_release::can_grow_docker(st, &policy))
+                }) { return false; }
                 let Some(running) = guard.snapshot().jobs.get(job_id) else { return false };
                 let (host, held, rank) = (running.assigned_host.clone().unwrap_or_default(), running.allocated_cores, crate::priority_rank(&running.priority));
+                let mut extra_borrow: Option<(BTreeMap<crate::reserves::Kind, u32>, bool)> = None;
                 if mv.direction == GrantDirection::Grow {
                     // A reserve is stopping this job, or a waiter that outranks it is reclaiming on its node or keeps what comes free there: never grow back.
                     if running.extra.contains_key(crate::reserves::YIELD_KEY) || reclaiming.get(&host).is_some_and(|&r| r < rank)
@@ -8234,7 +8895,7 @@ impl JobEngine {
                         return false;
                     }
                     // What it lent of its least comes back whole.
-                    if let Some(least) = guard.snapshot().jobs.get(job_id).and_then(|j| self.owed_least(guard.snapshot(), j, &policy)) { mv.cores = mv.cores.max(least); }
+                    if let Some(least) = guard.snapshot().jobs.get(job_id).and_then(|j| self.owed_least_at(guard.snapshot(), j, &policy, Some(now_mono_s))) { mv.cores = mv.cores.max(least); }
                     // A waiter no less urgent gets first use of free cores: no growth past the placed grant while one waits there
                     // (grow_room below still enforces claims and reservations).
                     let placed = self.grant_states.lock().ok().and_then(|s| s.get(job_id).map(grant_release::placed_cores));
@@ -8250,16 +8911,24 @@ impl JobEngine {
                             mv.cores = fit;
                         }
                     }
-                    if let Some(room) = guard.snapshot().jobs.get(job_id).and_then(|j| self.grow_room(guard.as_ref(), j)) {
-                        if room < mv.cores {
-                            let fit = room.max(held);
-                            eprintln!("fabd: grant round: GROW {job_id} on {host} clamped from {} to {fit} cores: its node has room for {room} beside its other claims and by what it reads free ({})", mv.cores, mv.why);
+                    if let Some(gr) = guard.snapshot().jobs.get(job_id).and_then(|j| self.grow_room_plan(guard.as_ref(), j, Some(now_mono_s))) {
+                        if gr.cores < mv.cores {
+                            let fit = gr.cores.max(held);
+                            eprintln!("fabd: grant round: GROW {job_id} on {host} clamped from {} to {fit} cores: its node has room for {} beside its other claims and by what it reads free ({})", mv.cores, gr.cores, mv.why);
                             if fit <= held {
                                 *held_back.entry("node full").or_default() += 1;
                                 return false;
                             }
                             mv.why = format!("{}; clamped to {fit} by its node's room", mv.why);
                             mv.cores = fit;
+                        }
+                        let delta = mv.cores.saturating_sub(gr.base_cores.max(held));
+                        if delta > 0 && gr.land_lent + gr.project_lent > 0 {
+                            let added = crate::reserves::attribute(delta, &[
+                                (crate::reserves::Kind::Land, gr.land_lent),
+                                (crate::reserves::Kind::Project, gr.project_lent),
+                            ]);
+                            if !added.is_empty() { extra_borrow = Some((added, gr.borrowed_least)); }
                         }
                     }
                 }
@@ -8269,12 +8938,24 @@ impl JobEngine {
                     // A shrink frees cores and needs no room, so the node answers without the store lock (as the reserves'
                     // and outranked_room's shrinks do); its reply belongs only to the same running attempt (`commit_grant`).
                     drop(guard);
+                    let prior_only = mv.why.starts_with("no measured window");
                     let Some(applied) = self.shrink_grant((job_id, att_id.as_deref()), held, mv.cores, &mv.why, moment_s, ShrinkFor::Idle) else { return false };
+                    if let (Ok(mut states), Ok(samples)) = (self.grant_states.lock(), self.cpu_samples.lock()) {
+                        if let Some(st) = states.get_mut(job_id) {
+                            if prior_only {
+                                grant_release::record_forced_shrink(st, applied);
+                            } else {
+                                let s = samples.get(job_id).map(Vec::as_slice).unwrap_or_default();
+                                grant_release::record_idle_shrink(st, s, applied, now_mono_s, &policy);
+                            }
+                        }
+                    }
                     mv.cores = applied;
                     return true;
                 }
                 let held_for_gate = att_id.as_deref().is_some_and(|aid| guard.snapshot().jobs.get(job_id).is_some_and(|j| Self::held_for_gate(j, aid)));
-                let Ok(grow) = self.claim_grow(guard.as_mut(), job_id, mv.cores, Some(&mv.why)) else { return false };
+                let borrow_ref = extra_borrow.as_ref().map(|(k, l)| (k, *l));
+                let Ok(grow) = self.claim_grow(guard.as_mut(), job_id, mv.cores, Some(&mv.why), borrow_ref) else { return false };
                 drop(guard);
                 let answer = att_id.as_deref().map_or(Ok(mv.cores), |aid| self.resize_or_hold(held_for_gate, aid, mv.cores));
                 let Ok(mut guard) = self.store.lock() else { return false };
@@ -8289,8 +8970,12 @@ impl JobEngine {
                 // Write the resize to the live state, not the planning copy. The watchdog can
                 // publish a sticky Docker mark while the executor is answering.
                 if let Ok(mut states) = self.grant_states.lock() {
-                    if let Some(st) = states.get_mut(job_id) { grant_release::move_claim(st, mv.cores, moment_s); }
+                    if let Some(st) = states.get_mut(job_id) {
+                        grant_release::move_claim(st, mv.cores, moment_s);
+                        grant_release::record_grow(st, held, mv.cores, now_mono_s);
+                    }
                 }
+                if let Ok(mut m) = self.refused_grows.lock() { m.remove(job_id); }
                 true
             })
         };
@@ -8300,6 +8985,7 @@ impl JobEngine {
             eprintln!("fabd: grant round: {grew} grew, {} busy jobs held back: {}", held_back.values().sum::<u32>(), causes.join(", "));
         }
         if applied.iter().any(|(_, mv, ok)| *ok && mv.direction == GrantDirection::Shrink) { self.ring_dispatch(); }
+        self.idle_cap_round();
         Ok(applied)
     }
 
@@ -8339,7 +9025,7 @@ impl JobEngine {
                     }
                 }
             }
-            let reserves = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+            let reserves = self.reserves_policy(snap);
             let now = now_ms();
             let allowed = waits.iter().filter(|(_, w)| !w.land).map(|(id, w)| (id.clone(), snap.jobs.get(id).and_then(|j| {
                 // The floors that can seat it (what its project's own work there leaves of the floor covers its least), by expected
@@ -8434,7 +9120,12 @@ impl JobEngine {
         };
         if !self.commit_grant(job_id, att, applied, why, target) { return None; }
         if let Ok(mut states) = self.grant_states.lock() {
-            if let Some(st) = states.get_mut(job_id) { grant_release::move_claim(st, applied, moment_s); }
+            if let Some(st) = states.get_mut(job_id) {
+                grant_release::move_claim(st, applied, moment_s);
+                if !matches!(target, ShrinkFor::Idle) {
+                    grant_release::record_forced_shrink(st, applied);
+                }
+            }
         }
         eprintln!("fabd: SHRINK {job_id} from {held} to {applied} cores {why}: RESIZED");
         Some(applied)
@@ -8449,14 +9140,14 @@ impl JobEngine {
     /// requeues it with no attempt charged (`try_yield_requeue`). A stop the executor could not send is sent again, and
     /// past its record's yield_s to the node's persisted attempt as well. -> whether any cores moved.
     fn reserve_yield_round(&self, moment_s: f64, now: u64, returned: &mut BTreeMap<(String, String), u32>) -> bool {
-        use crate::reserves::{Kind, Policy, YIELD_KEY};
+        use crate::reserves::{Kind, YIELD_KEY};
         // `own`: the cores of its own project's floor here under its grant (`own_floor_cores`), no reserve's loan.
         // `past_width`: it gives back below the width a gate keeps (placement.gate_keeps_width), down to its stated least.
         struct Loan { job: String, att: Option<String>, kinds: BTreeMap<Kind, u32>, least: bool, restartable: bool, own: u32, held: u32, started: u64, running: bool, yielding: Option<(String, u64)>, past_width: bool }
         let (policy, grants, max_age_s, mut loans, needs, guaranteed_blocked_set, mut freed, woke, sent_back, booking_lacks) = {
             let Ok(guard) = self.store.lock() else { return false };
             let snap = guard.snapshot();
-            let policy = Policy::read(&snap.settings, &self.config.extra);
+            let policy = self.reserves_policy(snap);
             if !policy.lend { return false; }
             let max_age_s = self.live_setting(snap, "placement.preempt_max_age_s").and_then(Value::as_u64).unwrap_or(DEFAULT_PREEMPT_MAX_AGE_S);
             let mut loans: BTreeMap<String, Vec<Loan>> = BTreeMap::new();
@@ -8465,7 +9156,7 @@ impl JobEngine {
             let yielding_of = |j: &JobRecord| j.extra.get(YIELD_KEY).filter(|y| y.get("attempt").and_then(Value::as_str) == j.current_attempt_id.as_deref())
                 .map(|y| (y.get("kind").and_then(Value::as_str).unwrap_or("").to_owned(), y.get("sent_ms").and_then(Value::as_u64).unwrap_or(0)));
             for j in live.iter(snap).filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running)) {
-                let Some((host, mut kinds, least)) = crate::reserves::borrow_of(&j.extra) else { continue };
+                let Some((host, mut kinds, least)) = self.loans_of(snap, j) else { continue };
                 if j.assigned_host.as_deref() != Some(host.as_str()) { continue; }
                 // Its own project's floor here covers the first of its cores: only the rest is lent (in Kind::ALL order, as
                 // placement attributes them), and a stop would take the floor's cores too. A game still covers the whole grant.
@@ -8653,7 +9344,8 @@ impl JobEngine {
                         .fold(0, u32::saturating_add);
                     let wanted = self.wanted_cores(host, now);
                     let schedulable = node.total_cores.saturating_sub(keep).saturating_sub(booked).saturating_sub(wanted);
-                    let guaranteed = self.guaranteed_on_host(snap, host, &waiter.job_id);
+                    let waiter_tier = self.job_urgency_tier(waiter);
+                    let guaranteed = self.guaranteed_on_host_for(snap, host, &waiter.job_id, Some(waiter_tier));
                     if guaranteed.saturating_add(waiter.min_cores) > schedulable {
                         guaranteed_blocked_set.insert((host.clone(), *kind));
                     }
@@ -8938,15 +9630,19 @@ impl JobEngine {
     /// come free on one node. A strict pin has its own hold, and background work never keeps cores from other work.
     fn waits_long(&self, policy: &crate::reserves::Policy, job: &JobRecord, now: u64) -> bool {
         policy.hold_after_wait_s > 0 && policy.land_hold_max_s > 0 && job.waited_ms(now) / 1000 >= policy.hold_after_wait_s && !self.serves_first(job)
-            && crate::priority_rank(&job.priority) <= crate::priority_rank(crate::DEFAULT_JOB_PRIORITY) && !(job.strict && job.pin_host.is_some())
+            && crate::priority_rank(&job.priority) <= crate::priority_rank(crate::DEFAULT_JOB_PRIORITY) && (policy.keeps_none || !Self::pinned(job))
     }
+
+    fn pinned(job: &JobRecord) -> bool { job.strict && job.pin_host.is_some() }
 
     /// Whether `job` waited long (`waits_long`) and no other such job keeps any cores now: one hold in the whole pool, so the
     /// work turned away starts on the other nodes.
     fn waited_long(&self, snap: &StoreSnapshot, policy: &crate::reserves::Policy, job: &JobRecord, now: u64) -> bool {
+        // A pin has one node to wait for, so its hold stands in the way of the holds there alone.
+        let one_node = |j: &JobRecord, h: &str| !(Self::pinned(j) || Self::pinned(job)) || Self::pinned(job) && job.pin_host.as_deref() == Some(h);
         self.waits_long(policy, job, now) && !self.live_job_ids(snap).iter(snap).any(|j| j.job_id != job.job_id && j.state == JobState::Accepted && !self.serves_first(j)
             && j.extra.get(CORE_HOLD_KEY).and_then(|v| CoreHold::deserialize(v).ok())
-                .is_some_and(|h| h.host.is_some() && now.saturating_sub(h.since_ms) / 1000 < policy.land_hold_max_s))
+                .is_some_and(|h| h.host.as_deref().is_some_and(|on| one_node(j, on)) && (Self::pinned(j) || now.saturating_sub(h.since_ms) / 1000 < policy.land_hold_max_s)))
     }
 
     /// The one node whose freed cores stay with `job`, a land or p0 job this pass refused (or one that waited long:
@@ -8965,14 +9661,18 @@ impl JobEngine {
     #[allow(clippy::too_many_arguments)]
     fn core_hold(&self, store: &dyn FabStore, job: &JobRecord, shorts: &[Short], refused: &[(Option<String>, String, u32)], least: u32, past_floor: bool, now: u64) -> CoreHoldNow {
         let snap = store.snapshot();
-        let policy = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+        let policy = self.reserves_policy(snap);
         let (max_s, first) = (policy.land_hold_max_s, self.land_first_job(job));
         let land = self.serves_first(job);
         if max_s == 0 || !land && !self.waited_long(snap, &policy, job, now) { return CoreHoldNow::default(); }
         let key = crate::reserves::LAND_HOLD_MAX_KEY;
         let prior = job.extra.get(CORE_HOLD_KEY).and_then(|v| CoreHold::deserialize(v).ok());
         let since_ms = prior.as_ref().map_or(now, |p| p.since_ms);
-        let left_s = max_s.saturating_sub(now.saturating_sub(since_ms) / 1000);
+        // Nothing else lifts what keeps a strict pin waiting: were its hold to end, or to need the jobs there to end in time,
+        // short work that keeps coming would keep it out for ever. Work that ends before the hold fills still passes. It keeps
+        // none while the ends of fab's jobs there could not seat it (`ends_seat`): work outside fab may never end.
+        let pin = !land && Self::pinned(job);
+        let left_s = if pin { u64::MAX } else { max_s.saturating_sub(now.saturating_sub(since_ms) / 1000) };
         if left_s == 0 {
             let note = prior.and_then(|p| p.host).map(|host| format!("the {least} cores kept for it on {host} are given up after {max_s} s ({key}): new work may take them"));
             return CoreHoldNow { note, ..CoreHoldNow::default() };
@@ -9000,11 +9700,16 @@ impl JobEngine {
         let curable = |host: &str| shorts.iter().any(|s| s.host == host) || refused.iter()
             .any(|(h, rule, _)| h.as_deref() == Some(host) && crate::pass_overs::HOLD_CURABLE_RULES.contains(&rule.as_str()));
         let kept = prior.as_ref().and_then(|p| p.host.clone().map(|h| (h, p.beside)))
-            .filter(|(h, was)| open(h) && curable(h) && able(h) && (beside(h) <= *was || gives(h)));
+            .filter(|(h, was)| !pin && open(h) && curable(h) && able(h) && (beside(h) <= *was || gives(h)));
         // One node for both holds of a land gate: the one kept to run calm for it (`calm_hold`) goes first.
         let calm = self.calm_kept.lock().ok().and_then(|k| k.get(&job.job_id).cloned())
             .filter(|h| open(h) && curable(h) && able(h) && gives(h)).map(|h| { let was = beside(&h); (h, was) });
         let taken = calm.or(kept).or_else(|| {
+            if pin {
+                let had = prior.as_ref().is_some_and(|p| p.host.is_some());
+                return job.pin_host.clone().filter(|h| (shorts.iter().any(|s| s.host == *h) || had && curable(h)) && able(h) && snap.nodes.get(h).is_some_and(|n| self.ends_seat(snap, n, job, least, past_floor, now) && self.memory_seats(snap, n, job, now)))
+                    .map(|h| { let was = beside(&h); (h, was) });
+            }
             if !land {
                 return shorts.iter().filter(|s| able(&s.host)).filter_map(|s| fills(&s.host).filter(|at| *at <= left_s as f64).map(|at| (at, s)))
                     .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cores.cmp(&b.1.cores)).then(a.1.host.cmp(&b.1.host)))
@@ -9023,7 +9728,8 @@ impl JobEngine {
         let first = prior.filter(|p| p.host.as_ref() == Some(&host)).and_then(|p| p.fill_ms);
         let fill_ms = [first, fills(&host).map(|s| now.saturating_add((s * 1000.0) as u64))].into_iter().flatten().min();
         CoreHoldNow {
-            note: Some(format!("{least} cores that come free on {host} stay for it, for at most {left_s} s more ({key}); running work uses them until it starts")),
+            note: Some(format!("{least} cores that come free on {host} stay for it, {}; running work uses them until it starts",
+                if pin { format!("until it starts ({})", crate::reserves::HOLD_AFTER_WAIT_KEY) } else { format!("for at most {left_s} s more ({key})") })),
             held: Some(HeldCores { host: host.clone(), cores: least, past_floor, fill_ms }),
             record: Some(CoreHold { host: Some(host), since_ms, beside, fill_ms }),
         }
@@ -9048,6 +9754,9 @@ impl JobEngine {
         j.revision = j.revision.saturating_add(1);
         if let Some(aid) = att { if let Some(a) = g.snapshot_mut().attempts.get_mut(aid) { a.cores = applied; } }
         if g.commit().is_err() { return false; }
+        if freed > 0 {
+            if let (Some(ref host), Ok(mut fh)) = (&host, self.freed_hosts.lock()) { fh.1.insert(host.clone()); }
+        }
         if let (ShrinkFor::Waiter(id), Some(host)) = (target, host) {
             // Every return satisfies this round's ask. A start the CPU reading has not seen already
             // gives the same cores back through uncovered_cores, and one not yet ramped what its ramp fell by; never add
@@ -9108,12 +9817,18 @@ impl JobEngine {
 
     /// The cores a running job's grant may grow to on its node: the more of its node's claim capacity (threads less applicable
     /// reserves, bookings, project floors, game holds and outside demand) past its other claims, and of what the node reads
-    /// free (`measured_grow_room`). None when fabd has no record for the job's node.
+    /// free (`measured_grow_room`). Manual resizes use `base_cores` so they never create stoppable reserve loans.
+    /// None when fabd has no record for the job's node.
     fn grow_room(&self, store: &dyn FabStore, job: &JobRecord) -> Option<u32> {
+        self.grow_room_plan(store, job, None).map(|r| r.base_cores)
+    }
+
+    fn grow_room_plan(&self, store: &dyn FabStore, job: &JobRecord, now_s: Option<f64>) -> Option<GrowRoom> {
         let host = job.assigned_host.as_deref()?;
         let snap = store.snapshot();
         let node = snap.nodes.get(host)?;
-        if job.extra.contains_key(crate::reserves::YIELD_KEY) { return Some(0); }
+        let plain = |cores: u32| GrowRoom { cores, base_cores: cores, land_lent: 0, project_lent: 0, borrowed_least: false };
+        if job.extra.contains_key(crate::reserves::YIELD_KEY) { return Some(plain(0)); }
         let now = now_ms();
         let (used, _) = self.used_cores_on_host_live(snap, host);
         let other = used.saturating_sub(job.allocated_cores);
@@ -9124,22 +9839,32 @@ impl JobEngine {
                 None => 0,
             }).fold(0, u32::saturating_add);
         let wanted = self.wanted_cores(host, now);
-        let policy = crate::reserves::Policy::read(&snap.settings, &self.config.extra);
+        let policy = self.reserves_policy(snap);
         let mut project_cores = 0u32;
+        let mut project_lendable = 0u32;
         for r in policy.floors().iter().filter(|r| r.host == host && !r.owns(&job.project)) {
             let (owner_held, _) = self.project_claims_on_host(snap, host, r, &job.job_id);
-            project_cores = project_cores.saturating_add(r.cores.saturating_sub(owner_held)).min(node.total_cores);
+            let left = r.cores.saturating_sub(owner_held);
+            project_cores = project_cores.saturating_add(left).min(node.total_cores);
+            if policy.lend && !self.project_waits_on(host, r) {
+                let loan = crate::reserves::lendable(r.cores, f64::from(owner_held), policy.floor_share(r)).min(left);
+                project_lendable = project_lendable.saturating_add(loan).min(project_cores);
+            }
         }
         // A land or p0 job waiting short here is still kept the reserve, whatever its running fellows use.
-        let land = self.land_reserve_unused(snap, host, &job.job_id, true).0
-            .max(self.land_hold_on(&policy, host, &job.job_id, false, 0).cores.min(self.land_reserve_on(snap, host)));
-        let mut capacity = self.unbooked_capacity(snap, node, job, land);
+        let (land_unused, land_held) = self.land_reserve_unused(snap, host, &job.job_id, true);
+        let land_hold = self.land_hold_on(&policy, host, &job.job_id, false, 0).cores.min(self.land_reserve_on(snap, host));
+        let land = land_unused.max(land_hold);
+        let own_keep = self.own_threads_held(snap, node, &policy);
+        let unbooked = self.unbooked_capacity(snap, node, job, land);
+        let mut capacity = unbooked;
         let held_out = booked.saturating_add(project_cores).saturating_add(wanted);
         if wanted > 0 && self.is_local_process_node(node) {
             capacity = capacity.min(node.total_cores.saturating_sub(self.local_reserve_threads()).max(1));
         }
         capacity = capacity.saturating_sub(booked).saturating_sub(project_cores).saturating_sub(wanted);
-        if snap.node_holds.get(host).is_some_and(|h| crate::node_drain::live(h, now) && policy.is_game_hold(h)) {
+        let game = snap.node_holds.get(host).is_some_and(|h| crate::node_drain::live(h, now) && policy.is_game_hold(h));
+        if game {
             // The same borrowers placement lends a game's loan to (crate::reserves::Policy::game_borrower).
             let quiet = crate::gate_calm::asks_quiet(&job.extra);
             let kind = self.kind_needs(snap, job);
@@ -9166,24 +9891,98 @@ impl JobEngine {
                     .map(|idle| (100.0 - idle.clamp(0.0, 100.0)) / 100.0 * f64::from(node.total_cores))
                     .map_or(0, |b| crate::reserves::lendable(node.total_cores, (b - self.fab_busy_on_host(snap, host, crate::probe::idle_window_covered_at_ms(node), |_| false)).max(0.0), policy.share(crate::reserves::Kind::Interactive)))
             } else { 0 };
-            return Some(capacity.min(cap).saturating_sub(other).min(p.job_cores_max));
+            return Some(plain(capacity.min(cap).saturating_sub(other).min(p.job_cores_max)));
         }
-        let owed = self.owed_least(snap, job, &self.grant_policy(snap))
-            .map_or(0, |least| least.min(capacity.saturating_sub(self.guaranteed_on_host(snap, host, &job.job_id))));
-        let game = snap.node_holds.get(host).is_some_and(|h| crate::node_drain::live(h, now) && policy.is_game_hold(h));
-        let measured = if game { None } else { self.measured_grow_room(snap, node, job, land, held_out, now) };
-        Some(capacity.saturating_sub(other).max(owed).max(measured.unwrap_or(0).min(capacity)))
+        let job_tier = self.job_urgency_tier(job);
+        let grant_policy = self.grant_policy(snap);
+        let owed_target = self.owed_least_at(snap, job, &grant_policy, now_s);
+        let (owed_debt, _) = self.owed_debt_on_host_at(snap, host, &job.job_id, job_tier, now_s);
+        let guaranteed_others = self.guaranteed_on_host_for_at(snap, host, &job.job_id, Some(job_tier), now_s);
+        // Other jobs that already borrowed from reserves held out of `capacity` sit inside those reserves, not beside them.
+        let land_above_own = node.total_cores.saturating_sub(unbooked).saturating_sub(own_keep);
+        let charged = land_above_own.saturating_add(booked).saturating_add(project_cores);
+        let loan = if !game && charged > 0 {
+            self.on_loan(snap, node, &job.job_id, charged, |k| match k {
+                crate::reserves::Kind::Land => land_above_own > 0,
+                crate::reserves::Kind::Booking => booked > 0,
+                crate::reserves::Kind::Project => project_cores > 0,
+                _ => false,
+            })
+        } else { OnLoan::default() };
+        let base_owed = owed_target.map_or(0, |least| {
+            least.min(capacity.saturating_sub(guaranteed_others.saturating_sub(loan.least)))
+        });
+        let base_measured = if game { None } else {
+            self.measured_grow_room(snap, node, job, own_keep, unbooked, held_out.saturating_add(owed_debt), booked.saturating_add(project_cores), loan.busy, now)
+        };
+        // Speculative growth above a job's own owed_least never steals cores owed to same-or-higher-urgency busy peers.
+        let base_cores = capacity.saturating_sub(other.saturating_sub(loan.claimed)).saturating_sub(owed_debt)
+            .max(base_owed)
+            .max(base_measured.unwrap_or(0).min(capacity));
+        // A busy running job reclaiming its `owed_least` (< min_cores) may borrow the same lendable project or land
+        // reserve cores admission lends to eligible borrowers (tracked in `BORROW_KEY` on commit, never past `least`),
+        // so it does not stay clamped below `min_cores` while younger jobs start on those same lendable cores.
+        if let Some(least) = owed_target.filter(|&l| l > base_cores && !game && policy.lend) {
+            let kind = self.kind_needs(snap, job);
+            let restartable = self.restartable(snap, job);
+            let not_lent_here = self.least_not_lent_on(snap, job).iter().any(|h| h == host);
+            let lend_least = kind.borrow && restartable && !not_lent_here;
+            let already_project_least = crate::reserves::borrow_of(&job.extra)
+                .is_some_and(|(h, kinds, l)| h == host && l && kinds.contains_key(&crate::reserves::Kind::Project));
+            let project_lent = if lend_least || (kind.borrow && already_project_least) { project_lendable } else { 0 };
+            let land_lent = if lend_least && !self.job_takes_land_reserve(job) && land_hold == 0 {
+                crate::reserves::lendable(self.land_reserve_on(snap, host), f64::from(land_held), policy.share(crate::reserves::Kind::Land)).min(land)
+            } else { 0 };
+            if land_lent + project_lent > 0 {
+                let land_rem = land.saturating_sub(land_lent);
+                let project_rem = project_cores.saturating_sub(project_lent);
+                let lent_unbooked = self.unbooked_capacity(snap, node, job, land_rem);
+                let mut lent_cap = lent_unbooked;
+                if wanted > 0 && self.is_local_process_node(node) {
+                    lent_cap = lent_cap.min(node.total_cores.saturating_sub(self.local_reserve_threads()).max(1));
+                }
+                lent_cap = lent_cap.saturating_sub(booked).saturating_sub(project_rem).saturating_sub(wanted);
+                let rem_land_above_own = node.total_cores.saturating_sub(lent_unbooked).saturating_sub(own_keep);
+                let rem_charged = (if land_lent == 0 { rem_land_above_own } else { 0 })
+                    .saturating_add(booked)
+                    .saturating_add(if project_lent == 0 { project_rem } else { 0 });
+                let rem_loan = if rem_charged > 0 {
+                    self.on_loan(snap, node, &job.job_id, rem_charged, |k| match k {
+                        crate::reserves::Kind::Land => land_lent == 0 && rem_land_above_own > 0,
+                        crate::reserves::Kind::Booking => booked > 0,
+                        crate::reserves::Kind::Project => project_lent == 0 && project_rem > 0,
+                        _ => false,
+                    })
+                } else { OnLoan::default() };
+                let lent_owed = least.min(lent_cap.saturating_sub(guaranteed_others.saturating_sub(rem_loan.least)));
+                let lent_held_out = booked.saturating_add(project_rem).saturating_add(wanted).saturating_add(owed_debt);
+                let lent_measured = self.measured_grow_room(
+                    snap, node, job, own_keep, lent_unbooked, lent_held_out,
+                    booked.saturating_add(project_rem), rem_loan.busy, now,
+                );
+                let lent_cores = lent_cap.saturating_sub(other.saturating_sub(rem_loan.claimed)).saturating_sub(owed_debt)
+                    .max(lent_owed)
+                    .max(lent_measured.unwrap_or(0).min(lent_cap))
+                    .min(least);
+                if lent_cores > base_cores {
+                    return Some(GrowRoom { cores: lent_cores, base_cores, land_lent, project_lent, borrowed_least: true });
+                }
+            }
+        }
+        Some(plain(base_cores))
     }
 
     /// The cores `job` may hold by what its node reads free, as a start is admitted (placement.admit_by_measured): what
-    /// it holds and the free threads above the idle floor, less the reserves (`land`), what is held for others
-    /// (`held_out`), the starts the reading does not show yet and the grants moved since it. No overcommit: a job that
-    /// grows uses what it holds. None where a start would go by claims: the setting off, no fresh reading, a stall.
-    fn measured_grow_room(&self, snap: &StoreSnapshot, node: &NodeRecord, job: &JobRecord, land: u32, held_out: u32, now: u64) -> Option<u32> {
+    /// it holds and the free threads above the idle floor, less the reserves (`unbooked_cap`), what is held for others
+    /// (`held_out`), the starts the reading does not show yet and the grants moved since it, plus load already counted
+    /// inside held reserves (`loan_busy`). No overcommit: a job that grows uses what it holds. None where a start would
+    /// go by claims: the setting off, no fresh reading, a stall.
+    #[allow(clippy::too_many_arguments)]
+    fn measured_grow_room(&self, snap: &StoreSnapshot, node: &NodeRecord, job: &JobRecord, own_keep: u32, unbooked_cap: u32, held_out: u32, reservable_held_out: u32, loan_busy: f64, now: u64) -> Option<u32> {
         let bar = self.stall_bar(snap);
         if !self.admit_by_measured(snap) || [node.io_pressure_full_pct, node.memory_pressure_full_pct].into_iter().flatten().any(|p| p > bar) { return None; }
         Self::reading_age(&self.config, node, now).ok()?;
-        let (idle, at) = (node.measured_idle_pct.filter(|p| p.is_finite())?, crate::probe::idle_window_covered_at_ms(node)?);
+        let (idle, at) = (Self::idle_net_of_ended(snap, node)?, crate::probe::idle_window_covered_at_ms(node)?);
         let (host, threads) = (node.host.as_str(), f64::from(node.total_cores));
         let starts = self.uncovered_cores(snap, host, Some(at), &job.job_id) + self.ramping_on(snap, host, Some(at), &job.job_id).iter().map(|r| r.cores).sum::<f64>();
         let moved: f64 = {
@@ -9193,8 +9992,11 @@ impl JobEngine {
                 .filter(|j| states.get(&j.job_id).and_then(|s| s.claim_since_s).is_some_and(|s| s * 1000.0 >= at as f64))
                 .map(|j| (f64::from(j.allocated_cores) - samples.get(&j.job_id).and_then(|s| grant_release::latest_rate(s)).unwrap_or(0.0)).max(0.0)).sum()
         };
-        let keep = f64::from(node.total_cores - self.unbooked_capacity(snap, node, job, land)).max(self.idle_floor_pct(snap, host) / 100.0 * threads);
-        let free = idle.clamp(0.0, 100.0) / 100.0 * threads - keep - f64::from(held_out) - starts - moved;
+        let idle_floor = self.idle_floor_pct(snap, host) / 100.0 * threads;
+        let keep = f64::from(node.total_cores.saturating_sub(unbooked_cap)).max(idle_floor);
+        let land_credit_cap = (keep - f64::from(own_keep).max(idle_floor)).max(0.0);
+        let on_loan_busy = loan_busy.min(land_credit_cap + f64::from(reservable_held_out));
+        let free = idle.clamp(0.0, 100.0) / 100.0 * threads - keep - f64::from(held_out) + on_loan_busy - starts - moved;
         Some(job.allocated_cores.saturating_add((free + 1e-9).floor().max(0.0) as u32))
     }
 
@@ -9216,9 +10018,12 @@ impl JobEngine {
     }
 
     /// The live ceiling (UNASKED_MAX_CORES) of a submit that names neither a least nor a most and is not p0. None: the ask
-    /// takes the default most, because it named cores, is p0, or the setting stands at that default or above.
+    /// takes the default most, because it named cores, is p0, or the setting stands at that default or above. A pin to this
+    /// computer beside other boxes takes the lower `local_bound`, p0 too.
     fn unasked_ceiling(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> Option<u32> {
-        if req.min_cores.is_some() || req.max_cores.is_some() || crate::priority_class(&req.priority).is_ok_and(|p| p == "p0") { return None; }
+        if req.min_cores.is_some() || req.max_cores.is_some() { return None; }
+        if let Some(local) = self.local_bound(snap, req) { return Some(local.cores); }
+        if crate::priority_class(&req.priority).is_ok_and(|p| p == "p0") { return None; }
         let ceiling = self.live_setting(snap, UNASKED_MAX_CORES).and_then(Value::as_u64).filter(|n| *n >= 1)
             .map_or(crate::DEFAULT_UNASKED_MAX_CORES, |n| u32::try_from(n).unwrap_or(u32::MAX));
         (ceiling < self.config.default_max_cores).then_some(ceiling)
@@ -9317,6 +10122,7 @@ impl JobEngine {
         let scratch_ask = if req.scratch_bytes > 0 { req.scratch_bytes } else { Self::extract_u64_extra(&req.extra, "scratch_bytes", "scratch_bytes").unwrap_or(0) };
         let guard = self.store.lock().map_err(|_| grant_release::classify_preview_place_error(&PreviewPlaceError::NoNodeNow("store lock poisoned".into())))?;
         let policy = self.grant_policy(guard.snapshot());
+        if let Some((words, _)) = self.over_local_bound(guard.snapshot(), req) { return Err(grant_release::classify_preview_place_error(&PreviewPlaceError::Unsatisfiable(words))); }
         let (min_cores, max_cores, _) = self.effective_submit_core_bounds(guard.snapshot(), &policy, req, self.unasked_ceiling(guard.snapshot(), req));
         let kind = Self::submit_kind(req);
         let light_io_bar = crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &kind, now_ms());
@@ -9335,7 +10141,7 @@ impl JobEngine {
         let restartable = req.extra.get("hub_ports").and_then(Value::as_array).is_none_or(Vec::is_empty)
             && kind_row.stop == Stop::Yes && Self::stoppable(&policy, req.pin_host.as_deref(), req.land_priority, priority, min_cores, max_cores, req.strict, &req.extra);
         let (land_work, owns_land) = self.preview_land_work(req);
-        let needs = PlacementNeeds { pin: PinSide::Neither, job_kind: req.kind.as_deref(), rust: req.extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar, scratch_ask, scratch_need: scratch_ask, scratch_family: None, scratch_unseen: false, mem_ask, mem_need, mem_family, exclude_key: "", tmp_ask: tmp_ask_from_extra(&req.extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&req.extra), floor_hard: Self::floor_hard_of(&req.extra, req.strict), waited_s: 0, calm_waited_s: 0, requires, avoid: &avoided_hosts(&req.extra), pin_waited_ms, land_work, owns_land, kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind.kind), family: kind.family.as_deref(), tests: kind.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(req.timeout_secs.filter(|&t| t > 0).unwrap_or(self.config.default_job_timeout_secs)), bound: declared_wall_ms(&req.extra).is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&req.extra), scratch_by_host: None, elastic: self.shrinkable(&policy, req.land_priority, min_cores, max_cores, req.strict, &req.extra), restartable, least_not_lent_on: &[], executor: req.extra.get("executor").and_then(Value::as_str), drain_canary: req.extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: req.extra.get(BOOKING_KEY).and_then(Value::as_str) };
+        let needs = PlacementNeeds { crowds: None, pin: PinSide::Neither, job_kind: req.kind.as_deref(), rust: req.extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), held_to: req.pin_host.as_deref().filter(|_| req.strict), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar, scratch_ask, scratch_need: scratch_ask, scratch_family: None, scratch_unseen: false, mem_ask, mem_need, mem_family, exclude_key: "", tmp_ask: tmp_ask_from_extra(&req.extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&req.extra), floor_hard: Self::floor_hard_of(&req.extra, req.strict), waited_s: 0, calm_waited_s: 0, requires, avoid: &avoided_hosts(&req.extra), pin_waited_ms, land_work, owns_land, kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind.kind), family: kind.family.as_deref(), tests: kind.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(req.timeout_secs.filter(|&t| t > 0).unwrap_or(self.config.default_job_timeout_secs)), bound: declared_wall_ms(&req.extra).is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&req.extra), scratch_by_host: None, elastic: self.shrinkable(&policy, req.land_priority, min_cores, max_cores, req.strict, &req.extra), restartable, least_not_lent_on: &[], executor: req.extra.get("executor").and_then(Value::as_str), drain_canary: req.extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: req.extra.get(BOOKING_KEY).and_then(Value::as_str) };
         let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
         match self.plan_placement_with_needs(guard.as_ref(), actor, min_cores, max_cores, req.pin_host.as_deref(), hard, &req.exclude_hosts, req.land_priority, priority, needs) {
             PlacementDecision::Selected { host, .. } => Ok(PreviewAnswer { transport_host: host }),
@@ -9401,16 +10207,22 @@ impl JobEngine {
         // The runner exports CARGO_BUILD_JOBS = the grant and then the job's env pairs, so both bounds ride those.
         let mut env = job.env.clone();
         for word in node_runner::FAB_WORDS { env.remove(word); }
+        env.remove("FAB_KEY");
+        env.remove(node_runner::INTERNAL_TASKS_MAX_ENV);
         // Where its tmp lives is its placement's word (crate::job_tmp), never the job's own.
         let tmp = crate::job_tmp::JobTmp::of(job, Some(&attempt_id));
         if let Some(t) = &tmp {
             env.insert(node_runner::JOB_TMPFS_ENV.to_owned(), t.ram_mb.to_string());
             if t.ram_mb == 0 { env.insert(node_runner::JOB_TMP_ON_DISK_ENV.to_owned(), t.why.clone()); }
+            if let Some(c) = &t.cache { env.insert(crate::cache_ram::ENV.to_owned(), c.word()); }
         }
         if let Some(n) = links.jobs { env.insert("CARGO_BUILD_JOBS".to_owned(), n.to_string()); }
         if let Some(word) = links.slots { env.insert(LINK_SLOTS_ENV.to_owned(), word); }
         let ram_temps = self.live_setting(snap, RUSTC_RAM_TEMPS).and_then(Value::as_u64).unwrap_or(DEFAULT_RUSTC_RAM_TEMPS_MIN_GB);
         if ram_temps > 0 && Self::builds_rust(job) && crate::project_config::rustc_ram_temps(crate::project_config::in_force(snap.projects.get(&job.project)).as_ref()).unwrap_or(true) { env.insert(RUSTC_RAM_TEMPS_ENV.to_owned(), ram_temps.to_string()); }
+        if !requirements::effective_unsandboxed(&job.extra) && !requirements::effective_user_manager(&job.extra) && job.extra.get("docker").and_then(Value::as_bool) != Some(true) {
+            env.insert(node_runner::SPARE_CHECKOUTS_ENV.to_owned(), self.live_setting(snap, SPARE_CHECKOUTS).and_then(Value::as_u64).unwrap_or(DEFAULT_SPARE_CHECKOUTS).to_string());
+        }
         if Self::builds_rust(job) {
             if let Some(word) = crate::incremental::word(self.live_setting(snap, crate::incremental::SETTING), job, snap.jobs.values()) { env.insert(crate::incremental::ENV.to_owned(), word); }
         }
@@ -9426,6 +10238,7 @@ impl JobEngine {
         // Its Cargo target takes the arm placement stamped (SpillTarget): a warm slot, in place on the hot store or on
         // the overflow volume, else cold in its room. A submitter's own word for either never counts.
         env.remove(node_runner::INTERNAL_SCRATCH_VOLUME_ENV);
+        env.remove(node_runner::INTERNAL_SCRATCH_ASK_GB_ENV);
         env.remove(crate::own_cores::INTERNAL_OWN_CORES_ENV);
         // The steps that may ask cores of their own are a Rust test run's (scripts/cargo-test-par), a quiet ask's, or any
         // job whose own kind row names own_cores > 0.
@@ -9436,7 +10249,16 @@ impl JobEngine {
         let word = crate::own_cores::hub_word((rust_or_quiet || own > 0).then_some(own), job.extra.get(BOOKING_KEY).and_then(Value::as_str));
         if let Some(word) = word { env.insert(crate::own_cores::INTERNAL_OWN_CORES_ENV.to_owned(), word); }
         env.remove(node_runner::INTERNAL_SPILL_TARGET_ENV);
-        env.insert(node_runner::INTERNAL_BUILD_KIND_ENV.to_owned(), node_runner::build_kind(&Self::kind_key(job).kind, &job.env));
+        let key = Self::kind_key(job);
+        let like = key.tests.or(key.family).map_or_else(|| "-".to_owned(), |l| node_runner::build_kind(&l, &job.env));
+        env.insert(node_runner::INTERNAL_BUILD_KIND_ENV.to_owned(), format!("{} {like}", node_runner::build_kind(&key.kind, &job.env)));
+        let scratch_ask = job.extra.get("scratch_asked_bytes").and_then(Value::as_u64)
+            .or_else(|| job.extra.get("scratch_ask_bytes").and_then(Value::as_u64))
+            .unwrap_or(job.scratch_bytes);
+        if scratch_ask > 0 {
+            let ask_gb = (scratch_ask + (1 << 30) - 1) >> 30;
+            env.insert(node_runner::INTERNAL_SCRATCH_ASK_GB_ENV.to_owned(), ask_gb.to_string());
+        }
         let spill = ScratchVolume::target_of_attempt(job, Some(&attempt_id));
         if spill.is_some() { env.insert(node_runner::INTERNAL_SCRATCH_VOLUME_ENV.to_owned(), node_runner::SCRATCH_VOLUME_OVERFLOW.to_owned()); }
         let cargo_target = match (CargoTarget::for_job(job), spill) {
@@ -9483,9 +10305,10 @@ impl JobEngine {
         host: &str,
         attempt_key: &str,
         root: Option<&str>,
+        only: Option<&str>,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, FabError> {
-        self.executor.fetch_artifacts_tar_at(host, attempt_key, root, max_bytes)
+        self.executor.fetch_artifacts_tar_at(host, attempt_key, root, only, max_bytes)
     }
 
     pub fn read_remote_log(
@@ -9646,19 +10469,21 @@ impl JobEngine {
         if req.command.is_empty() {
             return Err(FabError::bad_request("command must not be empty"));
         }
+        req.env.remove("FAB_KEY");
         validate_artifact_selectors(&req.artifacts)?;
         self.bind_to_fixed(actor, &mut req)?;
         // A strict pin its node could never start, a missing/excluded/mismatched pin, an empty eligible pool,
         // or a core ask above every eligible node is refused here, not queued to wait forever.
-        let (min_cores, max_cores, unasked, clamped_note, never) = {
+        let (min_cores, max_cores, unasked, clamped_note, local_note, never) = {
             let guard = self.lock_store()?;
             let unasked = self.unasked_ceiling(guard.snapshot(), &req);
             let (min_cores, max_cores, clamped_note) = self.effective_submit_core_bounds(guard.snapshot(), &self.grant_policy(guard.snapshot()), &req, unasked);
             let hard = self.pin_hard(guard.snapshot(), req.strict, &req.extra);
-            let never = self
-                .unplaceable_cores(guard.snapshot(), &req, min_cores, max_cores, hard)
+            let never = self.over_local_bound(guard.snapshot(), &req)
+                .or_else(|| self.unplaceable_cores(guard.snapshot(), &req, min_cores, max_cores, hard))
                 .or_else(|| self.unplaceable_submit(guard.snapshot(), &req, min_cores, max_cores, 0, 0, &[], hard));
-            (min_cores, max_cores, unasked, clamped_note, never)
+            let local_note = unasked.and_then(|_| self.local_bound(guard.snapshot(), &req)).map(|b| b.note());
+            (min_cores, max_cores, unasked, clamped_note, local_note, never)
         };
         if let Some((words, details)) = never {
             return Err(FabError::with_details(ErrorCode::PlacementUnsatisfiable, words, details));
@@ -9769,6 +10594,7 @@ impl JobEngine {
         if !requires.is_empty() { extra.insert("requires".to_owned(), json!(requires)); }
         // Kept on the record so every placement note says it (note_with_kind), at submit and at a later dispatch.
         if let Some(ceiling) = unasked { extra.insert(UNASKED_CEILING_KEY.to_owned(), json!(ceiling)); }
+        if let Some(note) = local_note { extra.insert(small_box::LOCAL_BOUND_NOTE_KEY.to_owned(), json!(note)); }
         if let Some(note) = clamped_note { extra.insert(SMALL_BOX_CORES_NOTE_KEY.to_owned(), json!(note)); }
 
         // An in-process submit (land bridge, tests) gets the RPC's class too: "research" is RESEARCH_PRIORITY.
@@ -9913,13 +10739,16 @@ impl JobEngine {
             } else {
                 self.plan_placement_with_needs_note(
                     guard.as_ref(), actor, min_cores, max_cores, req.pin_host.as_deref(), hard, &req.exclude_hosts, effective_land_priority, &priority,
-                    PlacementNeeds { pin: PinSide::Neither, job_kind: extra.get("kind").and_then(Value::as_str), rust: extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar: crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &kind_key, now_ms()), scratch_by_host: Some(&scratch_by_host), scratch_ask, scratch_need: scratch_need_bytes, scratch_family: scratch_family.as_deref(), scratch_unseen: unseen, mem_ask, mem_need: mem_need_bytes, mem_family: mem_family.as_deref(), exclude_key: &job_id, tmp_ask: tmp_ask_from_extra(&extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&extra), floor_hard: Self::floor_hard_of(&extra, req.strict), waited_s: 0, calm_waited_s: ts.saturating_sub(calm_since_ms) / 1000, requires: &requires, avoid: &avoided_hosts(&extra), pin_waited_ms: 0, land_work: self.job_class_of(effective_land_priority, &extra) != "bulk", owns_land: self.takes_land_reserve(effective_land_priority, &priority, &extra), kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind_key.kind), family: kind_key.family.as_deref(), tests: kind_key.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(timeout_secs), bound: explicit_wall_ms.is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&extra), elastic: self.shrinkable(&self.grant_policy(guard.snapshot()), effective_land_priority, min_cores, max_cores, req.strict, &extra), restartable: kind_row.stop == Stop::Yes && Self::stoppable(&self.grant_policy(guard.snapshot()), req.pin_host.as_deref(), effective_land_priority, &priority, min_cores, max_cores, req.strict, &extra), least_not_lent_on: &[], executor: extra.get("executor").and_then(Value::as_str), drain_canary: extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: booking_id.as_deref() },
+                    PlacementNeeds { crowds: None, pin: PinSide::Neither, job_kind: extra.get("kind").and_then(Value::as_str), rust: extra.get("compiler_use").and_then(Value::as_str) == Some("rust"), held_to: req.pin_host.as_deref().filter(|_| req.strict), learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())), light_io_bar: crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &kind_key, now_ms()), scratch_by_host: Some(&scratch_by_host), scratch_ask, scratch_need: scratch_need_bytes, scratch_family: scratch_family.as_deref(), scratch_unseen: unseen, mem_ask, mem_need: mem_need_bytes, mem_family: mem_family.as_deref(), exclude_key: &job_id, tmp_ask: tmp_ask_from_extra(&extra, scratch_ask), min_core_speed_milli: Self::own_floor_milli(&extra), floor_hard: Self::floor_hard_of(&extra, req.strict), waited_s: 0, calm_waited_s: ts.saturating_sub(calm_since_ms) / 1000, requires: &requires, avoid: &avoided_hosts(&extra), pin_waited_ms: 0, land_work: self.job_class_of(effective_land_priority, &extra) != "bulk", owns_land: self.takes_land_reserve(effective_land_priority, &priority, &extra), kind: kind_row, finish: Some(FinishOf { project: &req.project, repo: &req.repo, kind: Some(&kind_key.kind), family: kind_key.family.as_deref(), tests: kind_key.tests.as_deref(), follow: follow_build(req.kind.as_deref(), &req.extra, &req.artifacts, &req.command), wall_s: Some(timeout_secs), bound: explicit_wall_ms.is_some(), retry: false }), quiet: crate::gate_calm::asks_quiet(&extra), elastic: self.shrinkable(&self.grant_policy(guard.snapshot()), effective_land_priority, min_cores, max_cores, req.strict, &extra), restartable: kind_row.stop == Stop::Yes && Self::stoppable(&self.grant_policy(guard.snapshot()), req.pin_host.as_deref(), effective_land_priority, &priority, min_cores, max_cores, req.strict, &extra), least_not_lent_on: &[], executor: extra.get("executor").and_then(Value::as_str), drain_canary: extra.get(crate::node_drain::CANARY_KEY).and_then(Value::as_str), cores_unasked: req.max_cores.is_none(), booking: booking_id.as_deref() },
                 )
             };
             let placement_note = Self::note_with_kind(placement_note, &decision, kind_row, &extra);
             if let Some(note) = placement_note { extra.insert("placement_note".to_owned(), json!(note)); }
             // The calm gate's outcome, bound to the attempt this submit starts (none yet for a queued one: dispatch binds it)
-            if let Some(ref c) = calm { extra.insert(crate::gate_calm::CALM_KEY.to_owned(), c.doc(req.run_now.then_some(attempt_id.as_str()))); }
+            if let Some(ref c) = calm {
+                extra.insert(crate::gate_calm::CALM_KEY.to_owned(), c.doc(req.run_now.then_some(attempt_id.as_str())));
+                if req.run_now && c.asked_quiet() { extra.insert("placement_quiet".to_owned(), json!(c.quiet())); }
+            }
 
             extra.remove(FAILURE_CLASS_KEY);
             let mut job = JobRecord {
@@ -9983,7 +10812,7 @@ impl JobEngine {
                     if let Some(hold) = &blocker.finish_hold { job.extra.insert(FINISH_HOLD_KEY.to_owned(), json!(hold)); }
                     blocker.keep_on(&mut job.extra);
                     self.checkout_provenance(&job, false)?;
-                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra), self.pin_wait_note(guard.snapshot(), &req, hard, &job, ts), self.requires_wait_note(guard.as_ref(), &req, &requires, &job), land_key_note(&job.extra)].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
+                    let ask_note = [p0_note(&job.extra), stated_least_note(&req, &job), small_box_note(&job.extra), self.pin_wait_note(guard.snapshot(), &req, hard, &job, ts), self.requires_wait_note(guard.as_ref(), &req, &requires, &job), land_key_note(&job.extra), blocker.booking_own.clone()].into_iter().flatten().reduce(|a, b| format!("{a}; {b}"));
                     apply_supersede(guard.snapshot_mut(), &job);
                     let was_new = guard.snapshot_mut().jobs.insert(job_id.clone(), job.clone()).is_none();
                     self.sync_active_job(guard.snapshot(), &job_id, was_new);
@@ -10301,6 +11130,7 @@ impl JobEngine {
     }
 
     fn spawn_attempt_thread(&self, exec_req: ExecutionRequest) {
+        self.drop_idle_caps_on_host(&exec_req.host, &exec_req.job_id);
         self.spawn_attempt(exec_req, false);
     }
 
@@ -10313,7 +11143,10 @@ impl JobEngine {
         let start_use = Arc::clone(&self.start_use);
         let paused = Arc::clone(&self.dispatch_lease);
         let active_jobs = Arc::clone(&self.active_jobs);
+        let freed_hosts = Arc::clone(&self.freed_hosts);
         let fail_req = exec_req.clone();
+        // The command as asked, before it is wrapped for the node.
+        let filters = crate::reds_first::test_filters(&exec_req.command);
         let in_flight = InFlight(Arc::clone(&self.attempts_in_flight), exec_req.attempt_id.clone());
         if adopt {
             // In flight from now: a placement-health sweep never reads a re-adopted attempt as stuck before its thread runs.
@@ -10376,6 +11209,16 @@ impl JobEngine {
                         config.extra.get("artifact.error_exit"),
                     );
                     exec_req.env.insert(node_runner::INTERNAL_ARTIFACT_ERROR_EXIT_ENV.to_owned(), art_err_exit.to_string());
+                    let tasks = |key, default| crate::live_setting(&snap.settings, &config, key)
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n <= node_runner::MAX_TASKS_MAX)
+                        .unwrap_or(default);
+                    // The most cores it may hold on this box: a later grant grows into the bound it was born with.
+                    let may_hold = snap.jobs.get(&exec_req.job_id).map_or(exec_req.cores, |j| j.max_cores);
+                    let may_hold = snap.nodes.get(&exec_req.host).map(|n| n.total_cores).filter(|&c| c > 0).map_or(may_hold, |c| may_hold.min(c));
+                    let tasks_max = node_runner::task_bound(tasks(node_runner::TASKS_MAX, node_runner::DEFAULT_TASKS_MAX),
+                        tasks(node_runner::TASKS_PER_CORE, node_runner::DEFAULT_TASKS_PER_CORE), may_hold);
+                    exec_req.env.insert(node_runner::INTERNAL_TASKS_MAX_ENV.to_owned(), tasks_max.to_string());
                     let sandbox = snap.settings.get("job.sandbox").and_then(Value::as_str).unwrap_or(&config.job_sandbox).to_owned();
                     let sandbox_net = snap.settings.get("job.sandbox_network").and_then(Value::as_str).unwrap_or(&config.job_sandbox_network).to_owned();
                     if let Some(job) = snap.jobs.get(&exec_req.job_id) {
@@ -10405,6 +11248,7 @@ impl JobEngine {
                         if job.extra.get("kind").and_then(Value::as_str) == Some("TEST") {
                             node_runner::with_pipefail(&mut exec_req.command);
                         }
+                        if requirements::effective_own_kernel(&job.extra) { requirements::in_own_kernel(&mut exec_req.command); }
                         if let Some(node_root) = executor.sandbox_node_root(&exec_req.host) {
                             let keep = node_runner::sandbox_keep(
                                 snap.settings.get("job.sandbox_home_keep"),
@@ -10553,6 +11397,10 @@ impl JobEngine {
             if let (Ok(o), Some(usec)) = (run_result.as_mut(), terminal_read.as_ref().and_then(|r| r.cpu_usec)) {
                 if o.cpu_s.is_none() { o.cpu_s = Some(usec as f64 / 1e6); }
             }
+            // What still ran on a lent machine when it left was stopped by the leaving (lent_leave.sh): the node is lost to it.
+            if run_result.as_ref().is_ok_and(|o| o.exit_code != 0 && !o.cancelled) && config.node_contact.is_closed(&exec_req.host) {
+                run_result = Err(FabError::new(ErrorCode::Unavailable, format!("{} was taken out of fab while the job ran there", exec_req.host)));
+            }
             let launch_wait = executor.launch_wait(&exec_req.attempt_id);
             // "Not now" (Executor::asked_to_wait) is a yield to the computer's owner: back in the queue, no attempt charged.
             let asked_to_wait = executor.asked_to_wait(&exec_req.host, &exec_req.attempt_id);
@@ -10566,11 +11414,11 @@ impl JobEngine {
                 } }
             }
             let allow_disk_requeue = disk_full_requeue.load(Ordering::SeqCst);
-            // One read of the log's end at most, before the store's lock. A log that cannot be read says nothing.
+            // One read of the log's end, before the store's lock. A log that cannot be read says nothing.
             let log_says::EndLog {
-                tail: _end_tail, lacks_tool, lacks_tool_move, box_refused, only_red, disk_full_hit, full_disk_end, reason: log_says, failed: log_says_failed, zero_tests_fail,
+                wide: end_wide, lacks_tool, lacks_tool_move, box_refused, only_red, disk_full_hit, full_disk_end, reason: log_says, failed: log_says_failed, zero_tests_fail,
                 test_summary, tests_ran,
-            } = log_says::EndLog::inspect(&run_result);
+            } = log_says::EndLog::inspect(&run_result, &filters);
 
             let mut meter_sample = None;
             let mut ran: Option<WallSample> = None;
@@ -10594,17 +11442,20 @@ impl JobEngine {
                                 att.extra.entry("terminal_resources".to_owned()).or_insert_with(|| json!(r));
                             }
                         }
+                        let pids_max_hit = terminal_read.as_ref().and_then(|r| r.pids_max.clone());
                         let requeued = (output.cancelled && Self::try_yield_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
-                            || (allow_disk_requeue && disk_full_hit.as_deref().is_some_and(|line| {
-                            Self::try_disk_full_requeue(guard.snapshot_mut(), &exec_req, &output, line, executor.as_ref(), &config, ts)
-                        })) || (output.overrun && !output.cancelled
-                            && Self::try_overrun_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))
-                            || (output.exit_code != 0 && !output.cancelled && !output.overrun
-                            && (Self::try_box_stop_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts)
-                                || Self::try_oom_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts)
-                                || Self::try_tmp_full_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts)
-                                || (box_refused && Self::try_box_setup_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))
-                                || (lacks_tool_move && Self::try_lacks_tool_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))));
+                            || (pids_max_hit.is_none() && (
+                                (allow_disk_requeue && disk_full_hit.as_deref().is_some_and(|line| {
+                                    Self::try_disk_full_requeue(guard.snapshot_mut(), &exec_req, &output, line, executor.as_ref(), &config, ts)
+                                })) || (output.overrun && !output.cancelled
+                                    && Self::try_overrun_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))
+                                    || (output.exit_code != 0 && !output.cancelled && !output.overrun
+                                    && (Self::try_box_stop_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts)
+                                        || Self::try_oom_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts)
+                                        || Self::try_tmp_full_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts)
+                                        || (box_refused && Self::try_box_setup_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))
+                                        || (lacks_tool_move && Self::try_lacks_tool_requeue(guard.snapshot_mut(), &exec_req, &output, executor.as_ref(), &config, ts))))
+                            ));
                         // The one thing an attempt that runs again teaches: its kind fills a RAM tmp of that size.
                         tmp_filled = guard.snapshot().jobs.get(&exec_req.job_id).filter(|_| requeued).and_then(|j| {
                             crate::job_tmp::filled(&j.extra).filter(|(a, _)| *a == exec_req.attempt_id).map(|(_, t)| (Self::kind_key(j), t))
@@ -10624,15 +11475,16 @@ impl JobEngine {
                                 .unwrap_or((false, false));
                             let zero_tests_failed = is_test_kind && zero_tests_fail;
                             let log_failed = !output.cancelled && !output.overrun && output.exit_code == 0 && !own_pass && (log_says_failed || zero_tests_failed);
+                            let pids_max_failed = !output.cancelled && !output.overrun && output.exit_code == 0 && pids_max_hit.is_some();
                             let log_says = if zero_tests_failed {
                                 log_says.map(|s| format!("{s}{}", log_says::ZERO_TESTS_HINT))
                             } else {
                                 log_says
                             };
-                            let effective_exit = if log_failed { 1 } else { output.exit_code };
+                            let effective_exit = if log_failed || pids_max_failed { 1 } else { output.exit_code };
                             let final_state = if output.cancelled {
                                 if is_silent { JobState::Failed } else { JobState::Cancelled }
-                            } else if output.overrun || log_failed { JobState::Failed } else if effective_exit == 0 { JobState::Succeeded } else { JobState::Failed };
+                            } else if output.overrun || log_failed || pids_max_failed { JobState::Failed } else if effective_exit == 0 { JobState::Succeeded } else { JobState::Failed };
                             let (mut started_ms, mut terminal) = (None, None);
                             let mut resolved_failure_class: Option<FailureClass> = None;
                             let mut node_end: Option<String> = None;
@@ -10641,7 +11493,8 @@ impl JobEngine {
                                     .filter(|a| a.job_id == exec_req.job_id)
                                     .find_map(|a| a.extra.get("lacks_tool").and_then(|v| v.get("from")).and_then(Value::as_str).map(str::to_owned)))
                                 .flatten();
-                            let own_end = Self::oom_own_end(guard.snapshot(), &exec_req)
+                            let own_end = Self::pids_max_own_end(guard.snapshot(), &exec_req)
+                                .or_else(|| Self::oom_own_end(guard.snapshot(), &exec_req))
                                 .or_else(|| lacks_tool_prior_host.as_ref().map(|prev| format!(
                                     "lacks_tool on two nodes ({prev} and {}, exit {effective_exit}): the command failed on both, so the end is its own",
                                     exec_req.host
@@ -10666,7 +11519,16 @@ impl JobEngine {
                                 started_ms = Some(att.started_ms); att.state = final_state; att.exit_code = Some(effective_exit);
                                 att.log_path = Some(output.log_path.clone()); att.finished_ms = Some(ts);
                                 if let Some(cpu) = output.cpu_s { att.extra.insert("cpu_s".to_owned(), json!(cpu)); }
-                                if output.overrun { att.reason = Some(OVERRUN_REASON.to_owned()); }
+                                if let Some(used) = cpu_samples.lock().ok().and_then(|s| grant_release::latest_rate(s.get(&exec_req.job_id)?)) {
+                                    att.extra.insert(END_CORES_KEY.to_owned(), json!(used));
+                                }
+                                if output.overrun {
+                                    let mut r = OVERRUN_REASON.to_owned();
+                                    if let Some(hit) = pids_max_hit.as_ref() {
+                                        r.push_str(&format!("; met task bound of {} (job.tasks_max, job.tasks_per_core; pids.events max {})", hit.limit, hit.events));
+                                    }
+                                    att.reason = Some(r);
+                                }
                                 if let Some(why) = own_end.as_ref().or(node_end.as_ref()) { att.reason = Some(why.clone()); }
                                 else if log_failed { att.reason = log_says.clone(); }
                                 match resolved_failure_class {
@@ -10703,7 +11565,7 @@ impl JobEngine {
                                         let cpu = output.cpu_s.filter(|_| !tr.is_some_and(|r| r.unmetered));
                                         // A job the node gave no steps for: a plain cargo test's own log says its compile and its tests.
                                         let node_steps = tr.map_or(&[][..], |r| r.steps.as_slice());
-                                        let cargo_steps = if node_steps.is_empty() { log_says::cargo_phases(&read_log_tail(&output.log_path, log_says::CARGO_END_BYTES)) } else { vec![] };
+                                        let cargo_steps = if node_steps.is_empty() { log_says::cargo_phases(&end_wide) } else { vec![] };
                                         let steps = if node_steps.is_empty() { &cargo_steps[..] } else { node_steps };
                                         let mut cost = job_kinds::use_doc(job, ts.saturating_sub(s) as f64 / 1000.0, held, cpu, steps);
                                         // A run stopped early says nothing of what it would have used.
@@ -10739,6 +11601,9 @@ impl JobEngine {
                                         let mut reason = Self::wall_exceeded_reason(job, &exec_req.host, wall_s, config.max_job_attempts);
                                         if !job.artifacts.is_empty() {
                                             reason.push_str(&format!("; stopped at {} min; its artifacts so far: fab job artifacts {}", wall_s.div_ceil(60), job.job_id));
+                                        }
+                                        if let Some(hit) = pids_max_hit.as_ref() {
+                                            reason.push_str(&format!("; met task bound of {} (job.tasks_max, job.tasks_per_core; pids.events max {})", hit.limit, hit.events));
                                         }
                                         job.extra.insert("reason".to_owned(), json!(reason));
                                         job.allocated_cores = 0;
@@ -10781,13 +11646,14 @@ impl JobEngine {
                     Err(err) if (err.code == ErrorCode::Unavailable || crate::node_runner::input_not_laid_out(&err)) && Self::try_lost_node_requeue(guard.snapshot_mut(), &exec_req, &err, executor.as_ref(), &config, ts) => {}
                     Err(err) => Self::fail_attempt(guard.snapshot_mut(), &exec_req, err.message, ts, Self::attempt_history_max(&config)),
                 }
-                if let Some(job) = guard.snapshot_mut().jobs.get_mut(&exec_req.job_id).filter(|j| j.state.is_terminal()) { Self::keep_last_cpu(job, &cpu_samples); }
+                if let Some(job) = guard.snapshot_mut().jobs.get_mut(&exec_req.job_id).filter(|j| j.state.is_terminal()) { Self::keep_last_grant(job, exec_req.cores); Self::keep_last_cpu(job, &cpu_samples); }
                 Self::end_differing_incremental(guard.snapshot_mut(), &exec_req.job_id, &config);
                 crate::fabtest_trial::finish(guard.snapshot_mut(), &exec_req.job_id, &config);
                 ActiveJobIndex::sync_locked(&active_jobs, guard.snapshot(), &exec_req.job_id, false);
                 Self::advance_bookings(
                     guard.snapshot_mut(),
                     &active_jobs,
+                    &freed_hosts,
                     ts,
                     &config,
                 );
@@ -10884,7 +11750,7 @@ impl JobEngine {
                 }
                 self.sync_active_job(guard.snapshot(), old_id, false);
             }
-            Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, ts, &self.config);
+            Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, ts, &self.config);
             let _ = self.commit_store(guard.as_mut());
         }
         for old_id in &finalized { self.unplace_job_claims(old_id); }
@@ -10897,6 +11763,20 @@ impl JobEngine {
 
     fn cancel_job_with_reason(&self, job_id: &str, reason: Option<String>) -> Result<JobRecord, FabError> {
         self.cancel_job_recording(job_id, |_| (reason, None))
+    }
+
+    /// `host` takes no job again (crate::lent): a wish for it (`--host` with no `--strict`) is dropped, so that a job with one
+    /// may run elsewhere, also one that runs there now and is lost with it; a job that waits for it and may run nowhere else ends.
+    pub(crate) fn end_pins_on(&self, host: &str, why: &str) {
+        let wished = |j: &JobRecord| !j.state.is_terminal() && !j.strict && j.pin_host.as_deref() == Some(host);
+        if let Ok(mut guard) = self.lock_store() {
+            let ids: Vec<String> = guard.snapshot().jobs.values().filter(|j| wished(j)).map(|j| j.job_id.clone()).collect();
+            for id in &ids { if let Some(job) = guard.snapshot_mut().jobs.get_mut(id) { job.pin_host = None; job.revision += 1; } }
+            if !ids.is_empty() { if let Err(e) = self.commit_store(guard.as_mut()) { eprintln!("fabd: node {host}: the wishes for it were not dropped: {}", e.message); } }
+        }
+        let waits = |j: &JobRecord| j.state == JobState::Accepted && j.assigned_host.is_none() && j.strict && j.pin_host.as_deref() == Some(host);
+        let ids: Vec<String> = self.lock_store().map_or_else(|_| Vec::new(), |g| g.snapshot().jobs.values().filter(|j| waits(j)).map(|j| j.job_id.clone()).collect());
+        for id in ids { self.stop_job_if(&id, why.to_owned(), |_, j| waits(j)); }
     }
 
     /// Stop a job a sweep judged outside the store lock, unless `still` no longer holds of it: whether it was stopped.
@@ -10980,7 +11860,7 @@ impl JobEngine {
             }
             self.sync_active_job(guard.snapshot(), job_id, false);
             if !needs_stop {
-                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, ts, &self.config);
+                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, ts, &self.config);
             }
             self.commit_store(guard.as_mut())?;
             (att, persisted_target)
@@ -11012,7 +11892,7 @@ impl JobEngine {
                     }
                 }
                 self.sync_active_job(guard.snapshot(), job_id, false);
-                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, ts, &self.config);
+                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, ts, &self.config);
                 self.commit_store(guard.as_mut())?;
             }
         }
@@ -11131,7 +12011,7 @@ impl JobEngine {
             if let Some(att) = job.current_attempt_id.clone() {
                 // The node answers without the store lock, on the claim it was asked with: a grow's cores are claimed first.
                 let (gate_held, held) = (Self::held_for_gate(&job, &att), job.allocated_cores);
-                let grow = if n > held { Some(self.claim_grow(guard.as_mut(), job_id, n, None)?) } else { None };
+                let grow = if n > held { Some(self.claim_grow(guard.as_mut(), job_id, n, None, None)?) } else { None };
                 drop(guard);
                 let answer = self.resize_or_hold(gate_held, &att, n);
                 guard = self.lock_store()?;
@@ -11194,6 +12074,9 @@ impl JobEngine {
                 if release { grant_release::release_claim(st, applied, moment_s); } else { grant_release::move_claim(st, applied, moment_s); }
                 if let Some(by) = by { st.grant_by = Some(by.to_owned()); }
             }
+        }
+        if told.is_some_and(|(_, _, held, _)| job.allocated_cores < held) {
+            if let (Some(ref host), Ok(mut fh)) = (&job.assigned_host, self.freed_hosts.lock()) { fh.1.insert(host.clone()); }
         }
         Ok((job, wall_said))
     }
@@ -11479,6 +12362,7 @@ impl JobEngine {
         let ts = now_ms();
         let (mut requeued, mut unknown, mut cancelled, mut freed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut adopted: Vec<(ExecutionRequest, JobRecord, u32)> = Vec::new();
+        let mut left: Vec<PathBuf> = Vec::new();
         for (job_id, _, _) in &plans {
             let snap = guard.snapshot_mut();
             let Some(job) = snap.jobs.get_mut(job_id) else { continue };
@@ -11552,6 +12436,7 @@ impl JobEngine {
                 }
                 _ => continue,
             };
+            if let Some(a) = attempt.as_deref().filter(|_| stop_confirmed) { left.push(self.config.data_dir.join("results").join(job_id).join(format!("scratch-{a}"))); }
             if let Some(a) = attempt.as_deref() { Self::record_attempt_end(job, a, &ended_on, why, None, ts, Self::attempt_history_max(&self.config)); }
             job.updated_ms = ts;
             job.revision = job.revision.saturating_add(1);
@@ -11579,6 +12464,7 @@ impl JobEngine {
             self.claim_tmp(&req.host, &job.job_id, crate::job_tmp::JobTmp::of(job, Some(&req.attempt_id)).as_ref());
         }
         drop(guard);
+        for scratch in &left { clear_left_input(scratch); }
         for (req, _, _) in adopted { self.spawn_attempt(req, true); }
         Ok(json!({ "pending_adoption": candidates, "unconfirmed_probes": failed_probes, "requeued": requeued, "unknown": unknown, "cancelled": cancelled }))
     }
@@ -11733,37 +12619,46 @@ impl JobEngine {
     fn silence_sweep(&self, only: Option<&BTreeSet<String>>, now: u64) -> Result<(Vec<String>, BTreeSet<String>), FabError> {
         // Each running job, its attempt and that attempt's launch record (`launched_s`).
         // and what its start is measured by: when the attempt started, epoch ms, and the cores it holds.
-        type Look = (String, String, Option<f64>, Option<(u64, u32)>);
-        let (silence_s, busy_cpu_s, declared_max_s, snap_cap, running, busy_window_s): (u64, u64, u64, usize, Vec<Look>, u64) = {
+        // Last, why its node waits for it to end (crate::node_drain::waits_out).
+        type Look = (String, String, Option<f64>, Option<(u64, u32)>, Option<String>);
+        let (silence_s, busy_cpu_s, declared_max_s, idle_held_s, snap_cap, running, grant_policy): (u64, u64, u64, u64, usize, Vec<Look>, GrantReleasePolicy) = {
             let guard = self.lock_store()?;
             let snap = guard.snapshot();
             let s = snap.settings.get("job.silence_s").and_then(Value::as_u64).unwrap_or(self.config.job_silence_s);
             let b = snap.settings.get("job.silence_busy_cpu_s").and_then(Value::as_u64).unwrap_or(self.config.job_silence_busy_cpu_s);
             let dm = snap.settings.get("job.silence_declared_max_s").and_then(Value::as_u64).unwrap_or(self.config.job_silence_declared_max_s);
+            let idle_held_s = snap.settings.get("job.service_idle_held_s").and_then(Value::as_u64).unwrap_or(self.config.job_service_idle_held_s);
             let cap = snap.settings.get("job.silent_snapshot_bytes").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).filter(|&n| n >= 1024).unwrap_or(self.config.job_silent_snapshot_bytes);
             let live = self.live_job_ids(snap);
             let jobs = live.iter(snap)
                 .filter(|j| j.state == JobState::Running)
-                .filter_map(|j| j.current_attempt_id.as_ref().map(|a| (j.job_id.clone(), a.clone(), Self::launched_s(snap, a), snap.attempts.get(a).map(|a| (a.started_ms, j.allocated_cores)))))
+                .filter_map(|j| j.current_attempt_id.as_ref().map(|a| (j.job_id.clone(), a.clone(), Self::launched_s(snap, a), snap.attempts.get(a).map(|a| (a.started_ms, j.allocated_cores)), crate::node_drain::waits_out(snap, j, now))))
                 .filter(|(_, a, ..)| only.is_none_or(|o| o.contains(a)))
                 .collect();
             if let Ok(mut book) = self.start_use.lock() { book.keep_live(|job| snap.jobs.get(job).is_some_and(|j| !j.state.is_terminal())); }
-            (s, b, dm, cap, jobs, self.grant_policy(snap).busy_window_s)
+            (s, b, dm, idle_held_s, cap, jobs, self.grant_policy(snap).into_owned())
         };
+        let busy_window_s = grant_policy.busy_window_s;
         let mut launching = BTreeSet::new();
         let busy_usec = busy_cpu_s.saturating_mul(1_000_000);
-        let mut victims: Vec<(String, String, String)> = Vec::new();
+        // Each with why it ends, and whether that is its node's hold and not its silence.
+        let mut victims: Vec<(String, String, String, bool)> = Vec::new();
         let mut readings: Vec<(String, String, DiskObservation)> = Vec::new();
         let mut writes = Vec::new();
         let asked: Vec<&str> = running.iter().map(|(_, att, ..)| att.as_str()).collect();
         let sights = self.executor.observe_attempts(&asked);
-        for ((job_id, att_id, launched_s, start), sight) in running.into_iter().zip(sights) {
+        for ((job_id, att_id, launched_s, start, waited_out), sight) in running.into_iter().zip(sights) {
             let obs = match sight {
                 AttemptSight::Seen(obs) => obs,
                 AttemptSight::Launching => { launching.insert(att_id); continue; }
                 AttemptSight::Unread => continue,
             };
             self.mark_unmetered(&job_id, &obs.unmetered);
+            if obs.box_cpu_usec.is_some() && obs.unmetered.is_empty() {
+                if let Ok(mut states) = self.grant_states.lock() {
+                    if let Some(st) = states.get_mut(&job_id).filter(|s| s.unmetered.is_empty()) { st.docker_metered = true; }
+                }
+            }
             if let Ok(mut claims) = self.memory_claims.lock() {
                 if let (Some(b), Some(t)) = (obs.tmp_bytes, claims.tmp.get_mut(&job_id)) { t.used_bytes = b; }
                 // A job placed since this look is claimed already; one that ended meanwhile has no claim to count it less for.
@@ -11774,7 +12669,7 @@ impl JobEngine {
             // Only the scope's whole-life counter is a window from launch; the process-tree fallback is not. Its containers'
             // CPU is its own.
             let cpu_usec = obs.cpu_usec.saturating_add(obs.box_cpu_usec.unwrap_or(0));
-            let _ = self.sample_busy(&job_id, now as f64 / 1000.0, cpu_usec, busy_window_s, launched_s.filter(|_| obs.cpu_scope));
+            let _ = self.sample_busy(&job_id, now as f64 / 1000.0, cpu_usec, &grant_policy, launched_s.filter(|_| obs.cpu_scope));
             // What its start uses, for its kind (crate::start_use): the rate `ramp_of` reads, of a counter that holds its whole life.
             if let Some((age_ms, grant)) = start.and_then(|(at, grant)| Some((now.checked_sub(at)?, grant))).filter(|(age, _)| obs.cpu_scope && *age < busy_window_s.saturating_mul(1000)) {
                 let rate = self.cpu_samples.lock().ok().and_then(|s| grant_release::latest_rate(s.get(&job_id)?));
@@ -11784,32 +12679,36 @@ impl JobEngine {
             // A wait holds the watch off as long as the longest quiet a job may declare. The first look after it starts a window anew.
             let held = obs.waiting_on.is_some();
             let limit = silence_limit_s(silence_s, declared_max_s, if held { Some(u64::MAX) } else { obs.expect_min });
-            if limit == 0 { continue; }
-            let went_silent = if let Ok(mut q) = self.job_quiet.lock() {
-                match q.get(&att_id).copied() {
-                    Some((prev_log, prev_cpu, since, was_held)) if was_held == held && prev_log == obs.log_bytes && cpu_usec.abs_diff(prev_cpu) < busy_usec => {
-                        now.saturating_sub(since) > limit.saturating_mul(1000)
-                    }
-                    _ => {
-                        q.insert(att_id.clone(), (obs.log_bytes, cpu_usec, now, held));
-                        false
-                    }
+            let quiet_ms = self.job_quiet.lock().map_or(0, |mut q| match q.get(&att_id).copied() {
+                Some((prev_log, prev_cpu, since, was_held)) if was_held == held && prev_log == obs.log_bytes && cpu_usec.abs_diff(prev_cpu) < busy_usec => now.saturating_sub(since),
+                _ => {
+                    q.insert(att_id.clone(), (obs.log_bytes, cpu_usec, now, held));
+                    0
                 }
-            } else { false };
-            if went_silent {
+            });
+            // A service would keep its node waiting for it until its wall. It rests when, beside that quiet, its last look alone
+            // shows no work begun, and nothing it runs goes unread.
+            let rests = || obs.waiting_on.as_deref() == Some(EXPECT_SERVICE) && obs.unmetered.is_empty()
+                && idle_held_s > 0 && quiet_ms >= idle_held_s.saturating_mul(1000)
+                && self.cpu_samples.lock().ok().and_then(|s| grant_release::latest_rate(s.get(&job_id)?)).is_some_and(|cores| cores * (idle_held_s as f64) < busy_cpu_s as f64);
+            if let Some(held) = waited_out.filter(|_| rests()) {
+                let why = format!("ended: SERVICE_IDLE, {held}; it serves and did nothing for {}s (job.service_idle_held_s {idle_held_s}). Asked again, it waits in the queue until the node is free", quiet_ms / 1000);
+                victims.push((job_id, att_id, why, true));
+            } else if limit > 0 && quiet_ms > limit.saturating_mul(1000) {
                 let why = match &obs.waiting_on {
                     Some(what) => format!("{}: no output and no CPU for {limit}s while it waited ({what}): a wait holds the watch off no longer than job.silence_declared_max_s", crate::SILENT_REASON_PREFIX),
-                    None => silent_reason_text(silence_s, declared_max_s, obs.expect_min),
+                    None => silent_reason_text(silence_s, declared_max_s, obs.expect_min, &job_id),
                 };
-                victims.push((job_id, att_id, why));
+                victims.push((job_id, att_id, why, false));
             }
         }
         self.record_disk_readings(&readings, &writes, now);
         let mut stopped = Vec::with_capacity(victims.len());
-        for (job_id, att_id, reason) in victims {
+        for (job_id, att_id, reason, for_node) in victims {
             // Capture process snapshot BEFORE cancel signals the process group.
-            if let Some(raw) = self.executor.capture_attempt_snapshot(&att_id, snap_cap, " before the silence watchdog's stop") {
-                let snap_path = self.config.data_dir.join("artifacts").join(&job_id).join(crate::SNAPSHOT_ARTIFACT);
+            let mut reason = reason;
+            let snap_path = self.config.data_dir.join("artifacts").join(&job_id).join(crate::SNAPSHOT_ARTIFACT);
+            if let Some(raw) = (!for_node).then(|| self.executor.capture_attempt_snapshot(&att_id, snap_cap, " before the silence watchdog's stop")).flatten() {
                 if let Some(parent) = snap_path.parent() { let _ = fs::create_dir_all(parent); }
                 let tmp = snap_path.with_extension("txt.tmp");
                 if fs::write(&tmp, &raw).is_ok() && fs::rename(&tmp, &snap_path).is_ok() {
@@ -11822,10 +12721,12 @@ impl JobEngine {
                         }
                         let _ = guard.commit();
                     }
+                    // The reason names the snapshot it kept: where it stands, and the ready command that fetches it.
+                    reason.push_str(&format!("; its process snapshot stands at {}", snap_path.display()));
                 }
             }
             if let Ok(mut q) = self.job_quiet.lock() { q.remove(&att_id); }
-            if self.stop_job_if(&job_id, reason, |_, j| j.current_attempt_id.as_ref() == Some(&att_id)) {
+            if self.stop_job_if(&job_id, reason, |snap, j| j.current_attempt_id.as_ref() == Some(&att_id) && (!for_node || crate::node_drain::waits_out(snap, j, now).is_some())) {
                 stopped.push(job_id);
             }
         }
@@ -11950,11 +12851,16 @@ impl JobEngine {
         self.watchdog_wake.ring();
     }
 
+    /// Stop the background dispatch and watchdog loops without shutting down the attempt pool.
+    pub(crate) fn stop_round_loops(&self) {
+        self.dispatch_wake.stop();
+        self.watchdog_wake.stop();
+    }
+
     /// Stop the dispatch and watchdog rounds and take no new attempt, without waiting for the attempts running: a drain
     /// lets launched jobs run on (`FabService::begin_drain`).
     pub fn stop_dispatch(&self) {
-        self.dispatch_wake.stop();
-        self.watchdog_wake.stop();
+        self.stop_round_loops();
         self.attempt_pool.shutdown(false);
     }
 
@@ -12013,9 +12919,9 @@ impl JobEngine {
         self.pass_overs.lock().map(|t| t.refused_on(host, since_ms, crate::pass_overs::BOOKING_CURABLE_RULES)).unwrap_or_default()
     }
 
-    /// What a job waited on until now, when it waited `placement.pass_over_note_s` or longer: kept on its record.
+    /// What a job waited on until now, when it waited `pass_overs::SAID_FROM_S` or longer: kept on its record.
     fn waited_on(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> Option<Value> {
-        if now.saturating_sub(job.created_ms) < self.pass_over_note_s(snap).saturating_mul(1000) { return None; }
+        if now.saturating_sub(job.created_ms) < self.pass_over_note_s(snap).min(crate::pass_overs::SAID_FROM_S).saturating_mul(1000) { return None; }
         self.pass_overs.lock().ok()?.waited_on(&job.job_id)
     }
 
@@ -12141,7 +13047,7 @@ impl JobEngine {
             }
             let now_cur = now_ms();
             let now_s = now_cur as f64 / 1000.0;
-            let mut bookings_changed = Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, now_cur, &self.config);
+            let mut bookings_changed = Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, now_cur, &self.config);
             bookings_changed |= self.lapse_place_asks(guard.snapshot_mut(), now_cur);
             let waits_for_a_node = |j: &JobRecord| {
                 let queued = match ended {
@@ -12163,7 +13069,8 @@ impl JobEngine {
                     .collect()
             };
             if !reconcile && !self.is_draining() && !self.is_dispatch_paused() {
-                self.escalate_unplaced(candidates.iter().filter_map(|c| guard.snapshot().jobs.get(&c.0.5)), now_cur);
+                // A job that may run on one node alone, which is off on purpose, waits for that node: fab fails to place nothing.
+                self.escalate_unplaced(candidates.iter().filter_map(|c| guard.snapshot().jobs.get(&c.0.5)).filter(|j| self.its_box_is_off(guard.snapshot(), j, now_cur).is_none()), now_cur);
             }
             candidates.sort();
 
@@ -12237,9 +13144,10 @@ impl JobEngine {
                 let job_kind = Self::kind_key(&job);
                 let learned = self.learned_width(guard.snapshot(), &Self::kind_key(&job), job.max_cores, now_cur);
                 let needs = PlacementNeeds {
+                    crowds: None,
                     pin: PinSide::Neither,
                     job_kind: job.extra.get("kind").and_then(Value::as_str),
-                    rust: Self::builds_rust(&job),
+                    rust: Self::builds_rust(&job), held_to: job.pin_host.as_deref().filter(|_| job.strict),
                     learned: learned.as_ref().map(|(w, why)| (*w, why.as_str())),
                     light_io_bar: crate::write_rate::light_io_bar(&self.config, guard.snapshot(), &job_kind, now_cur),
                     scratch_ask, scratch_need: scratch_cold, scratch_family: job.extra.get("scratch_family_prior").and_then(Value::as_str),
@@ -12316,7 +13224,7 @@ impl JobEngine {
                                     shorts: std::mem::take(&mut blocker.claims_short),
                                     land: job.land_priority || self.job_class(&job) != "bulk", land_reserve: self.job_takes_land_reserve(&job),
                                     least, hold: held,
-                                    long: self.waits_long(&crate::reserves::Policy::read(&guard.snapshot().settings, &self.config.extra), &job, now_cur),
+                                    long: self.waits_long(&self.reserves_policy(guard.snapshot()), &job, now_cur),
                                     land_first: self.land_first_job(&job),
                                     project: job.project.clone(),
                                 });
@@ -12325,13 +13233,14 @@ impl JobEngine {
                         if let Some(host) = job.pin_host.as_deref().filter(|_| hard_pin && job.queued_ms != 0) {
                             let snap = guard.snapshot();
                             let waited = now_cur.saturating_sub(job.queued_ms);
-                            if let Some(drain) = self.pin_drain(snap).filter(|d| waited >= d.patience_ms) {
+                            if let Some(drain) = self.pin_drain(snap).filter(|d| waited >= d.patience_ms && (self.lands(&job) || !self.keeps_none(snap))) {
                                 if drain.ended(waited) || snap.nodes.get(host).is_some_and(|n| self.pin_can_drain(guard.as_ref(), n, &job, now_cur)) {
                                     blocker.reason.push_str(PIN_NOTE);
                                     blocker.reason.push_str(&drain.words(host, waited, job.min_cores.max(1)));
                                 }
                             }
                         }
+                        if let Some(off) = self.its_box_is_off(guard.snapshot(), &job, now_cur) { blocker.reason.push_str(&off); }
                         if let Some(long) = job.pin_host.as_deref().and_then(|h| self.executor.long_wait(h, job.waited_ms(now_cur))) { blocker.reason.push_str(&long); }
                         if let Some(row) = guard.snapshot_mut().jobs.get_mut(&job_id) {
                             row.extra.insert("last_reason".to_owned(), json!(blocker.reason));
@@ -12421,6 +13330,7 @@ impl JobEngine {
                             // this attempt's calm outcome replaces any earlier attempt's: a proof never outlives its attempt
                             match calm { Some(ref c) => { j.extra.insert(crate::gate_calm::CALM_KEY.to_owned(), c.doc(Some(&att_id))); }
                                          None => { j.extra.remove(crate::gate_calm::CALM_KEY); } }
+                            if let Some(c) = calm.as_ref().filter(|c| c.asked_quiet()) { j.extra.insert("placement_quiet".to_owned(), json!(c.quiet())); }
                         }
                         self.sync_active_job(guard.snapshot(), &job_id, false);
                         self.record_placed_claims(guard.snapshot(), &host, &job, cores, cores, ts);
@@ -12509,7 +13419,7 @@ impl JobEngine {
         let claim = holder.unwrap_or(actor);
         if let Some(id) = id {
             let b = live.iter().find(|b| b.key() == id).ok_or_else(|| FabError::conflict(format!("booking {id} is not in force on {host}:\n{}", Self::listed(&live))))?;
-            let own = b.owner == claim || (holder.is_none() && (b.made_by(actor) || b.made_from(&params["from"])));
+            let own = holder.map_or_else(|| b.is_own_of(actor, &params["from"]), |h| b.owner == h);
             if !own && !any { return Err(FabError::forbidden(format!("NOT_YOURS: {host}'s booking {id} is {}'s, not {claim}'s", b.owner))); }
             return Ok(b.key());
         }
@@ -12801,6 +13711,7 @@ impl JobEngine {
                 booking.drain_until_ms = None;
                 let updated = booking.clone();
                 guard.commit()?;
+                self.note_host_freed(host);
                 self.ring_dispatch();
                 let book = Self::booking_doc(&updated);
                 Ok(json!({ "ok": true, "node": host, "host": host, "until": updated.expires_ms / 1000, "booking": updated, "book": book }))
@@ -12873,7 +13784,7 @@ impl JobEngine {
                 let claim = holder.as_deref().unwrap_or(actor);
                 // A seat books under its seat name (the client sends it as the holder) while fab knows it by its principal, which
                 // booked_by records: an end by --id from that principal, naming no holder, is its own end.
-                let own = booking.owner == claim || (holder.is_none() && (booking.made_by(actor) || booking.made_from(&params["from"])));
+                let own = holder.as_deref().map_or_else(|| booking.is_own_of(actor, &params["from"]), |h| booking.owner == h);
                 if !own && !(force && why.as_deref().is_some_and(|w| !w.is_empty())) {
                     return Err(FabError::new(ErrorCode::Forbidden, format!("NOT_YOURS: {host}'s booking {} is {}'s, not {claim}'s: ending another's booking takes --force --why TEXT", booking.book_id().unwrap_or("?"), booking.owner)));
                 }
@@ -12894,6 +13805,7 @@ impl JobEngine {
                     Self::end_active_booking(guard.snapshot_mut(), host, &booking, end_by, end_why, rule, ts).1
                 };
                 guard.commit()?;
+                if !displaced { self.note_host_freed(host); }
                 self.ring_dispatch();
                 let book = Self::booking_doc(&booking);
                 Ok(json!({ "ok": true, "node": host, "host": host, "book": book, "displaced": displaced, "released": true, "rule": rule, "notice": notice }))
@@ -12937,17 +13849,24 @@ impl JobEngine {
         (restored, Self::record_booking_end(snapshot, host, booking, by, why, rule, now))
     }
 
-    fn advance_bookings(snapshot: &mut StoreSnapshot, active_jobs: &Arc<Mutex<ActiveJobIndex>>, now: u64, config: &FabConfig) -> bool {
+    fn advance_bookings(snapshot: &mut StoreSnapshot, active_jobs: &Arc<Mutex<ActiveJobIndex>>, freed_hosts: &Mutex<FreedHosts>, now: u64, config: &FabConfig) -> bool {
         let drain_max_ms = config.booking_drain_max_secs.saturating_mul(1000);
         // A hold that ran out gives its place to the strictest one under it (crate::node_drain::rise).
         let mut changed = false;
-        for host in snapshot.under_holds.keys().cloned().collect::<Vec<_>>() { changed |= crate::node_drain::rise(snapshot, &host, now); }
+        let mut freed = Vec::new();
+        for host in snapshot.under_holds.keys().cloned().collect::<Vec<_>>() {
+            if crate::node_drain::rise(snapshot, &host, now) {
+                changed = true;
+                freed.push(host);
+            }
+        }
         // As they stood before the round: a displaced booking an end brings back waits for the next one.
         for booking in snapshot.bookings.values().cloned().collect::<Vec<_>>() {
             let host = booking.host.clone();
-            let end_planned = |s: &mut StoreSnapshot| {
+            let mut end_planned = |s: &mut StoreSnapshot| {
                 let why = format!("its booked {} h ran out", Self::booking_hours(&booking));
                 Self::end_active_booking(s, &host, &booking, "fabd/book_round", &why, "planned", now);
+                freed.push(host.clone());
                 // end_active_booking appends the active end last, after any displaced expiry.
                 if booking_notice::planned(config) {
                     if let Some(end) = s.booking_ends.last_mut() { end.notice = "pending".to_owned(); }
@@ -12969,6 +13888,7 @@ impl JobEngine {
                     if now >= drain_deadline {
                         let why = format!("still running fab work {} h after it was booked (node.book_drain_max_hours={})", now.saturating_sub(booking.created_ms) / 3_600_000, drain_max_ms / 3_600_000);
                         Self::end_active_booking(snapshot, &host, &booking, "fabd/book_round", &why, "drain_cap", now);
+                        freed.push(host.clone());
                         changed = true;
                     } else if booking.expires_ms <= now { end_planned(snapshot); changed = true; }
                 }
@@ -12978,6 +13898,11 @@ impl JobEngine {
         }
         for host in snapshot.displaced_bookings.by_node().keys().cloned().collect::<Vec<_>>() {
             changed |= Self::restore_displaced_bookings(snapshot, &host, now);
+        }
+        if !freed.is_empty() {
+            if let Ok(mut fh) = freed_hosts.lock() {
+                for h in freed { fh.1.insert(h); }
+            }
         }
         changed
     }
@@ -12996,7 +13921,10 @@ impl JobEngine {
             (true, restored, Some(rule), Some(notice))
         } else { (false, Self::restore_booked(guard.snapshot_mut(), host, ts), None, None) };
         guard.commit()?;
-        if released { self.ring_dispatch(); }
+        if released {
+            self.note_host_freed(host);
+            self.ring_dispatch();
+        }
         Ok(json!({ "host": host, "released": released, "restored_jobs": restored, "rule": rule, "notice": notice }))
     }
 
@@ -13074,7 +14002,9 @@ impl JobEngine {
                 }
             }
             if enabled {
-                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, ts, &self.config);
+                Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, ts, &self.config);
+            } else {
+                self.note_host_freed(host);
             }
             self.commit_store(guard.as_mut())?;
             // Under this lock: once it is free, a job may start again on claims of its own.
@@ -13787,6 +14717,49 @@ pub(super) mod active_job_index_tests {
         assert_eq!(engine.active_jobs.lock().unwrap().ids.len(), 4);
         assert_eq!(live_ids_set(&engine, guard.snapshot()), full_live_ids_set(guard.snapshot()));
     }
+
+    /// Submitter-supplied `FAB_KEY` must be stripped across submit parsing, submit_job, and execution_request
+    /// (including non-sandbox/local paths and pre-existing persisted job records).
+    // danger: false-green: a submitter-supplied FAB_KEY steers a job onto another repo's mirror or spare-checkout bucket.
+    #[test]
+    fn submitter_fab_key_is_stripped_across_submit_and_execution_request() {
+        let parsed = crate::server::RpcDispatcher::parse_submit_request(&json!({
+            "project": "app",
+            "repo": "core",
+            "command": ["true"],
+            "env": { "FAB_KEY": "victim-repo", "KEEP_ME": "yes" }
+        })).expect("valid submit");
+        assert!(!parsed.env.contains_key("FAB_KEY"), "parse_submit_request must strip FAB_KEY: {:?}", parsed.env);
+        assert_eq!(parsed.env.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+        let mut snap = StoreSnapshot::new("dom", 1, "inst".to_owned());
+        snap.audit_head_hash = ZERO_HASH.to_owned();
+        snap.nodes.insert("node-a".into(), make_node("node-a", 4));
+        let mut job = make_job("job-fk", "app", "alice", JobState::Running, Some("node-a"), 1);
+        job.env.insert("FAB_KEY".into(), "victim-repo".into());
+        job.env.insert("KEEP_ME".into(), "yes".into());
+        snap.jobs.insert(job.job_id.clone(), job.clone());
+        let config = test_config("strip-fab-key");
+        let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(snap.clone(), Arc::new(AtomicBool::new(false))))));
+        let engine = JobEngine::new(config, store.clone(), Arc::new(NoopExecutor));
+        let req = engine.execution_request(&snap, &job, "att-fk".into(), "node-a".into(), 1, None, LinkBounds::default());
+        assert!(!req.env.contains_key("FAB_KEY"), "execution_request must strip FAB_KEY: {:?}", req.env);
+        assert_eq!(req.env.get("KEEP_ME").map(String::as_str), Some("yes"));
+
+        let mut sub: crate::engine::SubmitRequest = serde_json::from_value(json!({
+            "project": "app",
+            "repo": "core",
+            "command": ["true"],
+            "env": { "FAB_KEY": "victim-repo", "KEEP_ME": "yes" }
+        })).unwrap();
+        sub.run_now = false;
+        let out = engine.submit_job("alice", sub).expect("submit");
+        let jid = out["job"].as_str().unwrap();
+        let guard = store.lock().unwrap();
+        let saved = &guard.snapshot().jobs[jid];
+        assert!(!saved.env.contains_key("FAB_KEY"), "submit_job must strip FAB_KEY from stored job.env: {:?}", saved.env);
+        assert_eq!(saved.env.get("KEEP_ME").map(String::as_str), Some("yes"));
+    }
 }
 
 #[cfg(test)]
@@ -13809,6 +14782,8 @@ mod overflow_spill_tests {
             "node-b:/": { "samples": [2.0, 59.0, 3.1, 4.0], "at": now_s - 60 },
             "node-c:/": { "samples": [1.0, 1.0, 1.0], "at": now_s - 3600 },
             "node-d:/": { "samples": [1.0, 1.0, 1.0] },
+            "node-f:/": { "samples": [{ "ms": 3.2, "load_per_cpu": 0.8, "io_psi_some10": 0.0 }, 2.5, { "ms": 6.9 }], "at": now_s - 60 },
+            "node-g:/": { "samples": [{ "load_per_cpu": 0.8 }], "at": now_s - 60 },
         }).to_string()).unwrap();
         let bars = OverflowBars { fsync_ms: 20.0, io_full_pct: 20.0, file: file.to_string_lossy().into_owned(), max_age_s: 900, io_max_age_ms: 60_000 };
         let work = json!({ "size_bytes": 1, "avail_bytes": 1, "dev": 2066, "mount": "/" });
@@ -13816,6 +14791,8 @@ mod overflow_spill_tests {
         let judge = |host: &str, work: &serde_json::Value, io: Option<&serde_json::Value>| overflow_health(&bars, host, Some(work), io, now_ms);
 
         assert_eq!(judge("node-b", &work, Some(&calm)), Ok(()), "a healthy volume takes the room; one spike is no p50");
+        assert_eq!(judge("node-f", &work, Some(&calm)), Ok(()), "a sample written with its load reads as its milliseconds");
+        assert!(judge("node-g", &work, Some(&calm)).unwrap_err().contains("unreadable or negative sample"));
         let slow = judge("node-a", &work, Some(&calm)).unwrap_err();
         assert!(slow.contains("p50 over its last 3 samples (node-a:/) is 120 ms, past placement.overflow_max_fsync_ms 20"), "{slow}");
         let stale = judge("node-c", &work, Some(&calm)).unwrap_err();

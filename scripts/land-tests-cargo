@@ -49,6 +49,95 @@ import traceback
 
 SAY_LOCK = threading.Lock()
 TELL_LOCK = threading.Lock()
+CARRIED_HEADER = "land-carried-v1"
+# As a carried digest: the test's crate was not touched since its pass. It is left out although what it reads has changed,
+# unless it reads the tree, and listed with these words for what it reads.
+UNTOUCHED = "*"
+
+
+def resolve_carried_path(cli_path):
+    """Explicit --carried > LAND_TESTS_CARRIED env > $FAB_INPUT_DIR/carried.tsv (only if present)."""
+    if cli_path is not None:
+        return cli_path
+    env_path = os.environ.get("LAND_TESTS_CARRIED")
+    if env_path:
+        return env_path
+    in_dir = os.environ.get("FAB_INPUT_DIR")
+    if in_dir:
+        candidate = os.path.join(in_dir, "carried.tsv")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def load_carried(path):
+    """Reads a carried-digests file (land-carried-v1) -> (tests, complete_programs, complete_crates).
+    Missing, unreadable, unknown-version, or malformed files fail open to ({}, {}, {}) so every test builds and runs."""
+    empty = ({}, {}, {})
+    if not path:
+        return empty
+    try:
+        with open(path, encoding="utf-8") as f:
+            header = f.readline()
+            if header.rstrip("\r\n") != CARRIED_HEADER:
+                return empty
+            tests = {}
+            complete_programs = {}
+            complete_crates = {}
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                parts = line.split("\t")
+                kind = parts[0] if parts else ""
+                if kind == "T" and len(parts) == 5 and all(parts[1:]):
+                    tests[(parts[1], parts[2], parts[3])] = parts[4]
+                elif kind == "P" and len(parts) == 4 and parts[1] and parts[2]:
+                    count = int(parts[3])
+                    if count <= 0:
+                        return empty
+                    complete_programs[(parts[1], parts[2])] = count
+                elif kind == "C" and len(parts) == 3 and parts[1]:
+                    count = int(parts[2])
+                    if count <= 0:
+                        return empty
+                    complete_crates[parts[1]] = count
+                else:
+                    return empty
+    except (OSError, ValueError, UnicodeDecodeError):
+        return empty
+    prog_counts = {}
+    crate_counts = {}
+    for crate, prog, _ in tests:
+        prog_counts[(crate, prog)] = prog_counts.get((crate, prog), 0) + 1
+        crate_counts[crate] = crate_counts.get(crate, 0) + 1
+    for key, expected in complete_programs.items():
+        if prog_counts.get(key) != expected:
+            return empty
+    for crate, expected in complete_crates.items():
+        if crate_counts.get(crate) != expected:
+            return empty
+    return tests, complete_programs, complete_crates
+
+
+def extract_carried_flag(args):
+    """Extracts --carried PATH / --carried=PATH for --all or --source invocations."""
+    if "--all" not in args and "--source" not in args:
+        return args, None
+    out = []
+    carried = None
+    i = 0
+    while i < len(args):
+        w = args[i]
+        if w == "--carried" and i + 1 < len(args) and carried is None:
+            carried = args[i + 1]
+            i += 2
+            continue
+        if w.startswith("--carried=") and carried is None:
+            carried = w.partition("=")[2]
+            i += 1
+            continue
+        out.append(w)
+        i += 1
+    return out, carried
 
 BUILD = {"CARGO_INCREMENTAL": "0"}
 FLAG_ENV = frozenset({
@@ -276,12 +365,22 @@ class Digests:
         # Beside the build, which takes longer.
         self.readers = concurrent.futures.ThreadPoolExecutor(1).submit(tree_readers, top, packages)
         self.tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        self.valid = {folder: (crate, hashlib.sha256((crate + self.tree).encode()).hexdigest()) for folder, crate in self.crates.items()}
+
+    def over(self, folder, digest):
+        """Whether a pass on this digest is over, whatever its test reads: told without the readers, so a build need not wait for them."""
+        return digest != UNTOUCHED and digest not in self.valid[folder]
+
+    def said(self, folder, target, name, carried):
+        """What a listing says this test reads: UNTOUCHED where it is left out for that, else its digest."""
+        digest = self.of(folder, target, name)
+        return UNTOUCHED if carried == UNTOUCHED and digest != self.valid[folder][1] else digest
 
     def of(self, folder, target, name):
-        crate = self.crates[folder]
+        crate, with_tree = self.valid[folder]
         readers = self.readers.result()
         starts = [""] if readers is None else readers.get((os.path.basename(folder), target), ())
-        return hashlib.sha256((crate + self.tree).encode()).hexdigest() if name.startswith(tuple(starts)) else crate
+        return with_tree if name.startswith(tuple(starts)) else crate
 
 
 def programs(top, only, targets=None, packages=()):
@@ -611,8 +710,11 @@ def bulk_parallelism(target_count, cores=None):
     return jobs, threads
 
 
-def target_threads(base_threads, cores, test_count, est_ms):
-    """Heavy binaries (>=200 tests or >=30 s last wall) get full core width (up to 16) instead of starving at 4 threads."""
+def target_threads(base_threads, cores, test_count, est_ms, target=None):
+    """Heavy binaries (>=200 tests or >=30 s last wall) get full core width (up to 16) instead of starving at 4 threads.
+    fleetd-fab/suite and suite_b spend most of their wall waiting on child processes and sleeps, so they run at max(24, 2 * cores)."""
+    if target in {("fleetd-fab", "suite"), ("fleetd-fab", "suite_b")}:
+        return max(base_threads, 24, cores * 2)
     if test_count >= 200 or est_ms >= 30_000:
         return max(base_threads, min(cores, 16))
     return base_threads
@@ -814,7 +916,7 @@ def run_some(top, rounds, names_file):
                         est = est_duration_ms(durations, ct[0], ct[1], len(rest))
                         key = (1, -est, -len(rest))
                     count = len(first) + len(rest)
-                    t_threads = target_threads(threads, cores, count, est_duration_ms(durations, ct[0], ct[1], count))
+                    t_threads = target_threads(threads, cores, count, est_duration_ms(durations, ct[0], ct[1], count), target=ct)
                     pool.add(key, (ct, (folder, program, bins), None, first or rest, rest if first else None, t_threads, (0, 0)))
             return True
         except SystemExit:
@@ -844,10 +946,12 @@ def run_some(top, rounds, names_file):
     return 0 if whole and not pool.broke else 3
 
 
-def list_and_run(top, half=None):
+def list_and_run(top, half=None, carried_path=None):
     """Builds the workspace's test programs (or those of one half of them) once, listing and starting each program as soon as it is linked (ordered by
     last measured duration, falling back to test count), prints {"listed": N} once every program has compiled and listed,
-    and saves measured durations for the next run. A compile error exits before {"listed": N} is ever printed."""
+    and saves measured durations for the next run. When a carried-digests file is present, unchanged complete programs are neither
+    built nor run (still listed and counted in {"listed": N}), and unchanged individual tests inside built programs are not run.
+    A compile error exits before {"listed": N} is ever printed."""
     t_start = time.monotonic()
     here = os.path.abspath(".")
     packages = workspace_meta(top)
@@ -861,12 +965,57 @@ def list_and_run(top, half=None):
             say({"listed": 0})
             return 0
     digests = Digests(top, packages)
+    carried_tests, complete_programs, complete_crates = load_carried(resolve_carried_path(carried_path))
+    selectors = target_selectors(packages)
+    folder_by_crate = {os.path.basename(os.path.dirname(p["manifest_path"])): os.path.dirname(p["manifest_path"]) for p in packages}
+    selected_cts = [ct for ct, (pkg, _) in selectors.items() if only is None or pkg in only]
+
+    carried_by_ct = {}
+    carried_by_crate = {}
+    for (crate, target, name), dig in carried_tests.items():
+        carried_by_ct.setdefault((crate, target), []).append((name, dig))
+        carried_by_crate.setdefault(crate, []).append((target, name, dig))
+
+    skipped_cts = set()
+    targets_to_build = selected_cts
+    if carried_tests:
+        crates_needing_match = {crate for crate, target in selected_cts if (crate, target) not in carried_by_ct}
+        crate_all_carried_match = set()
+        for crate in complete_crates:
+            if crate not in crates_needing_match:
+                continue
+            folder = folder_by_crate.get(crate)
+            if folder is None or folder not in digests.crates:
+                continue
+            entries = carried_by_crate.get(crate, ())
+            if entries and not any(digests.over(folder, dig) for _, _, dig in entries) and all(digests.said(folder, target, name, dig) == dig for target, name, dig in entries):
+                crate_all_carried_match.add(crate)
+        targets_to_build = []
+        for ct in selected_cts:
+            crate, target = ct
+            folder = folder_by_crate[crate]
+            entries = carried_by_ct.get(ct)
+            if entries is not None:
+                if (
+                    ct in complete_programs
+                    and len(entries) == complete_programs[ct]
+                    and not any(digests.over(folder, dig) for _, dig in entries)
+                    and all(digests.said(folder, target, name, dig) == dig for name, dig in entries)
+                ):
+                    skipped_cts.add(ct)
+                    continue
+            elif crate in crate_all_carried_match:
+                skipped_cts.add(ct)
+                continue
+            targets_to_build.append(ct)
+
     durations = load_durations(top)
     measured = {}
     timings = []
     measured_lock = threading.Lock()
     marked = {}
     total = 0
+    skipped_tests = 0
     cores = available_cores()
     _, base_threads = bulk_parallelism(max(1, len(packages) * 2), cores=cores)
     # Fewer concurrent binaries (<=4) with full core width post-build; throttled while cargo compiles/links so
@@ -880,10 +1029,10 @@ def list_and_run(top, half=None):
         say({"test": [crate, target, name], "passed": passed, "reads": digests.of(folder, target, name), "core_ms": ms, **more})
 
     def run_tests(task):
-        crate, target, folder, program, bins, tests, est = task
+        crate, target, folder, program, bins, tests, est, is_whole = task
         # A program keeps its threads to its end, also long after the build: a heavy one gets its width at once. The build
         # is spared by build_jobs.
-        t_threads = target_threads(build_threads if is_building.is_set() else base_threads, cores, len(tests), est)
+        t_threads = target_threads(build_threads if is_building.is_set() else base_threads, cores, len(tests), est, target=(crate, target))
         t0 = time.monotonic()
         said, batch_ms = ask_timed(program, folder, tests, program_limit(durations, crate, target), test_threads=t_threads, bins=bins)
         if said is None:
@@ -895,46 +1044,88 @@ def list_and_run(top, half=None):
         t1 = time.monotonic()
         wall_ms = max(1, int(round((t1 - t0) * 1000)))
         with measured_lock:
-            measured[f"{crate}/{target}"] = wall_ms
+            if is_whole:
+                measured[f"{crate}/{target}"] = wall_ms
             timings.append((f"{crate}/{target}", t0 - t_start, t1 - t_start, t1 - t0, t_threads, len(tests)))
         tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
 
+    # Emit listing rows for completely carried targets without building them.
+    for ct in sorted(skipped_cts):
+        crate, target = ct
+        entries = carried_by_ct.get(ct)
+        if not entries:
+            continue
+        folder = folder_by_crate[crate]
+        if folder not in marked:
+            marked[folder] = dangers(folder)
+        for name, dig in entries:
+            path = name.split("::")
+            danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
+            say({"test": [crate, target, name], "danger": danger, "reads": dig})
+            total += 1
+            skipped_tests += 1
+
+    def iter_built():
+        if not targets_to_build:
+            return
+        if not skipped_cts:
+            yield from programs(top, only, packages=packages)
+            return
+        for build_pkgs, build_flags in plan_builds(targets_to_build, selectors):
+            yield from programs(top, build_pkgs, build_flags, packages=packages)
+
     t_built = t_start
+    seen_bin = set()
     with SideBySide(jobs, run_tests, active_limit=build_jobs) as pool:
-        for folder, target, program, bins in programs(top, only, packages=packages):
+        for folder, target, program, bins in iter_built():
+            crate = os.path.basename(folder)
+            ct = (crate, target)
+            if ct in skipped_cts or (ct, program) in seen_bin:
+                continue
+            seen_bin.add((ct, program))
             if folder not in marked:
                 marked[folder] = dangers(folder)
             ignored = set(names(program, folder, "--ignored"))
             active = [name for name in names(program, folder) if name not in ignored]
-            crate = os.path.basename(folder)
+            to_run = []
             for name in active:
                 path = name.split("::")
                 danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
                 run = ["env", "CARGO_MANIFEST_DIR=" + folder, "CARGO_PKG_NAME=" + crate, program, "--exact", name]
-                say({"test": [crate, target, name], "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": digests.of(folder, target, name)})
+                dig = digests.said(folder, target, name, carried_tests.get((crate, target, name)))
+                say({"test": [crate, target, name], "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": dig})
                 total += 1
-            if active:
-                est = est_duration_ms(durations, crate, target, len(active))
-                pool.add((0, -est, -len(active)), (crate, target, folder, program, bins, active, est))
+                if carried_tests.get((crate, target, name)) == dig:
+                    skipped_tests += 1
+                else:
+                    to_run.append(name)
+            if to_run:
+                est = est_duration_ms(durations, crate, target, len(to_run))
+                pool.add((0, -est, -len(to_run)), (crate, target, folder, program, bins, to_run, est, len(to_run) == len(active)))
         t_built = time.monotonic()
         is_building.clear()
         pool.set_limit(jobs)
         # Every workspace test program compiled and printed its listing rows cleanly; emit the whole-listing marker now.
         say({"listed": total})
     t_end = time.monotonic()
-    save_durations(top, durations, measured)
-    if timings:
-        by_end = sorted(timings, key=lambda x: x[2])
-        last = by_end[-1]
-        prev_end = by_end[-2][2] if len(by_end) > 1 else (t_built - t_start)
-        tail_s = max(0.0, last[2] - max(prev_end, t_built - t_start))
-        top5 = ", ".join(f"{n}({w:.1f}s@{s:.0f}-{e:.0f}s,t={th},n={cnt})" for n, s, e, w, th, cnt in sorted(timings, key=lambda x: -x[3])[:5])
+    if measured:
+        save_durations(top, durations, measured)
+    if timings or skipped_cts or skipped_tests:
+        if timings:
+            by_end = sorted(timings, key=lambda x: x[2])
+            last = by_end[-1]
+            prev_end = by_end[-2][2] if len(by_end) > 1 else (t_built - t_start)
+            tail_s = max(0.0, last[2] - max(prev_end, t_built - t_start))
+            top5 = ", ".join(f"{n}({w:.1f}s@{s:.0f}-{e:.0f}s,t={th},n={cnt})" for n, s, e, w, th, cnt in sorted(timings, key=lambda x: -x[3])[:5])
+            last_str = f"{last[0]}({last[3]:.1f}s,t={last[4]},n={last[5]})"
+        else:
+            tail_s, top5, last_str = 0.0, "", "none"
         with TELL_LOCK:
             sys.stderr.write(
                 f"land-tests-cargo: timing total={t_end - t_start:.1f}s compile_link={t_built - t_start:.1f}s "
                 f"after_build={t_end - t_built:.1f}s own_crates={'past_cache' if 'RUSTC_WRAPPER' in BUILD else 'cached'} tail_solo={tail_s:.1f}s "
-                f"last={last[0]}({last[3]:.1f}s,t={last[4]},n={last[5]}) jobs={jobs} threads={base_threads} "
-                f"durations_hit={len(durations)} top5=[{top5}]\n"
+                f"last={last_str} jobs={jobs} threads={base_threads} "
+                f"durations_hit={len(durations)} carried_targets={len(skipped_cts)} carried_tests={skipped_tests} top5=[{top5}]\n"
             )
             sys.stderr.flush()
     return 0 if not pool.broke else 3
@@ -962,7 +1153,7 @@ SOURCE_RUST_LEGACY = (
 )
 
 
-def list_and_run_source(top):
+def list_and_run_source(top, carried_path=None):
     """Builds ONLY the Class A source-reading Rust leaf target (or legacy targets on older commits), lists and runs
     their matching tests as each binary links, and prints {"listed": N} once all source targets have compiled and
     listed cleanly. Never invokes checks/ -tree-readers."""
@@ -977,7 +1168,8 @@ def list_and_run_source(top):
     if not by_ct:
         say({"listed": 0})
         return 0
-    wanted_folders = {os.path.dirname(p["manifest_path"]) for p in packages if os.path.basename(os.path.dirname(p["manifest_path"])) in {c for c, _ in by_ct}}
+    folder_by_crate = {os.path.basename(os.path.dirname(p["manifest_path"])): os.path.dirname(p["manifest_path"]) for p in packages}
+    wanted_folders = {folder_by_crate[c] for c, _ in by_ct if c in folder_by_crate}
     crate_reads = reads(top, packages, only_folders=wanted_folders)
     tree = subprocess.run(["git", "rev-parse", "HEAD^{tree}"], cwd=top, stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
 
@@ -988,10 +1180,37 @@ def list_and_run_source(top):
                 return hashlib.sha256((crate_dig + tree).encode()).hexdigest() if reads_tree else crate_dig
         return crate_dig
 
+    carried_tests, complete_programs, _ = load_carried(resolve_carried_path(carried_path))
+    carried_by_ct = {}
+    for (crate, target, name), dig in carried_tests.items():
+        if (crate, target) in by_ct:
+            carried_by_ct.setdefault((crate, target), []).append((name, dig))
+
+    skipped_cts = set()
+    to_build = list(by_ct)
+    if carried_tests:
+        to_build = []
+        for ct in by_ct:
+            crate, target = ct
+            folder = folder_by_crate[crate]
+            prefixes = tuple(p for p, _ in by_ct[ct])
+            entries = carried_by_ct.get(ct)
+            if (
+                entries is not None
+                and ct in complete_programs
+                and len(entries) == complete_programs[ct]
+                and all(source_digest(folder, crate, target, name) == dig for name, dig in entries)
+            ):
+                matching = [(name, dig) for name, dig in entries if name.startswith(prefixes)]
+                skipped_cts.add(ct)
+                carried_by_ct[ct] = matching
+                continue
+            to_build.append(ct)
+
     durations = load_durations(top)
     marked = {}
     total = 0
-    jobs, threads = bulk_parallelism(len(by_ct))
+    jobs, threads = bulk_parallelism(max(1, len(by_ct)))
 
     def tell_row(folder, crate, target, name, passed, ms, **more):
         say({"test": [crate, target, name], "passed": passed, "reads": source_digest(folder, crate, target, name), "core_ms": ms, **more})
@@ -1004,13 +1223,24 @@ def list_and_run_source(top):
             return
         tell_all(program, folder, tests, said, batch_ms, bins, functools.partial(tell_row, folder, crate, target))
 
+    for ct in sorted(skipped_cts):
+        crate, target = ct
+        folder = folder_by_crate[crate]
+        if folder not in marked:
+            marked[folder] = dangers(folder)
+        for name, dig in carried_by_ct.get(ct, ()):
+            path = name.split("::")
+            danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
+            say({"test": [crate, target, name], "danger": danger, "reads": dig})
+            total += 1
+
     seen_bin = set()
     with SideBySide(jobs, run_tests) as pool:
-        for only, flags in plan_builds(list(by_ct), selectors):
+        for only, flags in plan_builds(to_build, selectors) if to_build else ():
             for folder, target, program, bins in programs(top, only, flags, packages):
                 crate = os.path.basename(folder)
                 ct = (crate, target)
-                if ct not in by_ct or (ct, program) in seen_bin:
+                if ct not in by_ct or ct in skipped_cts or (ct, program) in seen_bin:
                     continue
                 seen_bin.add((ct, program))
                 if folder not in marked:
@@ -1018,15 +1248,19 @@ def list_and_run_source(top):
                 ignored = set(names(program, folder, "--ignored"))
                 prefixes = tuple(p for p, _ in by_ct[ct])
                 active = [name for name in names(program, folder) if name not in ignored and name.startswith(prefixes)]
+                to_run = []
                 for name in active:
                     path = name.split("::")
                     danger = any(fn == path[-1] and (stem in path or stem in ("lib", "main", target)) for stem, fn in marked[folder])
                     run = ["env", "CARGO_MANIFEST_DIR=" + folder, "CARGO_PKG_NAME=" + crate, program, "--exact", name]
-                    say({"test": [crate, target, name], "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": source_digest(folder, crate, target, name)})
+                    dig = source_digest(folder, crate, target, name)
+                    say({"test": [crate, target, name], "run": run, "cwd": os.path.relpath(folder, here), "danger": danger, "reads": dig})
                     total += 1
-                if active:
-                    est = est_duration_ms(durations, crate, target, len(active))
-                    pool.add((0, -est, -len(active)), (crate, target, folder, program, bins, active))
+                    if carried_tests.get((crate, target, name)) != dig:
+                        to_run.append(name)
+                if to_run:
+                    est = est_duration_ms(durations, crate, target, len(to_run))
+                    pool.add((0, -est, -len(to_run)), (crate, target, folder, program, bins, to_run))
         say({"listed": total})
     return 0 if not pool.broke else 3
 
@@ -1035,18 +1269,20 @@ def main():
     here = os.path.abspath(".")
     args = sys.argv[1:]
     top = os.path.abspath(args.pop(0) if args and not args[0].startswith("--") else ".")
-    # Two comparisons of one or two builds each did not settle which way is faster (at most 20 s, then 23 to 56), so the rounds
-    # themselves do: every other minute goes past the cache, and the timing line says which. The slower way goes then.
-    if args[:1] == ["--all"] and int(time.time()) // 60 % 2:
+    args, carried_path = extract_carried_flag(args)
+    # Measured in 31 builds of main, middle time of the build: the small half is quicker through the cache (102 s
+    # against 153 on one box, the same on another). The other half takes 129 s either way on the fastest box, but on a
+    # slow one 248 to 303 s through the cache and 163 s past it.
+    if args == ["--all", "--half", "rest"]:
         BUILD.update(own_past_the_cache())
     if args[:1] == ["--run"]:
         return run_some(top, int(args[1]), args[2])
     if args == ["--all"]:
-        return list_and_run(top)
+        return list_and_run(top, carried_path=carried_path)
     if args[:2] == ["--all", "--half"] and args[2:] in (["low"], ["rest"]):
-        return list_and_run(top, args[2])
+        return list_and_run(top, args[2], carried_path=carried_path)
     if args == ["--source"]:
-        return list_and_run_source(top)
+        return list_and_run_source(top, carried_path=carried_path)
     if args:
         print(f"land-tests-cargo: unknown words {' '.join(args)}; this commit's script lists nothing for them", file=sys.stderr)
         return 2

@@ -7,39 +7,34 @@
 //! and every standing skill from `skills.front` that is not already restored in `invoked_skills`, together with
 //! how to reload it.
 
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use fleetd_infra::crypto::sha256;
+use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::heap::Reading;
 use serde_json::Value;
 
 const SKILLS_FRONT_KEY: &str = "skills.front";
 const SKILLS_HUB_DIR: &str = "skills-hub";
-/// Bounded tail read through `crate::transcript_tail` (progressive 1 MiB -> 4 MiB -> 16 MiB expansion stops
-/// once two compaction boundaries fit, avoiding 16 MiB reads on every SessionStart(compact)).
+/// Non-overlapping backward chunk size (1 MiB) up to `MAX_SCAN_BYTES` (16 MiB), stopping once two
+/// compaction boundaries fit and reusing any warm `transcript_tail` suffix without inserting 16 MiB into TailCache.
 const INITIAL_SCAN_BYTES: u64 = 1024 * 1024;
-const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 /// Hard byte cap on the emitted one-line skills pointer so it never crowds owner words.
 const MAX_LINE_BYTES: usize = 600;
 const MAX_SKILLS_PER_LIST: usize = 24;
 
-fn progressive_windows(max_bytes: u64) -> Vec<u64> {
-    if max_bytes == 0 {
-        return Vec::new();
-    }
-    let mut windows = Vec::with_capacity(4);
-    let mut step = INITIAL_SCAN_BYTES.min(max_bytes);
-    loop {
-        if windows.last().copied() != Some(step) {
-            windows.push(step);
-        }
-        if step >= max_bytes {
-            break;
-        }
-        step = step.saturating_mul(4).min(max_bytes);
-    }
-    windows
-}
+/// Maximum single-line carry preserved across chunk boundaries during backward scanning.
+const MAX_LINE_CARRY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum cached transcripts per family in [`SKILL_SCAN_CACHE`].
+const SKILL_SCAN_CACHE_CAP: usize = 64;
+/// Bytes hashed before `complete_end` (plus head 64 B) to prove append-only growth without rewriting.
+const SKILL_PROBE_BYTES: usize = 4096;
+const SKILL_HEAD_PROBE_BYTES: usize = 64;
 
 fn valid_skill_name(name: &str) -> bool {
     !name.is_empty()
@@ -83,15 +78,168 @@ pub(crate) fn standing_skills(global_dir: &Path, settings: &BTreeMap<String, Val
     out
 }
 
-fn tail_lines(tail: &crate::transcript_tail::TailRead) -> &[u8] {
-    let raw = tail.as_slice();
-    if !tail.truncated {
-        return raw;
-    }
+fn drop_leading_partial_line_offset(raw: &[u8]) -> (usize, &[u8]) {
     match raw.iter().position(|&b| b == b'\n') {
-        Some(pos) => &raw[pos + 1..],
-        None => &[],
+        Some(pos) => (pos + 1, &raw[pos + 1..]),
+        None => (raw.len(), &[]),
     }
+}
+
+/// Stream `[file_len - scan_bytes .. file_len)` backwards in non-overlapping `INITIAL_SCAN_BYTES` chunks
+/// (reusing any already-warm `transcript_tail` suffix with 0 B extra read and never inserting multi-MiB
+/// buffers into `TailCache`). `on_chunk` receives `(chunk_file_start, slice)` for each chunk's complete lines
+/// in forward order and returns `true` once enough boundaries have been seen to stop early.
+/// Returns `Some((lowest_scanned_offset, file_size, complete_end, trailing_partial))` on success.
+fn scan_tail_chunks_backward(
+    path: &Path,
+    settings: &BTreeMap<String, Value>,
+    scan_bytes: u64,
+    preopened: Option<(fs::File, u64)>,
+    mut on_chunk: impl FnMut(u64, &[u8]) -> bool,
+) -> Option<(u64, u64, u64, Vec<u8>)> {
+    if scan_bytes == 0 {
+        return None;
+    }
+    let (mut file, pre_size) = match preopened {
+        Some((fh, sz)) => (Some(fh), Some(sz)),
+        None => (None, None),
+    };
+    let mut carry: Vec<u8> = Vec::new();
+    let mut complete_end: Option<u64> = None;
+    let mut trailing_partial: Vec<u8> = Vec::new();
+    let mut record_eof = |chunk_start: u64, slice: &[u8]| {
+        if complete_end.is_some() {
+            return;
+        }
+        match slice.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => {
+                complete_end = Some(chunk_start + pos as u64 + 1);
+                let tail = &slice[pos + 1..];
+                if tail.len() <= MAX_LINE_CARRY_BYTES {
+                    trailing_partial = tail.to_vec();
+                }
+            }
+            None => {
+                complete_end = Some(chunk_start);
+                if slice.len() <= MAX_LINE_CARRY_BYTES {
+                    trailing_partial = slice.to_vec();
+                }
+            }
+        }
+    };
+
+    let (mut cursor, win_start, file_size) = if let Some(tail) = crate::transcript_tail::read_warm_suffix(path, settings) {
+        let size = tail.size;
+        let win_start = size.saturating_sub(scan_bytes);
+        let raw = tail.as_slice();
+        if tail.file_start <= win_start {
+            let offset = (win_start - tail.file_start) as usize;
+            let (drop_off, slice) = if win_start > 0 {
+                drop_leading_partial_line_offset(&raw[offset..])
+            } else {
+                (0, &raw[offset..])
+            };
+            let chunk_start = win_start + drop_off as u64;
+            record_eof(chunk_start, slice);
+            let _ = on_chunk(chunk_start, slice);
+            return Some((win_start, size, complete_end.unwrap_or(win_start), trailing_partial));
+        }
+        if let Some(nl) = raw.iter().position(|&b| b == b'\n') {
+            let chunk_start = tail.file_start + nl as u64 + 1;
+            let slice = &raw[nl + 1..];
+            record_eof(chunk_start, slice);
+            if on_chunk(chunk_start, slice) {
+                return Some((chunk_start, size, complete_end.unwrap_or(chunk_start), trailing_partial));
+            }
+            if nl <= MAX_LINE_CARRY_BYTES {
+                carry.extend_from_slice(&raw[..nl]);
+            }
+        } else if raw.len() <= MAX_LINE_CARRY_BYTES {
+            carry.extend_from_slice(raw);
+        }
+        (tail.file_start, win_start, size)
+    } else {
+        let size = if let Some(sz) = pre_size {
+            sz
+        } else {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
+            let fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true).ok()?;
+            let meta = fh.metadata().ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let sz = meta.len();
+            file = Some(fh);
+            sz
+        };
+        (size, size.saturating_sub(scan_bytes), size)
+    };
+
+    let mut lowest_start = cursor;
+    while cursor > win_start {
+        if file.is_none() {
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
+            let fh = fleetd_infra::fs::open_no_follow(path, &mut opts, true).ok()?;
+            let meta = fh.metadata().ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            file = Some(fh);
+        }
+        let fh = file.as_mut().expect("opened above");
+        let next = cursor.saturating_sub(INITIAL_SCAN_BYTES).max(win_start);
+        let want = (cursor - next) as usize;
+        if fh.seek(SeekFrom::Start(next)).is_err() {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(want.saturating_add(carry.len()));
+        if fh.take(want as u64).read_to_end(&mut buf).is_err() {
+            return None;
+        }
+        if !carry.is_empty() {
+            buf.extend_from_slice(&carry);
+            carry.clear();
+        }
+        let done = if next > win_start {
+            match buf.iter().position(|&b| b == b'\n') {
+                Some(nl) => {
+                    if nl <= MAX_LINE_CARRY_BYTES {
+                        carry.extend_from_slice(&buf[..nl]);
+                    }
+                    let chunk_start = next + nl as u64 + 1;
+                    let slice = &buf[nl + 1..];
+                    record_eof(chunk_start, slice);
+                    lowest_start = chunk_start;
+                    on_chunk(chunk_start, slice)
+                }
+                None => {
+                    if buf.len() <= MAX_LINE_CARRY_BYTES {
+                        carry = buf;
+                    }
+                    false
+                }
+            }
+        } else {
+            let (drop_off, slice) = if win_start > 0 {
+                drop_leading_partial_line_offset(&buf)
+            } else {
+                (0, buf.as_slice())
+            };
+            let chunk_start = win_start + drop_off as u64;
+            record_eof(chunk_start, slice);
+            lowest_start = win_start;
+            on_chunk(chunk_start, slice)
+        };
+        cursor = next;
+        if done {
+            break;
+        }
+    }
+    Some((lowest_start, file_size, complete_end.unwrap_or(file_size), trailing_partial))
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -262,6 +410,426 @@ pub(crate) fn extract_owner_named_from_manifest(
     extract_owner_named_skills(global_dir, &words)
 }
 
+#[derive(Clone)]
+pub(super) enum ClaudeSkillEvent {
+    Boundary,
+    Restored(String),
+    Used(String),
+}
+
+#[derive(Clone)]
+enum AgySkillEvent {
+    Checkpoint(Option<i64>),
+    Used(String),
+}
+
+#[derive(Clone)]
+struct CachedScan<E> {
+    tick: u64,
+    stamp: FileStamp,
+    window_start: u64,
+    complete_end: u64,
+    probe: [u8; 32],
+    events: VecDeque<(u64, E)>,
+    trailing_partial: Vec<u8>,
+}
+
+impl<E> CachedScan<E> {
+    fn approx_bytes(&self, ev_bytes: impl Fn(&E) -> usize) -> usize {
+        let evs: usize = self.events.iter().map(|(_, e)| std::mem::size_of::<(u64, E)>() + ev_bytes(e)).sum();
+        std::mem::size_of::<Self>() + evs + self.trailing_partial.capacity()
+    }
+}
+
+#[derive(Default)]
+struct SkillScanCache {
+    tick: u64,
+    claude: HashMap<(PathBuf, PathBuf), CachedScan<ClaudeSkillEvent>>,
+    agy: HashMap<PathBuf, CachedScan<AgySkillEvent>>,
+}
+
+impl SkillScanCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn insert_claude(&mut self, key: (PathBuf, PathBuf), mut entry: CachedScan<ClaudeSkillEvent>) {
+        if !self.claude.contains_key(&key) && self.claude.len() >= SKILL_SCAN_CACHE_CAP {
+            if let Some(oldest) = self.claude.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                self.claude.remove(&oldest);
+            }
+        }
+        entry.tick = self.next_tick();
+        self.claude.insert(key, entry);
+    }
+
+    fn insert_agy(&mut self, key: PathBuf, mut entry: CachedScan<AgySkillEvent>) {
+        if !self.agy.contains_key(&key) && self.agy.len() >= SKILL_SCAN_CACHE_CAP {
+            if let Some(oldest) = self.agy.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                self.agy.remove(&oldest);
+            }
+        }
+        entry.tick = self.next_tick();
+        self.agy.insert(key, entry);
+    }
+}
+
+static SKILL_SCAN_CACHE: OnceLock<Mutex<SkillScanCache>> = OnceLock::new();
+
+fn skill_scan_cache() -> &'static Mutex<SkillScanCache> {
+    SKILL_SCAN_CACHE.get_or_init(Default::default)
+}
+
+pub(super) fn census() -> Reading {
+    let base = Reading::new(
+        "hooks.powercompact.skills_scan",
+        "powercompact/skills.rs:SKILL_SCAN_CACHE",
+        "SKILL_SCAN_CACHE_CAP (64 per family) incremental transcript skill-event cursors",
+    )
+    .bound(SKILL_SCAN_CACHE_CAP * 2);
+    match SKILL_SCAN_CACHE.get() {
+        None => base.entries(0).bytes(0),
+        Some(cache) => base.read(cache, |r, c| {
+            let claude_b: usize = c
+                .claude
+                .iter()
+                .map(|((p, g), e)| {
+                    p.as_os_str().len()
+                        + g.as_os_str().len()
+                        + e.approx_bytes(|ev| match ev {
+                            ClaudeSkillEvent::Boundary => 0,
+                            ClaudeSkillEvent::Restored(s) | ClaudeSkillEvent::Used(s) => s.capacity(),
+                        })
+                })
+                .sum();
+            let agy_b: usize = c
+                .agy
+                .iter()
+                .map(|(p, e)| {
+                    p.as_os_str().len()
+                        + e.approx_bytes(|ev| match ev {
+                            AgySkillEvent::Checkpoint(_) => 0,
+                            AgySkillEvent::Used(s) => s.capacity(),
+                        })
+                })
+                .sum();
+            r.entries(c.claude.len() + c.agy.len()).bytes((claude_b + agy_b) as u64)
+        }),
+    }
+}
+
+fn read_skill_probe(fh: &mut fs::File, complete_end: u64) -> Option<[u8; 32]> {
+    let mut head = [0u8; SKILL_HEAD_PROBE_BYTES];
+    let hlen = (complete_end as usize).min(SKILL_HEAD_PROBE_BYTES);
+    if hlen > 0 {
+        fh.seek(SeekFrom::Start(0)).ok()?;
+        fh.read_exact(&mut head[..hlen]).ok()?;
+    }
+    let tail_start = complete_end.saturating_sub(SKILL_PROBE_BYTES as u64);
+    let tlen = (complete_end - tail_start) as usize;
+    let mut tail = vec![0u8; tlen];
+    if tlen > 0 {
+        fh.seek(SeekFrom::Start(tail_start)).ok()?;
+        fh.read_exact(&mut tail).ok()?;
+    }
+    Some(sha256(&[&complete_end.to_le_bytes(), &head[..hlen], &tail]))
+}
+
+fn parse_claude_line(line: &[u8], global_dir: &Path, out: &mut Vec<ClaudeSkillEvent>) {
+    if line.is_empty() {
+        return;
+    }
+    let interesting = contains_bytes(line, b"compact_boundary")
+        || contains_bytes(line, b"invoked_skills")
+        || contains_bytes(line, b"\"Skill\"")
+        || contains_bytes(line, b"SKILL.md")
+        || contains_bytes(line, b"<command-name>");
+    if !interesting {
+        return;
+    }
+    let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
+    if rtype == "system" && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
+        out.push(ClaudeSkillEvent::Boundary);
+        return;
+    }
+    if rtype == "attachment" {
+        let Some(att) = rec.get("attachment").and_then(Value::as_object) else {
+            return;
+        };
+        if att.get("type").and_then(Value::as_str) == Some("invoked_skills") {
+            if let Some(skills) = att.get("skills").and_then(Value::as_array) {
+                for s in skills {
+                    let name = s
+                        .as_object()
+                        .and_then(|o| o.get("name"))
+                        .and_then(Value::as_str)
+                        .or_else(|| s.as_str())
+                        .map(str::trim);
+                    if let Some(name) = name.filter(|n| valid_skill_name(n)) {
+                        out.push(ClaudeSkillEvent::Restored(name.to_string()));
+                        out.push(ClaudeSkillEvent::Used(name.to_string()));
+                    }
+                }
+            }
+            if let Some(reloaded) = att.get("reloadTexts").and_then(Value::as_array) {
+                for s in reloaded {
+                    let Some(obj) = s.as_object() else { continue };
+                    let name = obj.get("name").and_then(Value::as_str).map(str::trim);
+                    let has_body = obj.get("content").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty());
+                    if let Some(name) = name.filter(|n| valid_skill_name(n)) {
+                        if has_body {
+                            out.push(ClaudeSkillEvent::Restored(name.to_string()));
+                        }
+                        out.push(ClaudeSkillEvent::Used(name.to_string()));
+                    }
+                }
+            }
+            if let Some(to_reload) = att.get("skillsToReload").and_then(Value::as_array) {
+                for s in to_reload {
+                    if let Some(name) = s.as_str().map(str::trim).filter(|n| valid_skill_name(n)) {
+                        out.push(ClaudeSkillEvent::Used(name.to_string()));
+                    }
+                }
+            }
+        }
+        return;
+    }
+    let Some(content) = rec.get("message").and_then(|m| m.get("content")) else {
+        return;
+    };
+    if let Some(blocks) = content.as_array() {
+        for blk in blocks {
+            if blk.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let tname = blk.get("name").and_then(Value::as_str).unwrap_or("");
+            let Some(input) = blk.get("input").and_then(Value::as_object) else {
+                continue;
+            };
+            if tname == "Skill" {
+                let sk = input
+                    .get("skill")
+                    .or_else(|| input.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if let Some(sk) = sk.filter(|n| valid_skill_name(n)) {
+                    out.push(ClaudeSkillEvent::Used(sk.to_string()));
+                }
+            } else if matches!(tname, "Read" | "read_file") {
+                let fp = input
+                    .get("file_path")
+                    .or_else(|| input.get("Path"))
+                    .and_then(Value::as_str);
+                if let Some(sk) = fp.and_then(skill_name_from_path) {
+                    out.push(ClaudeSkillEvent::Used(sk.to_string()));
+                }
+            }
+        }
+    } else if let Some(text) = content.as_str() {
+        if text.contains("<command-name>") {
+            let mut cmds = Vec::new();
+            extract_command_names(text, global_dir, &mut cmds);
+            for name in cmds {
+                out.push(ClaudeSkillEvent::Used(name));
+            }
+        }
+    }
+}
+
+fn parse_agy_line(line: &[u8], out: &mut Vec<AgySkillEvent>) {
+    if line.is_empty()
+        || (!contains_bytes(line, b"CHECKPOINT")
+            && !contains_bytes(line, b"SKILL.md")
+            && !contains_bytes(line, b"\"Skill\"")
+            && !contains_bytes(line, b"\"skill\""))
+    {
+        return;
+    }
+    let Ok(rec) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
+    if rtype == "CHECKPOINT" {
+        let step = rec.get("step_index").and_then(Value::as_i64);
+        out.push(AgySkillEvent::Checkpoint(step));
+        return;
+    }
+    if rtype == "PLANNER_RESPONSE" {
+        let mut found = Vec::new();
+        extract_agy_tool_call_skills(&rec, &mut found);
+        for sk in found {
+            out.push(AgySkillEvent::Used(sk));
+        }
+    }
+}
+
+fn parse_complete_lines_at<E>(
+    buf: &[u8],
+    base_offset: u64,
+    mut parse_line: impl FnMut(&[u8], &mut Vec<E>),
+    out: &mut VecDeque<(u64, E)>,
+) -> (u64, Vec<u8>) {
+    let mut pos = 0usize;
+    let mut tmp = Vec::new();
+    while let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') {
+        let line_end = pos + rel_nl;
+        tmp.clear();
+        parse_line(&buf[pos..line_end], &mut tmp);
+        let line_off = base_offset + pos as u64;
+        for ev in tmp.drain(..) {
+            out.push_back((line_off, ev));
+        }
+        pos = line_end + 1;
+    }
+    let complete_end = base_offset + pos as u64;
+    let trailing = if buf.len() - pos <= MAX_LINE_CARRY_BYTES {
+        buf[pos..].to_vec()
+    } else {
+        Vec::new()
+    };
+    (complete_end, trailing)
+}
+
+fn read_append_delta(
+    path: &Path,
+    settings: &BTreeMap<String, Value>,
+    fh: &mut fs::File,
+    fstamp: FileStamp,
+    from: u64,
+) -> Option<Vec<u8>> {
+    if let Some(tail) = crate::transcript_tail::read_warm_suffix(path, settings) {
+        if (tail.dev, tail.ino) == (fstamp.dev, fstamp.ino) && tail.size == fstamp.len && tail.file_start <= from {
+            let off = (from - tail.file_start) as usize;
+            return Some(tail.as_slice()[off..].to_vec());
+        }
+    }
+    fh.seek(SeekFrom::Start(from)).ok()?;
+    let want = (fstamp.len - from) as usize;
+    let mut delta = Vec::with_capacity(want);
+    fh.take(fstamp.len - from).read_to_end(&mut delta).ok()?;
+    Some(delta)
+}
+
+fn materialize_claude(
+    events: &VecDeque<(u64, ClaudeSkillEvent)>,
+    trailing_partial: &[u8],
+    complete_end: u64,
+    win_start: u64,
+    global_dir: &Path,
+) -> (Vec<String>, HashSet<String>) {
+    let mut prev_span: Vec<String> = Vec::new();
+    let mut cur_span: Vec<String> = Vec::new();
+    let mut cur_restored: HashSet<String> = HashSet::new();
+    let mut boundary_count = 0usize;
+    let mut apply = |ev: &ClaudeSkillEvent| match ev {
+        ClaudeSkillEvent::Boundary => {
+            prev_span = std::mem::take(&mut cur_span);
+            cur_restored.clear();
+            boundary_count += 1;
+        }
+        ClaudeSkillEvent::Restored(name) => {
+            cur_restored.insert(name.clone());
+        }
+        ClaudeSkillEvent::Used(name) => {
+            push_unique(&mut cur_span, name);
+        }
+    };
+    for (off, ev) in events {
+        if win_start == 0 || *off > win_start {
+            apply(ev);
+        }
+    }
+    if !trailing_partial.is_empty() && (win_start == 0 || complete_end > win_start) {
+        let mut eof_evs = Vec::new();
+        parse_claude_line(trailing_partial, global_dir, &mut eof_evs);
+        for ev in &eof_evs {
+            apply(ev);
+        }
+    }
+    if boundary_count > 0 {
+        (prev_span, cur_restored)
+    } else {
+        (cur_span, HashSet::new())
+    }
+}
+
+fn claude_covers(entry: &CachedScan<ClaudeSkillEvent>, win_start: u64) -> bool {
+    if entry.window_start <= win_start {
+        return true;
+    }
+    entry
+        .events
+        .iter()
+        .filter(|(off, ev)| (win_start == 0 || *off > win_start) && matches!(ev, ClaudeSkillEvent::Boundary))
+        .count()
+        >= 2
+}
+
+pub(super) fn has_claude_cache_entry(path: &Path, global_dir: &Path, stamp: FileStamp, win_start: u64) -> bool {
+    let key = (path.to_path_buf(), global_dir.to_path_buf());
+    skill_scan_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .claude
+        .get(&key)
+        .is_some_and(|e| e.stamp == stamp && claude_covers(e, win_start))
+}
+
+pub(super) fn push_claude_skill_line(
+    line: &[u8],
+    line_start: u64,
+    has_nl: bool,
+    global_dir: &Path,
+    events: &mut VecDeque<(u64, ClaudeSkillEvent)>,
+    trailing: &mut Vec<u8>,
+) {
+    if has_nl {
+        let stripped = line.strip_suffix(b"\n").unwrap_or(line);
+        let mut tmp = Vec::new();
+        parse_claude_line(stripped, global_dir, &mut tmp);
+        for ev in tmp {
+            events.push_back((line_start, ev));
+        }
+    } else if line.len() <= MAX_LINE_CARRY_BYTES {
+        *trailing = line.to_vec();
+    }
+}
+
+/// Seed `SKILL_SCAN_CACHE` from another full-window transcript scan (e.g. PreCompact `sync_transcript_withdrawals`)
+/// so the subsequent `SessionStart(compact)` `compaction-block` hits incremental append-delta instead of re-reading 16 MiB.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seed_claude_cache(
+    path: &Path,
+    global_dir: &Path,
+    fh: &mut fs::File,
+    stamp: FileStamp,
+    window_start: u64,
+    complete_end: u64,
+    events: VecDeque<(u64, ClaudeSkillEvent)>,
+    trailing_partial: Vec<u8>,
+) {
+    let Some(probe) = read_skill_probe(fh, complete_end) else {
+        return;
+    };
+    let key = (path.to_path_buf(), global_dir.to_path_buf());
+    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(
+        key,
+        CachedScan {
+            tick: 0,
+            stamp,
+            window_start,
+            complete_end,
+            probe,
+            events,
+            trailing_partial,
+        },
+    );
+}
+
 pub(crate) fn scan_claude_transcript(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -272,131 +840,230 @@ pub(crate) fn scan_claude_transcript(
         return (Vec::new(), HashSet::new());
     }
     let path = Path::new(transcript);
-    for win in progressive_windows(scan_bytes) {
-        let Ok(tail) = crate::transcript_tail::read_tail(path, win, settings) else {
+    let key = (path.to_path_buf(), global_dir.to_path_buf());
+
+    // Fast path 1: settled unchanged regular transcript -> 0 bytes read, 0 opens.
+    let smeta = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
             return (Vec::new(), HashSet::new());
-        };
-        let mut prev_span: Vec<String> = Vec::new();
-        let mut cur_span: Vec<String> = Vec::new();
-        let mut cur_restored: HashSet<String> = HashSet::new();
-        let mut boundary_count = 0usize;
-
-        for line in tail_lines(&tail).split(|&b| b == b'\n') {
-            if line.is_empty() {
-                continue;
-            }
-            let interesting = contains_bytes(line, b"compact_boundary")
-                || contains_bytes(line, b"invoked_skills")
-                || contains_bytes(line, b"\"Skill\"")
-                || contains_bytes(line, b"SKILL.md")
-                || contains_bytes(line, b"<command-name>");
-            if !interesting {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
-            if rtype == "system" && rec.get("subtype").and_then(Value::as_str) == Some("compact_boundary") {
-                prev_span = std::mem::take(&mut cur_span);
-                cur_restored.clear();
-                boundary_count += 1;
-                continue;
-            }
-            if rtype == "attachment" {
-                let Some(att) = rec.get("attachment").and_then(Value::as_object) else {
-                    continue;
-                };
-                if att.get("type").and_then(Value::as_str) == Some("invoked_skills") {
-                    if let Some(skills) = att.get("skills").and_then(Value::as_array) {
-                        for s in skills {
-                            let name = s
-                                .as_object()
-                                .and_then(|o| o.get("name"))
-                                .and_then(Value::as_str)
-                                .or_else(|| s.as_str())
-                                .map(str::trim);
-                            if let Some(name) = name.filter(|n| valid_skill_name(n)) {
-                                cur_restored.insert(name.to_string());
-                                push_unique(&mut cur_span, name);
-                            }
-                        }
-                    }
-                    if let Some(reloaded) = att.get("reloadTexts").and_then(Value::as_array) {
-                        for s in reloaded {
-                            let Some(obj) = s.as_object() else { continue };
-                            let name = obj.get("name").and_then(Value::as_str).map(str::trim);
-                            let has_body = obj.get("content").and_then(Value::as_str).is_some_and(|c| !c.trim().is_empty());
-                            if let Some(name) = name.filter(|n| valid_skill_name(n)) {
-                                if has_body {
-                                    cur_restored.insert(name.to_string());
-                                }
-                                push_unique(&mut cur_span, name);
-                            }
-                        }
-                    }
-                    if let Some(to_reload) = att.get("skillsToReload").and_then(Value::as_array) {
-                        for s in to_reload {
-                            if let Some(name) = s.as_str().map(str::trim).filter(|n| valid_skill_name(n)) {
-                                push_unique(&mut cur_span, name);
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-            let Some(content) = rec.get("message").and_then(|m| m.get("content")) else {
-                continue;
-            };
-            if let Some(blocks) = content.as_array() {
-                for blk in blocks {
-                    if blk.get("type").and_then(Value::as_str) != Some("tool_use") {
-                        continue;
-                    }
-                    let tname = blk.get("name").and_then(Value::as_str).unwrap_or("");
-                    let Some(input) = blk.get("input").and_then(Value::as_object) else {
-                        continue;
-                    };
-                    if tname == "Skill" {
-                        let sk = input
-                            .get("skill")
-                            .or_else(|| input.get("name"))
-                            .and_then(Value::as_str)
-                            .map(str::trim);
-                        if let Some(sk) = sk {
-                            push_unique(&mut cur_span, sk);
-                        }
-                    } else if matches!(tname, "Read" | "read_file") {
-                        let fp = input
-                            .get("file_path")
-                            .or_else(|| input.get("Path"))
-                            .and_then(Value::as_str);
-                        if let Some(sk) = fp.and_then(skill_name_from_path) {
-                            push_unique(&mut cur_span, sk);
-                        }
-                    }
-                }
-            } else if let Some(text) = content.as_str() {
-                if text.contains("<command-name>") {
-                    extract_command_names(text, global_dir, &mut cur_span);
-                }
-            }
         }
+    };
+    let sstamp = FileStamp::from_meta(&smeta);
+    let swin_start = sstamp.len.saturating_sub(scan_bytes);
+    let cached = {
+        let mut guard = skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        guard.claude.get_mut(&key).map(|e| {
+            e.tick = tick;
+            e.clone()
+        })
+    };
+    if let Some(entry) = cached.as_ref().filter(|e| sstamp.settled() && e.stamp == sstamp && claude_covers(e, swin_start)) {
+        return materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, swin_start, global_dir);
+    }
 
-        if !tail.truncated || boundary_count >= 2 || win >= scan_bytes {
-            return if boundary_count > 0 {
-                (prev_span, cur_restored)
-            } else {
-                (cur_span, HashSet::new())
-            };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
+    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
+        return (Vec::new(), HashSet::new());
+    };
+    let Ok(meta) = fh.metadata() else { return (Vec::new(), HashSet::new()) };
+    if !meta.file_type().is_file() {
+        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
+        return (Vec::new(), HashSet::new());
+    }
+    let fstamp = FileStamp::from_meta(&meta);
+    let fsize = fstamp.len;
+    let win_start = fsize.saturating_sub(scan_bytes);
+
+    if let Some(mut entry) = cached {
+        if entry.stamp == fstamp && claude_covers(&entry, win_start) {
+            if read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe) {
+                return materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, global_dir);
+            }
+        } else if entry.stamp.dev == fstamp.dev
+            && entry.stamp.ino == fstamp.ino
+            && fsize > entry.stamp.len
+            && entry.complete_end <= fsize
+            && fsize - entry.complete_end < scan_bytes
+            && read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe)
+        {
+            if let Some(delta) = read_append_delta(path, settings, &mut fh, fstamp, entry.complete_end) {
+                let (new_complete, new_trailing) =
+                    parse_complete_lines_at(&delta, entry.complete_end, |l, evs| parse_claude_line(l, global_dir, evs), &mut entry.events);
+                let keep_start = entry.window_start.max(fsize.saturating_sub(MAX_SCAN_BYTES));
+                if keep_start > 0 {
+                    while entry.events.front().is_some_and(|(off, _)| *off <= keep_start) {
+                        entry.events.pop_front();
+                    }
+                }
+                entry.window_start = keep_start;
+                entry.complete_end = new_complete;
+                entry.trailing_partial = new_trailing;
+                entry.stamp = fstamp;
+                if claude_covers(&entry, win_start) {
+                    if let Some(next_probe) = read_skill_probe(&mut fh, entry.complete_end) {
+                        entry.probe = next_probe;
+                        let out = materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, global_dir);
+                        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(key, entry);
+                        return out;
+                    }
+                }
+            }
         }
     }
-    (Vec::new(), HashSet::new())
+
+    // Cold miss / rewrite / widened window: progressive 1 MiB backward scan, then populate cache
+    // (and seed `condense::TRANSCRIPT_WITHDRAWAL_CACHE` when the full 16 MiB window was covered).
+    let mut chunks: Vec<Vec<(u64, ClaudeSkillEvent)>> = Vec::new();
+    let mut wd_chunks: Vec<Vec<super::condense::IndexedWithdrawalEvent>> = Vec::new();
+    let mut seen_boundaries = 0usize;
+    let scanned = scan_tail_chunks_backward(path, settings, scan_bytes, Some((fh, fsize)), |chunk_start, slice| {
+        let mut events = Vec::new();
+        let mut wd_events = Vec::new();
+        let mut pos = 0usize;
+        let mut tmp = Vec::new();
+        while pos < slice.len() {
+            let line_end = slice[pos..].iter().position(|&b| b == b'\n').map_or(slice.len(), |r| pos + r);
+            if line_end < slice.len() {
+                let raw_line = &slice[pos..line_end];
+                let line_off = chunk_start + pos as u64;
+                tmp.clear();
+                parse_claude_line(raw_line, global_dir, &mut tmp);
+                for ev in tmp.drain(..) {
+                    if matches!(ev, ClaudeSkillEvent::Boundary) {
+                        seen_boundaries += 1;
+                    }
+                    events.push((line_off, ev));
+                }
+                if let Some(wd) = super::condense::parse_withdrawal_line_indexed(raw_line, line_off) {
+                    wd_events.push(wd);
+                }
+            }
+            pos = if line_end < slice.len() { line_end + 1 } else { slice.len() };
+        }
+        chunks.push(events);
+        wd_chunks.push(wd_events);
+        seen_boundaries >= 2
+    });
+    let Some((lowest_start, scanned_size, complete_end, trailing_partial)) = scanned else {
+        return (Vec::new(), HashSet::new());
+    };
+    let mut events = VecDeque::new();
+    for ev in chunks.into_iter().rev().flatten() {
+        events.push_back(ev);
+    }
+    let out = materialize_claude(&events, &trailing_partial, complete_end, scanned_size.saturating_sub(scan_bytes), global_dir);
+    let mut opts2 = OpenOptions::new();
+    opts2.read(true);
+    // fail-open-allow: cache population only; scan already computed accurate output without failing open
+    if let Ok(mut pfh) = fleetd_infra::fs::open_no_follow(path, &mut opts2, true) {
+        if let Ok(pmeta) = pfh.metadata() {
+            let pstamp = FileStamp::from_meta(&pmeta);
+            if pmeta.file_type().is_file() && pstamp.len == scanned_size {
+                if lowest_start <= scanned_size.saturating_sub(super::condense::TRANSCRIPT_WITHDRAW_SCAN_BYTES) {
+                    let wd_all: Vec<super::condense::IndexedWithdrawalEvent> =
+                        wd_chunks.into_iter().rev().flatten().collect();
+                    let wd_eof = super::condense::parse_withdrawal_line_indexed(&trailing_partial, complete_end);
+                    super::condense::seed_transcript_withdrawal_cache(
+                        path,
+                        &mut pfh,
+                        pstamp,
+                        lowest_start,
+                        complete_end,
+                        wd_all,
+                        wd_eof,
+                    );
+                }
+                if let Some(probe) = read_skill_probe(&mut pfh, complete_end) {
+                    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(
+                        key,
+                        CachedScan {
+                            tick: 0,
+                            stamp: pstamp,
+                            window_start: lowest_start,
+                            complete_end,
+                            probe,
+                            events,
+                            trailing_partial,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
-/// Scan the tail of an Antigravity (`agy`) `transcript.jsonl` (reusing `crate::transcript_tail`) for skills read
-/// via `PLANNER_RESPONSE` `read_file` tool calls (`.../SKILL.md`) in the span immediately before `checkpoint_step`
-/// (ignoring `SYSTEM_MESSAGE`, `GENERIC` tool outputs, and `run_command` arguments).
+fn materialize_agy(
+    events: &VecDeque<(u64, AgySkillEvent)>,
+    trailing_partial: &[u8],
+    complete_end: u64,
+    win_start: u64,
+    checkpoint_step: i64,
+) -> Vec<String> {
+    let mut prev_span: Vec<String> = Vec::new();
+    let mut cur_span: Vec<String> = Vec::new();
+    let mut checkpoint_count = 0usize;
+    let mut hit_target = false;
+    let mut apply = |ev: &AgySkillEvent| -> bool {
+        match ev {
+            AgySkillEvent::Checkpoint(step) => {
+                prev_span = std::mem::take(&mut cur_span);
+                checkpoint_count += 1;
+                *step == Some(checkpoint_step)
+            }
+            AgySkillEvent::Used(name) => {
+                push_unique(&mut cur_span, name);
+                false
+            }
+        }
+    };
+    for (off, ev) in events {
+        if (win_start == 0 || *off > win_start) && apply(ev) {
+            hit_target = true;
+            break;
+        }
+    }
+    if !hit_target && !trailing_partial.is_empty() && (win_start == 0 || complete_end > win_start) {
+        let mut eof_evs = Vec::new();
+        parse_agy_line(trailing_partial, &mut eof_evs);
+        for ev in &eof_evs {
+            if apply(ev) {
+                hit_target = true;
+                break;
+            }
+        }
+    }
+    if hit_target || checkpoint_count > 0 {
+        prev_span
+    } else {
+        cur_span
+    }
+}
+
+fn agy_covers(entry: &CachedScan<AgySkillEvent>, win_start: u64, checkpoint_step: i64) -> bool {
+    if entry.window_start <= win_start {
+        return true;
+    }
+    entry
+        .events
+        .iter()
+        .filter(|(off, ev)| {
+            (win_start == 0 || *off > win_start)
+                && matches!(ev, AgySkillEvent::Checkpoint(s) if s.is_none_or(|v| v <= checkpoint_step))
+        })
+        .count()
+        >= 2
+}
+
+/// Scan the tail of an Antigravity (`agy`) `transcript.jsonl` incrementally (backed by `SKILL_SCAN_CACHE`,
+/// falling back to non-overlapping 1 MiB backward chunks reusing any warm `transcript_tail` suffix) for
+/// skills read via `PLANNER_RESPONSE` `read_file` tool calls (`.../SKILL.md`) before `checkpoint_step`.
 pub(crate) fn scan_agy_transcript(
     settings: &BTreeMap<String, Value>,
     transcript: &str,
@@ -407,51 +1074,141 @@ pub(crate) fn scan_agy_transcript(
         return Vec::new();
     }
     let path = Path::new(transcript);
-    for win in progressive_windows(scan_bytes) {
-        let Ok(tail) = crate::transcript_tail::read_tail(path, win, settings) else {
+    let key = path.to_path_buf();
+
+    let smeta = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
             return Vec::new();
-        };
-        let mut prev_span: Vec<String> = Vec::new();
-        let mut cur_span: Vec<String> = Vec::new();
-        let mut checkpoint_count = 0usize;
-        let mut hit_target = false;
-
-        for line in tail_lines(&tail).split(|&b| b == b'\n') {
-            if line.is_empty()
-                || (!contains_bytes(line, b"CHECKPOINT")
-                    && !contains_bytes(line, b"SKILL.md")
-                    && !contains_bytes(line, b"\"Skill\"")
-                    && !contains_bytes(line, b"\"skill\""))
-            {
-                continue;
-            }
-            let Ok(rec) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            let rtype = rec.get("type").and_then(Value::as_str).unwrap_or("");
-            if rtype == "CHECKPOINT" {
-                prev_span = std::mem::take(&mut cur_span);
-                checkpoint_count += 1;
-                if rec.get("step_index").and_then(Value::as_i64) == Some(checkpoint_step) {
-                    hit_target = true;
-                    break;
-                }
-                continue;
-            }
-            if rtype == "PLANNER_RESPONSE" {
-                extract_agy_tool_call_skills(&rec, &mut cur_span);
-            }
         }
+    };
+    let sstamp = FileStamp::from_meta(&smeta);
+    let swin_start = sstamp.len.saturating_sub(scan_bytes);
+    let cached = {
+        let mut guard = skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        guard.agy.get_mut(&key).map(|e| {
+            e.tick = tick;
+            e.clone()
+        })
+    };
+    if let Some(entry) = cached.as_ref().filter(|e| sstamp.settled() && e.stamp == sstamp && agy_covers(e, swin_start, checkpoint_step)) {
+        return materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, swin_start, checkpoint_step);
+    }
 
-        if !tail.truncated || checkpoint_count >= 2 || win >= scan_bytes {
-            return if hit_target || checkpoint_count > 0 {
-                prev_span
-            } else {
-                cur_span
-            };
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
+    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
+        return Vec::new();
+    };
+    let Ok(meta) = fh.metadata() else { return Vec::new() };
+    if !meta.file_type().is_file() {
+        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
+        return Vec::new();
+    }
+    let fstamp = FileStamp::from_meta(&meta);
+    let fsize = fstamp.len;
+    let win_start = fsize.saturating_sub(scan_bytes);
+
+    if let Some(mut entry) = cached {
+        if entry.stamp == fstamp && agy_covers(&entry, win_start, checkpoint_step) {
+            if read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe) {
+                return materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, checkpoint_step);
+            }
+        } else if entry.stamp.dev == fstamp.dev
+            && entry.stamp.ino == fstamp.ino
+            && fsize > entry.stamp.len
+            && entry.complete_end <= fsize
+            && fsize - entry.complete_end < scan_bytes
+            && read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe)
+        {
+            if let Some(delta) = read_append_delta(path, settings, &mut fh, fstamp, entry.complete_end) {
+                let (new_complete, new_trailing) =
+                    parse_complete_lines_at(&delta, entry.complete_end, parse_agy_line, &mut entry.events);
+                let keep_start = entry.window_start.max(fsize.saturating_sub(MAX_SCAN_BYTES));
+                if keep_start > 0 {
+                    while entry.events.front().is_some_and(|(off, _)| *off <= keep_start) {
+                        entry.events.pop_front();
+                    }
+                }
+                entry.window_start = keep_start;
+                entry.complete_end = new_complete;
+                entry.trailing_partial = new_trailing;
+                entry.stamp = fstamp;
+                if agy_covers(&entry, win_start, checkpoint_step) {
+                    if let Some(next_probe) = read_skill_probe(&mut fh, entry.complete_end) {
+                        entry.probe = next_probe;
+                        let out = materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, checkpoint_step);
+                        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_agy(key, entry);
+                        return out;
+                    }
+                }
+            }
         }
     }
-    Vec::new()
+
+    let mut chunks: Vec<Vec<(u64, AgySkillEvent)>> = Vec::new();
+    let mut checkpoints_up_to_target = 0usize;
+    let scanned = scan_tail_chunks_backward(path, settings, scan_bytes, Some((fh, fsize)), |chunk_start, slice| {
+        let mut events = Vec::new();
+        let mut pos = 0usize;
+        let mut tmp = Vec::new();
+        while pos < slice.len() {
+            let line_end = slice[pos..].iter().position(|&b| b == b'\n').map_or(slice.len(), |r| pos + r);
+            if line_end < slice.len() {
+                tmp.clear();
+                parse_agy_line(&slice[pos..line_end], &mut tmp);
+                let line_off = chunk_start + pos as u64;
+                for ev in tmp.drain(..) {
+                    if let AgySkillEvent::Checkpoint(step) = ev {
+                        if step.is_none_or(|s| s <= checkpoint_step) {
+                            checkpoints_up_to_target += 1;
+                        }
+                    }
+                    events.push((line_off, ev));
+                }
+            }
+            pos = if line_end < slice.len() { line_end + 1 } else { slice.len() };
+        }
+        chunks.push(events);
+        checkpoints_up_to_target >= 2
+    });
+    let Some((lowest_start, scanned_size, complete_end, trailing_partial)) = scanned else {
+        return Vec::new();
+    };
+    let mut events = VecDeque::new();
+    for ev in chunks.into_iter().rev().flatten() {
+        events.push_back(ev);
+    }
+    let out = materialize_agy(&events, &trailing_partial, complete_end, scanned_size.saturating_sub(scan_bytes), checkpoint_step);
+    let mut opts2 = OpenOptions::new();
+    opts2.read(true);
+    // fail-open-allow: cache population only; scan already computed accurate output without failing open
+    if let Ok(mut pfh) = fleetd_infra::fs::open_no_follow(path, &mut opts2, true) {
+        if let Ok(pmeta) = pfh.metadata() {
+            let pstamp = FileStamp::from_meta(&pmeta);
+            if pmeta.file_type().is_file() && pstamp.len == scanned_size {
+                if let Some(probe) = read_skill_probe(&mut pfh, complete_end) {
+                    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_agy(
+                        key,
+                        CachedScan {
+                            tick: 0,
+                            stamp: pstamp,
+                            window_start: lowest_start,
+                            complete_end,
+                            probe,
+                            events,
+                            trailing_partial,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
 fn join_capped(names: &[String], max_bytes: usize) -> String {
@@ -815,6 +1572,207 @@ mod tests {
         fs::write(&tr2, &body2).unwrap();
         let (used2, _) = scan_claude_transcript(&dir, &settings, tr2.to_str().unwrap(), MAX_SCAN_BYTES);
         assert_eq!(used2, vec!["away".to_string()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: expanding progressive read_tail windows re-read the same trailing bytes (1+4+5 MiB) and evict TailCache.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_claude_transcript_streams_without_rereading_or_evicting_tail_cache() {
+        let dir = scratch("claude-stream-no-reread");
+        seed_hub(&dir, &["away", "build"]);
+        let tr = dir.join("one-boundary.jsonl");
+        let pad = "x".repeat(4000);
+        let mut body = String::with_capacity(5 * 1024 * 1024);
+        let user_line = format!("{}\n", json!({"type": "user", "message": {"content": pad}}));
+        for _ in 0..500 {
+            body.push_str(&user_line);
+        }
+        body.push_str(&format!(
+            "{}\n",
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"away"}}]}})
+        ));
+        for _ in 0..750 {
+            body.push_str(&user_line);
+        }
+        body.push_str(&format!("{}\n", json!({"type":"system","subtype":"compact_boundary"})));
+        body.push_str(&format!(
+            "{}\n",
+            json!({"type":"attachment","attachment":{"type":"invoked_skills","skills":[{"name":"build"}]}})
+        ));
+        fs::write(&tr, &body).unwrap();
+        let file_len = fs::metadata(&tr).unwrap().len();
+        assert!(file_len > 4_500_000, "fixture must exceed 4 MiB, got {file_len}");
+
+        let mut settings = BTreeMap::new();
+        settings.insert("punt.tail_hold_bytes".into(), json!(4 * 1024 * 1024));
+        let b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (used, restored) = scan_claude_transcript(&dir, &settings, tr.to_str().unwrap(), MAX_SCAN_BYTES);
+        let d = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b);
+        assert_eq!(used, vec!["away".to_string()]);
+        assert!(restored.contains("build"));
+        assert!(
+            d <= file_len + 256 * 1024,
+            "single-boundary scan must not re-read overlapping windows (file {file_len} B, read {d} B)"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: compaction-block re-reads up to 16 MiB in skills::scan_claude_transcript and scan_agy_transcript
+    /// on repeated or append-only compactions of the same growing transcript (156 MiB / 10 calls on live hub).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_skills_incremental_cache_reuses_unchanged_and_reads_only_appended_delta() {
+        let dir = scratch("skills-incremental");
+        seed_hub(&dir, &["away", "build", "fix", "fold", "rust"]);
+        let tr = dir.join("growing-claude.jsonl");
+        let pad = "x".repeat(4000);
+        let user_line = format!("{}\n", json!({"type": "user", "message": {"content": pad}}));
+        let mut body = String::with_capacity(5 * 1024 * 1024);
+        body.push_str(&format!(
+            "{}\n",
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"away"}}]}})
+        ));
+        for _ in 0..1250 {
+            body.push_str(&user_line);
+        }
+        body.push_str(&format!("{}\n", json!({"type":"system","subtype":"compact_boundary"})));
+        fs::write(&tr, &body).unwrap();
+        let settings = BTreeMap::new();
+
+        // 1. Cold scan warms the incremental cache.
+        let (u1, r1) = scan_claude_transcript(&dir, &settings, tr.to_str().unwrap(), MAX_SCAN_BYTES);
+        assert_eq!(u1, vec!["away".to_string()]);
+        assert!(r1.is_empty());
+
+        // 2. Unchanged repeat must verify probe only (< 64 KiB, not ~5 MiB).
+        let b2 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (u2, r2) = scan_claude_transcript(&dir, &settings, tr.to_str().unwrap(), MAX_SCAN_BYTES);
+        let d2 = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b2);
+        assert_eq!((u2, r2), (u1, r1));
+        assert!(d2 < 64 * 1024, "unchanged Claude skill scan must not re-read transcript (got {d2} B)");
+
+        // 3. Append a new skill + compact_boundary + restored skill -> must read only appended delta (< 128 KiB).
+        use std::io::Write as _;
+        let mut f = OpenOptions::new().append(true).open(&tr).unwrap();
+        let append_claude = [
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"build"}}]}}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+            json!({"type":"attachment","attachment":{"type":"invoked_skills","skills":[{"name":"fix"}]}}),
+        ];
+        for row in &append_claude {
+            writeln!(f, "{row}").unwrap();
+        }
+        drop(f);
+
+        let b3 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (u3, r3) = scan_claude_transcript(&dir, &settings, tr.to_str().unwrap(), MAX_SCAN_BYTES);
+        let d3 = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(b3);
+        assert_eq!(u3, vec!["build".to_string()]);
+        assert!(r3.contains("fix"));
+        assert!(d3 < 128 * 1024, "append-only Claude skill scan must read only delta (got {d3} B)");
+
+        // 4. Same-inode rewrite must invalidate probe and return the rewritten skill.
+        let rewritten = format!(
+            "{}\n{}\n",
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":"rust"}}]}}),
+            json!({"type":"system","subtype":"compact_boundary"})
+        );
+        fs::write(&tr, &rewritten).unwrap();
+        let (u4, _) = scan_claude_transcript(&dir, &settings, tr.to_str().unwrap(), MAX_SCAN_BYTES);
+        assert_eq!(u4, vec!["rust".to_string()]);
+
+        // 5. AGY transcript append-only growth must also read only delta (< 128 KiB).
+        let agy = dir.join("growing-agy.jsonl");
+        let mut abody = String::with_capacity(5 * 1024 * 1024);
+        abody.push_str(&format!(
+            "{}\n",
+            json!({"type":"PLANNER_RESPONSE","step_index":1,"tool_calls":[{"name":"read_file","args":{"Path": format!("{}/fold/SKILL.md", dir.join("skills-hub").display())}}]})
+        ));
+        let agy_pad = format!("{}\n", json!({"type":"GENERIC","step_index":2,"content": pad}));
+        for _ in 0..1250 {
+            abody.push_str(&agy_pad);
+        }
+        abody.push_str(&format!("{}\n", json!({"type":"CHECKPOINT","step_index":10,"content":"cp1"})));
+        fs::write(&agy, &abody).unwrap();
+        assert_eq!(scan_agy_transcript(&settings, agy.to_str().unwrap(), 10, MAX_SCAN_BYTES), vec!["fold".to_string()]);
+
+        let mut af = OpenOptions::new().append(true).open(&agy).unwrap();
+        writeln!(af, "{}", json!({"type":"PLANNER_RESPONSE","step_index":11,"tool_calls":[{"name":"read_file","args":{"Path": format!("{}/rust/SKILL.md", dir.join("skills-hub").display())}}]})).unwrap();
+        writeln!(af, "{}", json!({"type":"CHECKPOINT","step_index":12,"content":"cp2"})).unwrap();
+        drop(af);
+
+        let ba = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let ua = scan_agy_transcript(&settings, agy.to_str().unwrap(), 12, MAX_SCAN_BYTES);
+        let da = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(ba);
+        assert_eq!(ua, vec!["rust".to_string()]);
+        assert!(da < 128 * 1024, "append-only AGY skill scan must read only delta (got {da} B)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    // danger: stuck: compaction-block scans the same 16 MiB transcript twice (skills::scan_claude_transcript then condense::active_withdrawals, 33.45 MB/call live) and PreCompact sync_transcript_withdrawals fails to seed SKILL_SCAN_CACHE.
+    #[test]
+    fn compaction_block_fuses_skills_and_withdrawals_transcript_scans() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-pc-fused-skills-withdrawals-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let pad = "p".repeat(4000);
+        let pad_line = format!("{}\n", json!({"type":"user","message":{"role":"user","content":pad}}));
+        let settings = BTreeMap::new();
+        let write_tr = |name: &str, skill: &str, wid: &str, with_boundary: bool| {
+            let p = dir.join(name);
+            let mut body = String::with_capacity(5 * 1024 * 1024);
+            body.push_str(&format!(
+                "{}\n{}\n",
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Skill","input":{"skill":skill}}]}}),
+                json!({"type":"withdrawal","act":"withdraw","id":wid,"because":"retracted"})
+            ));
+            for _ in 0..1250 {
+                body.push_str(&pad_line);
+            }
+            if with_boundary {
+                body.push_str(&format!("{}\n", json!({"type":"system","subtype":"compact_boundary"})));
+            }
+            fs::write(&p, &body).unwrap();
+            p
+        };
+
+        // A: Cold SessionStart(compact): skills scan seeds withdrawal cache so active_withdrawals reads < 64 KiB.
+        let tr_a = write_tr("cold-sessionstart.jsonl", "away", "w-a", true);
+        let tr_a_s = tr_a.to_str().unwrap();
+
+        let scan_a = scan_claude_for_carry(&dir, &settings, tr_a_s, &[]);
+        assert_eq!(scan_a.used_before, vec!["away".to_string()]);
+        let ba = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let wd_a = crate::powercompact::condense::active_withdrawals(&dir, &settings, "sess-a", Some(tr_a_s));
+        let da = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(ba);
+        assert!(wd_a.contains_key("w-a"), "withdrawal w-a must be found");
+        assert!(da < 64 * 1024, "active_withdrawals after cold skills scan must reuse cached scan (< 64 KiB), read {da} B");
+
+        // B: PreCompact sync_transcript_withdrawals seeds skills cache so SessionStart(compact) reads only delta.
+        let tr_b = write_tr("precompact-then-start.jsonl", "build", "w-b", false);
+        let tr_b_s = tr_b.to_str().unwrap();
+
+        crate::powercompact::condense::sync_transcript_withdrawals(&dir, &settings, "sess-b", tr_b_s);
+        let mut f = OpenOptions::new().append(true).open(&tr_b).unwrap();
+        writeln!(f, "{}", json!({"type":"system","subtype":"compact_boundary"})).unwrap();
+        writeln!(f, "{}", json!({"type":"attachment","attachment":{"type":"invoked_skills","skills":[{"name":"fix"}]}})).unwrap();
+        drop(f);
+
+        let bb = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let scan_b = scan_claude_for_carry(&dir, &settings, tr_b_s, &[]);
+        let wd_b = crate::powercompact::condense::active_withdrawals(&dir, &settings, "sess-b", Some(tr_b_s));
+        let db = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(bb);
+        assert_eq!(scan_b.used_before, vec!["build".to_string()]);
+        assert!(scan_b.restored_after.contains("fix"));
+        assert!(wd_b.contains_key("w-b"), "withdrawal w-b must be found");
+        assert!(db < 128 * 1024, "SessionStart(compact) after PreCompact sync must read only delta (< 128 KiB), read {db} B");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -194,9 +194,9 @@ const KEY_NAMES = /^(Enter|KPEnter|Escape|Tab|BTab|Space|BSpace|Up|Down|Left|Rig
  *  together; under `-l` a key name too. Without `-l` every key name is the key it names: Space is a blank and Enter ends one
  *  prompt, so a send that ends a prompt and types more is two prompts, and the words are read as the pane receives them. */
 function typedPrompts(program: string, argv: readonly ShellWord[], words: readonly string[],
-                      hostTable_: HostTable): [string | null, boolean][] {
+                      read: readonly [string | null, boolean]): [string | null, boolean][] {
   if (program !== "tmux") {
-    const [text, dynamic] = textOf(program, argv, words, hostTable_);
+    const [text, dynamic] = read;
     // `--text="$m"` is one unsettled word ending in the value.
     return [[text, dynamic || argv.some((w) => w.dynamic && text !== null && w.text.endsWith("=" + text))]];
   }
@@ -332,8 +332,11 @@ function judgeSend(host: Host, program: string, argv: readonly ShellWord[], seat
                    hostTable_: HostTable, effects: Effect[]): Verdict | null {
   const words = argv.map((w) => w.text);
   const target = host.fact("pane.target", program, words);
-  const [text, dynamic] = textOf(program, argv, words, hostTable_);
-  const typed = typedPrompts(program, argv, words, hostTable_);
+  // A host that takes its text as plain words says where they stand (`text_at`), and types them with one blank between.
+  const plain = target.text_at?.map((at) => argv[at]);
+  const [text, dynamic]: [string | null, boolean] = plain === undefined ? textOf(program, argv, words, hostTable_)
+    : [plain.map((w) => w.text).join(" ") || null, plain.some((w) => w.dynamic)];
+  const typed = typedPrompts(program, argv, words, [text, dynamic]);
   // One row for each prompt the send types, into `to` (null when the call names no settled pane); a prompt whose words did not
   // read is a row with no digest, and the pane's prompts in its window are passed over.
   const record = (to: string | null): void => {

@@ -596,6 +596,17 @@ pub fn week(path: &Path, days: usize) -> Value {
            "burns_down": if got.len() > 1 { json!(last < first) } else { Value::Null }})
 }
 
+/// The ledger's weather verdict from the open count at the start (`was`) and end (`now`) of the window: burning down when open shrank (`now < was`), not burning down when it grew (`now > was`), steady when the two meet (`now == was`).
+pub fn verdict(was: i64, now: i64) -> &'static str {
+    if now < was {
+        "burning down"
+    } else if now > was {
+        "not burning down"
+    } else {
+        "steady"
+    }
+}
+
 pub fn render_week(zone: &Zone, w: &Value) -> String {
     let Some(rows) = w["rows"].as_array().filter(|r| !r.is_empty()) else { return "burndown: no day row yet".into() };
     let mut out: Vec<String> = rows
@@ -605,13 +616,13 @@ pub fn render_week(zone: &Zone, w: &Value) -> String {
         .collect();
     match w["burns_down"].as_bool() {
         None => out.push("burn-down: one day on file; the week's reading needs a second day row".into()),
-        Some(down) => out.push(format!(
+        Some(_) => out.push(format!(
             "burn-down over {} days: open {} -> {} ({:+}); {}",
             w["days"],
             w["open_first"],
             w["open_last"],
             w["change"].as_i64().unwrap_or(0),
-            if down { "burning down" } else { "not burning down" }
+            verdict(w["open_first"].as_i64().unwrap_or(0), w["open_last"].as_i64().unwrap_or(0))
         )),
     }
     out.join("\n")
@@ -649,5 +660,18 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let res = got.expect("events_of must not hang on a FIFO");
         assert!(res.is_err(), "events_of must reject a FIFO");
+
+        let zone = Zone::utc();
+        let wk = |first: i64, last: i64, opened: i64, closed: i64| {
+            let row = |d: &str, open: i64| json!({"day": d, "since": 0.0, "at": 86_400.0, "total": {"open": open, "opened": 5, "closed": 10, "net": -5}});
+            render_week(&zone, &json!({
+                "rows": [row("2026-12-19", first), row("2026-12-26", last)],
+                "days": 2, "open_first": first, "open_last": last, "change": last - first,
+                "opened": opened, "closed": closed, "burns_down": last < first,
+            }))
+        };
+        assert!(wk(540, 549, 10, 20).contains("open 540 -> 549 (+9); not burning down"));
+        assert!(wk(549, 540, 20, 10).contains("open 549 -> 540 (-9); burning down"));
+        assert!(wk(540, 540, 5, 10).contains("open 540 -> 540 (+0); steady"));
     }
 }

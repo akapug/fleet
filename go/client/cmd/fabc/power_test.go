@@ -16,8 +16,18 @@ func TestRunPowerNativeRegistration(t *testing.T) {
 	if code := run([]string{"down", "fixture", "--no-poweroff"}); code != 0 {
 		t.Fatalf("down --no-poweroff exit = %d", code)
 	}
+	t.Setenv("FLEET_CHAT_NAME", "seat-one")
+	if code := run([]string{"sleep", "fixture", "--id", "b1-aa"}); code != 0 {
+		t.Fatalf("sleep --id exit = %d", code)
+	}
 	seen := s.Seen()
-	if len(seen) != 4 || seen[0].Op != "node.sleep" || seen[1].Op != "node.down" || seen[2].Op != "node.up" || seen[3].Fields["no_poweroff"] != true {
+	if len(seen) == 5 {
+		by, _ := seen[4].Fields["from"].(map[string]any)
+		if by["seat"] != "seat-one" || seen[4].Fields["id"] != "b1-aa" {
+			t.Fatalf("a sleep says which seat asks and inside which booking: %+v", seen[4])
+		}
+	}
+	if len(seen) != 5 || seen[0].Op != "node.sleep" || seen[1].Op != "node.down" || seen[2].Op != "node.up" || seen[3].Fields["no_poweroff"] != true {
 		t.Fatalf("seen = %+v", seen)
 	}
 }
@@ -27,7 +37,7 @@ func TestRunPowerUnknownFlagsDoNotReachServer(t *testing.T) {
 		t.Fatalf("invalid request reached server: %s", op)
 		return nil
 	})
-	for _, argv := range [][]string{{"sleep"}, {"sleep", "fixture", "--no-poweroff"}, {"down", "fixture", "--kill-after", "1"}, {"up", "fixture", "--wake"}} {
+	for _, argv := range [][]string{{"sleep"}, {"sleep", "fixture", "--no-poweroff"}, {"sleep", "fixture", "--id"}, {"down", "fixture", "--id", "b1-aa"}, {"down", "fixture", "--kill-after", "1"}, {"up", "fixture", "--wake"}} {
 		if code := run(argv); code != 1 {
 			t.Fatalf("%v exit = %d", argv, code)
 		}

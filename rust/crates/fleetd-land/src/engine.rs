@@ -11,10 +11,12 @@ mod beside;
 mod cured_first;
 #[cfg(test)]
 mod looked;
+#[cfg(test)]
+mod stream_round;
 pub mod many;
 mod mend;
 
-use batch::{BatchedEnter, BatchedRun, Group, HuntBroker, Participant, Priority, SharedTrees, StopOnDrop};
+use batch::{BatchedEnter, BatchedRun, Group, HuntBroker, Participant, Priority, SharedTrees, SpecGate, SpeculativeLog, StopOnDrop};
 
 use crate::bad::Bad;
 use crate::behind::{self, Standing};
@@ -26,16 +28,17 @@ use crate::log::{Ending, Entry, Event, LandedRef, Log};
 use crate::project::{NO_SUCH_TEST, RAN_NOTHING};
 use crate::reds::Reds;
 use crate::scans::Scans;
-use crate::seams::{Ask, Enter, For, Red, Run, Shop, Time};
+use crate::seams::{Ask, Cure, Enter, For, Red, Run, Shop, Time};
 use crate::watch::{Busy, AWAITED, BEGINS, LINTS, NOT_IN, NOT_READ, OFF, SCANS, TAKE_OUT};
-use crate::take_out::{self, by_word, BisectPick, Blame, End, Going, Hold, Lists, Made, Reach, StillRed, Trees};
+use crate::take_out::{self, by_word_read_first, AtPush, BisectPick, Blame, End, Going, Hold, Lists, Made, Reach, StillRed, Stop, Trees};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::Scope;
 use std::time::Duration;
 
@@ -64,7 +67,15 @@ pub struct Conf {
 pub enum Order {
     Enter(Box<Change>),
     /// Somebody names a change that must go, though no test says so.
-    Out { change: ChangeId, by: Named, why: String },
+    Out {
+        change: ChangeId,
+        by: Named,
+        why: String,
+        #[serde(default)]
+        read_first: bool,
+    },
+    /// Somebody asks for the next full round behind main to begin now without waiting out `apart_ms`.
+    Round,
 }
 
 /// What the loop is made of. Main is followed by `follow`: it writes down what others pushed.
@@ -204,12 +215,13 @@ pub fn still(rows: &[Entry], now_ms: u64) -> Vec<String> {
 struct Board {
     /// Rounds begun.
     rounds: AtomicU64,
+    /// Generation bumped each time `Order::Round` asks to end an `apart_ms` pause now.
+    round_ask: AtomicU64,
     hunts: Mutex<HashMap<TestId, Hunted>>,
     going: Going,
     lists: Lists,
-    /// Named by somebody and not out yet, each on its one way out.
-    /// Each change that is on its way out by name, and how often it was asked again since it began.
-    named: Mutex<HashMap<ChangeId, u32>>,
+    /// One worker per outstanding name: how often it was asked again and whether any ask requires read-first.
+    named: Mutex<HashMap<ChangeId, (u32, bool)>>,
     /// Found guilty for this test, and not gone because the hour had no room.
     kept: Mutex<HashMap<TestId, Found>>,
     /// What the hunts wait for, each since when.
@@ -226,6 +238,59 @@ struct Board {
     looked: Mutex<HashMap<TestId, Looked>>,
     /// Incremental log fold shared by [`Engine::look`] and confirmation-head waits.
     builds: Mutex<LookBuilds>,
+    /// Generation bumped whenever `Engine::behind` (including its background reruns) writes a real test answer.
+    answered_seq: Mutex<u64>,
+    answered_wake: Condvar,
+    /// Reds with a look at main out ([Engine::main_first]). One each, never called off: the next one is asked when it ends.
+    looking: Mutex<HashSet<TestId>>,
+    /// Active `beside` look wake slots for proof rounds (`(round_done, nudged)`), keyed by test.
+    beside_nudges: Mutex<HashMap<TestId, Arc<BesideNudge>>>,
+}
+
+/// Active `beside` look wake slot for a proof round (`(round_done, nudged)`).
+#[derive(Default)]
+pub(super) struct BesideNudge {
+    pub(super) state: Mutex<(bool, bool)>,
+    pub(super) wake: Condvar,
+}
+
+/// Forwards `Log` calls while waking `Board::answered_wake` whenever `behind` writes a real test answer.
+struct NotifyLog<'a> {
+    inner: &'a dyn Log,
+    board: &'a Board,
+}
+
+impl NotifyLog<'_> {
+    fn note(&self, has_answer: bool) {
+        if has_answer {
+            *held(&self.board.answered_seq) += 1;
+            self.board.answered_wake.notify_all();
+        }
+    }
+}
+
+impl Log for NotifyLog<'_> {
+    fn append(&self, at_ms: u64, event: Event) -> Result<u64, Fault> {
+        let has_answer = matches!(&event, Event::Answered(p) if matches!(p.check, Check::Test(_)) && matches!(p.answer, Answer::Passed | Answer::Failed))
+            || matches!(&event, Event::PassedBatch(_));
+        let seq = self.inner.append(at_ms, event)?;
+        self.note(has_answer);
+        Ok(seq)
+    }
+
+    fn append_all(&self, at_ms: u64, events: Vec<Event>) -> Result<(), Fault> {
+        let has_answer = events.iter().any(|e| {
+            matches!(e, Event::Answered(p) if matches!(p.check, Check::Test(_)) && matches!(p.answer, Answer::Passed | Answer::Failed))
+                || matches!(e, Event::PassedBatch(_))
+        });
+        self.inner.append_all(at_ms, events)?;
+        self.note(has_answer);
+        Ok(())
+    }
+
+    fn after(&self, seq: u64, limit: usize) -> Result<Vec<Entry>, Fault> {
+        self.inner.after(seq, limit)
+    }
 }
 
 /// Incremental log fold shared by [`Engine::look`] and confirmation-head waits so repeated hunt checks
@@ -286,8 +351,8 @@ impl LookBuilds {
 struct Looked {
     head: Oid,
     at_ms: u64,
-    /// The test ran alone on `head` (not beside other tests in a shared job).
-    solo: bool,
+    /// It ran alone there, not beside other tests in a shared job, and was red each time.
+    red: bool,
     /// The test was not there; the log number then.
     gone: Option<u64>,
 }
@@ -302,11 +367,15 @@ pub(super) enum Pace {
     /// Right before a take-out: ask solo if a newer built head has landed (or was only checked in a shared job), ignoring
     /// [LOOK_AGAIN_MS] so a cure that landed during confirmation always stops the take-out.
     BeforeOut,
+    /// Beside a round that may prove a take-out: ask solo on the newest head that has built by now. Red there, only what lands
+    /// later and can reach the test is a reason for [Pace::BeforeOut].
+    Proof,
     /// Before a search or before each of its rounds: at most once a head and once every [LOOK_AGAIN_MS].
     Search,
 }
 
 /// Why a red needs no search now.
+#[derive(Clone)]
 enum Now {
     /// It passed on this head. True: twice, and the log has both, so its red is closed.
     Green(Oid, bool),
@@ -400,6 +469,12 @@ impl Run for Seen<'_> {
     fn run_until(&self, asks: &[Ask], not_on: &BTreeSet<String>, off: &AtomicBool) -> Vec<Proof> {
         self.asks(asks, || self.of(asks).run_until(asks, not_on, off))
     }
+    fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        self.asks(asks, || self.of(asks).run_each(asks, not_on, solo, said));
+    }
+    fn one_place(&self) -> bool {
+        self.engine.shop.one_place()
+    }
     fn words(&self, proof: &Proof) -> Option<String> {
         self.engine.shop.words(proof)
     }
@@ -415,11 +490,26 @@ impl Enter for Seen<'_> {
     fn still_unread(&self, change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
         self.engine.enter.still_unread(change)
     }
+    fn standing_no(&self, change: &Change) -> Result<Option<crate::words::No>, Fault> {
+        self.engine.enter.standing_no(change)
+    }
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
         self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo(change, because))
     }
+    fn undo_read_first(&self, change: &ChangeId, because: &Because, read_first: bool) -> Result<Entered, Fault> {
+        self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo_read_first(change, because, read_first))
+    }
     fn undo_at(&self, change: &ChangeId, commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
         self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo_at(change, commit, because))
+    }
+    fn undo_at_read_first(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool) -> Result<Option<Entered>, Fault> {
+        self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo_at_read_first(change, commit, because, read_first))
+    }
+    fn undo_unless(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
+        self.waits.during(self.engine.time.now_ms(), format!("the way out of {}", change.0), || self.engine.enter.undo_unless(change, commit, because, read_first, cure))
+    }
+    fn reenter(&self, change: &ChangeId, commit: &Oid) -> Result<Option<Entered>, Fault> {
+        self.waits.during(self.engine.time.now_ms(), format!("putting {} back", change.0), || self.engine.enter.reenter(change, commit))
     }
 }
 
@@ -432,8 +522,9 @@ struct Found {
 }
 
 enum Hunted {
-    /// Actively participating in the shared-head hunt pool.
-    Now,
+    /// Actively participating in the shared-head hunt pool. What a look knew of its red when it closed it and cut the hunt:
+    /// the hunt's end writes that down, if the hunt wrote nothing of the red itself.
+    Now(Option<(Now, Option<TestId>)>),
     /// It came to nothing: not again before a round that began after it, nor before this time.
     Rest { round: u64, until_ms: u64 },
     /// Asked on main's newest head since then, together with all that were seen with it. No hunt before the answer.
@@ -494,10 +585,32 @@ const SCANS_AT_ONCE: usize = 8;
 const SCANS_SOON: u32 = 12;
 /// Lints without an answer, and looks at what came past the door, are asked again after this long.
 const LINTS_AGAIN_MS: u64 = 300_000;
-/// While the newest lint answer is red, run at most once every hour; after green, run at once.
+/// While the newest lint answer is red, run at most once every hour; after green, run at once. Once later landings have
+/// changed a file of every finding that names one, the hour ends, but never sooner than [LINTS_AGAIN_MS] after the answer.
+/// A red whose words name no file has no file to wait on: once anything has landed since the head it was asked at, the hour
+/// ends at that same soonest ask. Nobody's words for the red say nothing of files, and such a red keeps the hour.
 const LINTS_RED_PAUSE_MS: u64 = 3_600_000;
 pub const BUILD_WORD: &str = "the type check of main";
 pub(crate) const FALL_WORD: &str = "the landing system";
+const STANDS_ON: &str = "it stands on ";
+const SAME_LANE: &str = "it is a later landing of the same lane as ";
+const WHICH_GOES_OUT: &str = ", which goes out: ";
+
+/// The guilty change that a later landing of the same lane went out with, by that take-out's `because`.
+pub fn went_with_its_lane(because: &Because) -> Option<&str> {
+    match because {
+        Because::Word { by, why } if by == FALL_WORD => why.strip_prefix(SAME_LANE)?.split_once(WHICH_GOES_OUT).map(|(guilty, _)| guilty),
+        _ => None,
+    }
+}
+
+/// The guilty change named in an innocent take-out's `because` ("it stands on X, which goes out: ...").
+pub fn stood_on(because: &Because) -> Option<&str> {
+    match because {
+        Because::Word { by, why } if by == FALL_WORD => why.strip_prefix(STANDS_ON)?.split_once(WHICH_GOES_OUT).map(|(guilty, _)| guilty),
+        _ => None,
+    }
+}
 /// Who names a change when no person does.
 pub const OWN_WORDS: [&str; 2] = [BUILD_WORD, FALL_WORD];
 
@@ -594,7 +707,7 @@ impl Engine<'_> {
                         // Refused before: who asked has so long to withdraw it, else a cure of what refused it takes it out
                         // the moment the new process begins.
                         let refused = self.log.after(0, usize::MAX).is_ok_and(|rows| rows.iter().filter(|e| matches!(&e.event, Event::Stays { change: c, since_ms: at, .. } if c == change && at == since_ms)).count() > 1);
-                        self.goes_out(s, board, change.clone(), by, why.clone(), Some((*since_ms, if refused { AGAIN_AFTER_MIN[2] * 60_000 } else { 0 })));
+                        self.goes_out(s, board, change.clone(), by, why.clone(), bad.is_read_first(change), Some((*since_ms, if refused { AGAIN_AFTER_MIN[2] * 60_000 } else { 0 })));
                     }
                     Err(why) => (self.say)(&format!("{} was named by {by}: {why}", change.0)),
                 }
@@ -618,10 +731,20 @@ impl Engine<'_> {
                 self.beat(board, Part::Enter, &road.map_or_else(open, |r| r.to_string()));
                 match orders.recv_timeout(NAP) {
                     Ok(Order::Enter(c)) => {
-                        s.spawn(move || self.stand("the way in", || self.enter.enter(&c).map(drop)));
+                        s.spawn(move || {
+                            self.stand("the way in", || {
+                                if matches!(self.enter.enter(&c)?, Entered::Landed(_)) {
+                                    board.hunts_nudge.store(true, Ordering::SeqCst);
+                                }
+                                Ok(())
+                            })
+                        });
                     }
-                    Ok(Order::Out { change, by, why }) => {
-                        self.goes_out(s, board, change, by, why, None);
+                    Ok(Order::Out { change, by, why, read_first }) => {
+                        self.goes_out(s, board, change, by, why, read_first, None);
+                    }
+                    Ok(Order::Round) => {
+                        board.round_ask.fetch_add(1, Ordering::SeqCst);
                     }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => std::thread::sleep(NAP),
@@ -634,14 +757,17 @@ impl Engine<'_> {
     /// record, then the act: until the row of a new name is `written` nothing goes out, for a process that begins anew would
     /// know nothing of it.
     /// `named`: the row of its name stands already, since when, and so long to wait before the first try.
-    fn goes_out<'s>(&'s self, s: &'s Scope<'s, '_>, board: &'s Board, change: ChangeId, by: Named, why: String, named: Option<(u64, u64)>) {
-        // Asked again it is the same wish: another way out beside this one would check the same undo once more. The one there
-        // is tries at once.
-        if let Some(asks) = held(&board.named).get_mut(&change) {
+    #[allow(clippy::too_many_arguments)]
+    fn goes_out<'s>(&'s self, s: &'s Scope<'s, '_>, board: &'s Board, change: ChangeId, by: Named, why: String, read_first: bool, named: Option<(u64, u64)>) {
+        // Wake the same worker. A stricter ask binds its next try, never a second worker beside it.
+        let mut pending = held(&board.named);
+        if let Some((asks, strict)) = pending.get_mut(&change) {
             *asks += 1;
+            *strict |= read_first;
             return;
         }
-        held(&board.named).insert(change.clone(), 0);
+        pending.insert(change.clone(), (0, read_first));
+        drop(pending);
         let mut out = move || self.way_out(board, &change, &by, &why, named);
         s.spawn(move || self.stand("the way out by name", &mut out));
     }
@@ -652,16 +778,16 @@ impl Engine<'_> {
         let wait_ms = named.map_or(0, |(_, wait)| wait);
         let mut until = if wait_ms > 0 { self.time.now_ms().saturating_add(wait_ms) } else { 0 };
         let (mut seen, mut failed, mut same, mut said) = (0_u32, 0_u32, 0_usize, String::new());
-        let stays = |since_ms: u64, why: &str| Event::Stays { change: change.clone(), by: by.as_str().into(), since_ms, why: why.to_owned() };
         let withdrawn = |since_ms: u64| -> Result<bool, Fault> {
             let rows = self.log.after(0, usize::MAX)?;
             Ok(rows.iter().rev().find_map(|e| match &e.event {
-                Event::Stays { change: c, by, why, since_ms: at } if c == change && *at >= since_ms => Some(crate::bad::is_withdrawal(by, why)),
+                Event::Stays { change: c, by, why, since_ms: at, .. } if c == change && *at >= since_ms => Some(crate::bad::is_withdrawal(by, why)),
                 _ => None,
             }) == Some(true))
         };
         while !(self.over)() {
-            let asks = held(&board.named).get(change).copied().unwrap_or(seen);
+            let Some((asks, read_first)) = held(&board.named).get(change).copied() else { return Ok(()) };
+            let stays = |since_ms: u64, why: &str| Event::Stays { change: change.clone(), by: by.as_str().into(), since_ms, why: why.to_owned(), read_first };
             if asks != seen {
                 (seen, since_ms, written, until, failed, same) = (asks, self.time.now_ms(), false, 0, 0, 0);
                 said.clear();
@@ -672,7 +798,7 @@ impl Engine<'_> {
             }
             if written && withdrawn(since_ms)? {
                 let mut named = held(&board.named);
-                if named.get(change).copied() == Some(seen) {
+                if named.get(change).copied() == Some((seen, read_first)) {
                     named.remove(change);
                     return Ok(());
                 }
@@ -682,7 +808,7 @@ impl Engine<'_> {
                 self.log.append(since_ms, stays(since_ms, why)).map_err(|Fault(why)| Fault(format!("{NO_BOOK}: {} is not accepted as named: {why}", change.0)))?;
                 written = true;
             }
-            let Err(Fault(not)) = self.named(&board.going, change, by, why) else {
+            let Err(Fault(not)) = self.named(self.enter, &board.going, change, by, why, read_first) else {
                 held(&board.named).remove(change);
                 return Ok(());
             };
@@ -751,6 +877,19 @@ impl Engine<'_> {
         }
     }
 
+    fn pause_behind(&self, board: &Board, seen_ask: u64, ms: u64) {
+        let until = self.time.now_ms().saturating_add(ms);
+        while self.time.now_ms() < until && !(self.over)() && board.round_ask.load(Ordering::SeqCst) == seen_ask {
+            std::thread::sleep(NAP);
+        }
+    }
+
+    fn any_hunt_active(&self, board: &Board) -> bool {
+        held(&board.hunts).values().any(|h| matches!(h, Hunted::Now(_) | Hunted::Asked { .. } | Hunted::StillRed { .. }))
+            || !held(&board.named).is_empty()
+            || !held(&board.kept).is_empty()
+    }
+
     fn behind(&self, board: &Board) -> Result<(), Fault> {
         // Main is followed all the same, and the part says that it is here.
         if self.conf.own_tests {
@@ -765,17 +904,24 @@ impl Engine<'_> {
             return Ok(());
         }
         let runner = Standing::new(self.conf.behind.clone(), self.shop);
+        let notify_log = NotifyLog { inner: self.log, board };
         let mut silent = 0u32;
+        let mut seen_ask = 0u64;
         // The second looks at reds go on beside the rounds: a newer head does not wait for one.
-        runner.beside(self.log, self.time, || {
+        runner.beside(&notify_log, self.time, || {
             while !(self.over)() {
                 (self.follow)()?;
                 board.rounds.fetch_add(1, Ordering::SeqCst);
-                let round = runner.pass(self.log, self.time, |before, head, proofs| {
+                let ask = board.round_ask.load(Ordering::SeqCst);
+                let hurry = self.conf.behind.apart_ms > 0 && (ask != seen_ask || self.any_hunt_active(board));
+                let round = runner.pass_with(&notify_log, self.time, hurry, |before, head, proofs| {
                     if let Err(Fault(why)) = self.many_reds(board, before, head, proofs) {
                         (self.say)(&format!("many reds: {why}"));
                     }
                 })?;
+                if round.listed_new {
+                    seen_ask = ask;
+                }
                 // A place that answers nothing is asked again, later each time.
                 silent = round.silent.as_ref().map_or(0, |_| silent + 1);
                 if round.silent.is_some() {
@@ -792,7 +938,7 @@ impl Engine<'_> {
                     self.log.append_all(self.time.now_ms(), round.slower.iter().map(beat).collect())?;
                 }
                 if round.proofs.is_empty() {
-                    self.pause(self.conf.look_ms);
+                    self.pause_behind(board, ask, self.conf.look_ms);
                 }
             }
             Ok(())
@@ -803,6 +949,9 @@ impl Engine<'_> {
     /// asked once more on another box, so that nobody is told of a red of the box.
     fn lints(&self, board: &Board) -> Result<(), Fault> {
         let mut lints = Lints::default();
+        // By the job of the newest red: the files each of its findings names, read once. `None` is nobody's words for that
+        // job, which says nothing of files and keeps the hour.
+        let mut named: (String, Option<BTreeSet<BTreeSet<String>>>) = Default::default();
         while !(self.over)() {
             lints.read(&self.log.after(lints.read_to, usize::MAX)?);
             let Some(place) = lints.owes().map(|l| l.place.clone()) else {
@@ -811,8 +960,26 @@ impl Engine<'_> {
                 continue;
             };
             // One failure may be the box's: only a red the second look bore out rests the check.
+            let mut early = String::new();
             if let (Some(red_at), Some(red)) = (lints.last_red_ms(), lints.red()) {
-                if self.time.now_ms().saturating_sub(red_at) < LINTS_RED_PAUSE_MS {
+                let rested = self.time.now_ms().saturating_sub(red_at);
+                if rested < LINTS_RED_PAUSE_MS {
+                    if named.0 != red.newest_job {
+                        let answer = Proof { check: Check::Lints, place: place.clone(), answer: Answer::Failed, inputs: None, runner: String::new(), job: red.newest_job.to_owned(), started_ms: 0, ended_ms: 0, core_ms: 0 };
+                        named = (red.newest_job.to_owned(), self.shop.words(&answer).map(|w| crate::lints::named_files(&w)));
+                    }
+                    if let Some((l, path)) = named.1.as_ref().and_then(|names| lints.touching(names)).filter(|_| rested >= LINTS_AGAIN_MS) {
+                        early = format!("the check is asked before its hour is over: each finding of the red names a file changed since, the last {path} by {}", l.change.0);
+                    } else if let Some(names) = &named.1 {
+                        // Words that name no file leave no file to wait on, so any landing since the head it was asked at may
+                        // be its cure: the hour ends at the soonest ask, as it does for a red that names files. Nobody's
+                        // words say nothing of files, and that red keeps the hour.
+                        if names.is_empty() && rested >= LINTS_AGAIN_MS && place.commit.as_str() != red.newest_commit.as_str() {
+                            early = "the check is asked before its hour is over: the red names no file, and main has moved since".to_owned();
+                        }
+                    }
+                }
+                if rested < LINTS_RED_PAUSE_MS && early.is_empty() {
                     let since = fleetd_infra::time::epoch_ts((red.since_ms / 1000) as i64);
                     let head = red.first.as_str().get(..12).unwrap_or(red.first.as_str());
                     let again = fleetd_infra::time::epoch_ts((red_at.saturating_add(LINTS_RED_PAUSE_MS) / 1000) as i64);
@@ -821,7 +988,12 @@ impl Engine<'_> {
                     continue;
                 }
             }
-            self.beat(board, Part::Lints, "the check waits for a head that has built");
+            // Why it is asked early is always written: [Self::beat] would drop it within a minute of the beat of the pause.
+            if early.is_empty() {
+                self.beat(board, Part::Lints, "the check waits for a head that has built");
+            } else {
+                self.log.append(self.time.now_ms(), Event::Beat { part: Part::Lints.name().into(), round: board.rounds.load(Ordering::SeqCst), did: early, ended: None })?;
+            }
             let ask = Ask { check: Check::Lints, place, why: For::Behind, change: None, wall_ms: self.types_wall_ms };
             // It says meanwhile that it is at the question; one that never comes back stops saying so after its wall.
             let busy = Busy { part: LINTS, round: board.rounds.load(Ordering::SeqCst), log: self.log, time: self.time, beat_ms: BEAT_MS, longest_ms: self.types_wall_ms };
@@ -943,6 +1115,8 @@ impl Engine<'_> {
             let mut reworded: Vec<(TestId, Oid, String)> = Vec::new();
             // What each open red says, by the head it was first seen at: read once, one job's output once.
             let mut says: HashMap<(TestId, Oid), Option<Said>> = HashMap::new();
+            // By open red: the newest landing (index in `builds.line`) there was when it was last asked, or found to need none.
+            let mut watched: HashMap<TestId, usize> = HashMap::new();
             let key = |r: &Red| (r.test.clone(), r.first_red.commit.clone());
             while !(self.over)() {
                 if broker.is_stopped() && !(self.over)() {
@@ -967,7 +1141,7 @@ impl Engine<'_> {
                         let did = crate::words::say_new_words(&test, &until, &line);
                         self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: board.rounds.load(Ordering::SeqCst), did, ended: None })?;
                         // A hunt that runs goes on for the old words; a rest after one says nothing of the new.
-                        if !matches!(hunts.get(&test), Some(Hunted::Now)) {
+                        if !matches!(hunts.get(&test), Some(Hunted::Now(_))) {
                             hunts.remove(&test);
                         }
                         freed.remove(&test);
@@ -976,15 +1150,15 @@ impl Engine<'_> {
                     reds.follow(self.log)?;
                     let now = self.time.now_ms();
                     let open = reds.open();
-                    let mut running = hunts.values().filter(|h| matches!(h, Hunted::Now)).count();
+                    let mut running = hunts.values().filter(|h| matches!(h, Hunted::Now(_))).count();
                     let mut waiting = 0;
                     hunts.retain(|t, h| !matches!(h, Hunted::StillRed { .. }) || open.iter().any(|r| r.test == *t));
                     // A hunt whose red has closed, by the log's own rule, asks nothing more ([HuntBroker::close]).
-                    broker.close(hunts.iter().filter(|(t, h)| matches!(h, Hunted::Now) && !open.iter().any(|r| r.test == **t)).map(|(t, _)| t.clone()).collect());
+                    broker.close(hunts.iter().filter(|(t, h)| matches!(h, Hunted::Now(_)) && !open.iter().any(|r| r.test == **t)).map(|(t, _)| t.clone()).collect());
                     let awaited = |since_ms: u64| now < since_ms.saturating_add(self.conf.out.wall_ms);
                     let is_open = |t: &TestId| open.iter().find(|r| r.test == *t);
                     let rests = |hunts: &HashMap<TestId, Hunted>, t: &TestId| match hunts.get(t) {
-                        Some(Hunted::Now) => true,
+                        Some(Hunted::Now(_)) => true,
                         Some(Hunted::Rest { round, until_ms }) => board.rounds.load(Ordering::SeqCst) <= *round || now < *until_ms,
                         Some(Hunted::Asked { .. } | Hunted::StillRed { .. }) | None => false,
                     };
@@ -993,7 +1167,7 @@ impl Engine<'_> {
                     broker.forget(|t| is_open(t).is_some());
                     let at_it = |g: &Group| match hunts.get(&g.lead) {
                         _ if g.since.is_none() => is_open(&g.lead).is_some_and(|r| !rests(&hunts, &r.test) && !reds.is_told(r, now, self.conf.again_ms)),
-                        Some(Hunted::Now) => true,
+                        Some(Hunted::Now(_)) => true,
                         // One that has its proof and only waits to be asked once more still leads while its red is open.
                         Some(Hunted::Rest { .. }) => is_open(&g.lead).is_some() && held(&board.kept).contains_key(&g.lead),
                         // A known change was not the cause, and its own search is about to begin.
@@ -1011,6 +1185,10 @@ impl Engine<'_> {
                     let mut ask = Vec::new();
                     let mut ask_after = Vec::new();
                     let mut to_spawn = Vec::new();
+                    // With a place for each, a red on the very head where it is to be proven is hunted at once: it is asked again there
+                    // until it counts, and the look beside its opening round is its first look at main. More than that are asked
+                    // there together, and only those that are red still go on.
+                    let few = running + open.iter().filter(|r| !rests(&hunts, &r.test) && !reds.is_told(r, now, self.conf.again_ms)).count() <= self.conf.hunts_at_once;
                     for red in &open {
                         let told = rests(&hunts, &red.test) || reds.is_told(red, now, self.conf.again_ms);
                         let Some(last) = reds.last(&red.test).filter(|_| !told) else { continue };
@@ -1032,9 +1210,10 @@ impl Engine<'_> {
                             Some(Hunted::Asked { since_ms }) => (false, awaited(*since_ms)),
                             // Main may have cured it while it stood in line.
                             Some(Hunted::StillRed { at_ms }) => (full && now >= at_ms.saturating_add(self.conf.again_ms), false),
+                            _ if few && !freed.contains_key(&red.test) && reds.is_red_where_proven(red) => (false, false),
                             _ => (true, true),
                         };
-                        if first {
+                        if first && !held(&board.looking).contains(&red.test) {
                             let after = freed.get_mut(&red.test).filter(|asked| !**asked).map(|asked| *asked = true).is_some();
                             if after { &mut ask_after } else { &mut ask }.push(red.clone());
                         }
@@ -1045,7 +1224,7 @@ impl Engine<'_> {
                         let settled = |l: &Landed| held(&board.apart).contains(&(red.test.clone(), l.place.commit.clone())) || self.log.after(0, usize::MAX).is_ok_and(|rows| take_out::is_gone(&rows, l));
                         let known = reds.known(red, settled);
                         running += 1;
-                        hunts.insert(red.test.clone(), Hunted::Now);
+                        hunts.insert(red.test.clone(), Hunted::Now(None));
                         broker.groups(|groups| {
                             let since = Some(reds.read_to());
                             match groups.iter_mut().find(|g| g.lead == red.test) {
@@ -1053,19 +1232,74 @@ impl Engine<'_> {
                                 None => groups.push(Group { cause, said: said.clone(), lead: red.test.clone(), since, agreed: 0, with: BTreeMap::new() }),
                             }
                         });
-                        to_spawn.push((red.clone(), last.clone(), known));
+                        // A pass on a shaky head removes it from the open reds, not from the attempts already spent there.
+                        to_spawn.push((red.clone(), last.clone(), reds.fails(&red.test).max(last.times), known));
+                    }
+                    // Every open red (settled, resting, hunted or following too) is asked on main's newest head as soon as an
+                    // undo or a landing that can reach it came after the head it was last asked on, and no look of it is out.
+                    watched.retain(|t, _| is_open(t).is_some());
+                    let mut watch_only: BTreeSet<TestId> = BTreeSet::new();
+                    if self.conf.hunts_at_once > 0 && !open.is_empty() {
+                        self.sync_builds(board)?;
+                        let state = held(&board.builds);
+                        if let Some(tip) = (0..state.builds.line.len()).rev().find(|&i| state.builds.status_at(i) != HeadStatus::Failed) {
+                            let in_ask: BTreeSet<TestId> = ask.iter().chain(&ask_after).map(|r| r.test.clone()).collect();
+                            let in_spawn: BTreeSet<&TestId> = to_spawn.iter().map(|(r, ..)| &r.test).collect();
+                            let looked_guard = held(&board.looked);
+                            let looking = held(&board.looking);
+                            for red in &open {
+                                let Some(floor) = state.fail_floor(&red.test, &red.first_red.commit) else { continue };
+                                let last = watched.get(&red.test).copied();
+                                if tip <= floor || last.is_some_and(|at| tip <= at) || looking.contains(&red.test) {
+                                    continue;
+                                }
+                                watched.insert(red.test.clone(), tip);
+                                if in_ask.contains(&red.test) || (last.is_none() && in_spawn.contains(&red.test)) {
+                                    continue;
+                                }
+                                let asked_on = looked_guard.get(&red.test).and_then(|l| state.builds.pos(&l.head));
+                                let base = floor.max(asked_on.or(last).unwrap_or(0));
+                                if tip <= base {
+                                    continue;
+                                }
+                                let changed = state.builds.line[(base + 1)..=tip]
+                                    .iter()
+                                    .any(|l| l.undoes.is_some() || self.reach.reaches(&red.test, &l.touched) != Some(false));
+                                if changed {
+                                    watch_only.insert(red.test.clone());
+                                    ask_after.push(red.clone());
+                                }
+                            }
+                        }
                     }
                     // Each is asked when it is seen: one question out at a time made a red wait for the answer about another.
-                    let asks: Vec<(Vec<Red>, Pace)> = [(ask, Pace::Now), (ask_after, Pace::After)].into_iter().filter(|(a, _)| self.conf.hunts_at_once > 0 && !a.is_empty()).collect();
-                    for (ask, _) in &asks {
-                        hunts.extend(ask.iter().map(|red| (red.test.clone(), Hunted::Asked { since_ms: now })));
+                    // Five or more open reds in `ask_after`: one grouped job; fewer than five: one solo look per red.
+                    let mut asks: Vec<(Vec<Red>, Pace)> = Vec::new();
+                    if self.conf.hunts_at_once > 0 {
+                        if !ask.is_empty() {
+                            asks.push((ask, Pace::Now));
+                        }
+                        if ask_after.len() >= many::MANY_REDS {
+                            asks.push((ask_after, Pace::After));
+                        } else {
+                            asks.extend(ask_after.into_iter().map(|r| (vec![r], Pace::After)));
+                        }
+                    }
+                    for (batch, pace) in &asks {
+                        held(&board.looking).extend(batch.iter().map(|r| r.test.clone()));
+                        for red in batch {
+                            if !(*pace == Pace::After && watch_only.contains(&red.test)) && !matches!(hunts.get(&red.test), Some(Hunted::Now(_) | Hunted::Rest { .. })) {
+                                hunts.insert(red.test.clone(), Hunted::Asked { since_ms: now });
+                            }
+                        }
                     }
                     // Register ALL participants BEFORE spawning any thread so the whole batch reaches the broker together.
                     let mut parts = broker.register(to_spawn.len() + asks.len());
+                    let since_seq = reds.read_to();
                     let ctx_ref = &ctx;
-                    for (red, last, known) in to_spawn {
+                    for (red, last, times, known) in to_spawn {
                         let part = parts.pop().unwrap();
-                        hs.spawn(move || self.one_hunt(ctx_ref, part, &red, &last, known.as_ref()));
+                        hs.spawn(move || self.one_hunt(ctx_ref, part, &red, &last, times, since_seq, known.as_ref()));
                     }
                     for (ask, pace) in asks {
                         let part = parts.pop().unwrap();
@@ -1122,6 +1356,18 @@ impl Engine<'_> {
     /// What passes on main's newest head is spared its hunt. One pass closes no red, for some are red only now and then: it is
     /// no answer in the log, so the red stays open with all its suspects, and is hunted when it comes back.
     fn main_first(&self, ctx: &HuntCtx<'_>, part: Participant<'_>, reds: &[Red], said: &HashMap<TestId, Said>, since_ms: u64, pace: Pace) {
+        // However it ends: the reds may be asked again, and the hunts are looked over at once.
+        struct Over<'a>(&'a Board, &'a [Red]);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                let mut looking = held(&self.0.looking);
+                for red in self.1 {
+                    looking.remove(&red.test);
+                }
+                self.0.hunts_nudge.store(true, Ordering::SeqCst);
+            }
+        }
+        let _over = Over(ctx.board, reds);
         let look = || match self.look(ctx.board, ctx.broker, &part, reds, pace)? {
             Look::Checked(spared) => Ok(spared),
             Look::TimedOut(_) => Ok(HashMap::new()),
@@ -1135,14 +1381,37 @@ impl Engine<'_> {
         (self.say)(&format!("{} of {} reds pass on the newest head and are not hunted", spared.len(), reds.len()));
         let mut hunts = held(&ctx.board.hunts);
         let at_ms = self.time.now_ms();
-        let mut still_red = false;
+        let mut closed_any = false;
         for red in reds {
-            // It took too long, and the red went its way.
-            if !matches!(hunts.get(&red.test), Some(Hunted::Asked { since_ms: s }) if *s == since_ms) {
+            let same = said.get(&red.test).and_then(|ours| reds.iter().take_while(|r| r.test != red.test).find(|r| spared.contains_key(&r.test) && said.get(&r.test) == Some(ours)));
+            let was_asked = matches!(hunts.get(&red.test), Some(Hunted::Asked { since_ms: s }) if *s == since_ms);
+            if let Some(now @ (Now::Green(_, true) | Now::Gone { .. })) = spared.get(&red.test) {
+                closed_any = true;
+                ctx.broker.close_and_call_off(&red.test);
+                // A hunt that is at it is cut, and is left its place until it has ended: it is handed what the look knows.
+                if let Some(Hunted::Now(told)) = hunts.get_mut(&red.test) {
+                    *told = Some((now.clone(), same.map(|r| r.test.clone())));
+                    continue;
+                }
+                // A follower, say: nothing was written of it since it went red, and once closed nothing else ever would be.
+                if was_asked || self.unwritten(red) {
+                    match self.spare(red, now, same.map(|r| &r.test)) {
+                        Ok(true) => drop(hunts.remove(&red.test)),
+                        Ok(false) => {
+                            let rest = Hunted::Rest { round: ctx.board.rounds.load(Ordering::SeqCst), until_ms: at_ms.saturating_add(self.conf.again_ms) };
+                            hunts.insert(red.test.clone(), rest);
+                        }
+                        Err(_) => {
+                            hunts.insert(red.test.clone(), Hunted::StillRed { at_ms });
+                        }
+                    }
+                }
                 continue;
             }
-            // The first of the reds that say the same stands for them all where they are counted.
-            let same = said.get(&red.test).and_then(|ours| reds.iter().take_while(|r| r.test != red.test).find(|r| spared.contains_key(&r.test) && said.get(&r.test) == Some(ours)));
+            // It took too long, and the red went its way.
+            if !was_asked {
+                continue;
+            }
             match spared.get(&red.test).map(|now| self.spare(red, now, same.map(|r| &r.test))) {
                 Some(Ok(true)) => drop(hunts.remove(&red.test)),
                 // Said already: it rests, so that it is not asked again at once.
@@ -1152,13 +1421,13 @@ impl Engine<'_> {
                 }
                 _ => {
                     hunts.insert(red.test.clone(), Hunted::StillRed { at_ms });
-                    still_red = true;
                 }
             }
         }
         drop(hunts);
-        if still_red {
-            ctx.board.hunts_nudge.store(true, Ordering::SeqCst);
+        if closed_any {
+            *held(&ctx.board.answered_seq) += 1;
+            ctx.board.answered_wake.notify_all();
         }
     }
 
@@ -1222,6 +1491,13 @@ impl Engine<'_> {
     /// only points, and the test alone has to say it again. Neither passes nor failures are written to the log, so a pass closes
     /// no red and a fail on a newer head or beside another test never poisons clocks or feeds a take-out's `Twice` proof on an older head.
     fn look(&self, board: &Board, broker: &HuntBroker<'_>, part: &Participant<'_>, reds: &[Red], pace: Pace) -> Result<Look, Fault> {
+        self.look_cancelable(board, broker, part, reds, pace, None)
+    }
+
+    fn look_cancelable(&self, board: &Board, broker: &HuntBroker<'_>, part: &Participant<'_>, reds: &[Red], pace: Pace, gate: Option<&Mutex<(bool, Option<u64>)>>) -> Result<Look, Fault> {
+        if gate.is_some_and(|g| held(g).0) {
+            return Ok(Look::Checked(HashMap::new()));
+        }
         let mut now_ms = self.time.now_ms();
         let soon = |l: &Looked| pace == Pace::Search && l.gone.is_none() && now_ms < l.at_ms.saturating_add(LOOK_AGAIN_MS);
         let reds: Vec<&Red> = { let looked = held(&board.looked); reds.iter().filter(|r| !looked.get(&r.test).is_some_and(soon)).collect() };
@@ -1269,7 +1545,6 @@ impl Engine<'_> {
                 .collect();
             (state.seen, head_at, facts)
         };
-        let run_solo = pace == Pace::BeforeOut;
         let mut asks = Vec::new();
         {
             let mut looked = held(&board.looked);
@@ -1285,36 +1560,46 @@ impl Engine<'_> {
                 let already = match pace {
                     Pace::Now | Pace::After => false,
                     Pace::Search => last.is_some_and(|l| l.head == head.commit),
-                    Pace::BeforeOut => last.is_some_and(|l| l.head == head.commit && l.solo),
+                    // No answer there is no red one, and neither is a red after a pass.
+                    Pace::BeforeOut | Pace::Proof => last.is_some_and(|l| l.head == head.commit && l.red),
                 };
                 if head_at > floor && !already {
-                    looked.insert(t.clone(), Looked { head: head.commit.clone(), at_ms: now_ms, solo: run_solo, gone: None });
+                    looked.insert(t.clone(), Looked { head: head.commit.clone(), at_ms: now_ms, red: false, gone: None });
                     asks.push(Ask { check: Check::Test(t.clone()), place: head.clone(), why: For::Blame, change: None, wall_ms: self.conf.out.wall_ms });
                 }
             }
         }
+        let run_solo = matches!(pace, Pace::BeforeOut | Pace::Proof) || (pace == Pace::After && asks.len() < many::MANY_REDS);
         let gone = |p: &Proof| matches!(&p.answer, Answer::NotAnswered(why) if why == NO_SUCH_TEST || why.starts_with(RAN_NOTHING));
         let passed = |p: &Proof| p.answer == Answer::Passed && p.place == head;
-        let (said, alone) = if run_solo {
-            (Vec::new(), broker.run_concrete(&asks, &BTreeSet::new(), Priority::MainFirst, true))
-        } else {
-            let said = broker.run_concrete(&asks, &BTreeSet::new(), Priority::MainFirst, false);
-            let again: Vec<Ask> = asks.iter().filter(|a| said.iter().any(|p| passed(p) && p.check == a.check)).cloned().collect();
-            let alone = broker.run_concrete(&again, &BTreeSet::new(), Priority::MainFirst, true);
-            if !alone.is_empty() {
-                let mut looked = held(&board.looked);
-                for p in &alone {
-                    if let Check::Test(t) = &p.check {
-                        if let Some(l) = looked.get_mut(t).filter(|l| l.head == head.commit) {
-                            l.solo = true;
-                        }
+        let clear_unmarked = || {
+            let mut looked = held(&board.looked);
+            for ask in &asks {
+                if let Check::Test(t) = &ask.check {
+                    if looked.get(t).is_some_and(|l| l.head == head.commit && !l.red && l.gone.is_none()) {
+                        looked.remove(t);
                     }
                 }
             }
+        };
+        let (said, alone) = if pace == Pace::BeforeOut || (pace == Pace::After && run_solo) {
+            (Vec::new(), broker.run_concrete_gated(&asks, &BTreeSet::new(), Priority::MainFirst, true, gate))
+        } else {
+            let said = broker.run_concrete_gated(&asks, &BTreeSet::new(), Priority::MainFirst, run_solo, gate);
+            if gate.is_some_and(|g| held(g).0) {
+                clear_unmarked();
+                return Ok(Look::Checked(HashMap::new()));
+            }
+            let again: Vec<Ask> = asks.iter().filter(|a| said.iter().any(|p| passed(p) && p.check == a.check)).cloned().collect();
+            let alone = broker.run_concrete_gated(&again, &BTreeSet::new(), Priority::MainFirst, true, gate);
             (said, alone)
         };
+        if gate.is_some_and(|g| held(g).0) {
+            clear_unmarked();
+            return Ok(Look::Checked(HashMap::new()));
+        }
         // No answer is no red one: nothing may go on it, and the next one who wants to go asks this head again.
-        if let Some((t, why)) = alone.iter().filter(|p| run_solo && !gone(p)).find_map(|p| if let (Check::Test(t), Answer::NotAnswered(why)) = (&p.check, &p.answer) { Some((t, why)) } else { None }) {
+        if let Some((t, why)) = alone.iter().filter(|p| pace == Pace::BeforeOut && !gone(p)).find_map(|p| if let (Check::Test(t), Answer::NotAnswered(why)) = (&p.check, &p.answer) { Some((t, why)) } else { None }) {
             held(&board.looked).remove(t);
             self.say_look(board, &asks, began, |_| format!("no answer: {why}"))?;
             return Ok(Look::TimedOut(format!("no answer on the newest head: {why}")));
@@ -1322,7 +1607,7 @@ impl Engine<'_> {
         for p in said.iter().chain(&alone).filter(|p| p.place == head) {
             let Check::Test(t) = &p.check else { continue };
             if gone(p) {
-                if let Some(l) = held(&board.looked).get_mut(t) {
+                if let Some(l) = held(&board.looked).get_mut(t).filter(|l| l.head == head.commit) {
                     l.gone = Some(seq);
                 }
                 spared.insert(t.clone(), Now::Gone { on: head.commit.clone(), news: true });
@@ -1332,10 +1617,23 @@ impl Engine<'_> {
         // says too little: some are red only now and then. After a hunt the cause is known, and the pass in the shared job
         // and the one alone are the two: the reds of one cause would else be a job each.
         let red: BTreeSet<TestId> = said.iter().chain(&alone).filter(|p| p.answer == Answer::Failed).filter_map(|p| if let Check::Test(t) = &p.check { Some(t.clone()) } else { None }).collect();
+        if run_solo {
+            let mut looked = held(&board.looked);
+            // One that has passed there as well is asked once more before a take-out.
+            for t in red.iter().filter(|t| !said.iter().any(|p| passed(p) && p.check == Check::Test((*t).clone()))) {
+                if let Some(l) = looked.get_mut(t).filter(|l| l.head == head.commit) {
+                    l.red = true;
+                }
+            }
+        }
         let first: Vec<Proof> = alone.into_iter().filter(passed).collect();
         let twice = |p: &Proof| pace == Pace::After && said.iter().any(|s| s.check == p.check && passed(s));
         let again: Vec<Ask> = asks.iter().filter(|a| first.iter().any(|p| p.check == a.check && !twice(p))).cloned().collect();
-        let second = if again.is_empty() { Vec::new() } else { broker.run_concrete(&again, &BTreeSet::new(), Priority::MainFirst, true) };
+        let second = if again.is_empty() { Vec::new() } else { broker.run_concrete_gated(&again, &BTreeSet::new(), Priority::MainFirst, true, gate) };
+        if gate.is_some_and(|g| held(g).0) {
+            clear_unmarked();
+            return Ok(Look::Checked(HashMap::new()));
+        }
         for mut p in first {
             let Check::Test(t) = p.check.clone() else { continue };
             let head = p.place.commit.clone();
@@ -1377,6 +1675,14 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// No hunt's row stands for this red since it went red, and the log could be read.
+    fn unwritten(&self, red: &Red) -> bool {
+        self.log.after(0, usize::MAX).is_ok_and(|rows| {
+            let began = rows.iter().find(|e| matches!(&e.event, Event::Landed(l) if l.place.commit == red.first_red.commit)).map_or(0, |e| e.seq);
+            !rows.iter().any(|e| e.seq > began && matches!(&e.event, Event::Hunted { test, .. } if *test == red.test))
+        })
+    }
+
     /// Writes down that a red is not searched, and why. False: that was said before.
     fn spare(&self, red: &Red, now: &Now, same: Option<&TestId>) -> Result<bool, Fault> {
         if matches!(now, Now::Gone { news: false, .. }) {
@@ -1406,10 +1712,90 @@ impl Engine<'_> {
         self.beat(board, Part::TakeOut, &did);
     }
 
-    fn one_hunt(&self, ctx: &HuntCtx<'_>, part: Participant<'_>, red: &Red, last: &LastRed, known: Option<&Landed>) {
-        let went = catch_unwind(AssertUnwindSafe(|| if self.red_again(ctx, &part, red, last)? { self.hunt(ctx, &part, red, known) } else { Ok(0) }));
-        drop(part);
+    /// Whether this red can run its opening round beside `red_again` without risking premature side effects.
+    fn can_speculate(&self, board: &Board, red: &Red, times: u32, known: Option<&Landed>) -> Result<bool, Fault> {
+        if self.conf.hunts_at_once <= 1
+            || times > self.conf.behind.reruns
+            || known.is_some()
+            || (red.last_green.is_none() && red.old_words.is_none())
+            || red.between.last().is_none_or(|l| l.place.commit != red.first_red.commit)
+            || held(&board.looked).get(&red.test).is_some_and(|l| l.gone.is_some())
+        {
+            return Ok(false);
+        }
+        let since = &red.first_red.commit;
+        let suspect = |change: &ChangeId| red.between.iter().rfind(|l| l.change == *change);
+        let rows = self.log.after(0, usize::MAX)?;
+        let has_kept = held(&board.kept)
+            .get(&red.test)
+            .is_some_and(|k| k.since == *since && suspect(&k.change).is_some_and(|l| k.landed.as_ref() == Some(&l.place.commit) && !take_out::is_gone(&rows, l)));
+        Ok(!has_kept)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn one_hunt(&self, ctx: &HuntCtx<'_>, part: Participant<'_>, red: &Red, last: &LastRed, times: u32, since_seq: u64, known: Option<&Landed>) {
+        let speculate = self.can_speculate(ctx.board, red, times, known).unwrap_or(false);
+        let went = if speculate {
+            let spec = SpecGate::new();
+            let spec_part = ctx.broker.register(1).pop().unwrap();
+            std::thread::scope(|s| {
+                let spec_ref = &spec;
+                let hunt_handle = s.spawn(move || {
+                    catch_unwind(AssertUnwindSafe(|| self.hunt_with_spec(ctx, &spec_part, red, known, Some(spec_ref))))
+                });
+                // A panic flushing answers must cancel and wake the hunt before the scope joins it.
+                let confirmed = catch_unwind(AssertUnwindSafe(|| {
+                    let again = self.red_again(ctx, &part, red, last, times, since_seq);
+                    drop(part); // No thinking slot during log I/O or join, including on unwind.
+                    if !again? {
+                        return Ok(false);
+                    }
+                    spec.confirm(self.log)?;
+                    Ok(true)
+                }));
+                match confirmed {
+                    Ok(Ok(true)) => {
+                        let first = if red.last_green.is_none() { ". It was never green, so the change that brought it is looked up first" } else { "" };
+                        (self.say)(&format!("looks for the cause of {}: searches among {} suspects{first}", red.test, red.between.len()));
+                        hunt_handle.join().unwrap_or_else(Err)
+                    }
+                    Ok(Ok(false)) => {
+                        spec.cancel(ctx.broker, &red.test);
+                        let _ = hunt_handle.join();
+                        ctx.broker.call_on(&red.test);
+                        Ok(Ok(0))
+                    }
+                    Ok(Err(f)) => {
+                        spec.cancel(ctx.broker, &red.test);
+                        let _ = hunt_handle.join();
+                        ctx.broker.call_on(&red.test);
+                        Ok(Err(f))
+                    }
+                    Err(panic) => {
+                        spec.cancel(ctx.broker, &red.test);
+                        let _ = hunt_handle.join();
+                        ctx.broker.call_on(&red.test);
+                        Err(panic)
+                    }
+                }
+            })
+        } else {
+            let res = catch_unwind(AssertUnwindSafe(|| if self.red_again(ctx, &part, red, last, times, since_seq)? { self.hunt(ctx, &part, red, known) } else { Ok(0) }));
+            drop(part);
+            res
+        };
         ctx.broker.forget(|t| *t != red.test);
+        let mut hunts = held(&ctx.board.hunts);
+        // A look closed this red and cut the hunt: before it says that it ends, the red gets the one row it has not got.
+        let told = match hunts.get_mut(&red.test) {
+            Some(Hunted::Now(told)) => told.take(),
+            _ => None,
+        };
+        if let Some((now, same)) = told.filter(|_| self.unwritten(red)) {
+            if let Err(Fault(why)) = self.spare(red, &now, same.as_ref()) {
+                (self.say)(&format!("the end of the hunt for {} is not written: {why}", red.test));
+            }
+        }
         let rest = match went {
             Ok(Ok(rest)) => rest,
             // Not a fault: it was cut off because there is nothing left to find.
@@ -1428,7 +1814,6 @@ impl Engine<'_> {
                 self.conf.again_ms
             }
         };
-        let mut hunts = held(&ctx.board.hunts);
         // What came of a hunt that ended well is in the log, and says when the next one is due.
         if rest == 0 {
             hunts.remove(&red.test);
@@ -1439,24 +1824,105 @@ impl Engine<'_> {
     }
 
     /// The second look at a red, on another box, while the round that saw it goes on. A pass there is an unsteady test, and
-    /// nothing is hunted. What it says is in the log, so the round asks it no more.
-    fn red_again(&self, ctx: &HuntCtx<'_>, _part: &Participant<'_>, red: &Red, last: &LastRed) -> Result<bool, Fault> {
+    /// nothing is hunted. What it says is in the log, so the round asks it no more. `times`: red so often since its last pass.
+    /// If `behind`'s concurrent rerun answers first in the log, this calls off its slower duplicate job and proceeds at once.
+    fn red_again(&self, ctx: &HuntCtx<'_>, _part: &Participant<'_>, red: &Red, last: &LastRed, mut times: u32, mut since_seq: u64) -> Result<bool, Fault> {
         let check = Check::Test(red.test.clone());
-        let ask = Ask { check, place: last.place.clone(), why: For::Blame, change: None, wall_ms: self.conf.behind.wall_ms };
-        let (mut times, mut none) = (last.times, 0);
+        let ask = Ask { check: check.clone(), place: last.place.clone(), why: For::Blame, change: None, wall_ms: self.conf.behind.wall_ms };
+        let scan_log = |from: &mut u64, cur_times: &mut u32| -> Result<Option<bool>, Fault> {
+            let rows = self.log.after(*from, usize::MAX)?;
+            if let Some(last_row) = rows.last() {
+                *from = last_row.seq;
+            }
+            for e in &rows {
+                match &e.event {
+                    Event::PassedBatch(b) if b.place == last.place && b.tests.iter().any(|t| t.test == red.test) => return Ok(Some(false)),
+                    Event::Answered(p) if p.check == check && p.place == last.place => match p.answer {
+                        Answer::Passed => return Ok(Some(false)),
+                        Answer::Failed if self.shop.one_place() || !last.runners.contains(&p.runner) => {
+                            *cur_times += 1;
+                            if *cur_times > self.conf.behind.reruns {
+                                return Ok(Some(true));
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            Ok(None)
+        };
+        let mut none = 0;
         while times <= self.conf.behind.reruns {
+            // An answer appended after the scan's snapshot must wake the watcher, not become its baseline.
+            let seen_gen = *held(&ctx.board.answered_seq);
+            if let Some(decided) = scan_log(&mut since_seq, &mut times)? {
+                return Ok(decided);
+            }
+            let gate: Mutex<(bool, Option<u64>)> = Mutex::default();
+            let done = AtomicBool::new(false);
+            let decided_by_log: Mutex<Option<bool>> = Mutex::default();
             // Proof check: always run alone so a neighbor in a shared job can never turn a passing test red on a second box.
             // Prioritized ahead of bisection so all surviving reds clear `red_again` and enter the search as one shared wave.
-            let said = ctx
-                .broker
-                .run_concrete(std::slice::from_ref(&ask), &last.runners, Priority::RedAgain, true)
-                .into_iter()
-                .find(|p| p.check == ask.check && p.place == ask.place);
-            let said = said.ok_or_else(|| Fault("a red was asked again and nobody answered".into()))?;
-            self.log.append(self.time.now_ms(), Event::Answered(said.clone()))?;
+            let got = std::thread::scope(|s| {
+                let watcher = s.spawn(|| {
+                    let (mut watch_seq, mut watch_times, mut watch_gen) = (since_seq, times, seen_gen);
+                    loop {
+                        let mut g = held(&ctx.board.answered_seq);
+                        while *g == watch_gen && !done.load(Ordering::SeqCst) {
+                            g = ctx.board.answered_wake.wait(g).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if done.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        watch_gen = *g;
+                        drop(g);
+                        if let Ok(Some(decided)) = scan_log(&mut watch_seq, &mut watch_times) {
+                            *held(&decided_by_log) = Some(decided);
+                            let req_id = {
+                                let mut gg = held(&gate);
+                                gg.0 = true;
+                                gg.1.take()
+                            };
+                            if let Some(id) = req_id {
+                                ctx.broker.abort_concrete(id);
+                            }
+                            return;
+                        }
+                    }
+                });
+                let got = ctx.broker.run_concrete_gated(std::slice::from_ref(&ask), &last.runners, Priority::RedAgain, true, Some(&gate));
+                {
+                    let _g = held(&ctx.board.answered_seq);
+                    done.store(true, Ordering::SeqCst);
+                    ctx.board.answered_wake.notify_all();
+                }
+                let _ = watcher.join();
+                got
+            });
+            let pre_decided = scan_log(&mut since_seq, &mut times)?;
+            let log_decided = (*held(&decided_by_log)).or(pre_decided);
+            let said = got.into_iter().find(|p| p.check == ask.check && p.place == ask.place);
+            let Some(said) = said else {
+                if let Some(decided) = log_decided {
+                    return Ok(decided);
+                }
+                return Err(Fault("a red was asked again and nobody answered".into()));
+            };
+            let wrote = self.log.append(self.time.now_ms(), Event::Answered(said.clone()))?;
+            since_seq = since_seq.max(wrote);
             match said.answer {
-                Answer::Failed => times += 1,
+                Answer::Failed => {
+                    times += 1;
+                    if log_decided == Some(false) {
+                        return Ok(false);
+                    }
+                }
                 Answer::Passed => return Ok(false),
+                Answer::NotAnswered(why) if log_decided.is_some() => {
+                    let _ = why;
+                    return Ok(log_decided.unwrap());
+                }
                 Answer::NotAnswered(why) if none >= self.conf.out.ask_again => return Err(Fault(format!("no second look: {why}"))),
                 Answer::NotAnswered(_) => none += 1,
             }
@@ -1466,14 +1932,20 @@ impl Engine<'_> {
 
     /// How long this red rests now. Not at all: a change went out, or main is green again, or it is not what is known already.
     fn hunt(&self, ctx: &HuntCtx<'_>, part: &Participant<'_>, red: &Red, known: Option<&Landed>) -> Result<u64, Fault> {
+        self.hunt_with_spec(ctx, part, red, known, None)
+    }
+
+    fn hunt_with_spec(&self, ctx: &HuntCtx<'_>, part: &Participant<'_>, red: &Red, known: Option<&Landed>, spec: Option<&SpecGate>) -> Result<u64, Fault> {
         let board = ctx.board;
-        let run = BatchedRun::new(self, board, ctx.broker, part);
-        let enter = BatchedEnter::new(self, board, part);
+        let spec_log = spec.map(|g| SpeculativeLog::new(self.log, g));
+        let log: &dyn Log = spec_log.as_ref().map_or(self.log, |l| l as &dyn Log);
+        let run = BatchedRun::new_with_spec(self, board, ctx.broker, part, spec);
+        let enter = BatchedEnter::new_with_spec(self, board, part, spec);
         let has = |place: &Place, test: &TestId| -> Result<bool, Fault> {
             let now = self.time.now_ms();
             part.away(|| board.lists.has(&place.commit, test, || board.waits.during(now, format!("the tests of {}", place.commit), || self.shop.list(place))))
         };
-        let blame = Blame { set: self.conf.out.clone(), run: &run, has: &has, trees: ctx.trees, reach: self.reach, enter: &enter, log: self.log, time: self.time, going: &board.going };
+        let blame = Blame { set: self.conf.out.clone(), run: &run, has: &has, trees: ctx.trees, reach: self.reach, enter: &enter, log, time: self.time, going: &board.going };
         let because = Because::Test(red.test.clone());
         let since = red.first_red.commit.clone();
         // Of two landings of one name among the suspects the newer one.
@@ -1499,7 +1971,7 @@ impl Engine<'_> {
             let why = on.map_or_else(|| format!("{end:?}"), |on| format!("the test passed on {on}, which is newer than every head it is red on"));
             (self.say)(&format!("hunt {}: {} was to go out, and no more goes: {why}", red.test, change.0));
             if *end == End::Cured {
-                return blame.ended_on(red, end, None, on).map(|()| 0);
+                return blame.ended_on(red, end, None, on, None).map(|()| 0);
             }
             keep(change.clone());
             Ok(self.conf.again_ms)
@@ -1516,7 +1988,7 @@ impl Engine<'_> {
                 Some(Made::Clash(paths)) => paths,
                 _ => Vec::new(),
             };
-            match self.with_those_on_it(&board.going, &change, &paths, &because, Some((&blame, red, &run)))? {
+            match self.with_those_on_it(self.enter, &board.going, &change, &paths, &because, false, Some((&blame, red, &run)))? {
                 Fell::NotNow(end, on) => return not_now(&change, &end, on.as_ref()),
                 Fell::Out => {
                     (self.say)(&format!("hunt {}: {} was found before, is red again, and goes now", red.test, change.0));
@@ -1546,8 +2018,10 @@ impl Engine<'_> {
                 }
             }
         }
-        let first = if red.last_green.is_none() { ". It was never green, so the change that brought it is looked up first" } else { "" };
-        (self.say)(&format!("looks for the cause of {}: searches among {} suspects{first}", red.test, red.between.len()));
+        if spec.is_none() {
+            let first = if red.last_green.is_none() { ". It was never green, so the change that brought it is looked up first" } else { "" };
+            (self.say)(&format!("looks for the cause of {}: searches among {} suspects{first}", red.test, red.between.len()));
+        }
         let hunt = blame.hunt_with_picker(red, Some(&run))?;
         let (rounds, runs) = (hunt.rounds, hunt.proofs.len());
         if hunt.by_itself {
@@ -1563,12 +2037,12 @@ impl Engine<'_> {
         }
         let found = match hunt.end {
             End::Out { .. } | End::Cured => true,
-            End::Held { ref change, why: Hold::Clash(ref paths) } => match self.with_those_on_it(&board.going, change, paths, &because, Some((&blame, red, &run)))? {
+            End::Held { ref change, why: Hold::Clash(ref paths) } => match self.with_those_on_it(self.enter, &board.going, change, paths, &because, false, Some((&blame, red, &run)))? {
                 Fell::NotNow(end, on) => return not_now(change, &end, on.as_ref()),
                 Fell::Out => true,
                 Fell::Stays => false,
                 Fell::Named(why) => {
-                    blame.ended(red, &End::Held { change: change.clone(), why: Hold::AsksAWord(why.clone()) }, hunt.says.as_deref())?;
+                    blame.ended_on(red, &End::Held { change: change.clone(), why: Hold::AsksAWord(why.clone()) }, hunt.says.as_deref(), None, hunt.back)?;
                     return named(change, &why);
                 }
             },
@@ -1577,7 +2051,7 @@ impl Engine<'_> {
         };
         if let End::Held { ref change, why: Hold::Clash(ref paths) } = hunt.end {
             if found {
-                blame.ended(red, &End::Out { changes: vec![change.clone()], together: Vec::new() }, hunt.says.as_deref())?;
+                blame.ended_on(red, &End::Out { changes: vec![change.clone()], together: Vec::new() }, hunt.says.as_deref(), None, hunt.back)?;
             } else {
                 self.repair_forward(red, change, paths)?;
             }
@@ -1602,22 +2076,27 @@ impl Engine<'_> {
         Ok(if found { 0 } else { self.conf.again_ms })
     }
 
-    fn named(&self, going: &Going, change: &ChangeId, by: &Named, why: &str) -> Result<(), Fault> {
+    /// `enter`: the way out, held where the machine has a say of its own about the push ([mend::SinceBroken]).
+    #[allow(clippy::too_many_arguments)]
+    fn named(&self, enter: &dyn Enter, going: &Going, change: &ChangeId, by: &Named, why: &str, read_first: bool) -> Result<(), Fault> {
         (self.follow)()?;
         let end = {
             let landed = self.log.after(0, usize::MAX)?.iter().rev().find_map(|e| if let Event::Landed(l) = &e.event { (l.change == *change).then(|| l.clone()) } else { None });
             let _leaving = going.begin(&landed);
-            by_word(change, by, why, self.enter, self.log)?
+            by_word_read_first(change, by, why, read_first, enter, self.log)?
         };
         let by = by.as_str();
         match end {
             End::Out { .. } | End::Cured => {}
             End::Held { why: Hold::Clash(ref paths), .. } => {
-                match self.with_those_on_it(going, change, paths, &Because::Word { by: by.into(), why: why.into() }, None)? {
+                match self.with_those_on_it(enter, going, change, paths, &Because::Word { by: by.into(), why: why.into() }, read_first, None)? {
                     Fell::Out => {}
                     Fell::Named(why) => return Err(Fault(why)),
                     // Only a test can be cured, and nobody named one.
-                    Fell::Stays | Fell::NotNow(..) => return Err(Fault(format!("{} is named by {by} and later changes stand on it in {paths:?}", change.0))),
+                    Fell::Stays | Fell::NotNow(..) => {
+                        let where_ = if paths.is_empty() { "on its own lane".into() } else { format!("in {paths:?}") };
+                        return Err(Fault(format!("{} is named by {by} and later changes stand on it {where_}", change.0)));
+                    }
                 }
             }
             other => return Err(Fault(format!("{} is named by {by} and stays on main: {other:?}", change.0))),
@@ -1638,12 +2117,13 @@ impl Engine<'_> {
         if red.between.iter().rfind(|l| l.change == *change).is_none_or(|l| take_out::is_gone(&rows, l)) {
             return Ok(());
         }
+        let where_ = if paths.is_empty() { "on its own lane".into() } else { format!("in {}", paths.join(" ")) };
         let why = format!(
-            "{} is red with it. It does not come out with the at most {} later changes that may go with it, in {}. So {author} repairs it: a cure on top of main, handed in like any change",
-            red.test, self.conf.fall_with, paths.join(" ")
+            "{} is red with it. It does not come out with the at most {} later changes that may go with it, {where_}. So {author} repairs it: a cure on top of main, handed in like any change",
+            red.test, self.conf.fall_with
         );
         (self.say)(&format!("STAYS: {}: {why}", change.0));
-        self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why }).map(drop)
+        self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why, read_first: false }).map(drop)
     }
 
     /// Writes down once that the row leaves a guilty change on main: its lead hears it by this row.
@@ -1652,26 +2132,53 @@ impl Engine<'_> {
         if self.log.after(0, usize::MAX)?.iter().any(said) {
             return Ok(());
         }
-        self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why: why.to_owned() }).map(drop)
+        self.log.append(self.time.now_ms(), Event::Stays { change: change.clone(), by: FALL_WORD.into(), since_ms: self.time.now_ms(), why: why.to_owned(), read_first: false }).map(drop)
     }
 
-    /// Takes a guilty change out together with the later ones that stand on it, the newest first. For a test the evidence is
-    /// asked here: red on the newest head, green without all of them. False: nothing went out.
-    /// For a test it is the landing among its suspects that goes, and for a word the newest one.
-    fn with_those_on_it(&self, going: &Going, change: &ChangeId, paths: &[String], because: &Because, hunt: Option<(&Blame<'_>, &Red, &dyn BisectPick)>) -> Result<Fell, Fault> {
+    /// Takes a guilty change out together with the later ones that stand on it, the newest first. For a test the
+    /// evidence is asked here: red on the newest head, green without all of them. False: nothing went out. For a test
+    /// it is the landing among its suspects that goes, and for a word the newest one. Once the guilty one is out (or if
+    /// retries end after taking innocent ones out), puts each innocent one back once, oldest landed first, through the
+    /// ordinary door. The later landings of its lane go too, and stay out, only where nothing speaks against it: they
+    /// never keep the guilty one on main.
+    #[allow(clippy::too_many_arguments)]
+    fn with_those_on_it(&self, word: &dyn Enter, going: &Going, change: &ChangeId, paths: &[String], because: &Because, read_first: bool, hunt: Option<(&Blame<'_>, &Red, &dyn BisectPick)>) -> Result<Fell, Fault> {
         let mut paths = paths.to_vec();
+        let mut taken: Vec<(Landed, Oid, bool)> = Vec::new();
+        // For a main that does not build the proof is of the guilty one alone, and the door checks no build then.
+        let mut lane = hunt.is_some() || !matches!(because, Because::Word { by, .. } if is_own_word(by));
+        let enter: &dyn Enter = hunt.map_or(word, |(blame, _, _)| blame.enter);
+        let mut out = None;
         // Main moved on under it: what stands on the guilty one is looked up again at once, a bounded number of times.
-        for _ in 0..=self.conf.out.ask_again {
-            if let Some(done) = self.fall(going, change, &mut paths, because, hunt)? {
-                return Ok(done);
+        let mut tries = 0;
+        while out.is_none() && tries <= self.conf.out.ask_again {
+            let with_lane = lane;
+            match self.fall(going, enter, change, &mut paths, because, read_first, hunt, &mut lane, &mut taken) {
+                Ok(Some(done)) => out = Some(Ok(done)),
+                // The first try without its lane is none of those that main moved on under.
+                Ok(None) => tries += usize::from(with_lane == lane),
+                Err(fault) => out = Some(Err(fault)),
             }
         }
-        (self.say)(&format!("{} is guilty and stays: each time another one landed or went out on {paths:?} first", change.0));
-        Ok(Fell::Stays)
+        let result = out.unwrap_or_else(|| {
+            (self.say)(&format!("{} is guilty and stays: each time another one landed or went out on {paths:?} first", change.0));
+            Ok(Fell::Stays)
+        });
+        // Those of its lane stay out only beside the guilty one.
+        let stay_out = lane && matches!(result, Ok(Fell::Out));
+        let taken: Vec<(Landed, Oid)> = taken.into_iter().filter(|(.., of_lane)| !(*of_lane && stay_out)).map(|(l, out, _)| (l, out)).collect();
+        if !taken.is_empty() {
+            if let Err(why) = self.put_back(enter, change, taken) {
+                (self.say)(&format!("putting innocent changes back after {} failed: {}", change.0, why.0));
+            }
+        }
+        result
     }
 
-    /// One try. None: main moved on meanwhile.
-    fn fall(&self, going: &Going, change: &ChangeId, paths: &mut Vec<String>, because: &Because, hunt: Option<(&Blame<'_>, &Red, &dyn BisectPick)>) -> Result<Option<Fell>, Fault> {
+    /// One try. None: main moved on meanwhile, or something speaks against taking the later landings of its `lane` along, and
+    /// the next try goes without them.
+    #[allow(clippy::too_many_arguments)]
+    fn fall(&self, going: &Going, enter: &dyn Enter, change: &ChangeId, paths: &mut Vec<String>, because: &Because, read_first: bool, hunt: Option<(&Blame<'_>, &Red, &dyn BisectPick)>, lane: &mut bool, taken: &mut Vec<(Landed, Oid, bool)>) -> Result<Option<Fell>, Fault> {
         let rows = self.log.after(0, usize::MAX)?;
         let landed: Vec<&Landed> = rows.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).collect();
         let suspect = hunt.map(|(_, red, _)| red.between.iter().rfind(|l| l.change == *change).map(|l| &l.place.commit));
@@ -1679,22 +2186,81 @@ impl Engine<'_> {
         let Some(at) = landed.iter().rposition(is).filter(|at| !take_out::is_gone(&rows, landed[*at])) else { return Ok(Some(Fell::Stays)) };
         let Some(head) = landed.last().map(|l| l.place.clone()) else { return Ok(Some(Fell::Stays)) };
         let guilty = landed[at];
-        let on_it = |l: &&&Landed| l.undoes.is_none() && paths.iter().any(|p| l.touched.paths.contains(p)) && !take_out::is_gone(&rows, l);
-        let later: Vec<&Landed> = landed[at + 1..].iter().rev().filter(on_it).copied().collect();
-        // None or one, if that is enough; else all of them from the newest down.
-        let alone = std::iter::once(Vec::new()).chain(later.iter().map(|l| vec![*l]));
-        let many = (2..=later.len()).map(|n| later[..n].to_vec());
+        let guilty_lane = crate::desk::branch_of(&guilty.change);
+        let is_same_lane = |l: &Landed| *lane && l.undoes.is_none() && crate::desk::branch_of(&l.change) == guilty_lane && !take_out::is_gone(&rows, l);
+        let mut must: Vec<(usize, &Landed)> = landed.iter().enumerate().skip(at + 1).rev().filter(|(_, l)| is_same_lane(l)).map(|(i, l)| (i, *l)).collect();
+        let alone = |lane: &mut bool, why: &str, taken: &[(Landed, Oid, bool)]| -> Result<(), Fault> {
+            *lane = false;
+            (self.say)(&format!("the later landings of its lane do not go out with {}: {why}", change.0));
+            if taken.iter().any(|(.., of_lane)| *of_lane) {
+                self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: 0, did: crate::words::say_lane_alone(change), ended: None })?;
+            }
+            Ok(())
+        };
+        let not = if must.len() > self.conf.fall_with {
+            Some(format!("they are {}, and at most {} may", must.len(), self.conf.fall_with))
+        } else {
+            must.iter().find_map(|(_, l)| Some(format!("{} {}", l.change.0, self.conf.out.stays(l)?)))
+        };
+        if let Some(not) = not {
+            alone(lane, &not, taken)?;
+            must.clear();
+        }
+        // What clashes with its lane says nothing of the guilty one alone.
+        let mut near = paths.clone();
+        let must_commits: BTreeSet<&Oid> = must.iter().map(|(_, l)| &l.place.commit).collect();
         let mut found = None;
-        for group in alone.chain(many).filter(|g| g.len() <= self.conf.fall_with) {
+        if !must.is_empty() {
+            let group: Vec<&Landed> = must.iter().map(|(_, l)| *l).collect();
             let all: Vec<&Landed> = group.iter().copied().chain([guilty]).collect();
-            if let Made::Place(without) = self.trees.without(&head, &all)? {
-                found = Some((group, without));
-                break;
+            match self.trees.without(&head, &all)? {
+                Made::Place(without) => found = Some((group, without)),
+                Made::Clash(more) => {
+                    for p in more {
+                        if !near.contains(&p) {
+                            near.push(p);
+                        }
+                    }
+                }
             }
         }
-        let Some((mut group, mut without)) = found else { return Ok(Some(Fell::Stays)) };
+        if found.is_none() {
+            let on_it = |(_, l): &(usize, &&Landed)| {
+                l.undoes.is_none()
+                    && !must_commits.contains(&l.place.commit)
+                    && near.iter().any(|p| l.touched.paths.contains(p))
+                    && !take_out::is_gone(&rows, l)
+            };
+            let extra: Vec<(usize, &Landed)> = landed.iter().enumerate().skip(at + 1).rev().filter(on_it).map(|(i, l)| (i, *l)).collect();
+            let room = self.conf.fall_with - must.len();
+            // None or one extra, if that is enough; else all extras from the newest down (always with all same-lane followers).
+            let none = must.is_empty().then(Vec::new).into_iter();
+            let alone = none.chain(extra.iter().map(|l| vec![*l]));
+            let many = (2..=extra.len()).map(|n| extra[..n].to_vec());
+            for mut pick in alone.chain(many).filter(|g| g.len() <= room) {
+                pick.extend_from_slice(&must);
+                pick.sort_unstable_by_key(|(i, _)| std::cmp::Reverse(*i));
+                let group: Vec<&Landed> = pick.into_iter().map(|(_, l)| l).collect();
+                let all: Vec<&Landed> = group.iter().copied().chain([guilty]).collect();
+                if let Made::Place(without) = self.trees.without(&head, &all)? {
+                    found = Some((group, without));
+                    break;
+                }
+            }
+        }
+        let Some((mut group, mut without)) = found else {
+            if must.is_empty() {
+                return Ok(Some(Fell::Stays));
+            }
+            alone(lane, "main does not come apart without them", taken)?;
+            return Ok(None);
+        };
         // One that touched the same file and does not stand on it stays: main comes apart without it going.
+        // Same-lane followers always go with the guilty change even when they share no lines.
         for l in group.clone() {
+            if must_commits.contains(&l.place.commit) {
+                continue;
+            }
             let less: Vec<&Landed> = group.iter().copied().filter(|g| g.place.commit != l.place.commit).collect();
             let all: Vec<&Landed> = less.iter().copied().chain([guilty]).collect();
             if let Made::Place(place) = self.trees.without(&head, &all)? {
@@ -1711,14 +2277,18 @@ impl Engine<'_> {
             }
             // Another one that went out meanwhile may have been enough: then the red is asked again, if it is still there.
             if !may_go {
-                return Ok(Some(Fell::Stays));
+                if must.is_empty() {
+                    return Ok(Some(Fell::Stays));
+                }
+                alone(lane, "the red is not shown to end without them all, or the hour has no room for so many", taken)?;
+                return Ok(None);
             }
             // The proof takes minutes. What landed on its head since and can touch the test may be the cure: only red there too lets it go.
             let rows = self.log.after(0, usize::MAX)?;
             let mut since = rows.iter().rev().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).take_while(|l| l.place.commit != head.commit);
             if since.any(|l| blame.can_reach(red, l)) {
                 match looks.still_red(red, false)? {
-                    StillRed::Red => {}
+                    StillRed::Red(_) => {}
                     StillRed::Cured(on) => return Ok(Some(Fell::NotNow(End::Cured, on))),
                     StillRed::Spared(_) => return Ok(Some(Fell::NotNow(End::Cured, None))),
                     StillRed::TimedOut(why) => return Ok(Some(Fell::NotNow(End::Open(why), None))),
@@ -1731,6 +2301,10 @@ impl Engine<'_> {
         // Asked of all before the first one goes. A person's word is enough for it, the machine's is not.
         let machine = !matches!(because, Because::Word { by, .. } if !is_own_word(by));
         if let Some((l, why)) = group.iter().copied().chain([guilty]).filter(|_| machine).find_map(|l| Some((l, self.conf.out.stays(l)?))) {
+            if !must.is_empty() && l.place.commit != guilty.place.commit {
+                alone(lane, &format!("{} stands on them and {why}", l.change.0), taken)?;
+                return Ok(None);
+            }
             let said = take_out::asks_a_word(change, l, &why);
             // A search writes how it ended. Without one, only this row tells anybody.
             if hunt.is_none() && self.conf.out.by_row(l).is_some() {
@@ -1738,23 +2312,170 @@ impl Engine<'_> {
             }
             return Ok(Some(Fell::Named(said)));
         }
-        let falls = Because::Word { by: FALL_WORD.into(), why: format!("it stands on {}, which goes out: {because:?}", change.0) };
-        for (l, why) in group.iter().map(|l| (*l, &falls)).chain([(guilty, because)]) {
+        // A later landing of the same lane may have arrived since `head` was read: retry so it goes out too (or cures the red).
+        let new_same_lane = |lane: bool| -> Result<bool, Fault> {
+            let now_rows = self.log.after(0, usize::MAX)?;
+            Ok(lane && now_rows
+                .iter()
+                .rev()
+                .filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None })
+                .take_while(|l| l.place.commit != head.commit)
+                .any(|l| l.undoes.is_none() && crate::desk::branch_of(&l.change) == guilty_lane && !take_out::is_gone(&now_rows, l)))
+        };
+        if new_same_lane(*lane)? {
+            return Ok(None);
+        }
+        let falls = Because::Word { by: FALL_WORD.into(), why: format!("{STANDS_ON}{}{WHICH_GOES_OUT}{because:?}", change.0) };
+        let same_lane_falls = Because::Word { by: FALL_WORD.into(), why: format!("{SAME_LANE}{}{WHICH_GOES_OUT}{because:?}", change.0) };
+        // For a test each push is held against what main took since the proof's head ([AtPush]).
+        let green = RefCell::new(None);
+        let mut ask = hunt.map(|(_, red, looks)| {
+            let green = &green;
+            move || match looks.still_red(red, false)? {
+                StillRed::Red(on) => Ok(on),
+                StillRed::Cured(on) => {
+                    *green.borrow_mut() = on;
+                    Err(Stop::End(End::Cured))
+                }
+                StillRed::Spared(_) => Err(Stop::End(End::Cured)),
+                StillRed::TimedOut(why) => Err(Stop::End(End::Open(why))),
+            }
+        });
+        let mut at_push = hunt.zip(ask.as_mut()).map(|((_, red, _), ask)| AtPush::new(&red.test, head.commit.clone(), self.log, self.time, ask));
+        for (l, why, rf) in group
+            .iter()
+            .map(|l| (*l, if must_commits.contains(&l.place.commit) { &same_lane_falls } else { &falls }, false))
+            .chain([(guilty, because, read_first)])
+        {
             // Each way out takes a while too, and a round behind main may say it meanwhile.
             if let Some(on) = hunt.map(|(blame, red, _)| blame.cured_on(red)).transpose()?.flatten() {
                 return Ok(Some(Fell::NotNow(End::Cured, Some(on))));
             }
-            match self.enter.undo_at(&l.change, &l.place.commit, why)? {
-                Some(Entered::Landed(_)) => {}
+            let end = match at_push.as_mut() {
+                // Red still after a stopped push: main is looked at again for the lane, and the take-out goes on.
+                Some(at) => loop {
+                    match at.push(enter, l, guilty, why, rf) {
+                        Ok(Some(end)) => break end,
+                        Ok(None) if new_same_lane(*lane)? => return Ok(None),
+                        Ok(None) => {}
+                        Err(Stop::End(e)) => return Ok(Some(Fell::NotNow(e, green.take()))),
+                        Err(Stop::Fault(f)) => return Err(f),
+                    }
+                },
+                None => enter.undo_at_read_first(&l.change, &l.place.commit, why, rf)?,
+            };
+            match end {
+                Some(Entered::Landed(out)) => {
+                    if l.place.commit != guilty.place.commit {
+                        taken.push((l.clone(), out.place.commit, must_commits.contains(&l.place.commit)));
+                    }
+                }
                 None => return Ok(None),
                 Some(Entered::Refused(Refusal::Conflict { paths: more, .. })) => {
                     paths.extend(more);
+                    return Ok(None);
+                }
+                // Another lane uses what a later one of this lane brought.
+                Some(Entered::Refused(why)) if !must.is_empty() && l.place.commit != guilty.place.commit => {
+                    alone(lane, &format!("main refused the take-out of {}: {why:?}", l.change.0), taken)?;
                     return Ok(None);
                 }
                 Some(Entered::Refused(why)) => return Err(Fault(format!("main refused the take-out of {}: {why:?}", l.change.0))),
             }
         }
         Ok(Some(Fell::Out))
+    }
+
+    /// Puts back each innocent landing that went out only because it stood on `guilty`:
+    /// one try each (never a loop), oldest landed first (reverse of take-out order), through the ordinary door,
+    /// with a beat recording each outcome so the author's "went out" notice waits for this try.
+    fn put_back(&self, enter: &dyn Enter, guilty: &ChangeId, taken: Vec<(Landed, Oid)>) -> Result<(), Fault> {
+        let rows = self.log.after(0, usize::MAX)?;
+        let already_tried = |out: &Oid| {
+            rows.iter().any(|e| matches!(&e.event, Event::Beat { did, .. } if crate::words::reentered(did).is_some_and(|r| r.out == *out)))
+        };
+        let mut seen = BTreeSet::new();
+        for (landed, out) in taken.into_iter().rev() {
+            if !seen.insert(landed.place.commit.clone()) || already_tried(&out) {
+                continue;
+            }
+            let named = named_since(&self.log.after(0, usize::MAX)?, &landed);
+            let tried = match &named {
+                Some((by, why, _)) => Ok(Some(Entered::Refused(Refusal::NotAllowed(format!("{by} took it out by its name: {why}"))))),
+                None => enter.reenter(&landed.change, &landed.place.commit),
+            };
+            let end = match tried {
+                Ok(Some(Entered::Landed(back))) => {
+                    // Named while it was checked: whoever named it was told that it is out, and out it goes.
+                    if let Some((by, why, rf)) = named_since(&self.log.after(0, usize::MAX)?, &landed) {
+                        let gone = if back.change == landed.change { enter.undo_at_read_first(&back.change, &back.place.commit, &Because::Word { by: by.clone(), why }, rf) } else { Ok(None) };
+                        match gone {
+                            Ok(Some(Entered::Landed(_))) => (self.say)(&format!("{} goes out again: {by} took it out by its name meanwhile", landed.change.0)),
+                            not => (self.say)(&format!("!!!! {} is back on main by {} and {by} took it out by its name. Next: undo {}: {not:?}", landed.change.0, back.place.commit, back.change.0)),
+                        }
+                    }
+                    (self.say)(&format!("put {} back on main as {} after {} went out", landed.change.0, back.place.commit, guilty.0));
+                    crate::words::ReenterEnd::Landed { commit: back.place.commit }
+                }
+                Ok(None) => {
+                    (self.say)(&format!("{} is already back on main after {} went out", landed.change.0, guilty.0));
+                    crate::words::ReenterEnd::AlreadyIn
+                }
+                Ok(Some(Entered::Refused(Refusal::Conflict { paths, .. }))) => {
+                    (self.say)(&format!("could not put {} back after {} went out: clashes in {}", landed.change.0, guilty.0, paths.join(", ")));
+                    crate::words::ReenterEnd::Conflict { paths }
+                }
+                Ok(Some(Entered::Refused(why))) => {
+                    let said = describe_reenter_refusal(&why);
+                    (self.say)(&format!("could not put {} back after {} went out: {said}", landed.change.0, guilty.0));
+                    crate::words::ReenterEnd::Refused { why: said }
+                }
+                Err(Fault(why)) => {
+                    (self.say)(&format!("putting {} back after {} went out hit a fault: {why}", landed.change.0, guilty.0));
+                    crate::words::ReenterEnd::Fault { why }
+                }
+            };
+            let record = crate::words::Reentered { change: landed.change, out, guilty: guilty.clone(), end };
+            self.log.append(self.time.now_ms(), Event::Beat { part: TAKE_OUT.into(), round: 0, did: crate::words::say_reenter(&record), ended: None })?;
+        }
+        Ok(())
+    }
+}
+
+/// The person who took this very landing out by its name, why, and whether `--read-first` was asked, unless that was withdrawn.
+fn named_since(rows: &[Entry], landed: &Landed) -> Option<(String, String, bool)> {
+    let from = rows.iter().position(|e| matches!(&e.event, Event::Landed(l) if l.place.commit == landed.place.commit))?;
+    let mut named = None;
+    for e in &rows[from..] {
+        match &e.event {
+            Event::Stays { change, by, why, .. } if *change == landed.change && crate::bad::is_withdrawal(by, why) => named = None,
+            Event::Stays { change, by, why, read_first, .. } if *change == landed.change && !is_own_word(by) => {
+                let (_, _, strict) = named.get_or_insert_with(|| (by.clone(), why.clone(), false));
+                *strict |= *read_first;
+            }
+            _ => {}
+        }
+    }
+    named
+}
+
+fn describe_reenter_refusal(why: &Refusal) -> String {
+    match why {
+        Refusal::Conflict { paths, .. } => {
+            if paths.is_empty() { "it clashes".into() } else { format!("it clashes in {}", paths.join(", ")) }
+        }
+        Refusal::Red(proof) => match &proof.check {
+            Check::Types(_) => {
+                let job = if proof.job.is_empty() { String::new() } else { format!(" ({})", proof.job) };
+                format!("it does not build without it{job}")
+            }
+            Check::Secrets => "the look for secrets refused it".into(),
+            Check::Test(t) => format!("the test {t} failed"),
+            Check::Lints => "lints failed".into(),
+        },
+        Refusal::ReadFirst(_) => "another family must read it first".into(),
+        Refusal::Hook(msg) => format!("the hook refused it: {msg}"),
+        Refusal::NotAllowed(msg) => msg.clone(),
     }
 }
 
@@ -1764,7 +2485,7 @@ mod tests {
     use crate::log::Rows;
     use crate::seams::Listed;
 
-    struct Idle;
+    pub(super) struct Idle;
     impl Time for Idle {
         fn now_ms(&self) -> u64 {
             1_000
@@ -1877,6 +2598,8 @@ mod tests {
                 undoes: None,
                 unread: false,
                 none_owed: None,
+                reader_ms: 0,
+                lines: None,
             };
             log.append(n as u64, Event::Landed(l)).unwrap();
             log.append(
@@ -1946,6 +2669,8 @@ mod tests {
                 undoes: None,
                 unread: false,
                 none_owed: None,
+                reader_ms: 0,
+                lines: None,
             }),
         )
         .unwrap();
@@ -1998,6 +2723,8 @@ mod tests {
                     undoes: None,
                     unread: false,
                     none_owed: None,
+                    reader_ms: 0,
+                    lines: None,
                 }),
             )
             .unwrap()
@@ -2052,9 +2779,13 @@ mod tests {
             calls: Mutex<Vec<Oid>>,
             answer: Mutex<Answer>,
             second_silent: std::sync::atomic::AtomicBool,
+            words: Mutex<String>,
             time: Arc<AtomicU64>,
         }
         impl Run for ScriptedShop {
+            fn words(&self, _: &Proof) -> Option<String> {
+                Some(self.words.lock().unwrap().clone())
+            }
             fn run(&self, asks: &[Ask]) -> Vec<Proof> {
                 let (mut calls, ans, now) = (self.calls.lock().unwrap(), self.answer.lock().unwrap().clone(), self.time.load(Ordering::SeqCst));
                 asks.iter().map(|a| {
@@ -2078,12 +2809,14 @@ mod tests {
         let oid = |n: usize| Oid::try_from(format!("{:040x}", n + 1)).unwrap();
         let place = |n: usize| Place { commit: oid(n), tree: oid(n + 100), parent: oid(n.saturating_sub(1)) };
         let log = Rows::default();
-        let land = |n: usize, at_ms: u64| {
-            log.append(at_ms, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched: Default::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false, none_owed: None })).unwrap();
+        let touch = |n: usize, at_ms: u64, path: &str, undoes: Option<ChangeId>| {
+            let touched = crate::kinds::Touched { paths: [path.to_owned()].into(), ..Default::default() };
+            log.append(at_ms, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
         };
+        let land = |n: usize, at_ms: u64| touch(n, at_ms, "README.md", None);
 
         let now = Arc::new(AtomicU64::new(1_000_000));
-        let shop = ScriptedShop { calls: Mutex::new(Vec::new()), answer: Mutex::new(Answer::Failed), second_silent: false.into(), time: Arc::clone(&now) };
+        let shop = ScriptedShop { calls: Mutex::new(Vec::new()), answer: Mutex::new(Answer::Failed), second_silent: false.into(), words: Default::default(), time: Arc::clone(&now) };
         let (clock, idle) = (FakeClock(Arc::clone(&now)), Idle);
         let run_ticks = |ticks: usize| {
             let turns = AtomicUsize::new(0);
@@ -2095,6 +2828,11 @@ mod tests {
                 _ => None,
             }).unwrap_or_default()
         };
+
+        // Words that name a file, from the first head: the hour of steps 1 to 4 ends only when that file has changed
+        // (step 6). Words naming no file would ask again at once once main has moved (step 7), which is not what steps
+        // 1 to 4 are about.
+        *shop.words.lock().unwrap() = "crates/app/src/lib.rs:7:1: warning: unused\n".into();
 
         // 1. Head 1 lands and lints fail at t = 1_000_000.
         land(1, 1_000_000);
@@ -2138,10 +2876,89 @@ mod tests {
         land(4, 1_000_000 + 3_600_000 + 2_000);
         run_ticks(2);
         shop.calls.lock().unwrap().clear();
+        *shop.words.lock().unwrap() = "Compiling x (/src/rust/crates/noise.rs)\ncrates/app/src/lib.rs:7:1: warning: unused\n  STUB rust/crates/app/src/duty.rs:9: not-built\n".into();
         now.store(1_000_000 + 3_600_000 + 3_000, Ordering::SeqCst);
         land(5, 1_000_000 + 3_600_000 + 3_000);
         run_ticks(2);
         assert_eq!(shop.calls.lock().unwrap().first(), Some(&oid(5)), "one unconfirmed red must not pause the lints");
+        shop.calls.lock().unwrap().clear();
+
+        // 6. Head 5's red is confirmed and names two findings. A landing elsewhere, or on the file of one of them, leaves the
+        // hour; the take-out of a landing that changed the other's file ends it, five minutes after the answer at the soonest.
+        let red_at = 1_000_000 + 3_600_000 + 3_000;
+        touch(6, red_at + 1_000, "rust/crates/app/src/duty.rs", None);
+        now.store(red_at + 600_000, Ordering::SeqCst);
+        run_ticks(3);
+        assert!(shop.calls.lock().unwrap().is_empty(), "one finding's file stands as it was: the hour stays");
+        touch(7, red_at + 2_000, "rust/crates/app/src/lib.rs", Some(ChangeId("c6".into())));
+        now.store(red_at + 299_000, Ordering::SeqCst);
+        run_ticks(3);
+        assert!(shop.calls.lock().unwrap().is_empty(), "never sooner than five minutes after the red");
+        now.store(red_at + 300_000, Ordering::SeqCst);
+        run_ticks(3);
+        assert_eq!(*shop.calls.lock().unwrap(), vec![oid(7)], "a landing on the named file ends the pause");
+        let why = "the last rust/crates/app/src/lib.rs by c7";
+        assert!(log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Beat { did, .. } if did.ends_with(why))), "the beat says why it asks early");
+        shop.calls.lock().unwrap().clear();
+        now.store(red_at + 900_000, Ordering::SeqCst);
+        run_ticks(3);
+        assert!(shop.calls.lock().unwrap().is_empty(), "the pause begins anew from that answer");
+
+        // 7. A red whose words name no file has no file to wait on: once main has moved since the head it was asked at, the
+        // hour ends at the soonest ask. A red that names a file nobody touched still waits its hour.
+        let asked_at = red_at + 300_000;
+        touch(8, asked_at + 10_000, "docs/readme.md", None);
+        now.store(asked_at + LINTS_AGAIN_MS, Ordering::SeqCst);
+        run_ticks(3);
+        assert!(shop.calls.lock().unwrap().is_empty(), "a red that names a file nobody touched still waits its hour");
+
+        // The hour ends, the check runs on head 8 and fails again, with words that name no file.
+        *shop.words.lock().unwrap() = "error: could not compile `app` (lib) due to 1 previous error\n".into();
+        now.store(asked_at + LINTS_RED_PAUSE_MS, Ordering::SeqCst);
+        run_ticks(2);
+        assert_eq!(shop.calls.lock().unwrap().last(), Some(&oid(8)), "the hour ends and the check runs on head 8");
+        shop.calls.lock().unwrap().clear();
+
+        // Main moves under that answer: five minutes later the check is asked again, and the beat says why.
+        let red_at = asked_at + LINTS_RED_PAUSE_MS;
+        land(9, red_at + 1_000);
+        now.store(red_at + LINTS_AGAIN_MS - 1_000, Ordering::SeqCst);
+        run_ticks(3);
+        assert!(shop.calls.lock().unwrap().is_empty(), "never sooner than five minutes after the answer, with no file named");
+        now.store(red_at + LINTS_AGAIN_MS, Ordering::SeqCst);
+        run_ticks(3);
+        assert_eq!(*shop.calls.lock().unwrap(), vec![oid(9)], "a red naming no file asks again once main has moved since");
+        let why = "the red names no file, and main has moved since";
+        assert!(log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Beat { did, .. } if did.ends_with(why))), "the beat says why it asks early");
+    }
+
+    /// danger: stuck: "fleet land round" with nothing new on main made the runner follow main without a rest until the next landing
+    #[test]
+    fn a_round_asked_with_nothing_new_does_not_spin() {
+        let (idle, log, looks) = (Idle, Rows::default(), AtomicU64::new(0));
+        let began = std::time::Instant::now();
+        let engine = Engine {
+            conf: Conf { look_ms: 1_000, ..test_conf() },
+            enter: &idle,
+            follow: &|| {
+                looks.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            shop: &idle,
+            types: &idle,
+            types_wall_ms: 60_000,
+            lints: false,
+            trees: &idle,
+            reach: &idle,
+            log: &log,
+            time: &idle,
+            over: &|| began.elapsed() > Duration::from_millis(300),
+            say: &|_| {},
+        };
+        let board = Board::default();
+        board.round_ask.store(1, Ordering::SeqCst);
+        engine.behind(&board).unwrap();
+        assert_eq!(looks.load(Ordering::SeqCst), 1, "the clock stands, so it looks once and rests");
     }
 
     pub(super) fn test_conf() -> Conf {

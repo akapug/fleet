@@ -50,8 +50,9 @@ the map; record it with its undo and never call it the fix. A reshape of known s
    input, by a second method, evidence quoted. A test that passed suspiciously fast is a suspect. Checking a GUARD or HOOK:
    use a CLEAN shell (`env -i PATH="$PATH" HOME="$HOME" bash -c '<probe>'`, never `env -u` with a glob), or a leaked
    kill-switch reads as a false PASS.
-5. **Make it unable to recur, with what exists first.** Make the test, census or check that should have caught this catch
-   it; add a new one only when none can, and say why in one line. Retire the old path in the SAME change. A LIVE failure
+5. **Prove the cure; keep a test only for what would hurt.** Show red before green by Fab job number (`fab test --patch FILE`
+   runs a test that stays out of the tree). Commit a test (extending an existing one first) only for money, logins, secrets,
+   lost data, refusals, reverts, releases, or a fault that reached people. Retire the old path in the SAME change. A LIVE failure
    gets a self-healing loop instead: a scheduled probe applies the remedy you ran by hand, re-probes until GREEN, and
    pages the owner once when it does not hold.
 6. **Challenge what the fix breaks or misses** (#14). A reversible fix LANDS FIRST and this read follows it (the land rule,

@@ -125,7 +125,7 @@ impl LookSettings {
         };
         Ok(LookSettings {
             look_s: num("stack.look_s")?,
-            slice_cpu_weight: get("servicetier.slice_cpu_weight")?.as_u64().unwrap_or(100),
+            slice_cpu_weight: get("servicetier.slice_cpu_weight")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("servicetier.slice_cpu_weight")),
             resident_slice: get("stack.hub.resident_slice")?.as_str().unwrap_or_default().to_owned(),
             resident_units: words("stack.hub.resident_units")?.unwrap_or_default(),
             residents: ResidentSettings {
@@ -157,12 +157,12 @@ impl LookSettings {
             weight: get("box_weight.weight")?.as_u64().unwrap_or_default(),
             pane_high: Some(get("box_weight.pane_memory_high_gb")?.as_u64().unwrap_or_default() << 30)
                 .filter(|b| *b > 0),
-            pane_watch: get("box_weight.pane_watch")?.as_bool().unwrap_or_default(),
+            pane_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.pane_watch")?.as_bool()),
             pane_pass_s: num("box_weight.pane_pass_s")?,
             tool_scopes: words("box_weight.tool_scopes")?.unwrap_or_default(),
             tool_memory_high_mb: get("box_weight.tool_memory_high_mb")?.as_u64().unwrap_or_default(),
             tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
-            tool_watch: get("box_weight.tool_watch")?.as_bool().unwrap_or_default(),
+            tool_watch: fleetd_infra::settings_read::off_if_unread(get("box_weight.tool_watch")?.as_bool()),
             tool_pass_s: num("box_weight.tool_pass_s")?,
             tool_call: toolcall::CallSettings {
                 pct: num("box_weight.tool_stall_pct")?,
@@ -185,15 +185,15 @@ impl LookSettings {
             hook_recent_window_s: num("stack.hook_recent_window_s")?,
             hook_recent_min_calls: get("stack.hook_recent_min_calls")?.as_u64().unwrap_or_default(),
             stall: super::stall::StallSettings::read(values)?,
-            discard_guard_enabled: get("stack.hub.discard_guard_enabled")?.as_bool().unwrap_or(true),
+            discard_guard_enabled: get("stack.hub.discard_guard_enabled")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.discard_guard_enabled")),
             discard: crate::work_passes::checks::DiscardConfig {
                 sustained_s: num("stack.hub.discard_sustained_s")?,
                 psi_pct: num("stack.hub.discard_psi_pct")?,
                 fstrim_sustained_s: num("stack.hub.fstrim_sustained_s")?,
             },
-            discard_probe_timeout_s: get("stack.hub.discard_probe_timeout_s")?.as_u64().unwrap_or(3),
+            discard_probe_timeout_s: get("stack.hub.discard_probe_timeout_s")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("stack.hub.discard_probe_timeout_s")),
             andon: AndonConfig {
-                enabled: get("stack.andon.enabled")?.as_bool().unwrap_or_default(),
+                enabled: fleetd_infra::settings_read::off_if_unread(get("stack.andon.enabled")?.as_bool()),
                 readings: get("stack.andon.readings")?.as_u64().unwrap_or_default() as usize,
                 lift_s: num("stack.andon.lift_s")?,
                 look_s: num("stack.look_s")?,

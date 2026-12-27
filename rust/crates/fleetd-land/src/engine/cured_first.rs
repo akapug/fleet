@@ -31,7 +31,7 @@ fn test_id() -> TestId {
 }
 fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
     let touched = crate::kinds::Touched { paths: BTreeSet::from([path.to_owned()]), ..Default::default() };
-    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None }
+    Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
 }
 fn proof(check: Check, at: &Place, answer: Answer, runner: &str, job: String, started_ms: u64) -> Proof {
     Proof { check, place: at.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms: started_ms, core_ms: 1 }

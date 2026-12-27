@@ -168,6 +168,15 @@ impl CompactSaid {
         let Some(who_id) = strings.get(who) else { return false };
         self.ids.get(rid).is_some_and(|w| w.contains_sorted(who_id))
     }
+
+    /// Whether anyone but `sender` (folded) answered `rid`.
+    fn answered_by_any_but(&self, strings: &Interner, sender: &str, rid: &str) -> bool {
+        let but = strings.get(sender);
+        self.ids.get(rid).is_some_and(|whos| match whos {
+            SmallIds::One(who) => Some(*who) != but,
+            SmallIds::Many(many) => many.iter().any(|who| Some(*who) != but),
+        })
+    }
 }
 
 fn mk_fault(kind: &str, w: &str, reason: &str) -> Fault {
@@ -663,6 +672,7 @@ struct RoomState {
     off: u64, unterminated: bool, fault: Option<&'static str>, had_answers: bool,
     room_gen: u64,
     head_probe: Vec<u8>,
+    tail_probe: Vec<u8>,
     dm_target: Option<String>,
     inline_acks: HashMap<Box<str>, SmallIds>, slots: Vec<u32>,
     keys: Vec<u32>,
@@ -699,6 +709,19 @@ fn merge_fault(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'sta
 
 fn stat_ns(m: &std::fs::Metadata) -> (i64, i64) {
     (m.mtime() * 1_000_000_000 + m.mtime_nsec(), m.ctime() * 1_000_000_000 + m.ctime_nsec())
+}
+
+fn update_tail_probe(probe: &mut Vec<u8>, data: &[u8]) {
+    if data.len() >= ROW_CACHE_HEAD_PROBE {
+        probe.clear();
+        probe.extend_from_slice(&data[data.len() - ROW_CACHE_HEAD_PROBE..]);
+    } else if !data.is_empty() {
+        probe.extend_from_slice(data);
+        if probe.len() > ROW_CACHE_HEAD_PROBE {
+            let drop = probe.len() - ROW_CACHE_HEAD_PROBE;
+            probe.drain(..drop);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -952,6 +975,63 @@ impl OwedIndex {
         (fault, !data.is_empty() && !data.ends_with(b"\n"))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn rebase_room_reborn(
+        &mut self,
+        room: &str,
+        old_dev: u64,
+        old_ino: u64,
+        new_dev: u64,
+        new_ino: u64,
+        total_cut: u64,
+        new_off: u64,
+        new_head_probe: Vec<u8>,
+    ) {
+        let old_slots = self
+            .rooms
+            .get_mut(room)
+            .map(|st| std::mem::take(&mut st.slots))
+            .unwrap_or_default();
+        let mut kept_slots = Vec::with_capacity(old_slots.len());
+        for s in old_slots {
+            let sl = &mut self.slots[s as usize];
+            if sl.start < total_cut {
+                if !sl.to.is_empty() {
+                    sl.to.clear();
+                    self.live = self.live.saturating_sub(1);
+                    self.dead += 1;
+                }
+            } else {
+                sl.start -= total_cut;
+                sl.end -= total_cut;
+                kept_slots.push(s);
+            }
+        }
+        if let Some(room_id) = self.strings.get(room) {
+            let old_place: CompactPlace = (room_id, old_dev, old_ino);
+            let new_place: CompactPlace = (room_id, new_dev, new_ino);
+            for places in self.said.named.values_mut() {
+                for (place, last_end, _) in places.iter_mut() {
+                    if *place == old_place {
+                        *place = new_place;
+                        *last_end = last_end.saturating_sub(total_cut);
+                    }
+                }
+            }
+        }
+        self.next_room_gen = self.next_room_gen.wrapping_add(1);
+        let room_gen = self.next_room_gen;
+        if let Some(st) = self.rooms.get_mut(room) {
+            st.slots = kept_slots;
+            st.dev = new_dev;
+            st.ino = new_ino;
+            st.off = new_off;
+            st.room_gen = room_gen;
+            st.head_probe = new_head_probe;
+            st.meld_closed = None;
+        }
+    }
+
     fn fold_room(
         &mut self,
         store: &ChatStore,
@@ -993,6 +1073,39 @@ impl OwedIndex {
             }
         }
         if !incremental {
+            if let Some((old_dev, old_ino, old_off, tail_probe)) = self.rooms.get(room).and_then(|st| {
+                (st.fault.is_none()
+                    && !st.unterminated
+                    && st.dm_target.as_deref() == dm_target
+                    && st.off > 0
+                    && !st.tail_probe.is_empty()
+                    && (st.dev, st.ino) != (fdev, fino))
+                .then(|| (st.dev, st.ino, st.off, st.tail_probe.clone()))
+            }) {
+                if let Some(total_cut) = crate::rotate::carried_forward_cut(store, room, old_dev, old_ino, (fdev, fino)) {
+                    let tail_len = tail_probe.len() as u64;
+                    if total_cut > 0 && old_off > total_cut {
+                        let new_off = old_off - total_cut;
+                        if new_off >= tail_len && new_off <= fsize {
+                            use std::os::unix::fs::FileExt;
+                            let mut got_tail = vec![0u8; tail_probe.len()];
+                            let mut head_probe = vec![0u8; fsize.min(ROW_CACHE_HEAD_PROBE as u64) as usize];
+                            let verified = fh.read_exact_at(&mut got_tail, new_off - tail_len).is_ok()
+                                && got_tail == tail_probe
+                                && got_tail.last() == Some(&b'\n')
+                                && (head_probe.is_empty() || fh.read_exact_at(&mut head_probe, 0).is_ok());
+                            if verified {
+                                fh.seek(SeekFrom::Start(new_off)).and_then(|_| fh.read_to_end(&mut data)).map_err(|_| "unreadable")?;
+                                self.rebase_room_reborn(room, old_dev, old_ino, fdev, fino, total_cut, new_off, head_probe);
+                                base = new_off;
+                                incremental = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !incremental {
             if self.rooms.get(room).is_some_and(|st| st.had_answers) { return Ok(true); }
             self.drop_room_slots(room);
             data.clear();
@@ -1025,6 +1138,7 @@ impl OwedIndex {
                     st.head_probe = probe;
                 }
             }
+            update_tail_probe(&mut st.tail_probe, &data);
             st.dev = fdev; st.ino = fino; st.seen_size = fsize.max(end_off);
             st.seen_mtime_ns = fmtime.max(mtime_ns); st.seen_ctime_ns = fctime.max(ctime_ns);
             st.off = end_off; st.unterminated = unterminated;
@@ -1087,7 +1201,27 @@ impl OwedIndex {
                             && !st.unterminated
                             && m.size() >= st.off
                             && st.dm_target.as_deref() == dm_target.as_deref();
-                        if !self.unchanged_room(&room, &m, dm_target.as_deref()) && !append_only && st.had_answers { need_rescan = true; }
+                        let reborn_candidate = !append_only
+                            && st.fault.is_none()
+                            && !st.unterminated
+                            && st.dm_target.as_deref() == dm_target.as_deref()
+                            && st.off > 0
+                            && !st.tail_probe.is_empty()
+                            && (st.dev, st.ino) != (m.dev(), m.ino())
+                            && crate::rotate::carried_forward_cut(store, &room, st.dev, st.ino, (m.dev(), m.ino()))
+                                .is_some_and(|cut| {
+                                    cut > 0
+                                        && st.off > cut
+                                        && st.off - cut >= st.tail_probe.len() as u64
+                                        && st.off - cut <= m.size()
+                                });
+                        if !self.unchanged_room(&room, &m, dm_target.as_deref())
+                            && !append_only
+                            && !reborn_candidate
+                            && st.had_answers
+                        {
+                            need_rescan = true;
+                        }
                     }
                     metas.push((room, m, dm_target));
                 }
@@ -1208,7 +1342,7 @@ impl fleetd_infra::heap::HeapSize for SmallIds {
 
 fleetd_infra::heap_size!(Interner; by_str, strings);
 fleetd_infra::heap_size!(CompactSaid; ids, named);
-fleetd_infra::heap_size!(RoomState; inline_acks, slots);
+fleetd_infra::heap_size!(RoomState; head_probe, tail_probe, inline_acks, slots);
 fleetd_infra::heap_size!(OweSlot; rid, to);
 fleetd_infra::heap_size!(RowCache; held);
 fleetd_infra::heap_size!(OwedIndex; strings, rooms, said, dm_lane_senders, slots, cache, by_to, by_from, by_id, by_pair);
@@ -1460,6 +1594,16 @@ pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
         Some(group) => group.iter().any(|a| idx.said.answered_by(&idx.strings, a, rid)),
         None => idx.said.answered_by(&idx.strings, &folded, rid),
     }
+}
+
+/// Whether anyone but `sender` answered `rid`, as [`answered`] reads an answer, whoever it was from.
+pub(crate) fn answered_by_another(store: &ChatStore, sender: &str, rid: &str) -> bool {
+    if rid.is_empty() { return false; }
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut faults = Vec::new();
+    idx.catch_up(store, &mut faults);
+    idx.said.answered_by_any_but(&idx.strings, &fold(sender), rid)
 }
 
 fn resolve_slot_to(
@@ -1893,7 +2037,7 @@ fn room_meld_closed(store: &ChatStore, idx: &mut OwedIndex, room: &str) -> bool 
     if let Some(cached) = idx.rooms.get(room).and_then(|st| st.meld_closed) {
         return cached;
     }
-    let got = crate::rows::read_checked(store, room);
+    let got = crate::rows::read_checked_unheld(store, room);
     if got.fault.as_deref() == Some("unreadable") {
         return false;
     }
@@ -2646,6 +2790,103 @@ mod tests {
         assert_eq!(res[0].len(), 1, "prose-only row must not mint an owed slot: {:?}", res[0].iter().map(|o| (&o.rid, &o.to)).collect::<Vec<_>>());
         assert_eq!(res[0][0].rid, "r-mixed");
         assert_eq!(res[0][0].to, BTreeSet::from(["worker-a".to_string()]));
+    }
+
+    /// danger: stuck: a .reborn window retention cut on one active room caused OwedIndex to clear_all and rescan the entire chat store from byte 0
+    #[test]
+    fn reborn_window_cut_rebases_owed_index_without_full_store_rescan() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "fleetd-owedindex-reborn-{}-{}",
+            std::process::id(),
+            crate::cursor::now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("rooms")).unwrap();
+        let store = ChatStore::new(&dir, &dir);
+        let pad = "x".repeat(1024);
+
+        let mut old_prefix = String::new();
+        for i in 0..220usize {
+            let row = serde_json::json!({"id": format!("old{i:09x}"), "from": "alice", "ts": "2026-12-10T00:00:01Z", "text": format!("@bob aged ask {i} {pad}")});
+            old_prefix.push_str(&row.to_string());
+            old_prefix.push('\n');
+        }
+        let aged_ans = serde_json::json!({"id": "ans000000001", "from": "bob", "ts": "2026-12-10T01:00:00Z", "reply_to": "old000000000", "text": "@alice answered old"});
+        old_prefix.push_str(&aged_ans.to_string());
+        old_prefix.push('\n');
+        let cut = old_prefix.len() as u64;
+
+        let mut kept = String::new();
+        for i in 0..900usize {
+            let row = serde_json::json!({"id": format!("kep{i:09x}"), "from": "carol", "ts": "2026-12-20T00:00:01Z", "text": format!("chatter {i} {pad}")});
+            kept.push_str(&row.to_string());
+            kept.push('\n');
+        }
+        let kept_ask = serde_json::json!({"id": "askkept00001", "from": "alice", "ts": "2026-12-20T01:00:00Z", "text": "@bob please check kept"});
+        kept.push_str(&kept_ask.to_string());
+        kept.push('\n');
+        let mut full = old_prefix;
+        full.push_str(&kept);
+        let main_path = store.room_path("project-chat");
+        std::fs::write(&main_path, &full).unwrap();
+
+        let mut other = String::new();
+        for i in 0..900usize {
+            let row = serde_json::json!({"id": format!("oth{i:09x}"), "from": "dave", "ts": "2026-12-20T00:00:01Z", "text": format!("other chatter {i} {pad}")});
+            other.push_str(&row.to_string());
+            other.push('\n');
+        }
+        let other_ask = serde_json::json!({"id": "askother0001", "from": "alice", "ts": "2026-12-20T01:00:01Z", "text": "@bob please check other"});
+        other.push_str(&other_ask.to_string());
+        other.push('\n');
+        std::fs::write(store.room_path("other-room"), &other).unwrap();
+
+        let query = || {
+            let mut faults = Vec::new();
+            let res = query_batch(&store, &[Query::To { names: BTreeSet::from(["bob".to_string()]), only_from_fold: None }], &mut faults);
+            (res.into_iter().next().unwrap_or_default(), faults)
+        };
+        let (cold, faults) = query();
+        assert!(faults.is_empty(), "{faults:?}");
+        let cold_ids: BTreeSet<&str> = cold.iter().map(|o| o.rid.as_str()).collect();
+        assert!(cold_ids.contains("askkept00001") && cold_ids.contains("askother0001") && !cold_ids.contains("old000000000"));
+
+        // Perform a journal-proven .reborn cut dropping `old_prefix` to a new inode, then append 1 new ask.
+        let old_md = std::fs::metadata(&main_path).unwrap();
+        let old_id = (old_md.dev(), old_md.ino());
+        let tmp = dir.join(".project-chat.rot");
+        let new_ask = serde_json::json!({"id": "asknew000001", "from": "alice", "ts": "2026-12-20T02:00:00Z", "text": "@bob please check new"});
+        let mut rotated = kept.clone();
+        rotated.push_str(&new_ask.to_string());
+        rotated.push('\n');
+        std::fs::write(&tmp, &rotated).unwrap();
+        std::fs::rename(&tmp, &main_path).unwrap();
+        let new_md = std::fs::metadata(&main_path).unwrap();
+        let new_id = (new_md.dev(), new_md.ino());
+        assert_ne!(old_id, new_id);
+        crate::rotate::record_reborn(&store, "project-chat", old_id, new_id, cut).unwrap();
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
+        let (after, faults2) = query();
+        let rebase_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
+        eprintln!("[METRIC owedindex_reborn_rebase] rchar={rebase_rchar}");
+        assert!(faults2.is_empty(), "reborn rebase faults: {faults2:?}");
+        let after_ids: BTreeSet<&str> = after.iter().map(|o| o.rid.as_str()).collect();
+        assert_eq!(after_ids, BTreeSet::from(["askkept00001", "asknew000001", "askother0001"]));
+        assert!(rebase_rchar < 256 * 1024, "reborn cut rescanned {rebase_rchar} B instead of rebasing OwedIndex (< 256 KiB)");
+
+        // Fail-closed: an unrecorded replacement (no .reborn step) that drops an answer must still rescan cleanly.
+        let tmp2 = dir.join(".project-chat.unrec");
+        let fresh_only = serde_json::json!({"id": "askunrec0001", "from": "alice", "ts": "2026-12-20T03:00:00Z", "text": "@bob after unrecorded replace"});
+        let mut f = std::fs::File::create(&tmp2).unwrap();
+        writeln!(f, "{fresh_only}").unwrap();
+        std::fs::rename(&tmp2, &main_path).unwrap();
+        let (unrec, faults3) = query();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(faults3.is_empty(), "{faults3:?}");
+        let unrec_ids: BTreeSet<&str> = unrec.iter().map(|o| o.rid.as_str()).collect();
+        assert_eq!(unrec_ids, BTreeSet::from(["askunrec0001", "askother0001"]));
     }
 }
 

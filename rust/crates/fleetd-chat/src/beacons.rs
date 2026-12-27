@@ -331,6 +331,7 @@ pub fn row_body(where_: &Path, row: &RegistryRow) -> Option<serde_json::Value> {
     };
     if let Some(map) = obj.as_object_mut() {
         map.insert("pid".into(), serde_json::json!(row.pid));
+        map.insert("written".into(), serde_json::json!(row.mtime));
     }
     Some(obj)
 }
@@ -744,10 +745,22 @@ pub fn cap_deadline(row: &serde_json::Value, settings: &Settings) -> Option<f64>
     None
 }
 
+/// True when a capped watch with no recorded end was last written too long before its declared cap for the cap to have
+/// ended it: every `chat.wait` hold rewrites its row (`written`, the file's mtime), so a running watch is never more than
+/// `chat.wait_hold_ms` behind.
+pub fn ended_early(row: &serde_json::Value, settings: &Settings) -> bool {
+    let unrecorded = ["ended", "ended_how"].iter().all(|k| row.get(*k).is_none_or(serde_json::Value::is_null));
+    let hold = settings.int("chat.wait_hold_ms").max(0) as f64 / 1000.0;
+    let skew = settings.number("beacons.expiry_skew_s");
+    unrecorded && cap_deadline(row, settings).zip(row.get("written").and_then(serde_json::Value::as_f64))
+        .is_some_and(|(deadline, written)| written + hold + skew < deadline - skew)
+}
+
 pub fn cap_lapsed(row: &serde_json::Value, now: f64, settings: &Settings) -> bool {
     if phase_not_waiting(row)
         || row.get("ended_how").is_some_and(|v| !v.is_null())
         || row.get("ended").is_some_and(|v| !v.is_null())
+        || ended_early(row, settings)
     {
         return false;
     }
@@ -817,6 +830,7 @@ pub fn terminal_state(row: &serde_json::Value, now: f64, settings: &Settings) ->
         _ if cause == "cap-expiry" => "beacon reached its own declared cap and exited (cap expiry)".to_string(),
         _ if cause == "lease-inferred" => "beacon reached its lease and exited (expiry inferred)".to_string(),
         Some(h) => format!("beacon ended ({h})"),
+        None if ended_early(row, settings) => "beacon last written before its cap; terminal cause UNKNOWN".to_string(),
         None => "beacon is gone; terminal cause UNKNOWN".to_string(),
     };
     let expired = how.is_some_and(|h| ONCE_HOWS.contains(&h))
@@ -880,7 +894,7 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
         }
         return Some((
             PANE.to_string(),
-            "only its pane wakes it: a line typed into its idle pane".to_string(),
+            "only its pane wakes it: a line typed into its pane".to_string(),
         ));
     }
     // 2. A wait parked on THIS resident.

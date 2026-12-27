@@ -681,6 +681,7 @@ fn verdict_text(r: &Row, author: Option<&str>) -> String {
         py(v.get("consequence"))
     );
     let head = if s(&v, "door") == WINDOW_DOOR { format!("[{WINDOW_DOOR}] {head}") } else { head };
+    let head = if s(&v, "door").trim().is_empty() { head } else { format!("[ACT] {head}") };
     decision_dm(head, &id, &v)
 }
 
@@ -691,7 +692,7 @@ fn decision_recent(r: &Row, now: f64) -> bool {
 fn request_text(r: &Row) -> String {
     let id = py(r.get("id"));
     format!(
-        "[decision {id}] the owner asks {} — answer it as its seat: fleet decide answer {id} <choice> ({}). Full card: fleet decide show {id}",
+        "[ACT] [decision {id}] the owner asks {} — answer it as its seat: fleet decide answer {id} <choice> ({}). Full card: fleet decide show {id}",
         pyrepr(r.get("title")),
         option_choices(r)
     )
@@ -918,7 +919,16 @@ pub trait Chat: Send + Sync {
         Err(NO_CHAT.into())
     }
     fn dm_present(&self, to: &str, id: &str) -> Option<bool>;
+    /// The id in the record of the owner's words of what he typed for the DM this chat just wrote; None when none was kept.
+    fn words_record(&self) -> Option<String> {
+        None
+    }
 }
+
+/// The member a card's row carries when the act that wrote it has words of his in that record: its id there, and no other
+/// copy of them. Every later act drops it — `locked()`'s `remove` above, and `StoreChat::dm`'s clearing of `kept` before it
+/// writes — so a row never names another act's record, and a row no record was kept for names none.
+const WORDS_RECORD: &str = "words_record";
 
 /// No chat bound: every DM fails by name, and no DM's presence can be read.
 pub struct NoChat;
@@ -939,11 +949,14 @@ pub struct StoreChat {
     settings_root: Option<PathBuf>,
     /// What he typed for this one press, and the signed-in device he typed it on.
     said: Option<(fleetd_infra::ownerwords::Sender, String)>,
+    /// The record of those words, once the row to the seat has put them there, and for THIS chat only: `dm` clears it before
+    /// it writes, so an act whose words did not reach the record names no record, never the last act's.
+    kept: Mutex<Option<String>>,
 }
 
 impl StoreChat {
     pub fn new(chat_dir: &Path, state_root: &Path) -> StoreChat {
-        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None, said: None }
+        StoreChat { chat_dir: chat_dir.to_path_buf(), state_root: state_root.to_path_buf(), settings_root: None, said: None, kept: Mutex::default() }
     }
 
     /// Bind the estate's `_global` settings root onto the underlying `ChatStore`.
@@ -971,15 +984,25 @@ impl StoreChat {
 impl Chat for StoreChat {
     fn dm(&self, to: &str, text: &str, sender: &str) -> Result<String, String> {
         let store = self.store();
+        // Whatever a previous DM on this chat kept is not this act's record, so it goes before this act writes; the record
+        // is named only when this act's own words reached the record of his words.
+        *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some((from, words)) = &self.said {
             match crate::ownerproof::dm_with_said(&store, to, sender, text, from, words) {
-                Ok(id) => return Ok(id),
+                Ok((id, record)) => {
+                    *self.kept.lock().unwrap_or_else(|e| e.into_inner()) = Some(record);
+                    return Ok(id);
+                }
                 // A record that does not write holds nothing back: the seat is told as before, and no record is named.
                 Err(why) => eprintln!("chat: his words on a card were not kept in the record of his words: {why}"),
             }
         }
         let (_, row) = chat_dm(&store, to, sender, text, &PostOptions::default()).map_err(|e| e.to_string())?;
         Ok(row.id.unwrap_or_default())
+    }
+
+    fn words_record(&self) -> Option<String> {
+        self.kept.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn dispatch_ask(&self, room: &str, kind: &str, text: &str, key: &str) -> Result<String, String> {
@@ -1240,10 +1263,28 @@ impl Cards {
             let text = format!("decision ledger unavailable: {why}");
             if self.book.web_read_bytes.is_some() { Refused::Unavailable(text) } else { Refused::No(text) }
         })?;
-        let Some(r) = self.book.rows.get(rid).cloned() else {
+        let Some(mut r) = self.book.rows.get(rid).cloned() else {
             return Err(Refused::No(format!("no such decision card: {rid} (fleet decide list)")));
         };
+        r.remove(WORDS_RECORD);
         write(self, r)
+    }
+
+    /// The record of his words exists once the DM of an act is written, after the card's row: the card's next row names it.
+    /// The act stands without it, so a ledger that refuses this row only says so in the log.
+    fn name_record(&mut self, chat: &dyn Chat, row: &mut Row) {
+        let Some(record) = chat.words_record() else { return };
+        let rid = sk(row, "id");
+        let named = self.locked(&rid, "record id", |cards, mut r| {
+            r.insert(WORDS_RECORD.into(), json!(record));
+            cards.put(&r, "record id")?;
+            Ok(r)
+        });
+        match named {
+            Ok(r) => *row = r,
+            Err(Refused::No(why) | Refused::Unavailable(why)) => eprintln!("chat: card {rid} does not name record {record}: {why}"),
+            Err(_) => eprintln!("chat: card {rid} does not name record {record}"),
+        }
     }
 
     fn put(&mut self, row: &Row, what: &str) -> Result<(), Refused> {
@@ -1304,7 +1345,8 @@ impl Cards {
             "answering_comment_ts": null, CLAIM: null,
         }));
         let mut row = row;
-        for (key, _) in fleetd_infra::owner_wait::CARD_ANSWERS {
+        for key in fleetd_infra::owner_wait::CARD_ANSWERS.iter().map(|(key, _)| *key)
+            .chain([fleetd_infra::owner_wait::TRIED_KEY]) {
             if let Some(words) = answers.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
                 row.insert(key.to_owned(), Value::from(words.to_owned()));
             }
@@ -1343,7 +1385,7 @@ impl Cards {
         }
         let ts = now_ts();
         let owner = self.owner_name();
-        let row = obj(json!({
+        let mut row = obj(json!({
             "id": new_id()?, "ts": ts, "kind": "decision", "title": title, "context": context.trim(), "options": options,
             "asker": owner, "to": to, FILED_BY: OWNER, "refs": trim_refs(&refs), "source": "web",
             "status": "open", "verdict": null, "comments": [], "owner_pushed_ts": ts, CLAIM: null, "delivered_ref": null,
@@ -1354,6 +1396,7 @@ impl Cards {
         let problem = chat.dm(to, &request_text(&row), &owner).err().map(|e| {
             format!("the card is on the ledger, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {})", s(&row, "id"))
         });
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1570,6 +1613,9 @@ impl Cards {
             let mut row = r.clone();
             row.insert("status".into(), json!("delivered"));
             row.insert("delivered_ref".into(), json!(dm));
+            if let Some(record) = chat.words_record() {
+                row.insert(WORDS_RECORD.into(), json!(record));
+            }
             row.insert("last_updated".into(), json!(now_ts()));
             if !cards.book.append(&row) {
                 return Err(Refused::No(format!("DM sent to {asker} but the ledger append failed ({}) — card still reads '{}'; a retry WILL re-DM (at-least-once, by design)", cards.book.path(), s(&r, "status"))));
@@ -1585,7 +1631,7 @@ impl Cards {
         }
         let (who, door) =
             self.author(by, "comment on a decision card").map_err(|e| format!("{}; {OWNER_DOORS}.", author_error(&e)))?;
-        let row = self.locked(rid, "comment", |cards, r| {
+        let mut row = self.locked(rid, "comment", |cards, r| {
             if let Some(closed) = closed_refusal(&r) {
                 return Err(closed);
             }
@@ -1599,12 +1645,15 @@ impl Cards {
             Ok(row)
         })?;
         let asker = s(&row, "asker").to_owned();
-        if door.is_some() && filed_by_owner(&row) || door.is_none() && recipient_matches(&who, &asker) {
+        if door.is_none() && recipient_matches(&who, &asker) {
             return Ok((row, None));
         }
+        let to = if door.is_some() && filed_by_owner(&row) { py(row.get("to")) } else { asker };
         let sender = if door.is_some() { self.owner_name() } else { who.clone() };
-        let note = format!("[decision {rid}] {who} comment on {}: {text}", pyrepr(row.get("title")));
-        let problem = chat.dm(&asker, &note, &sender).err().map(|e| format!("comment recorded; DM to {asker} failed: {e}"));
+        let tag = if door.is_some() { "[ACT] " } else { "" };
+        let note = format!("{tag}[decision {rid}] {who} comment on {}: {text}", pyrepr(row.get("title")));
+        let problem = chat.dm(&to, &note, &sender).err().map(|e| format!("comment recorded; DM to {to} failed: {e}"));
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1632,7 +1681,7 @@ impl Cards {
         if let Some(why) = grant_error(&options).or_else(pasted) {
             return Err(Refused::No(why));
         }
-        let row = self.locked(rid, "revision", |cards, r| {
+        let mut row = self.locked(rid, "revision", |cards, r| {
             if !door && !recipient_matches(&author, s(&r, "asker")) {
                 return Err(Refused::No(format!("card {rid} answers to {}, and only its asker revises it; you are {author}. {REVISE_DOOR}", py(r.get("asker")))));
             }
@@ -1701,6 +1750,7 @@ impl Cards {
         let problem = chat.dm(&to, &request_text(&row), &self.owner_name()).err().map(|e| {
             format!("revised, but telling {to} failed: {e} — it reads the new text at fleet decide show {rid}")
         });
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1711,7 +1761,7 @@ impl Cards {
             return Err(Refused::No("a withdrawal needs its reason (--because). Nothing was recorded".into()));
         }
         let cited = self.close_fields(rid);
-        let row = self.locked(rid, "withdrawal", |cards, r| {
+        let mut row = self.locked(rid, "withdrawal", |cards, r| {
             if door && !filed_by_owner(&r) {
                 return Err(Refused::No(format!("refusing to withdraw card {rid} through the owner's door: it was filed by {}, and {WITHDRAW_DOOR}", py(r.get("asker")))));
             }
@@ -1763,6 +1813,7 @@ impl Cards {
         let problem = chat.dm(&to, &note, &self.owner_name()).err().map(|e| {
             format!("withdrawn, but telling {to} failed: {e} — it reads it at its next inbox (fleet decide show {rid})")
         });
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1773,7 +1824,7 @@ impl Cards {
             return Err(Refused::No("a dismissal needs its reason (because). Nothing was recorded".into()));
         }
         let cited = self.close_fields(rid);
-        let row = self.locked(rid, "dismissal", |cards, r| {
+        let mut row = self.locked(rid, "dismissal", |cards, r| {
             if filed_by_owner(&r) {
                 return Err(Refused::No(format!("card {rid} is a request the owner filed to {}: he withdraws it, and a dismissal is for a card a seat filed. Nothing was recorded", py(or(r.get("to"), Some(&json!("a seat")))))));
             }
@@ -1805,6 +1856,7 @@ impl Cards {
         let problem = chat.dm(&asker, &note, &self.owner_name()).err().map(|e| {
             format!("dismissed, but telling {asker} failed: {e} — it reads it at its next inbox (fleet decide show {rid})")
         });
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1834,7 +1886,7 @@ impl Cards {
     }
 
     fn put_off(&mut self, chat: &dyn Chat, rid: &str, until: i64, back: &str, door: &str) -> Result<(Row, Option<String>), Refused> {
-        let row = self.locked(rid, "Not now", |cards, r| {
+        let mut row = self.locked(rid, "Not now", |cards, r| {
             if filed_by_owner(&r) || s(&r, "status") != "open" {
                 return Err(closed_refusal(&r).unwrap_or_else(|| Refused::No(format!("card {rid} does not wait for the owner. Nothing was recorded"))));
             }
@@ -1844,6 +1896,7 @@ impl Cards {
         })?;
         let note = format!("[decision {rid}] the owner pressed Not now on {}: it stays open and comes back to him {back}", repr(&sk(&row, "title")));
         let problem = self.tell(chat, &sk(&row, "asker"), &note);
+        self.name_record(chat, &mut row);
         Ok((row, problem))
     }
 
@@ -1851,10 +1904,11 @@ impl Cards {
         let unwritable = |path: String| Refused::No(format!("ledger unwritable ({path}), so the press was NOT recorded"));
         let _held = asks.lock().map_err(unwritable)?;
         asks.read().map_err(|why| Refused::Unavailable(format!("owner-ask ledger unavailable: {why}")))?;
-        let Some(r) = asks.rows.get(rid).cloned() else { return Err(Refused::No(format!("no such ask: {rid}"))) };
+        let Some(mut r) = asks.rows.get(rid).cloned() else { return Err(Refused::No(format!("no such ask: {rid}"))) };
+        r.remove(WORDS_RECORD);
         if s(&r, "status") != "open" { return Err(same(&format!("ask {rid}"), "closed")); }
         let told = asker_of(&r);
-        let (row, did) = match press {
+        let (mut row, did) = match press {
             Press::Answer(words) => {
                 let words = words.trim();
                 if words.is_empty() { return Err(Refused::No("write your answer first. Nothing was recorded".into())); }
@@ -1882,6 +1936,10 @@ impl Cards {
         let what = match sk(&row, "do") { what if what.is_empty() => sk(&row, "ask"), what => what };
         let note = format!("[ask {rid}] the owner pressed {did}: {}", repr(&first_chars(&collapse(&what), 160)));
         let problem = told.and_then(|to| self.tell(chat, &to, &note));
+        if let Some(record) = chat.words_record() {
+            row.insert(WORDS_RECORD.into(), json!(record));
+            if !asks.append(&row) { eprintln!("chat: ask {rid} does not name record {record}: {} was not written", asks.path()); }
+        }
         Ok((row, problem))
     }
 
@@ -2325,6 +2383,17 @@ mod tests {
             "redirect loop must fail closed as UNKNOWN (None), never Some(false)"
         );
 
+        let device = fleetd_infra::ownerwords::Sender::from(fleetd_infra::ownerwords::SentFrom::Device);
+        let said = StoreChat::new(&chat_dir, &root).with_said(Some(&device), "his own words");
+        assert!(said.dm("seat-neon", "a card row", "owner").is_ok(), "the DM goes when his words are kept");
+        assert!(said.words_record().is_some(), "words that reached the record are named");
+        let path = crate::ackop::owner_record_path(&store, &store.settings());
+        let _held = LockGuard::dir_until(path.parent().unwrap(), Instant::now() + Duration::from_secs(2), Duration::from_millis(20))
+            .expect("the record's folder");
+        assert!(said.dm("seat-neon", "another card row", "owner").is_ok(), "the row still goes when the record does not");
+        assert_eq!(said.words_record(), None, "a row whose words reached no record must name no record");
+        drop(_held);
+
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2601,6 +2670,52 @@ mod tests {
         assert!(verdict.get("authorize").is_none(), "a typed answer grants nothing: {verdict:?}");
         let told = verdict_text(&ruled, None);
         assert!(told.contains("Answered in own words") && told.contains("keep 3 only?"), "{told}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Captures each DM a card act sends, so a test reads the row's lead tag and sender.
+    struct CapturedChat(std::sync::Mutex<Vec<(String, String, String)>>);
+
+    impl Chat for CapturedChat {
+        fn dm(&self, to: &str, text: &str, sender: &str) -> Result<String, String> {
+            let mut seen = self.0.lock().unwrap();
+            seen.push((to.to_owned(), text.to_owned(), sender.to_owned()));
+            Ok(format!("dm-{}", seen.len()))
+        }
+
+        fn dm_present(&self, _to: &str, _id: &str) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    // danger: reached-people: a comment of the owner wakes nobody
+    #[test]
+    fn his_comment_on_a_card_is_tagged_act_and_wakes_the_asker() {
+        let root = temp_dir("comment-act");
+        let mut cards = Cards::new(root.join("owner-decisions.jsonl"), Bounds::default());
+        let chat = CapturedChat(std::sync::Mutex::new(Vec::new()));
+        let filed = cards
+            .file_decision("Pick a shade", "Two are close.", Vec::new(), "seat-a", Vec::new(), None, &Map::new())
+            .unwrap();
+        let rid = sk(&filed, "id");
+        let settings = crate::settings::Settings::new(root.as_path());
+        let names = vec!["seat-a".to_owned()];
+
+        cards.comment(&chat, &rid, "hm, the blue one maybe", By::Owner("web")).unwrap();
+        let (to, text, sender) = chat.0.lock().unwrap().last().unwrap().clone();
+        assert_eq!(to, "seat-a");
+        assert!(text.starts_with("[ACT] [decision "), "his comment went out untagged: {text}");
+        assert_eq!(sender, OWNER);
+        assert!(crate::address::declared_act(&text), "the wake readers find no ACT in his comment: {text}");
+        let msg = json!({"from": sender, "text": text, "dm": "seat-a"}).as_object().cloned().unwrap();
+        assert!(crate::needs_act::needs_act(&settings, &msg, &names), "his comment did not wake the asker");
+
+        // An agent's comment on the same card stays an ordinary message that asks nobody: no ACT tag,
+        // so the wake readers that key on it (declared_act inside needs_act) see nothing to act on.
+        cards.comment(&chat, &rid, "I would take the blue one", By::Seat("seat-b")).unwrap();
+        let (_, text, _) = chat.0.lock().unwrap().last().unwrap().clone();
+        assert!(!text.starts_with("[ACT]"), "an agent's comment was tagged: {text}");
+        assert!(!crate::address::declared_act(&text), "an agent's comment reads as an ACT: {text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

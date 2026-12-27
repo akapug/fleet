@@ -77,6 +77,10 @@ fn read_inner(p: &Policy) -> Result<BoxMap, Fault> {
     let mut meta = JsonMap::new();
     meta.insert("producer".into(), JsonValue::Object(producer));
     meta.insert("upstream_ok".into(), JsonValue::Bool(upstream_ok));
+    // The failed reads by name, as values: a name with a space is no key a signed-out page keeps.
+    let failed: Vec<JsonValue> = doc["sources"].as_object().into_iter().flatten().filter(|(_, v)| v["ok"] != JsonValue::Bool(true))
+        .map(|(k, _)| JsonValue::Object(JsonMap::from_iter([("name".to_owned(), JsonValue::String(k.clone()))]))).collect();
+    meta.insert("failed".into(), JsonValue::Array(failed));
     meta.insert("degraded".into(), JsonValue::Bool(!upstream_ok || age.is_nan() || age < 0.0 || age > p.stale_after_s));
     meta.insert("envelope_age_s".into(), if age >= 0.0 { num(age) } else { JsonValue::Null });
     meta.insert("stale_after_s".into(), num(p.stale_after_s));

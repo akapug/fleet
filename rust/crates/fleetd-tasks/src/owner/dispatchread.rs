@@ -198,6 +198,22 @@ impl super::Tasks {
     pub fn with_review_rows<T>(&self, select: impl FnOnce(&Rows, std::collections::BTreeSet<String>) -> T) -> Result<T, String> {
         self.with_dispatch_rows(|rows| select(rows, holders(rows)))
     }
+
+    /// Whether a repository of `project`, its registered checkout or a declared extra one, holds commit `sha`; Err when
+    /// none does and one could not be read.
+    pub fn project_holds_commit(&self, project: &str, sha: &str) -> Result<bool, String> {
+        let settings = crate::settings::Settings::load(self.root())?;
+        let repos = crate::commitproof::project_checkouts(self.root(), project, &settings.union_fab_home);
+        let git = crate::git::Git { timeout: std::time::Duration::from_secs(5) };
+        let spec = format!("{sha}^{{commit}}");
+        // Exit 1 is git's "no such commit here"; any other failure read nothing.
+        let codes: Vec<_> = repos.iter().map(|r| git.call(r, &["rev-parse", "--verify", "-q", &spec], Default::default()).code).collect();
+        if codes.contains(&0) { return Ok(true); }
+        if codes.is_empty() || codes.iter().any(|code| *code != 1) {
+            return Err(format!("the repository of your project ({project}) cannot be read, so whose this commit is stays unknown"));
+        }
+        Ok(false)
+    }
 }
 
 fn deadline(row: &Value) -> i64 {

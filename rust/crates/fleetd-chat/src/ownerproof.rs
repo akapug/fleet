@@ -275,13 +275,17 @@ impl OwnerWords {
     /// His last answers before a row typed at `ts`, newest first, each with the question that stood before it.
     fn answered(&self, ts: Option<i64>) -> Vec<(usize, crate::ownerasked::Asked)> {
         let Some(ts) = ts else { return Vec::new() };
-        let mut places: Vec<usize> = (0..self.prompts.len()).rev().take(ANSWERS_WALK).collect();
-        places.retain(|n| {
-            let p = self.at(*n);
-            p.at.is_some_and(|at| at <= ts && ts - at <= SHORT_WINDOW_S) && his_alone(&p.row, &self.owners)
-        });
+        let places: Vec<usize> = (0..self.prompts.len())
+            .filter(|n| {
+                let p = self.at(*n);
+                p.row.line.is_some()
+                    && p.row.not_his.is_none()
+                    && p.at.is_some_and(|at| at <= ts && ts - at <= SHORT_WINDOW_S)
+                    && his_alone(&p.row, &self.owners)
+            })
+            .collect();
         let asked = |n: usize| crate::ownerasked::asked(&self.at(n).row, &[]).map(|a| (n, a));
-        self.standing(places).into_iter().take(LINKS_MAX).filter_map(asked).collect()
+        self.standing(places).into_iter().take(ANSWERS_WALK).filter_map(asked).take(LINKS_MAX).collect()
     }
 
     /// The prompt a tidied quote was most likely taken from: the one holding the most of its runs of [`RUN`] words, at least
@@ -514,15 +518,15 @@ fn keep_row(store: &ChatStore, settings: &Settings, kept: Value) -> Result<bool,
 
 /// Tell seat `to` in fleet's `text` what he did to a card of his on a signed-in device of his, with the `words` he typed there:
 /// they go into the record of his words alone, before the row that names that record, so whoever is woken by it finds them.
-/// The row itself is fleet's sentence and never reads as his typed word. -> the row's id.
-pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str, from: &fleetd_infra::ownerwords::Sender, words: &str) -> Result<String, String> {
+/// The row itself is fleet's sentence and never reads as his typed word. -> the row's id, and the record's.
+pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str, from: &fleetd_infra::ownerwords::Sender, words: &str) -> Result<(String, String), String> {
     let settings = store.settings();
     let (room, ts) = (store.resolve_dm_target(&crate::store::dm_room(to)).map_err(|e| e.to_string())?, crate::store::now_ts());
     let id = record_id(&format!("card\0{room}\0{ts}\0{text}\0{words}"));
     let shown: String = id.chars().take(ID_SHOWN).collect();
-    // His words first: a delivery line that cuts the row cuts fleet's sentence.
-    let text = if text.contains(words) { format!("{text} (typed on his signed-in device, record {shown})") }
-        else { format!("The owner typed this on his signed-in device (record {shown}): \"{words}\"\n{text}") };
+    let (act, body) = text.strip_prefix("[ACT] ").map_or(("", text), |rest| ("[ACT] ", rest));
+    let text = if body.contains(words) { format!("{act}{body} (typed on his signed-in device, record {shown})") }
+        else { format!("{act}The owner typed this on his signed-in device (record {shown}): \"{words}\"\n{body}") };
     // The row's id stands before the row does, so the record names the row he can open.
     let place = crate::post::keyed_id_for_room(&room, owner.trim(), &id);
     let row = json!({"id": id, "at": ts, "session": null, "seat": null, "to": to, "speaker": owner.to_lowercase(), "speaker_by": "console",
@@ -535,7 +539,7 @@ pub(crate) fn dm_with_said(store: &ChatStore, to: &str, owner: &str, text: &str,
             eprintln!("chat: the row about {shown} was not written, and the record of the owner's words still holds it: {why}");
         }
     }
-    sent
+    sent.map(|row| (row, id))
 }
 
 fn min_chars(settings: &Settings) -> usize {
@@ -691,7 +695,8 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
                 Some(Cut::Whole) => "the quote is the whole of",
                 Some(_) => "the quote is a part of",
             };
-            lines.push(launder(&format!("  {much} a private message of {}, {at}, record {}; its words are not shown here", owner_label(settings), p.short())));
+            let doubt = p.row.not_his.map_or(String::new(), |by| format!(", NOT proven as his: sent in the console by {by}"));
+            lines.push(launder(&format!("  {much} a private message of {}, {at}, record {}{doubt}; its words are not shown here", owner_label(settings), p.short())));
             continue;
         }
         // Whole and cut quotes of one prompt are said apart, so a cut one casts no doubt on a whole one beside it.
@@ -725,11 +730,20 @@ pub(crate) fn shown(store: &ChatStore, settings: &Settings, row: &Row, may: &dyn
         }
     }
     let missing: BTreeSet<&(String, Option<usize>)> = found.missing.iter().collect();
-    let answered = if missing.is_empty() { Vec::new() } else { record.answered(stamp_s(word("ts"))) };
+    fn distinct_quote(what: &str, min: usize) -> Option<&str> {
+        what.strip_prefix('"')?.strip_suffix('"').filter(|q| distinct(q, min))
+    }
+    let answered = if missing.iter().take(LINKS_MAX).any(|(what, _)| distinct_quote(what, min).is_some()) {
+        record.answered(stamp_s(word("ts")))
+    } else {
+        Vec::new()
+    };
     for (what, near) in missing.iter().take(LINKS_MAX) {
         // A row that says what he said yes to quotes the question: those are the seat's words, and his answer stands beside them.
-        let asked = answered.iter().find(|(n, a)| {
-            !held_back(record.at(*n), may) && clean(&a.message, settings) && find_span(&lower_in_place(&fold(&a.part)), what.trim_matches('"')).is_some()
+        let asked = distinct_quote(what, min).and_then(|quote| {
+            answered.iter().find(|(n, a)| {
+                !held_back(record.at(*n), may) && clean(&a.message, settings) && find_span(&lower_in_place(&fold(&a.part)), quote).is_some()
+            })
         });
         if let Some((n, a)) = asked {
             let p = record.at(*n);

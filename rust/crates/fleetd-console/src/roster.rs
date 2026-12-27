@@ -343,6 +343,12 @@ fn mood_state_dir(state_root: &Path, global_dir: &Path) -> PathBuf {
     if g.join("seat-mood.jsonl").is_file() || g.join("seat-mood").is_dir() { g } else { state_root.to_path_buf() }
 }
 
+/// [`fleetd_seats::home::left`] of one of the page's rows.
+pub(crate) fn has_left(rec: &Map<String, Value>, rest_dir: &Path, now: f64) -> bool {
+    let word = |key: &str| rec.get(key).and_then(Value::as_str).unwrap_or("");
+    fleetd_seats::home::left(rest_dir, word("seat"), rec, word("state"), now)
+}
+
 pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Path) -> Value {
     let seats: Vec<(String, Value)> = records.iter()
         .filter(|r| r.get("state").and_then(Value::as_str) != Some("Retired"))
@@ -352,7 +358,7 @@ pub(crate) fn mood_rollup(records: &[Value], state_root: &Path, global_dir: &Pat
     fleetd_seats::mood::rollup(&mood_state_dir(state_root, global_dir), &seats, &fleetd_seats::mood::Knobs::read(&Map::new()), now_s())
 }
 
-fn ask_dot(mood_dir: &Path, seat: &str, said_at: Option<f64>, now: f64) -> Value {
+fn ask_dot(mood_dir: &Path, seat: &str, said_at: Option<f64>, elsewhere: bool, now: f64) -> Value {
     // fail-open-allow: an ask mark that does not read is a cell that says no ask, never a wrong mood
     let asks: Vec<f64> = fleetd_infra::fs::read_no_follow(&mood_dir.join("seat-mood").join(format!("{}.asked", seat.to_lowercase())), 1 << 20, false).ok()
         .and_then(|(bytes, _)| serde_json::from_slice::<Value>(&bytes).ok())
@@ -361,6 +367,7 @@ fn ask_dot(mood_dir: &Path, seat: &str, said_at: Option<f64>, now: f64) -> Value
     match asks.last() {
         Some(last) if asks.len() > 1 => dot_obj("partial", format!("asked {} times, no answer", asks.len()), Some(age_since(now, *last))),
         Some(last) => dot_obj("ok", "asked, no answer yet", Some(age_since(now, *last))),
+        None if elsewhere && said_at.is_none() => dot_obj("ok", "no check-in found", None),
         None => dot_obj("ok", "not asked since it last said", said_at.map(|at| age_since(now, at))),
     }
 }
@@ -378,6 +385,13 @@ fn state_changed_at(rec: &Map<String, Value>, down_since: Option<f64>, rest_dir:
     [rec.get("started_at").and_then(Value::as_f64), rest, down_since].into_iter().flatten().reduce(f64::max)
 }
 
+fn is_resting(rest_dir: &Path, seat: &str, now: f64) -> bool {
+    matches!(
+        fleetd_seats::wake::read::rest_record_in(rest_dir, seat),
+        fleetd_seats::wake::Reader::Read(rest) if !fleetd_seats::wake::rest::over(&rest, now)
+    )
+}
+
 /// Each seat record's row of the mood rollup as `mood` ({level, mood, face, stale, old, blocked, at, age_s, said}), for every
 /// place a face is drawn. `said` is the reason it gave. `old`: past `mood.old_s`, or given before the agent's last change of
 /// state, so no page draws it as today's. A Retired seat is not in the rollup and carries none. One that is down also gets
@@ -387,24 +401,83 @@ pub(crate) fn enrich_mood(data: &mut PageData, state_root: &Path, global_dir: &P
     let events = fleetd_seats::seatevents::load(&fleetd_seats::seatevents::state_path(global_dir));
     let rest_dir = fleetd_seats::lifecycle::rest_dir(global_dir);
     let Some(records) = data.facts.get_mut("records").and_then(Value::as_array_mut) else { return };
+    let mood_dir = mood_state_dir(state_root, global_dir);
+    let knobs = fleetd_seats::mood::Knobs::read(&Map::new());
     let roll = mood_rollup(records, state_root, global_dir);
+    // The day's totals hold the agents still here; a row that left keeps its cell and counts nowhere.
+    let seat_names: Vec<String> = records.iter()
+        .filter_map(Value::as_object)
+        .filter(|r| !has_left(r, &rest_dir, now))
+        .filter_map(|r| r.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned))
+        .collect();
+    let here: std::collections::HashSet<&str> = seat_names.iter().map(String::as_str).collect();
+    let day = fleetd_seats::mood::day_series(&mood_dir, &seat_names, &knobs, now);
     let by_seat: HashMap<&str, &Value> = roll["seats"].as_array().into_iter().flatten()
         .filter_map(|r| r["seat"].as_str().map(|s| (s, r))).collect();
+    let (mut unhappy, mut longest_unhappy_s, mut no_checkin, mut unread_count) = (0u64, None::<u64>, 0u64, 0u64);
+    let mut unhappy_seats = Vec::new();
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
-        let Some(row) = obj.get("seat").and_then(Value::as_str).and_then(|s| by_seat.get(s)) else { continue };
-        let down_since = obj.get("seat").zip(obj.get("state")).and_then(|(seat, state)| events["down"][format!("{}#{}", seat.as_str()?, state.as_str()?)].as_f64());
-        if let Some(at) = down_since { obj.insert("down_since".into(), json!(at)); }
-        let measured = row["source"] == "measured";
-        let said = if measured { row["measured"]["reason"].as_str().or_else(|| row["measured"]["state"].as_str()) } else {
-            ["blocker", "why", "word"].iter().find_map(|k| row["report"][*k].as_str())
-        };
-        let at = row["age_s"].as_f64().map(|age| now - age);
-        let old = at.is_some_and(|at| now - at > old_s || state_changed_at(obj, down_since, &rest_dir).is_some_and(|changed| changed > at));
-        let mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"], "old": old, "at": at,
-            "blocked": !measured && row["report"]["blocker"].is_string(),
-            "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said.unwrap_or(""), "source": row["source"]});
-        obj.entry("mood").or_insert(mood);
+        let Some(seat_name) = obj.get("seat").and_then(Value::as_str).map(str::to_owned) else { continue };
+        let series_24h = day["seats"].get(&seat_name).and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+        let day_unread = day.get("unread").and_then(|u| u.get(&seat_name)).and_then(Value::as_str).map(str::to_owned);
+        if here.contains(seat_name.as_str()) {
+            if day_unread.is_some() && series_24h.is_none() {
+                unread_count += 1;
+            } else if series_24h.is_none() {
+                no_checkin += 1;
+            }
+            if let Some(since) = day["unhappy_since"].get(&seat_name).and_then(Value::as_f64) {
+                if !is_resting(&rest_dir, &seat_name, now) {
+                    unhappy += 1;
+                    let dur = (now - since).max(0.0) as u64;
+                    longest_unhappy_s = Some(longest_unhappy_s.map_or(dur, |prev| prev.max(dur)));
+                    unhappy_seats.push(json!({"seat": seat_name, "since": since}));
+                }
+            }
+        }
+        if let Some(row) = by_seat.get(seat_name.as_str()) {
+            let down_since = obj.get("state").and_then(Value::as_str)
+                .and_then(|state| events["down"][format!("{seat_name}#{state}")].as_f64());
+            if let Some(at) = down_since { obj.insert("down_since".into(), json!(at)); }
+            let measured = row["source"] == "measured";
+            let said = if measured { row["measured"]["reason"].as_str().or_else(|| row["measured"]["state"].as_str()) } else {
+                ["blocker", "why", "word"].iter().find_map(|k| row["report"][*k].as_str())
+            };
+            let at = row["age_s"].as_f64().map(|age| now - age);
+            let old = at.is_some_and(|at| now - at > old_s || state_changed_at(obj, down_since, &rest_dir).is_some_and(|changed| changed > at));
+            let mut mood = json!({"level": row["level"], "mood": row["mood"], "face": row["face"], "stale": row["stale"], "old": old, "at": at,
+                "blocked": !measured && row["report"]["blocker"].is_string(),
+                "age_s": row["age_s"].as_f64().map(|a| a as u64), "said": said.unwrap_or(""), "source": row["source"]});
+            if let Some(why) = row.get("unread").and_then(Value::as_str).or(day_unread.as_deref()) {
+                mood["unread"] = json!(why);
+            }
+            obj.entry("mood").or_insert(mood);
+        }
+        if let (Some(series), Some(m)) = (series_24h, obj.get_mut("mood").and_then(Value::as_object_mut)) {
+            m.entry("series_24h").or_insert(Value::Array(series));
+        }
+    }
+    let here_count = here.len() as u64;
+    if here_count > 0 || day["checkins"].as_u64().unwrap_or(0) > 0 || unhappy > 0 {
+        let mut mood_day = json!({
+            "window_s": day["window_s"],
+            "seats": here_count,
+            "no_checkin": no_checkin,
+            "rated": day["rated"],
+            "fives": day["fives"],
+            "fives_share": day["fives_share"],
+            "checkins": day["checkins"],
+            "unhappy": unhappy,
+            "longest_unhappy_s": longest_unhappy_s,
+        });
+        if unread_count > 0 {
+            mood_day["unread"] = json!(unread_count);
+        }
+        if !unhappy_seats.is_empty() {
+            mood_day["unhappy_seats"] = Value::Array(unhappy_seats);
+        }
+        data.facts.insert("mood_day".into(), mood_day);
     }
 }
 
@@ -773,6 +846,12 @@ fn rules_cache_census() -> fleetd_infra::heap::Reading {
 fn evict_rules_path(path: &Path) {
     if let Some(lock) = RULES_CACHE.get() {
         lock.lock().unwrap_or_else(|p| p.into_inner()).remove_path(path);
+    }
+    if let Some(lock) = TRANSCRIPT_RULES_CACHE.get() {
+        lock.lock().unwrap_or_else(|p| p.into_inner()).entries.retain(|(p, _), _| p != path);
+    }
+    if let Some(lock) = PLAIN_RULES_CACHE.get() {
+        lock.lock().unwrap_or_else(|p| p.into_inner()).entries.remove(path);
     }
 }
 
@@ -1186,7 +1265,7 @@ fn read_moods(state_root: &Path, global_dir: &Path) -> HashMap<String, (String, 
         }
     }
     let mut out = HashMap::new();
-    if let Ok((raw, start)) = read_tail_unheld(&path, MAX_TAIL_BYTES as usize) {
+    let read_ok = if let Ok((raw, start)) = read_tail_unheld(&path, MAX_TAIL_BYTES as usize) {
         let slice: &[u8] = if start > 0 {
             if let Some(nl) = raw.iter().position(|&b| b == b'\n') { &raw[nl + 1..] } else { &[] }
         } else {
@@ -1201,13 +1280,18 @@ fn read_moods(state_root: &Path, global_dir: &Path) -> HashMap<String, (String, 
             let at = field_epoch_s(&obj, &["at", "ts"]).unwrap_or(0.0);
             out.insert(seat.to_owned(), (mood.to_owned(), at, obj.get("source").and_then(Value::as_str) == Some("measured")));
         }
-    }
-    if let Some(st) = stamp {
-        if settled_file_stamp(&path) == Some(st) {
-            if let Ok(mut c) = memo_cache().lock() {
-                MemoCache::bound_map(&mut c.moods, MEMO_MOODS_CACHE_MAX);
-                let tick = c.next_tick();
-                c.moods.insert(path, (tick, st, out.clone()));
+        true
+    } else {
+        false
+    };
+    if read_ok {
+        if let Some(st) = stamp {
+            if settled_file_stamp(&path) == Some(st) {
+                if let Ok(mut c) = memo_cache().lock() {
+                    MemoCache::bound_map(&mut c.moods, MEMO_MOODS_CACHE_MAX);
+                    let tick = c.next_tick();
+                    c.moods.insert(path, (tick, st, out.clone()));
+                }
             }
         }
     }
@@ -1446,10 +1530,61 @@ fn newest_own_call(bytes: &[u8]) -> Option<OwnCall> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+struct ExpectedRule {
+    id: String,
+    pin_ts: Option<f64>,
+}
+
+/// When the rule was written. The store keeps no time of a later `store pin`, and `last_updated` moves at every edit, so
+/// it would excuse an old rule that is really missing. `stated_ts` is never later than the pin.
+fn rule_pin_ts(e: &fleetd_store::store_model::StoreEntry) -> Option<f64> {
+    let ts = fleetd_store::store_model::recency(&e.stated_ts);
+    (ts > 0.0).then_some(ts)
+}
+
+fn seat_started_at(rec: &Map<String, Value>) -> Option<f64> {
+    field_epoch_s(rec, &["started_at", "ts"]).filter(|&t| t > 0.0)
+}
+
+/// Partition `expected` into `(found, owed_total, newer_excluded)` against `found_mask` and the
+/// agent's last start-or-compaction timestamp `seat_since`. Any rule already present counts as
+/// found/owed; a missing rule whose pin time is newer than `seat_since` is not owed yet.
+fn summarize_rules(expected: &[ExpectedRule], found_mask: &[bool], seat_since: Option<f64>) -> (usize, usize, usize) {
+    let mut found = 0usize;
+    let mut owed = 0usize;
+    let mut newer = 0usize;
+    for (i, rule) in expected.iter().enumerate() {
+        if found_mask.get(i).copied().unwrap_or(false) {
+            found += 1;
+            owed += 1;
+        } else if let (Some(since), Some(pin_ts)) = (seat_since, rule.pin_ts) {
+            if pin_ts > since {
+                newer += 1;
+            } else {
+                owed += 1;
+            }
+        } else {
+            owed += 1;
+        }
+    }
+    (found, owed, newer)
+}
+
+fn format_rules_reading(found: usize, total: usize, place: &str, newer: usize) -> String {
+    if newer > 0 {
+        format!("{found} of {total} rules {place} (+{newer} new, comes at its next start)")
+    } else {
+        format!("{found} of {total} rules {place}")
+    }
+}
+
+#[derive(Clone, Debug)]
 struct TranscriptRulesHit {
     found: usize,
+    found_mask: Vec<bool>,
     after_compaction: bool,
+    compact_at: Option<f64>,
     over_window: bool,
     mtime_s: Option<f64>,
     call: Option<OwnCall>,
@@ -1462,6 +1597,7 @@ struct IncrementalRulesCursor {
     tail_mark: Vec<u8>,
     found_mask: Vec<bool>,
     after_compaction: bool,
+    compact_at: Option<f64>,
     cut: bool,
     call: Option<OwnCall>,
 }
@@ -1505,7 +1641,7 @@ fn transcript_rules_cache() -> &'static Mutex<TranscriptRulesCache> {
                         let inc_b = e.inc.as_ref().map_or(0, |ic| {
                             ic.head_mark.capacity() + ic.tail_mark.capacity() + ic.found_mask.capacity()
                         });
-                        (p.as_os_str().len() + inc_b + 160) as u64
+                        (p.as_os_str().len() + inc_b + e.hit.found_mask.capacity() + 160) as u64
                     })
                     .sum();
                 r.entries(c.entries.len()).bytes(bytes).estimate()
@@ -1594,7 +1730,7 @@ fn has_injected_rule_id(text: &str, id: &str) -> bool {
     false
 }
 
-fn find_last_compact_boundary_offset(bytes: &[u8]) -> Option<usize> {
+fn find_last_compact_boundary(bytes: &[u8]) -> Option<(usize, Option<f64>)> {
     let mut search_end = bytes.len();
     while search_end > 0 {
         let pos = bytes[..search_end]
@@ -1604,8 +1740,8 @@ fn find_last_compact_boundary_offset(bytes: &[u8]) -> Option<usize> {
         let line_end = bytes[pos..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |i| pos + i);
         let line = &bytes[line_start..line_end];
         if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) {
-            if transcript::compact_boundary(&obj).is_some() {
-                return Some(line_end.min(bytes.len()));
+            if let Some(at) = transcript::compact_boundary(&obj) {
+                return Some((line_end.min(bytes.len()), at));
             }
         }
         search_end = line_start;
@@ -1651,6 +1787,7 @@ struct PackedRulesEntry {
     stamp: FileStamp,
     cut: bool,
     after_compaction: bool,
+    compact_at: Option<f64>,
     found_ids: BTreeSet<String>,
     mtime_s: Option<f64>,
 }
@@ -1740,10 +1877,10 @@ fn extract_injected_rule_ids(text: &str, mut on_id: impl FnMut(&str)) {
 /// Stream a packed (`.jsonl.zst`) transcript without allocating a 16 MiB tail buffer or populating
 /// `PACKED_TAIL_CACHE`, retaining only the set of injected rule IDs present after the newest
 /// `compact_boundary` inside the final `TRANSCRIPT_RULES_MAX_BYTES` window.
-fn scan_packed_transcript_ids(path: &Path) -> Result<(bool, bool, BTreeSet<String>), String> {
+fn scan_packed_transcript_ids(path: &Path) -> Result<(bool, bool, Option<f64>, BTreeSet<String>), String> {
     let mut line_buf: Vec<u8> = Vec::with_capacity(8192);
     let mut line_oversized = false;
-    let mut last_cb_end: Option<u64> = None;
+    let mut last_cb_end: Option<(u64, Option<f64>)> = None;
     let mut rule_offsets: HashMap<String, u64> = HashMap::new();
 
     let scan_ids = |raw: &[u8], end_off: u64, offsets: &mut HashMap<String, u64>| {
@@ -1771,13 +1908,13 @@ fn scan_packed_transcript_ids(path: &Path) -> Result<(bool, bool, BTreeSet<Strin
     let finish_line = |buf: &mut Vec<u8>,
                        oversized: &mut bool,
                        line_end: u64,
-                       last_cb: &mut Option<u64>,
+                       last_cb: &mut Option<(u64, Option<f64>)>,
                        offsets: &mut HashMap<String, u64>| {
         if !buf.is_empty() {
             if !*oversized && buf.windows(b"compact_boundary".len()).any(|w| w == b"compact_boundary") {
                 if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(buf) {
-                    if transcript::compact_boundary(&obj).is_some() {
-                        *last_cb = Some(line_end);
+                    if let Some(at) = transcript::compact_boundary(&obj) {
+                        *last_cb = Some((line_end, at));
                     }
                 }
             }
@@ -1838,14 +1975,378 @@ fn scan_packed_transcript_ids(path: &Path) -> Result<(bool, bool, BTreeSet<Strin
 
     let cut = total_len > TRANSCRIPT_RULES_MAX_BYTES;
     let window_start = total_len.saturating_sub(TRANSCRIPT_RULES_MAX_BYTES);
-    let after_compaction = last_cb_end.is_some_and(|off| off >= window_start);
-    let cutoff = if after_compaction { last_cb_end.unwrap_or(window_start) } else { window_start };
+    let (after_compaction, compact_at, cutoff) = match last_cb_end {
+        Some((off, at)) if off >= window_start => (true, at, off),
+        _ => (false, None, window_start),
+    };
     let found_ids: BTreeSet<String> = rule_offsets
         .into_iter()
         .filter(|(_, off)| *off >= cutoff)
         .map(|(id, _)| id)
         .collect();
-    Ok((cut, after_compaction, found_ids))
+    Ok((cut, after_compaction, compact_at, found_ids))
+}
+
+#[derive(Clone)]
+struct PlainRulesEntry {
+    tick: u64,
+    stamp: Option<FileStamp>,
+    dev: u64,
+    ino: u64,
+    can_inc: bool,
+    offset: u64,
+    head_mark: Vec<u8>,
+    tail_mark: Vec<u8>,
+    found_ids: BTreeSet<String>,
+    after_compaction: bool,
+    compact_at: Option<f64>,
+    cut: bool,
+    call: Option<OwnCall>,
+    trailing_resets: bool,
+    trailing_ids: BTreeSet<String>,
+    view_after_compaction: bool,
+    view_compact_at: Option<f64>,
+    view_cut: bool,
+    view_call: Option<OwnCall>,
+    mtime_s: Option<f64>,
+}
+
+#[derive(Default)]
+struct PlainRulesCache {
+    tick: u64,
+    entries: HashMap<PathBuf, PlainRulesEntry>,
+}
+
+static PLAIN_RULES_CACHE: OnceLock<Mutex<PlainRulesCache>> = OnceLock::new();
+
+fn plain_rules_cache() -> &'static Mutex<PlainRulesCache> {
+    PLAIN_RULES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "console.roster.plain_rules_cache",
+                "roster.rs:PLAIN_RULES_CACHE",
+                "rule-set-independent stat- and append-cursor-keyed plain (.jsonl) injected-rule-id cache",
+            )
+            .bound(TRANSCRIPT_RULES_CACHE_MAX);
+            let Some(held) = PLAIN_RULES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|(p, e)| {
+                        let ids_b: usize = e
+                            .found_ids
+                            .iter()
+                            .chain(e.trailing_ids.iter())
+                            .map(|s| s.capacity() + 24)
+                            .sum();
+                        (p.as_os_str().len()
+                            + e.head_mark.capacity()
+                            + e.tail_mark.capacity()
+                            + ids_b
+                            + 192) as u64
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes).estimate()
+            })])
+        });
+        Mutex::new(PlainRulesCache::default())
+    })
+}
+
+fn store_plain_rules_entry(path: PathBuf, mut entry: PlainRulesEntry) {
+    if let Ok(mut c) = plain_rules_cache().lock() {
+        if !c.entries.contains_key(&path) {
+            while c.entries.len() >= TRANSCRIPT_RULES_CACHE_MAX {
+                let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                    break;
+                };
+                c.entries.remove(&oldest);
+            }
+        }
+        c.tick = c.tick.wrapping_add(1);
+        entry.tick = c.tick;
+        c.entries.insert(path, entry);
+    }
+}
+
+fn extract_ids_into_set(chunk: &[u8], ids: &mut BTreeSet<String>, saturated: &mut bool) {
+    if chunk.is_empty() || *saturated {
+        return;
+    }
+    let text = String::from_utf8_lossy(chunk);
+    extract_injected_rule_ids(&text, |id| {
+        if *saturated || ids.contains(id) {
+            return;
+        }
+        if ids.len() >= PACKED_STREAM_MAX_IDS {
+            *saturated = true;
+            return;
+        }
+        ids.insert(id.to_owned());
+    });
+}
+
+fn mask_expected_in_plain(entry: &PlainRulesEntry, expected: &[String]) -> Vec<bool> {
+    if entry.trailing_resets {
+        expected.iter().map(|id| entry.trailing_ids.contains(id.as_str())).collect()
+    } else {
+        expected
+            .iter()
+            .map(|id| entry.found_ids.contains(id.as_str()) || entry.trailing_ids.contains(id.as_str()))
+            .collect()
+    }
+}
+
+struct PlainDisjointScan {
+    dev: u64,
+    ino: u64,
+    can_inc: bool,
+    safe_end: u64,
+    head_mark: Option<Vec<u8>>,
+    tail_mark: Option<Vec<u8>>,
+    comm_after: bool,
+    comm_compact_at: Option<f64>,
+    comm_cut: bool,
+    comm_call: Option<OwnCall>,
+    comm_ids: BTreeSet<String>,
+    comm_mask: Vec<bool>,
+    saturated: bool,
+    trailing_resets: bool,
+    trailing_ids: BTreeSet<String>,
+    trailing_mask: Vec<bool>,
+    view_after: bool,
+    view_compact_at: Option<f64>,
+    view_cut: bool,
+    view_call: Option<OwnCall>,
+}
+
+/// Read a plain transcript in disjoint reverse chunks (`1 MiB`, then `3 MiB`, then `12 MiB`) so a
+/// cold scan reads at most `min(file_len, 16 MiB)` instead of re-reading overlapping `1+4+16 MiB` tails.
+fn scan_plain_disjoint_reverse(
+    path: &Path,
+    is_jsonl: bool,
+    expected: &[String],
+    collect_ids: bool,
+) -> Result<PlainDisjointScan, String> {
+    let mut file = open_read(path).map_err(|e| e.to_string())?;
+    let fmeta = file.metadata().map_err(|e| e.to_string())?;
+    let (dev, ino, flen) = (fmeta.dev(), fmeta.ino(), fmeta.len());
+    if flen == 0 {
+        return Ok(PlainDisjointScan {
+            dev,
+            ino,
+            can_inc: is_jsonl,
+            safe_end: 0,
+            head_mark: Some(Vec::new()),
+            tail_mark: Some(Vec::new()),
+            comm_after: false,
+            comm_compact_at: None,
+            comm_cut: false,
+            comm_call: None,
+            comm_ids: BTreeSet::new(),
+            comm_mask: vec![false; expected.len()],
+            saturated: false,
+            trailing_resets: false,
+            trailing_ids: BTreeSet::new(),
+            trailing_mask: vec![false; expected.len()],
+            view_after: false,
+            view_compact_at: None,
+            view_cut: false,
+            view_call: None,
+        });
+    }
+
+    let mut have_start = flen;
+    let mut carry_head: Vec<u8> = Vec::new();
+    let mut file_head: Vec<u8> = Vec::new();
+    let mut safe_end = 0u64;
+    let mut can_inc = is_jsonl;
+    let mut tail_mark: Option<Vec<u8>> = None;
+    let mut comm_after = false;
+    let mut comm_compact_at: Option<f64> = None;
+    let mut comm_call: Option<OwnCall> = None;
+    let mut comm_ids = BTreeSet::new();
+    let mut comm_mask = if collect_ids { Vec::new() } else { vec![false; expected.len()] };
+    let mut saturated = false;
+    let mut trailing_resets = false;
+    let mut trailing_after = false;
+    let mut trailing_compact_at: Option<f64> = None;
+    let mut trailing_call: Option<OwnCall> = None;
+    let mut trailing_ids = BTreeSet::new();
+    let mut trailing_mask = if collect_ids { Vec::new() } else { vec![false; expected.len()] };
+
+    for (step_idx, &step) in TRANSCRIPT_RULES_STEPS.iter().enumerate() {
+        let chunk_start = flen.saturating_sub(step);
+        let chunk_end = have_start;
+        if chunk_start >= chunk_end {
+            break;
+        }
+        if chunk_start > 0 {
+            file.seek(SeekFrom::Start(chunk_start)).map_err(|e| e.to_string())?;
+        } else {
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+        }
+        let to_read = chunk_end.saturating_sub(chunk_start);
+        let mut buf = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0) + carry_head.len());
+        (&file).take(to_read).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
+            fleetd_infra::fs::fadvise_dontneed_range(&file, chunk_start, buf.len() as u64);
+        }
+        if chunk_start == 0 {
+            let keep = buf.len().min(TRANSCRIPT_RULES_MARK_BYTES);
+            file_head = buf[..keep].to_vec();
+        }
+        if !carry_head.is_empty() {
+            buf.extend_from_slice(&carry_head);
+            carry_head.clear();
+        }
+
+        let complete_end = if step_idx == 0 && is_jsonl {
+            let last_nl = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            if chunk_start > 0 && last_nl == 0 {
+                can_inc = false;
+                buf.len()
+            } else {
+                safe_end = chunk_start.saturating_add(last_nl as u64);
+                let trailing = &buf[last_nl..];
+                if !trailing.is_empty() {
+                    let t_slice = if let Some((cb_rel, cb_at)) = find_last_compact_boundary(trailing) {
+                        trailing_resets = true;
+                        trailing_after = true;
+                        trailing_compact_at = cb_at;
+                        &trailing[cb_rel..]
+                    } else {
+                        trailing
+                    };
+                    if collect_ids {
+                        extract_ids_into_set(t_slice, &mut trailing_ids, &mut saturated);
+                    } else {
+                        scan_chunk_into_mask(t_slice, expected, &mut trailing_mask);
+                    }
+                    trailing_call = newest_own_call(trailing);
+                }
+                let tlen = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                if last_nl >= tlen {
+                    tail_mark = Some(buf[last_nl - tlen..last_nl].to_vec());
+                }
+                last_nl
+            }
+        } else {
+            if step_idx == 0 {
+                can_inc = false;
+            }
+            buf.len()
+        };
+
+        let complete_part = &buf[..complete_end];
+        let has_older = chunk_start > 0 && step_idx + 1 < TRANSCRIPT_RULES_STEPS.len();
+        let body = if has_older {
+            if let Some(first_nl) = complete_part.iter().position(|&b| b == b'\n') {
+                if first_nl < PACKED_STREAM_LINE_CAP {
+                    carry_head = complete_part[..first_nl + 1].to_vec();
+                    &complete_part[first_nl + 1..]
+                } else {
+                    carry_head = complete_part[..complete_part.len().min(PACKED_STREAM_OVERLAP)].to_vec();
+                    complete_part
+                }
+            } else {
+                carry_head = complete_part[..complete_part.len().min(PACKED_STREAM_OVERLAP)].to_vec();
+                complete_part
+            }
+        } else {
+            complete_part
+        };
+
+        if !comm_after {
+            let scan_slice = if is_jsonl {
+                if let Some((cb_off, cb_at)) = find_last_compact_boundary(body) {
+                    comm_after = true;
+                    comm_compact_at = cb_at;
+                    &body[cb_off..]
+                } else {
+                    body
+                }
+            } else {
+                body
+            };
+            if collect_ids {
+                extract_ids_into_set(scan_slice, &mut comm_ids, &mut saturated);
+            } else {
+                scan_chunk_into_mask(scan_slice, expected, &mut comm_mask);
+            }
+        }
+        if comm_call.is_none() {
+            comm_call = newest_own_call(body);
+        }
+
+        have_start = chunk_start;
+        let was_cut = chunk_start > 0;
+        let have_cb = comm_after || trailing_after;
+        let have_call = comm_call.is_some() || trailing_call.is_some();
+        if !was_cut || (have_cb && have_call) {
+            if !comm_after && !carry_head.is_empty() {
+                if collect_ids {
+                    extract_ids_into_set(&carry_head, &mut comm_ids, &mut saturated);
+                } else {
+                    scan_chunk_into_mask(&carry_head, expected, &mut comm_mask);
+                }
+            }
+            break;
+        }
+    }
+
+    let cut = have_start > 0;
+    let comm_cut = cut && !comm_after;
+    let view_after = trailing_after || comm_after;
+    let view_compact_at = if trailing_after { trailing_compact_at } else { comm_compact_at };
+    let view_cut = if trailing_resets { false } else { comm_cut };
+    let view_call = trailing_call.or(comm_call);
+
+    let (head_mark, tail_mark) = if can_inc {
+        let hlen = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+        let head = if file_head.len() >= hlen {
+            Some(file_head[..hlen].to_vec())
+        } else {
+            read_mark_at(&mut file, 0, hlen).ok()
+        };
+        let tail = match tail_mark {
+            Some(t) => Some(t),
+            None => {
+                let tlen = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                read_mark_at(&mut file, safe_end.saturating_sub(tlen as u64), tlen).ok()
+            }
+        };
+        (head, tail)
+    } else {
+        (None, None)
+    };
+
+    Ok(PlainDisjointScan {
+        dev,
+        ino,
+        can_inc: can_inc && head_mark.is_some() && tail_mark.is_some(),
+        safe_end,
+        head_mark,
+        tail_mark,
+        comm_after,
+        comm_compact_at,
+        comm_cut,
+        comm_call,
+        comm_ids,
+        comm_mask,
+        saturated,
+        trailing_resets,
+        trailing_ids,
+        trailing_mask,
+        view_after,
+        view_compact_at,
+        view_cut,
+        view_call,
+    })
 }
 
 fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptRulesHit, String> {
@@ -1859,7 +2360,7 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                 let tick = c.tick;
                 if let Some(entry) = c.entries.get_mut(&key) {
                     entry.tick = tick;
-                    return Ok(entry.hit);
+                    return Ok(entry.hit.clone());
                 }
             }
         }
@@ -1887,10 +2388,13 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                     let tick = c.tick;
                     if let Some(entry) = c.entries.get_mut(path) {
                         entry.tick = tick;
-                        let found = expected.iter().filter(|id| entry.found_ids.contains(id.as_str())).count();
+                        let found_mask: Vec<bool> = expected.iter().map(|id| entry.found_ids.contains(id.as_str())).collect();
+                        let found = found_mask.iter().filter(|&&b| b).count();
                         let hit = TranscriptRulesHit {
                             found,
+                            found_mask,
                             after_compaction: entry.after_compaction,
+                            compact_at: entry.compact_at,
                             over_window: entry.cut && !entry.after_compaction && found == 0,
                             mtime_s: entry.mtime_s,
                             // A packed conversation is over: its calls say nothing about an agent at work.
@@ -1901,11 +2405,14 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                 }
             }
         }
-        let (cut, after_compaction, found_ids) = scan_packed_transcript_ids(path)?;
-        let found = expected.iter().filter(|id| found_ids.contains(id.as_str())).count();
+        let (cut, after_compaction, compact_at, found_ids) = scan_packed_transcript_ids(path)?;
+        let found_mask: Vec<bool> = expected.iter().map(|id| found_ids.contains(id.as_str())).collect();
+        let found = found_mask.iter().filter(|&&b| b).count();
         let hit = TranscriptRulesHit {
             found,
+            found_mask,
             after_compaction,
+            compact_at,
             over_window: cut && !after_compaction && found == 0,
             mtime_s,
             call: None,
@@ -1924,7 +2431,7 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                 let tick = c.tick;
                 c.entries.insert(
                     path.to_path_buf(),
-                    PackedRulesEntry { tick, stamp: st, cut, after_compaction, found_ids, mtime_s },
+                    PackedRulesEntry { tick, stamp: st, cut, after_compaction, compact_at, found_ids, mtime_s },
                 );
             }
             store_transcript_rules_entry(
@@ -1935,14 +2442,192 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                     dev: meta.dev(),
                     ino: meta.ino(),
                     inc: None,
-                    hit,
+                    hit: hit.clone(),
                 },
             );
         }
         return Ok(hit);
     }
 
-    if !packed && is_jsonl {
+    let standard_ids = expected.iter().all(|id| is_standard_rule_id(id));
+
+    // Rule-set-independent fast path (settled + incremental append) for plain `.jsonl` transcripts:
+    // adding or removing an always-on rule reuses the extracted IDs without re-reading the file.
+    if !packed && is_jsonl && standard_ids {
+        let cached = plain_rules_cache().lock().ok().and_then(|mut c| {
+            let tick = c.tick.wrapping_add(1);
+            let out = {
+                let entry = c.entries.get_mut(path)?;
+                entry.tick = tick;
+                entry.clone()
+            };
+            c.tick = tick;
+            Some(out)
+        });
+        if let Some(prev) = cached {
+            if let Some(st) = stamp {
+                if prev.stamp == Some(st) {
+                    let found_mask = mask_expected_in_plain(&prev, expected);
+                    let found = found_mask.iter().filter(|&&b| b).count();
+                    let hit = TranscriptRulesHit {
+                        found,
+                        found_mask,
+                        after_compaction: prev.view_after_compaction,
+                        compact_at: prev.view_compact_at,
+                        over_window: prev.view_cut && !prev.view_after_compaction && found == 0,
+                        mtime_s: prev.mtime_s,
+                        call: prev.view_call,
+                    };
+                    store_transcript_rules_entry(
+                        key,
+                        TranscriptRulesEntry {
+                            tick: 0,
+                            stamp: Some(st),
+                            dev: prev.dev,
+                            ino: prev.ino,
+                            inc: None,
+                            hit: hit.clone(),
+                        },
+                    );
+                    return Ok(hit);
+                }
+            }
+            if prev.can_inc {
+                let mut file = open_read(path).map_err(|e| e.to_string())?;
+                let fmeta = file.metadata().map_err(|e| e.to_string())?;
+                let (dev, ino, flen) = (fmeta.dev(), fmeta.ino(), fmeta.len());
+                if dev == prev.dev
+                    && ino == prev.ino
+                    && flen >= prev.offset
+                    && flen.saturating_sub(prev.offset) <= TRANSCRIPT_RULES_MAX_BYTES
+                {
+                    let head_ok = read_mark_at(&mut file, 0, prev.head_mark.len())
+                        .ok()
+                        .is_some_and(|b| b == prev.head_mark);
+                    let tail_start = prev.offset.saturating_sub(prev.tail_mark.len() as u64);
+                    let tail_ok = head_ok
+                        && read_mark_at(&mut file, tail_start, prev.tail_mark.len())
+                            .ok()
+                            .is_some_and(|b| b == prev.tail_mark);
+                    if tail_ok {
+                        let to_read = flen.saturating_sub(prev.offset);
+                        let mut delta = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
+                        if to_read > 0 {
+                            file.seek(SeekFrom::Start(prev.offset)).map_err(|e| e.to_string())?;
+                            (&file).take(to_read).read_to_end(&mut delta).map_err(|e| e.to_string())?;
+                        }
+                        let complete_end = delta.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+                        let complete = &delta[..complete_end];
+                        let trailing = &delta[complete_end..];
+
+                        let mut comm_ids = prev.found_ids;
+                        let mut comm_after = prev.after_compaction;
+                        let mut comm_compact_at = prev.compact_at;
+                        let mut comm_cut = prev.cut;
+                        let mut saturated = false;
+                        if let Some((cb_rel, cb_at)) = find_last_compact_boundary(complete) {
+                            comm_ids.clear();
+                            comm_after = true;
+                            comm_compact_at = cb_at;
+                            comm_cut = false;
+                            extract_ids_into_set(&complete[cb_rel..], &mut comm_ids, &mut saturated);
+                        } else {
+                            extract_ids_into_set(complete, &mut comm_ids, &mut saturated);
+                        }
+
+                        let mut trailing_resets = false;
+                        let mut trailing_ids = BTreeSet::new();
+                        let mut view_after = comm_after;
+                        let mut view_compact_at = comm_compact_at;
+                        let mut view_cut = comm_cut;
+                        if !trailing.is_empty() {
+                            if let Some((cb_rel, cb_at)) = find_last_compact_boundary(trailing) {
+                                trailing_resets = true;
+                                view_after = true;
+                                view_compact_at = cb_at;
+                                view_cut = false;
+                                extract_ids_into_set(&trailing[cb_rel..], &mut trailing_ids, &mut saturated);
+                            } else {
+                                extract_ids_into_set(trailing, &mut trailing_ids, &mut saturated);
+                            }
+                        }
+
+                        if !saturated {
+                            let comm_call = newest_own_call(complete).or(prev.call);
+                            let view_call = newest_own_call(trailing).or(comm_call);
+                            let new_offset = prev.offset.saturating_add(complete_end as u64);
+                            let new_head = if prev.head_mark.len() == TRANSCRIPT_RULES_MARK_BYTES {
+                                prev.head_mark
+                            } else {
+                                let hlen = (new_offset as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                                read_mark_at(&mut file, 0, hlen).unwrap_or_default()
+                            };
+                            let new_tail = if complete_end == 0 {
+                                prev.tail_mark
+                            } else if complete_end >= TRANSCRIPT_RULES_MARK_BYTES {
+                                complete[complete_end - TRANSCRIPT_RULES_MARK_BYTES..complete_end].to_vec()
+                            } else {
+                                let tlen = (new_offset as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
+                                read_mark_at(&mut file, new_offset.saturating_sub(tlen as u64), tlen).unwrap_or_default()
+                            };
+                            let verified_stamp = stamp.filter(|st| settled_file_stamp(path) == Some(*st));
+                            let entry = PlainRulesEntry {
+                                tick: 0,
+                                stamp: verified_stamp,
+                                dev,
+                                ino,
+                                can_inc: true,
+                                offset: new_offset,
+                                head_mark: new_head,
+                                tail_mark: new_tail,
+                                found_ids: comm_ids,
+                                after_compaction: comm_after,
+                                compact_at: comm_compact_at,
+                                cut: comm_cut,
+                                call: comm_call,
+                                trailing_resets,
+                                trailing_ids,
+                                view_after_compaction: view_after,
+                                view_compact_at,
+                                view_cut,
+                                view_call,
+                                mtime_s,
+                            };
+                            let found_mask = mask_expected_in_plain(&entry, expected);
+                            let found = found_mask.iter().filter(|&&b| b).count();
+                            let hit = TranscriptRulesHit {
+                                found,
+                                found_mask,
+                                after_compaction: view_after,
+                                compact_at: view_compact_at,
+                                over_window: view_cut && !view_after && found == 0,
+                                mtime_s,
+                                call: view_call,
+                            };
+                            store_plain_rules_entry(path.to_path_buf(), entry);
+                            if verified_stamp.is_some() {
+                                store_transcript_rules_entry(
+                                    key,
+                                    TranscriptRulesEntry {
+                                        tick: 0,
+                                        stamp: verified_stamp,
+                                        dev,
+                                        ino,
+                                        inc: None,
+                                        hit: hit.clone(),
+                                    },
+                                );
+                            }
+                            return Ok(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Incremental append-delta fast path for plain `.jsonl` transcripts with non-standard rule IDs.
+    if !packed && is_jsonl && !standard_ids {
         let cached = transcript_rules_cache()
             .lock()
             .ok()
@@ -1978,10 +2663,12 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
 
                         let mut comm_mask = inc.found_mask;
                         let mut comm_after = inc.after_compaction;
+                        let mut comm_compact_at = inc.compact_at;
                         let mut comm_cut = inc.cut;
-                        if let Some(cb_rel) = find_last_compact_boundary_offset(complete) {
+                        if let Some((cb_rel, cb_at)) = find_last_compact_boundary(complete) {
                             comm_mask.fill(false);
                             comm_after = true;
+                            comm_compact_at = cb_at;
                             comm_cut = false;
                             scan_chunk_into_mask(&complete[cb_rel..], expected, &mut comm_mask);
                         } else {
@@ -1990,11 +2677,13 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
 
                         let mut view_mask = comm_mask.clone();
                         let mut view_after = comm_after;
+                        let mut view_compact_at = comm_compact_at;
                         let mut view_cut = comm_cut;
                         if !trailing.is_empty() {
-                            if let Some(cb_rel) = find_last_compact_boundary_offset(trailing) {
+                            if let Some((cb_rel, cb_at)) = find_last_compact_boundary(trailing) {
                                 view_mask.fill(false);
                                 view_after = true;
+                                view_compact_at = cb_at;
                                 view_cut = false;
                                 scan_chunk_into_mask(&trailing[cb_rel..], expected, &mut view_mask);
                             } else {
@@ -2007,7 +2696,9 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                         let hit = TranscriptRulesHit {
                             call: newest_own_call(trailing).or(comm_call),
                             found,
+                            found_mask: view_mask,
                             after_compaction: view_after,
+                            compact_at: view_compact_at,
                             over_window: view_cut && !view_after && found == 0,
                             mtime_s,
                         };
@@ -2040,10 +2731,11 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
                                     tail_mark: new_tail,
                                     found_mask: comm_mask,
                                     after_compaction: comm_after,
+                                    compact_at: comm_compact_at,
                                     cut: comm_cut,
                                     call: comm_call,
                                 }),
-                                hit,
+                                hit: hit.clone(),
                             },
                         );
                         return Ok(hit);
@@ -2053,48 +2745,121 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
         }
     }
 
-    let mut chosen_bytes: Vec<u8> = Vec::new();
-    let mut chosen_start: u64 = 0;
-    let mut chosen_dev: u64 = meta.dev();
-    let mut chosen_ino: u64 = meta.ino();
-    let mut cut = false;
-    let mut cb_off: Option<usize> = None;
-    let mut call: Option<OwnCall> = None;
-
-    // A packed one is decoded from its first byte whatever is asked, so it is asked once, for the most.
-    for &step in &TRANSCRIPT_RULES_STEPS[if packed { TRANSCRIPT_RULES_STEPS.len() - 1 } else { 0 }..] {
-        let (buf, was_cut, start_off) = if packed {
-            let (b, c) = transcript::tail(path, step).map_err(|e| e.to_string())?;
-            (b, c, 0u64)
-        } else {
-            let mut file = open_read(path).map_err(|e| e.to_string())?;
-            let fmeta = file.metadata().map_err(|e| e.to_string())?;
-            chosen_dev = fmeta.dev();
-            chosen_ino = fmeta.ino();
-            let flen = fmeta.len();
-            let start = flen.saturating_sub(step);
-            if start > 0 {
-                file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
-            }
-            let to_read = flen.saturating_sub(start).min(step);
-            let mut b = Vec::with_capacity(usize::try_from(to_read).unwrap_or(0));
-            (&file).take(to_read).read_to_end(&mut b).map_err(|e| e.to_string())?;
-            if b.len() as u64 >= fleetd_infra::fs::COLD_FADVISE_BYTES {
-                fleetd_infra::fs::fadvise_dontneed_range(&file, start, b.len() as u64);
-            }
-            (b, start > 0, start)
-        };
-        let found_cb = if is_jsonl { find_last_compact_boundary_offset(&buf) } else { None };
-        chosen_bytes = buf;
-        chosen_start = start_off;
-        cut = was_cut;
-        cb_off = found_cb;
-        call = newest_own_call(&chosen_bytes);
-        if !was_cut || (found_cb.is_some() && call.is_some()) {
-            break;
+    if !packed {
+        let mut scan = scan_plain_disjoint_reverse(path, is_jsonl, expected, is_jsonl && standard_ids)?;
+        if is_jsonl && standard_ids && scan.saturated {
+            scan = scan_plain_disjoint_reverse(path, is_jsonl, expected, false)?;
         }
+        let verified_stamp = stamp.filter(|st| settled_file_stamp(path) == Some(*st));
+        if is_jsonl && standard_ids && !scan.saturated {
+            let entry = PlainRulesEntry {
+                tick: 0,
+                stamp: verified_stamp,
+                dev: scan.dev,
+                ino: scan.ino,
+                can_inc: scan.can_inc,
+                offset: scan.safe_end,
+                head_mark: scan.head_mark.unwrap_or_default(),
+                tail_mark: scan.tail_mark.unwrap_or_default(),
+                found_ids: scan.comm_ids,
+                after_compaction: scan.comm_after,
+                compact_at: scan.comm_compact_at,
+                cut: scan.comm_cut,
+                call: scan.comm_call,
+                trailing_resets: scan.trailing_resets,
+                trailing_ids: scan.trailing_ids,
+                view_after_compaction: scan.view_after,
+                view_compact_at: scan.view_compact_at,
+                view_cut: scan.view_cut,
+                view_call: scan.view_call,
+                mtime_s,
+            };
+            let found_mask = mask_expected_in_plain(&entry, expected);
+            let found = found_mask.iter().filter(|&&b| b).count();
+            let hit = TranscriptRulesHit {
+                found,
+                found_mask,
+                after_compaction: scan.view_after,
+                compact_at: scan.view_compact_at,
+                over_window: scan.view_cut && !scan.view_after && found == 0,
+                mtime_s,
+                call: scan.view_call,
+            };
+            if verified_stamp.is_some() || entry.can_inc {
+                store_plain_rules_entry(path.to_path_buf(), entry);
+            }
+            if verified_stamp.is_some() {
+                store_transcript_rules_entry(
+                    key,
+                    TranscriptRulesEntry {
+                        tick: 0,
+                        stamp: verified_stamp,
+                        dev: scan.dev,
+                        ino: scan.ino,
+                        inc: None,
+                        hit: hit.clone(),
+                    },
+                );
+            }
+            return Ok(hit);
+        }
+
+        let found_mask: Vec<bool> = if scan.trailing_resets {
+            scan.trailing_mask
+        } else {
+            scan.comm_mask
+                .iter()
+                .zip(scan.trailing_mask.iter())
+                .map(|(&a, &b)| a || b)
+                .collect()
+        };
+        let found = found_mask.iter().filter(|&&b| b).count();
+        let hit = TranscriptRulesHit {
+            found,
+            found_mask,
+            after_compaction: scan.view_after,
+            compact_at: scan.view_compact_at,
+            over_window: scan.view_cut && !scan.view_after && found == 0,
+            mtime_s,
+            call: scan.view_call,
+        };
+        let inc = if scan.can_inc {
+            scan.head_mark.zip(scan.tail_mark).map(|(head_mark, tail_mark)| IncrementalRulesCursor {
+                offset: scan.safe_end,
+                head_mark,
+                tail_mark,
+                found_mask: scan.comm_mask,
+                after_compaction: scan.comm_after,
+                compact_at: scan.comm_compact_at,
+                cut: scan.comm_cut,
+                call: scan.comm_call,
+            })
+        } else {
+            None
+        };
+        if verified_stamp.is_some() || inc.is_some() {
+            store_transcript_rules_entry(
+                key,
+                TranscriptRulesEntry {
+                    tick: 0,
+                    stamp: verified_stamp,
+                    dev: scan.dev,
+                    ino: scan.ino,
+                    inc,
+                    hit: hit.clone(),
+                },
+            );
+        }
+        return Ok(hit);
     }
 
+    // Packed fallback for non-standard rule IDs: decoded from byte 0 so asked once for the max window.
+    let step = *TRANSCRIPT_RULES_STEPS.last().unwrap_or(&TRANSCRIPT_RULES_MAX_BYTES);
+    let (chosen_bytes, cut) = transcript::tail(path, step).map_err(|e| e.to_string())?;
+    let cb_hit = if is_jsonl { find_last_compact_boundary(&chosen_bytes) } else { None };
+    let cb_off = cb_hit.map(|(off, _)| off);
+    let cb_at = cb_hit.and_then(|(_, at)| at);
+    let call = newest_own_call(&chosen_bytes);
     let slice = match cb_off {
         Some(off) => &chosen_bytes[off..],
         None => &chosen_bytes[..],
@@ -2104,69 +2869,24 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
     let found = view_mask.iter().filter(|&&b| b).count();
     let hit = TranscriptRulesHit {
         found,
+        found_mask: view_mask,
         after_compaction: cb_off.is_some(),
+        compact_at: cb_at,
         over_window: cut && cb_off.is_none() && found == 0,
         mtime_s,
         call,
     };
-
-    let inc = if !packed && is_jsonl {
-        let complete_end = chosen_bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-        let safe_end = chosen_start.saturating_add(complete_end as u64);
-        let (comm_mask, comm_after, comm_cut) = if complete_end == chosen_bytes.len() {
-            (view_mask, cb_off.is_some(), cut)
-        } else {
-            let comm_cb = find_last_compact_boundary_offset(&chosen_bytes[..complete_end]);
-            let comm_slice = match comm_cb {
-                Some(off) => &chosen_bytes[off..complete_end],
-                None => &chosen_bytes[..complete_end],
-            };
-            let mut m = vec![false; expected.len()];
-            scan_chunk_into_mask(comm_slice, expected, &mut m);
-            (m, comm_cb.is_some(), cut && comm_cb.is_none())
-        };
-        let head_len = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
-        let tail_len = (safe_end as usize).min(TRANSCRIPT_RULES_MARK_BYTES);
-        let head_tail = if chosen_start == 0 {
-            Some((
-                chosen_bytes[..head_len].to_vec(),
-                chosen_bytes[complete_end - tail_len..complete_end].to_vec(),
-            ))
-        } else if let Ok(mut file) = open_read(path) {
-            let head = read_mark_at(&mut file, 0, head_len).ok();
-            let tail = if complete_end >= tail_len {
-                Some(chosen_bytes[complete_end - tail_len..complete_end].to_vec())
-            } else {
-                read_mark_at(&mut file, safe_end.saturating_sub(tail_len as u64), tail_len).ok()
-            };
-            head.zip(tail)
-        } else {
-            None
-        };
-        head_tail.map(|(head_mark, tail_mark)| IncrementalRulesCursor {
-            offset: safe_end,
-            head_mark,
-            tail_mark,
-            found_mask: comm_mask,
-            after_compaction: comm_after,
-            cut: comm_cut,
-            call: newest_own_call(&chosen_bytes[..complete_end]),
-        })
-    } else {
-        None
-    };
-
     let verified_stamp = stamp.filter(|st| settled_file_stamp(path) == Some(*st));
-    if verified_stamp.is_some() || inc.is_some() {
+    if verified_stamp.is_some() {
         store_transcript_rules_entry(
             key,
             TranscriptRulesEntry {
                 tick: 0,
                 stamp: verified_stamp,
-                dev: chosen_dev,
-                ino: chosen_ino,
-                inc,
-                hit,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                inc: None,
+                hit: hit.clone(),
             },
         );
     }
@@ -2174,11 +2894,23 @@ fn scan_transcript_rules(path: &Path, expected: &[String]) -> Result<TranscriptR
 }
 
 /// Moves when the reading rules above change: a kept answer of another reader is no answer.
-const RULES_READER: u64 = 2;
+const RULES_READER: u64 = 3;
 
 /// One transcript's answer as the kept read of the agents carries it: path, the asked ids' hash, the file's stamp (dev,
-/// ino, len, mtime, ctime), found, after compaction, over the window, written at, newest own call (in Code Mode, when).
-type KeptRules = (String, u64, (u64, u64, u64, i64, i64, i64, i64), usize, bool, bool, Option<f64>, Option<(bool, f64)>);
+/// ino, len, mtime, ctime), found, after compaction, over the window, written at, newest own call (in Code Mode, when),
+/// compaction timestamp, and per-rule presence mask.
+type KeptRules = (
+    String,
+    u64,
+    (u64, u64, u64, i64, i64, i64, i64),
+    usize,
+    bool,
+    bool,
+    Option<f64>,
+    Option<(bool, f64)>,
+    Option<f64>,
+    Vec<bool>,
+);
 
 /// The answers held for settled files, for the next front (http.rs keep_seats): a packed transcript never changes, and
 /// decoding every one again took most of the first read after a start.
@@ -2190,7 +2922,18 @@ pub(crate) fn rules_kept() -> Value {
         .filter_map(|((path, ids), e)| {
             let s = e.stamp?;
             let stamp = (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec);
-            Some((path.to_str()?.to_owned(), *ids, stamp, e.hit.found, e.hit.after_compaction, e.hit.over_window, e.hit.mtime_s, e.hit.call.map(|c| (c.repl, c.at))))
+            Some((
+                path.to_str()?.to_owned(),
+                *ids,
+                stamp,
+                e.hit.found,
+                e.hit.after_compaction,
+                e.hit.over_window,
+                e.hit.mtime_s,
+                e.hit.call.map(|c| (c.repl, c.at)),
+                e.hit.compact_at,
+                e.hit.found_mask.clone(),
+            ))
         })
         .collect();
     json!({"reader": RULES_READER, "rows": rows})
@@ -2203,24 +2946,72 @@ pub(crate) fn rules_held() -> bool { transcript_rules_cache().lock().is_ok_and(|
 pub(crate) fn hold_kept_rules(kept: &Value) {
     if kept.get("reader").and_then(Value::as_u64) != Some(RULES_READER) { return; }
     for row in kept.get("rows").and_then(Value::as_array).into_iter().flatten() {
-        let Ok((path, ids, s, found, after_compaction, over_window, mtime_s, call)) = serde_json::from_value::<KeptRules>(row.clone()) else { continue };
+        let Ok((path, ids, s, found, after_compaction, over_window, mtime_s, call, compact_at, found_mask)) =
+            serde_json::from_value::<KeptRules>(row.clone())
+        else { continue };
         let stamp = FileStamp { dev: s.0, ino: s.1, len: s.2, mtime: s.3, mtime_nsec: s.4, ctime: s.5, ctime_nsec: s.6 };
         let call = call.map(|(repl, at)| OwnCall { repl, at });
-        let hit = TranscriptRulesHit { found, after_compaction, over_window, mtime_s, call };
+        let hit = TranscriptRulesHit { found, found_mask, after_compaction, compact_at, over_window, mtime_s, call };
         store_transcript_rules_entry((PathBuf::from(path), ids), TranscriptRulesEntry { tick: 0, stamp: Some(stamp), dev: s.0, ino: s.1, inc: None, hit });
     }
+}
+
+/// agy sends its rules file in the system prompt, which no transcript of it holds; its store keeps the newest request to the
+/// model whole (`gen_metadata`), so the rules the model was given last are read there. Err: why that cannot be told.
+fn agy_newest_request(rec: &Map<String, Value>, session: &str, user_home: Option<&Path>, ids: &[String]) -> Result<TranscriptRulesHit, String> {
+    if !transcript::session_id(session) { return Err("its record names no session".into()); }
+    let home = crate::seat_culture::effective_home(rec, user_home).ok_or("its record names no home")?;
+    let db = home.join(".gemini/antigravity-cli/conversations").join(format!("{session}.db"));
+    let wal = db.with_extension("db-wal");
+    let written = if wal.is_file() { &wal } else { &db };
+    let (stamp, key) = (settled_file_stamp(written), (db.clone(), ids_hash(ids)));
+    if let Some(hit) = transcript_rules_cache().lock().ok().filter(|_| stamp.is_some())
+        .and_then(|c| c.entries.get(&key).filter(|e| e.stamp == stamp).map(|e| e.hit.clone())) { return Ok(hit); }
+    let mtime_s = fs::metadata(written).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
+    let data = fleetd_seats::agy_signin::newest_request(&db)?;
+    let mut found_mask = vec![false; ids.len()];
+    scan_chunk_into_mask(&data, ids, &mut found_mask);
+    let found = found_mask.iter().filter(|&&b| b).count();
+    let hit = TranscriptRulesHit { found, found_mask, after_compaction: false, compact_at: None, over_window: false, mtime_s, call: None };
+    if let Some(s) = stamp {
+        store_transcript_rules_entry(key, TranscriptRulesEntry { tick: 0, stamp, dev: s.dev, ino: s.ino, inc: None, hit: hit.clone() });
+    }
+    Ok(hit)
+}
+
+/// The rules dot of an agy agent: what its newest request holds, and what stands in its transcript. Rules that
+/// neither shows are not known to be missing.
+fn check_rules_from_agy(
+    rec: &Map<String, Value>,
+    talk: Option<&Result<TranscriptRulesHit, String>>,
+    asked: Result<TranscriptRulesHit, String>,
+    expected: &[ExpectedRule],
+    now: f64,
+) -> Value {
+    let said = talk.and_then(|t| t.as_ref().ok());
+    let holds = |hit: Option<&TranscriptRulesHit>, i: usize| hit.is_some_and(|h| h.found_mask.get(i).copied().unwrap_or(false));
+    let mask: Vec<bool> = (0..expected.len()).map(|i| holds(said, i) || holds(asked.as_ref().ok(), i)).collect();
+    let (found, total, newer) = summarize_rules(expected, &mask, seat_started_at(rec));
+    let age = asked.as_ref().ok().or(said).and_then(|h| h.mtime_s).map(|t| age_since(now, t));
+    let why = match &asked {
+        Ok(hit) if hit.found > 0 => return dot_obj(rules_verdict(found, total), format_rules_reading(found, total, "in its newest request", newer), age),
+        _ if found >= total => return dot_obj("trusted", format_rules_reading(found, total, "in transcript", newer), age),
+        Ok(_) => "its newest request shows none",
+        Err(why) => why.as_str(),
+    };
+    dot_obj("unknown", format!("cannot tell: agy sends its rules file in the system prompt, and {why}; {found} of {total} rules in transcript"), age)
 }
 
 fn check_rules_from_transcript(
     rec: &Map<String, Value>,
     session: &str,
     talk: Option<&Result<TranscriptRulesHit, String>>,
-    expected: &[String],
+    expected: &[ExpectedRule],
+    expected_ids: &[String],
     now: f64,
 ) -> Value {
-    let total = expected.len();
     if rec.get("harness").and_then(Value::as_str) == Some("vendor-cli") && crate::seat_culture::vendor_cli_word(rec) == Some("devin") {
-        return check_rules_from_devin_talk(rec, session, expected, now);
+        return with_guide_file(rec, check_rules_from_devin_talk(rec, session, expected, expected_ids, now), expected_ids);
     }
     let Some(talk) = talk else {
         return dot_obj("unknown", "no readable transcript for this seat", None);
@@ -2235,19 +3026,50 @@ fn check_rules_from_transcript(
                     age,
                 );
             }
-            let suffix = if hit.after_compaction { " since compaction" } else { "" };
-            let reading = format!("{} of {total} rules in transcript{suffix}", hit.found);
-            dot_obj(rules_verdict(hit.found, total), reading, age)
+            // A compaction whose time does not read may be newer than any rule: every rule is owed.
+            let seat_since = [seat_started_at(rec), hit.compact_at].into_iter().flatten().reduce(f64::max);
+            let seat_since = seat_since.filter(|_| !hit.after_compaction || hit.compact_at.is_some());
+            let (found, total, newer) = summarize_rules(expected, &hit.found_mask, seat_since);
+            let place = if hit.after_compaction { "in transcript since compaction" } else { "in transcript" };
+            let reading = format_rules_reading(found, total, place, newer);
+            dot_obj(rules_verdict(found, total), reading, age)
         }
         Err(why) => dot_obj("unknown", format!("transcript unreadable: {why}"), None),
     }
 }
 
+fn with_guide_file(rec: &Map<String, Value>, mut cell: Value, expected_ids: &[String]) -> Value {
+    use fleetd_seats::guide::{limited_rules_file, CUT_GUIDE_WORDS, NEXT_START_WORDS};
+    let Some((path, max)) = limited_rules_file(rec) else { return cell };
+    let Ok(got) = fleetd_infra::fs::configwrite::read_cached(&path) else { return cell };
+    let text: &str = &got.content;
+    let verdict = cell["verdict"].as_str().unwrap_or("").to_owned();
+    let note = if text.len() > max {
+        let read = &text[..(0..=max).rev().find(|&at| text.is_char_boundary(at)).unwrap_or(0)];
+        let rules = expected_ids.iter().any(|id| has_injected_rule_id(text, id) && !has_injected_rule_id(read, id));
+        if verdict == "trusted" {
+            cell["verdict"] = json!("partial");
+        }
+        let cut = if rules { "the last rules are cut" } else { "its end is cut" };
+        format!("its guide is {} {CUT_GUIDE_WORDS} Devin reads ({},{:03}): {cut}", text.len() - max, max / 1000, max % 1000)
+    } else {
+        let written = fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs_f64());
+        let later = written.zip(seat_started_at(rec)).is_some_and(|(file, seat)| file > seat);
+        if !later || !matches!(verdict.as_str(), "partial" | "disagree") {
+            return cell;
+        }
+        format!("its guide was written again after it started: it reads that {NEXT_START_WORDS}")
+    };
+    let said = cell["reading"].as_str().unwrap_or("").to_owned();
+    cell["reading"] = json!(format!("{said}; {note}"));
+    cell
+}
+
 fn rules_verdict(found: usize, total: usize) -> &'static str {
-    if found >= total {
-        "trusted"
-    } else if found == 0 {
+    if found == 0 {
         "disagree"
+    } else if found >= total {
+        "trusted"
     } else {
         "partial"
     }
@@ -2321,26 +3143,32 @@ fn evict_devin_rules_entry(key: &(PathBuf, String, u64)) {
 }
 
 /// A running Devin has no transcript file (it is written at exit): its rules are counted in the live store.
-fn check_rules_from_devin_talk(rec: &Map<String, Value>, session: &str, expected: &[String], now: f64) -> Value {
-    let total = expected.len();
+fn check_rules_from_devin_talk(
+    rec: &Map<String, Value>,
+    session: &str,
+    expected: &[ExpectedRule],
+    expected_ids: &[String],
+    now: f64,
+) -> Value {
+    let raw_total = expected_ids.len();
     if !transcript::session_id(session) {
         return dot_obj("unknown", "seat record names no session", None);
     }
     let Some(store_path) = fleetd_seats::devinstore::store_of(rec) else {
         return dot_obj("unknown", "live talk unreadable: its record names no Devin data home", None);
     };
-    let key = (store_path, session.to_owned(), ids_hash(expected));
+    let key = (store_path, session.to_owned(), ids_hash(expected_ids));
     let prev = devin_rules_cache()
         .lock()
         .ok()
         .and_then(|c| c.entries.get(&key).cloned())
-        .filter(|e| e.found_mask.len() == total);
+        .filter(|e| e.found_mask.len() == raw_total);
     let prev_known = prev.as_ref().map(|e| e.known);
     let max_bytes = TRANSCRIPT_RULES_MAX_BYTES as usize;
 
-    let mut mask = vec![false; total];
+    let mut mask = vec![false; raw_total];
     let step = match fleetd_seats::devinstore::live_talk_since(rec, session, DEVIN_TALK_MAX_NODES, max_bytes, prev_known, |said| {
-        scan_chunk_into_mask(said.as_bytes(), expected, &mut mask);
+        scan_chunk_into_mask(said.as_bytes(), expected_ids, &mut mask);
         !mask.iter().all(|&b| b)
     }) {
         Ok(step) => step,
@@ -2411,9 +3239,9 @@ fn check_rules_from_devin_talk(rec: &Map<String, Value>, session: &str, expected
             (mask, newest, false)
         } else {
             // Window bound crossed or prior snapshot was cut: take an exact fresh walk so semantics match uncached live_talk.
-            let mut full_mask = vec![false; total];
+            let mut full_mask = vec![false; raw_total];
             let full = match fleetd_seats::devinstore::live_talk_since(rec, session, DEVIN_TALK_MAX_NODES, max_bytes, None, |said| {
-                scan_chunk_into_mask(said.as_bytes(), expected, &mut full_mask);
+                scan_chunk_into_mask(said.as_bytes(), expected_ids, &mut full_mask);
                 !full_mask.iter().all(|&b| b)
             }) {
                 Ok(full) => full,
@@ -2464,12 +3292,13 @@ fn check_rules_from_devin_talk(rec: &Map<String, Value>, session: &str, expected
         (mask, step.newest_at, step.cut)
     };
 
-    let found = final_mask.iter().filter(|&&b| b).count();
+    let (found, total, newer) = summarize_rules(expected, &final_mask, seat_started_at(rec));
     let age = Some(age_since(now, newest_at as f64));
-    if cut && found < total {
+    if cut && (found < total || found == 0) {
         return dot_obj("unknown", format!("{found} of {total} rules in the newest part of a live talk too long to read whole"), age);
     }
-    dot_obj(rules_verdict(found, total), format!("{found} of {total} rules in live talk"), age)
+    let reading = format_rules_reading(found, total, "in live talk", newer);
+    dot_obj(rules_verdict(found, total), reading, age)
 }
 
 fn check_mcps_dot(rec: &Map<String, Value>, limit: u64, settings: &dyn RecipeSettings, global_dir: &Path) -> Value {
@@ -2592,7 +3421,7 @@ pub(crate) fn enrich_roster(
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
         .unwrap_or_default();
     let user_home = sources.global_dir.parent().and_then(Path::parent);
-    let mut always_by_project: HashMap<Option<String>, Vec<String>> = HashMap::new();
+    let mut always_by_project: HashMap<Option<String>, (Vec<ExpectedRule>, Vec<String>)> = HashMap::new();
 
     for rec in records.iter_mut() {
         let Some(obj) = rec.as_object_mut() else { continue };
@@ -2603,27 +3432,34 @@ pub(crate) fn enrich_roster(
         let idle = is_idle_state(seat_state);
         let elsewhere = seat_state == fleetd_seats::state::ELSEWHERE;
         let proj_key = non_empty(obj, "project").map(str::to_owned);
-        let expected_rules = always_by_project.entry(proj_key.clone()).or_insert_with(|| {
+        let (expected_rules, expected_ids) = always_by_project.entry(proj_key.clone()).or_insert_with(|| {
             let rows = fleetd_store::store_model::load_all_rows_shared(&sources.global_dir, proj_key.as_deref(), now);
-            let mut ids: Vec<String> = rows
-                .iter()
-                .filter(|e| {
-                    e.load_class == "always"
-                        && e.status == "live"
-                        && e.injects_into(proj_key.as_deref(), true)
-                        && !fleetd_store::store_model::expired(e, now)
-                })
-                .map(|e| e.id.clone())
-                .collect();
-            ids.sort();
-            ids.dedup();
-            ids
+            let mut by_id: BTreeMap<String, Option<f64>> = BTreeMap::new();
+            for e in rows.iter().filter(|e| {
+                e.load_class == "always"
+                    && e.status == "live"
+                    && e.injects_into(proj_key.as_deref(), true)
+                    && !fleetd_store::store_model::expired(e, now)
+            }) {
+                let ts = rule_pin_ts(e);
+                by_id
+                    .entry(e.id.clone())
+                    .and_modify(|prev| {
+                        if let Some(t) = ts {
+                            *prev = Some(prev.map_or(t, |p| p.min(t)));
+                        }
+                    })
+                    .or_insert(ts);
+            }
+            let rules: Vec<ExpectedRule> = by_id.into_iter().map(|(id, pin_ts)| ExpectedRule { id, pin_ts }).collect();
+            let ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
+            (rules, ids)
         });
 
         let mut dots = Map::new();
         let beacon = match beacon_snap.listens(&seat, chat_row.and_then(|r| r.get("attendance"))) {
             Some(l) => match l.armed {
-                Some(pid) => dot_obj("covered", format!("pid {pid} waits for it, armed since the last beacon pass"), None),
+                Some(_) => dot_obj("covered", "its listener waits for it, armed since the last beacon pass", None),
                 None => dot_obj(l.word.as_str(), l.why.as_deref().unwrap_or(l.word.as_str()), l.at.map(|t| age_since(now, t))),
             },
             None => dot_obj("unknown", if chat_failed { "the chat roster did not read" } else { "no attendance row" }, None),
@@ -2642,7 +3478,7 @@ pub(crate) fn enrich_roster(
         // One read of the seat's conversation, for the rules dot and the Code Mode dot.
         let code_mode = code_mode_set(obj, &seat, &code_mode_seats);
         let talk = (obj.get("harness").and_then(Value::as_str) == Some("claude-native") || (!rules_off && !expected_rules.is_empty()))
-            .then(|| resolve_seat_transcript(obj, &session, user_home).map(|p| scan_transcript_rules(&p, expected_rules)))
+            .then(|| resolve_seat_transcript(obj, &session, user_home).map(|p| scan_transcript_rules(&p, expected_ids)))
             .flatten();
         // A conversation that uses it is right whatever the home says: a switch to another account changes the home under it.
         let used = code_mode_talk(talk.as_ref(), obj.get("started_at").and_then(Value::as_f64), now);
@@ -2653,7 +3489,11 @@ pub(crate) fn enrich_roster(
         let rules_dot = if rules_off {
             dot_obj("n/a", format!("off by setting {}", fleetd_infra::seatkeeps::KEY), None)
         } else if !expected_rules.is_empty() {
-            check_rules_from_transcript(obj, &session, talk.as_ref(), expected_rules, now)
+            if obj.get("harness").and_then(Value::as_str) == Some("vendor-cli") && crate::seat_culture::vendor_cli_word(obj) == Some("agy") {
+                check_rules_from_agy(obj, talk.as_ref(), agy_newest_request(obj, &session, user_home, expected_ids), expected_rules, now)
+            } else {
+                check_rules_from_transcript(obj, &session, talk.as_ref(), expected_rules, expected_ids, now)
+            }
         } else {
             match rules.get(&seat) {
                 Some(&(fired, turns, last_t)) => dot_obj(
@@ -2677,7 +3517,7 @@ pub(crate) fn enrich_roster(
                 let age = (*at > 0.0).then(|| age_since(now, *at));
                 dot_obj("ok", format!("{word}{}", if *measured { ", measured" } else { "" }), age)
             }
-            said => ask_dot(&mood_state_dir(state_root, &sources.global_dir), &seat, said.map(|(_, at, _)| *at), now),
+            said => ask_dot(&mood_state_dir(state_root, &sources.global_dir), &seat, said.map(|(_, at, _)| *at), elsewhere, now),
         };
         // Between a wake and the re-arm no waiter runs: the beacon pass's WAKING is that grace, so no waiter is owed yet.
         if beacon["verdict"] == fleetd_chat::beacons::WAKING {
@@ -2747,10 +3587,8 @@ pub(crate) fn enrich_roster(
             match fleetd_seats::told::quiet(&sources.global_dir, &seat, now) {
                 Some(quiet @ fleetd_seats::told::Quiet::Silent(_)) => {
                     // The one line to its keeper names the rows that wait for it: no reach alarm does (fleetd-chat reach.rs).
-                    let store = ChatStore::new(&sources.chat_dir, &sources.global_dir);
-                    let settings = fleetd_chat::settings::Settings::new(&sources.global_dir);
-                    let waits = fleetd_chat::reach::unfetched(&store, &settings, &seat, now).map_or_else(String::new, |(rows, age)| {
-                        let since = fleetd_infra::time::Zone::local().clock_12h((now - age) as i64);
+                    let waits = fleetd_chat::reach::unfetched(state_root, &seat).map_or_else(String::new, |(rows, since)| {
+                        let since = fleetd_infra::time::Zone::local().clock_12h(since);
                         format!(" (rows to it not fetched: {rows}, the oldest from {since})")
                     });
                     obj.insert("silent".into(), json!(format!("{}{waits}", quiet.words())))
@@ -3472,14 +4310,15 @@ mod seat_check_tests {
             .unwrap()
             .clone();
         let exp = vec!["rule-a".to_owned(), "rule-b".to_owned()];
-        let cold = check_rules_from_devin_talk(&rec, "sess-idle", &exp, now as f64);
+        let exp_rules: Vec<ExpectedRule> = exp.iter().map(|id| ExpectedRule { id: id.clone(), pin_ts: None }).collect();
+        let cold = check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, now as f64);
         assert_eq!((&cold["verdict"], &cold["reading"]), (&json!("partial"), &json!("1 of 2 rules in live talk")));
 
         let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
         for i in 0..10i64 {
             put(&conn, "sess-other", i + 1, Some(i), r#"{"role":"user","content":"sibling"}"#, now + i);
             conn.execute("update sessions set main_chain_id = ? where id = 'sess-other'", [i + 1]).unwrap();
-            let warm = check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + i) as f64);
+            let warm = check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, (now + i) as f64);
             assert_eq!(warm["verdict"], "partial");
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
@@ -3489,21 +4328,44 @@ mod seat_check_tests {
         put(&conn, "sess-idle", 600, Some(599), r#"{"role":"user","content":"go"}"#, now + 20);
         put(&conn, "sess-idle", 601, Some(600), r#"{"role":"system","content":"MOVE rule-b: beta"}"#, now + 21);
         conn.execute("update sessions set main_chain_id = 601 where id = 'sess-idle'", []).unwrap();
-        let app = check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 25) as f64);
+        let app = check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, (now + 25) as f64);
         let app_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b1);
         assert_eq!((&app["verdict"], &app["reading"]), (&json!("trusted"), &json!("2 of 2 rules in live talk")));
         assert!(app_rchar < 512 * 1024, "2-node append read {app_rchar} B");
 
         put(&conn, "sess-idle", 700, None, r#"{"role":"user","content":"fresh"}"#, now + 30);
         conn.execute("update sessions set main_chain_id = 700 where id = 'sess-idle'", []).unwrap();
-        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 35) as f64)["verdict"], "disagree");
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, (now + 35) as f64)["verdict"], "disagree");
 
         conn.execute("update message_nodes set chat_message = ? where session_id='sess-idle' and node_id=700", [r#"{"role":"system","content":"PREMISE rule-a: edit"}"#]).unwrap();
-        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 40) as f64)["verdict"], "partial");
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, (now + 40) as f64)["verdict"], "partial");
 
         drop(conn);
         let _ = fs::remove_dir_all(&root);
-        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp, (now + 50) as f64)["verdict"], "unknown");
+        assert_eq!(check_rules_from_devin_talk(&rec, "sess-idle", &exp_rules, &exp, (now + 50) as f64)["verdict"], "unknown");
+    }
+
+    // danger: reached-people: a sign that does not name the cut has its remedy write the same file again
+    #[test]
+    fn a_devin_guide_over_what_devin_reads_is_named_on_the_rules_cell() {
+        let root = std::env::temp_dir().join(format!("fleet-roster-devin-limit-{}", std::process::id()));
+        let file = root.join("config/devin/AGENTS.md");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let rec = json!({"harness":"vendor-cli","cli":"devin","config_home":root.join("config"),"started_at":1_000.0}).as_object().unwrap().clone();
+        let ids = vec!["rule-a".to_owned(), "rule-b".to_owned()];
+        let cell = |guide: String, verdict: &str| {
+            fs::write(&file, guide).unwrap();
+            let got = with_guide_file(&rec, dot_obj(verdict, "1 of 2 rules in live talk", None), &ids);
+            (got["verdict"].as_str().unwrap().to_owned(), got["reading"].as_str().unwrap().to_owned())
+        };
+        let pad = "x".repeat(16_384);
+        assert_eq!(cell(format!("PREMISE rule-a: a\n{pad}\nPREMISE rule-b: b\n"), "partial").1,
+                   "1 of 2 rules in live talk; its guide is 37 bytes over what Devin reads (16,384): the last rules are cut");
+        let (verdict, said) = cell(format!("PREMISE rule-a: a\nPREMISE rule-b: b\n{pad}"), "trusted");
+        assert!(verdict == "partial" && said.ends_with("(16,384): its end is cut"), "{verdict}: {said}");
+        assert!(cell("PREMISE rule-a: a\nPREMISE rule-b: b\n".to_owned(), "partial").1.ends_with("it reads that from its next start"));
+        assert_eq!(cell("PREMISE rule-a: a\n".to_owned(), "trusted").1, "1 of 2 rules in live talk");
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// Build a valid single-frame uncompressed zstd stream (matching `sensors::packed_tests::stored_frame`),
@@ -3652,6 +4514,62 @@ mod seat_check_tests {
         fs::write(&moods_path, format!("{}\n", json!({"seat": "seat-0", "mood": "bright", "at": now}))).unwrap();
         let m1 = read_moods(&state, &global);
         assert_eq!(m1.get("seat-0").map(|v| v.0.as_str()), Some("bright"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    // danger: stuck: adding one always-on rule busts (path, ids_hash) in TRANSCRIPT_RULES_CACHE for every live plain .jsonl seat, causing 21 MiB x 31 seats (~650 MiB) of triple-read transcript scans in seat-harness and /seats builds.
+    #[test]
+    fn scan_transcript_rules_plain_jsonl_reuses_ids_across_rule_changes_without_rereading() {
+        use std::io::Write;
+        let nanos = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("fleet-roster-plain-ids-{}-{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("sess.jsonl");
+        let pad = "p".repeat(4000);
+        let mut f = fs::File::create(&path).unwrap();
+        writeln!(f, "{}", json!({"type":"system","content":"PREMISE rule-a: alpha"})).unwrap();
+        writeln!(f, "{}", json!({"type":"system","content":"MOVE rule-b: beta"})).unwrap();
+        for _ in 0..1500 {
+            writeln!(f, "{}", json!({"type":"assistant","content":pad})).unwrap();
+        }
+        f.flush().unwrap();
+        drop(f);
+        let flen = fs::metadata(&path).unwrap().len();
+        assert!(flen > 5 * 1024 * 1024);
+
+        let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let cold = scan_transcript_rules(&path, &["rule-a".into(), "rule-b".into()]).unwrap();
+        let cold_read = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0);
+        assert_eq!((cold.found, cold.after_compaction), (2, false));
+        assert!(
+            cold_read < flen + 256 * 1024,
+            "cold plain scan must read disjoint reverse chunks (<= file size + 256 KiB), read {cold_read} B for {flen} B file"
+        );
+
+        let b1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        let h1 = scan_transcript_rules(&path, &["rule-a".into(), "rule-b".into(), "rule-c".into()]).unwrap();
+        assert_eq!((h1.found, h1.after_compaction), (2, false));
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"system","content":"PRIOR 0.90 rule-c: gamma"})).unwrap();
+        drop(app);
+        let h2 = scan_transcript_rules(&path, &["rule-a".into(), "rule-b".into(), "rule-c".into(), "rule-d".into()]).unwrap();
+        assert_eq!((h2.found, h2.after_compaction), (3, false));
+        let h3 = scan_transcript_rules(&path, &["rule-a".into(), "rule-c".into()]).unwrap();
+        assert_eq!((h3.found, h3.after_compaction), (2, false));
+        let warm_read = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b1);
+        assert!(
+            warm_read < 64 * 1024,
+            "rule-set changes + small append on plain .jsonl must not re-read 6 MiB transcript (< 64 KiB), read {warm_read} B"
+        );
+
+        let mut app = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(app, "{}", json!({"type":"system","subtype":"compact_boundary"})).unwrap();
+        writeln!(app, "{}", json!({"type":"system","content":"REF rule-d: post-compact"})).unwrap();
+        drop(app);
+        let post = scan_transcript_rules(&path, &["rule-a".into(), "rule-d".into()]).unwrap();
+        assert_eq!((post.found, post.after_compaction), (1, true));
         let _ = fs::remove_dir_all(&root);
     }
 }

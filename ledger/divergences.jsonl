@@ -326,3 +326,7 @@
 {"id":"hub-cost-pa-search-self-bounded"}
 {"id":"row-block-clears-on-unblocked-handoff-and-ignores-own-cap"}
 {"id":"mood-ask-says-what-a-five-is"}
+{"id":"pkill-pattern-owner-identity-words"}
+{"id":"pkill-pattern-killall-user-no-name"}
+{"id":"chat-post-says-nobody-was-woken"}
+{"id":"a-server-stopped-on-purpose-says-so"}

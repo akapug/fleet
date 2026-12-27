@@ -80,6 +80,8 @@ const REFUSED: &str = "refused:";
 const UNREAD: &str = "unread:";
 /// The latch prefix (by seat) of the page its lead was told keeps fleet's lines waiting, kept while that page stands.
 const PAGE: &str = "page:";
+/// The latch prefix (by seat) of what waits for a seat on another computer, written anew by each pass ([`unfetched`]).
+const FAR: &str = "far:";
 const REVIEW_REROUTE: &str = "[REVIEW-REROUTE]";
 const REVIEW_NEEDLES: [&str; 25] = [
     "review ask", "xrev", "re-read", "reread", "re-review", "cross-family read", "please review",
@@ -614,12 +616,12 @@ pub(crate) fn read(store: &ChatStore, settings: &Settings, sender: Option<&str>,
     read_with_roster(store, settings, sender, None, now, Some(&NoSeams)).0
 }
 
-/// The rows addressed to `seat` past `chat.reach_s` that it has not fetched: how many, and the oldest one's age in
-/// seconds. A seat on another computer is never paged for them ([`sweep`]); the line that says it is silent names them.
-pub fn unfetched(store: &ChatStore, settings: &Settings, seat: &str, now: f64) -> Option<(usize, f64)> {
-    let waits = read(store, settings, None, now).reach_overdue;
-    let ages = waits.iter().filter(|w| w["seat"].as_str().is_some_and(|s| recipient_matches(s, seat))).filter_map(|w| w["age_s"].as_f64());
-    ages.fold(None, |all, age| Some(all.map_or((1, age), |(n, oldest): (usize, f64)| (n + 1, oldest.max(age)))))
+/// The rows addressed to `seat`, on another computer, past `chat.reach_s` that it has not fetched, as the last [`sweep`]
+/// under `root` counted them: how many, and the oldest one's time. The line that says it is silent names them. A read of
+/// the latch, never of the rooms: a board asks on every paint.
+pub fn unfetched(root: &Path, seat: &str) -> Option<(u64, i64)> {
+    let row = load_latch(&latch_path(root)).ok().flatten()?.remove(&format!("{FAR}{}", fold(seat)))?;
+    Some((row["rows"].as_u64()?, row["since"].as_f64()? as i64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,7 +695,7 @@ fn compute_clocks(
                     if eligible && !reached_cached(store, owe, &shown, &mut caches) {
                         let hold = latched.is_some() && {
                             let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
-                            crate::deliverable::hold_row(settings, &owe.row, &names)
+                            crate::deliverable::hold_row(settings, &owe.row, &owe.room, &names)
                                 || (crate::look::restarting(store, &shown)
                                     && !crate::needs_act::owner_message(&owe.row, settings)
                                     && !crate::look::direct_order(store, settings, &shown, &owe.row, now))
@@ -701,6 +703,7 @@ fn compute_clocks(
                         if !hold {
                             let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                             out.reach_overdue.push(json!({
+                                "quiet": quiet_row(store, settings, &owe.row, &owe.room, &cf),
                                 "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                                 "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                             }));
@@ -711,6 +714,15 @@ fn compute_clocks(
         }
     }
     out
+}
+
+/// Whether the reach clock leaves a row the doorbell holds as quiet (`doorbell::record`): it asks the seat nothing and
+/// does not bear the owner's name. The name, proven or not, only orders and wakes; it gives no authority.
+fn quiet_row(store: &ChatStore, settings: &Settings, row: &Map<String, Value>, room: &str, seat: &str) -> bool {
+    let names: Vec<String> = roster::aliases_for(store, seat).into_iter().collect();
+    settings.int("chat.wake_coalesce_s") > 0
+        && !crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
+        && crate::needs_act::asks_nothing(settings, row, room, &names)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -838,9 +850,10 @@ fn compute_clocks_swept(
                     }
                 } else {
                     let names: Vec<String> = roster::aliases_for(store, &cf).into_iter().collect();
-                    if !crate::deliverable::hold_row(settings, &row, &names) {
+                    if !crate::deliverable::hold_row(settings, &row, &owe.room, &names) {
                         let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                         out.reach_overdue.push(json!({
+                        "quiet": quiet_row(store, settings, &row, &owe.room, &cf),
                             "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                             "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                         }));
@@ -926,6 +939,7 @@ fn compute_clocks_for_sender(
                 if eligible && !reached_meta(store, &owe.room, owe.dev, owe.ino, owe.end, &shown, &mut caches) {
                     let room_slug = room.get_or_insert_with(|| slug(&owe.room));
                     out.reach_overdue.push(json!({
+                        "quiet": quiet_row(store, settings, &row, &owe.room, &cf),
                         "id": owe.rid, "room": room_slug.as_str(), "from": from, "seat": shown, "age_s": age_s, "threshold_s": reach_s,
                         "mechanism": mechanism_with(settings, roster::seat_row(&shown, rows), &shown), "text": text,
                     }));
@@ -1024,7 +1038,8 @@ fn keep_unread(latch: &mut Map<String, Value>, path: &Path, seams: &dyn crate::d
 }
 
 /// One resident pass: reach each overdue row's seat and reroute each stalled review ask, once each (module doc).
-pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seams: &dyn crate::deafwake::Seams) -> Result<Swept, String> {
+pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seams: &dyn crate::deafwake::Seams,
+             parked: &dyn Fn(&str) -> bool) -> Result<Swept, String> {
     let path = latch_path(root);
     let first = load_latch(&path)?;
     let baseline = first.is_none();
@@ -1048,6 +1063,18 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         }
         f64::INFINITY
     };
+    // A seat on another computer has no pane here and fetches its rows itself: it is never typed to or paged, its
+    // silence is told (seatdots.rs), and what waits for it is counted anew each pass for that line ([`unfetched`]).
+    let mut far: BTreeMap<String, bool> = BTreeMap::new();
+    let mut is_far = |seat: &str| *far.entry(fold(seat)).or_insert_with(|| fleetd_seats::told::machine(fleetd_infra::fs::effective_settings_root(store.settings_root()), seat).is_some());
+    for item in &clocks.reach_overdue {
+        let (seat, at) = (item["seat"].as_str().unwrap_or(""), now - item["age_s"].as_f64().unwrap_or(0.0));
+        if !is_far(seat) {
+            continue;
+        }
+        let row = latch.entry(format!("{FAR}{}", fold(seat))).or_insert_with(|| json!({"rows": 0, "since": at}));
+        *row = json!({"rows": row["rows"].as_u64().unwrap_or(0) + 1, "since": row["since"].as_f64().map_or(at, |since| since.min(at))});
+    }
     let mark = |latch: &mut Map<String, Value>, key: String, what: &str| -> Result<(), String> {
         latch.insert(key, json!({"at": now, "act": what}));
         save_latch(&path, latch)
@@ -1061,13 +1088,16 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
             item["seat"].as_str().unwrap_or(""), item["text"].as_str().unwrap_or(""),
         );
         let key = format!("{id}:{}", fold(seat));
-        // A seat on another computer has no pane here and fetches its rows itself; its silence is told (seatdots.rs).
-        if latch.contains_key(&key) || fleetd_seats::told::machine(&store.global_dir, seat).is_some() {
+        if latch.contains_key(&key) || is_far(seat) {
             continue;
         }
         if baseline {
             latch.insert(key, json!({"at": now, "act": "baseline"}));
             done.baseline += 1;
+            continue;
+        }
+        let held_s = settings.int("chat.pair_fyi_wake_window_s") as f64;
+        if item["quiet"] == true && item["age_s"].as_f64().is_some_and(|age| age < held_s) && parked(seat) {
             continue;
         }
         if !woke.insert(fold(seat)) {
@@ -1128,7 +1158,7 @@ pub fn sweep(store: &ChatStore, settings: &Settings, root: &Path, now: f64, seam
         }
         // Row stamps are whole seconds, so the clock's start is read as one too.
         if baseline || item["ts"].as_f64().is_none_or(|ts| ts < answer_since.floor())
-            || fleetd_seats::told::machine(&store.global_dir, seat).is_some() || !woke.insert(fold(seat)) {
+            || is_far(seat) || !woke.insert(fold(seat)) {
             continue;
         }
         let key = format!("{id}:{}", fold(seat));

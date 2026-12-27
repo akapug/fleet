@@ -245,6 +245,31 @@ pub fn render_page(key: &str, recipient: &str, body: &str) -> String {
     format!("<ask id=\"{k}\" of=\"{r}\" wants=\"discharged:obligation:{k}\">{}</ask>", body.replace("</ask>", "&lt;/ask>"))
 }
 
+/// Elapsed minutes by landing cohort, including a caller's lower bounds for pending commits.
+#[derive(Clone, Copy)]
+pub struct LandingCohort {
+    pub median: f64,
+    pub p90: f64,
+    pub count: usize,
+    pub median_bounds: Option<(f64, f64)>,
+}
+
+/// With m missing intervals, putting all m first or last gives the extreme medians.
+/// Read both ranks from the observed slice, never allocating for the missing count.
+pub fn landed_to_live_bounds(samples: &[(f64, f64)], start: f64, end: f64, missing: u64) -> Option<LandingCohort> {
+    let mut minutes: Vec<_> = samples.iter().filter_map(|&(at, elapsed)| {
+        ((start..end).contains(&at) && elapsed.is_finite() && elapsed >= 0.0).then_some(elapsed)
+    }).collect();
+    minutes.sort_unstable_by(f64::total_cmp);
+    let n = minutes.len();
+    if n == 0 { return None; }
+    let middle = |len: usize, offset: usize| minutes[(len - 1) / 2 - offset].midpoint(minutes[len / 2 - offset]);
+    let median_bounds = usize::try_from(missing).ok().filter(|&m| m < n).map(|m| {
+        (middle(n + m, m), middle(n + m, 0))
+    });
+    Some(LandingCohort { median: middle(n, 0), p90: minutes[n - 1 - n / 10], count: n, median_bounds })
+}
+
 #[cfg(test)]
 mod panic_audit_tests {
     use super::*;
@@ -267,6 +292,15 @@ mod panic_audit_tests {
 mod hardening_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn landed_to_live_uses_half_open_cohorts_and_nearest_rank() {
+        let samples: Vec<_> = (0..12).map(|i| (i as f64, (12 - i) as f64)).collect();
+        let read = |start, end| landed_to_live_bounds(&samples, start, end, 0).map(|c| (c.median, c.p90, c.count));
+        assert_eq!(read(1.0, 11.0), Some((6.5, 10.0, 10)));
+        assert_eq!(read(11.0, 12.0), Some((1.0, 1.0, 1)));
+        assert_eq!(read(12.0, 13.0), None);
+    }
 
     #[test]
     fn u64_settings_above_i64_max_do_not_wrap_negative() {

@@ -2,19 +2,154 @@
 //! picks shared bisection midpoints within each hunt's <= 1 extra step window, and uses `hunts_at_once` as the brake
 //! on concurrent head-jobs rather than on open questions.
 
-use super::{held, Board, Cause, Engine, Look, Now, Pace, Said, Seen};
+use super::{held, BesideNudge, Board, Cause, Engine, Look, Now, Pace, Said, Seen};
 use crate::joined::Confirm;
 use crate::kinds::{Answer, Because, Change, ChangeId, Check, Danger, Entered, Fault, Landed, Oid, Place, Proof, TestId};
-use crate::seams::{Ask, Enter, For, Lack, Red, Road, Run};
+use crate::log::{Entry, Event, Log};
+use crate::seams::{Ask, Cure, Enter, For, Lack, Red, Road, Run};
 use crate::take_out::{BisectPick, BisectPoint, Made, StillRed, Trees};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::Scope;
 use std::time::{Duration, Instant};
+
+enum GateState {
+    /// `red_again` is still running; speculative `Event::Answered` rows buffer here and never touch the real log.
+    Waiting(Vec<(u64, Event)>),
+    /// `red_again` confirmed (`Ok(true)`) and buffered rows have been flushed to the real log.
+    Confirmed,
+    /// `red_again` passed (`Ok(false)`) or faulted; speculative work must abort and write nothing.
+    Cancelled,
+}
+
+/// Coordinates a speculative opening round beside `red_again`: nothing is logged or acted on before the second red
+/// is in, and if the second box passes every speculative run is called off and discarded.
+pub(super) struct SpecGate {
+    state: Mutex<GateState>,
+    wake: Condvar,
+    req_gate: Mutex<(bool, Option<u64>)>,
+    armed: AtomicBool,
+}
+
+impl SpecGate {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Mutex::new(GateState::Waiting(Vec::new())),
+            wake: Condvar::new(),
+            req_gate: Mutex::default(),
+            armed: AtomicBool::new(true),
+        }
+    }
+
+    pub(super) fn confirm(&self, log: &dyn Log) -> Result<(), Fault> {
+        let mut st = held(&self.state);
+        if let GateState::Waiting(buf) = &mut *st {
+            let rows = std::mem::take(buf);
+            for (at_ms, ev) in rows {
+                log.append(at_ms, ev)?;
+            }
+            *st = GateState::Confirmed;
+            self.wake.notify_all();
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel(&self, broker: &HuntBroker<'_>, test: &TestId) {
+        {
+            let mut st = held(&self.state);
+            *st = GateState::Cancelled;
+            self.wake.notify_all();
+        }
+        let req_id = {
+            let mut g = held(&self.req_gate);
+            g.0 = true;
+            g.1.take()
+        };
+        if let Some(id) = req_id {
+            broker.abort_concrete(id);
+        }
+        broker.call_off(test);
+    }
+
+    pub(super) fn wait_confirmed(&self) -> bool {
+        let mut st = held(&self.state);
+        while matches!(*st, GateState::Waiting(_)) {
+            st = self.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+        matches!(*st, GateState::Confirmed)
+    }
+
+    pub(super) fn is_confirmed(&self) -> bool {
+        matches!(*held(&self.state), GateState::Confirmed)
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        matches!(*held(&self.state), GateState::Cancelled)
+    }
+}
+
+/// Buffers `Event::Answered` rows while `SpecGate` waits for `red_again`, and rejects every read/write once cancelled.
+pub(super) struct SpeculativeLog<'a> {
+    inner: &'a dyn Log,
+    gate: &'a SpecGate,
+}
+
+impl<'a> SpeculativeLog<'a> {
+    pub(super) fn new(inner: &'a dyn Log, gate: &'a SpecGate) -> Self {
+        Self { inner, gate }
+    }
+}
+
+impl Log for SpeculativeLog<'_> {
+    fn append(&self, at_ms: u64, event: Event) -> Result<u64, Fault> {
+        {
+            let mut st = held(&self.gate.state);
+            match &mut *st {
+                GateState::Waiting(buf) => {
+                    if matches!(event, Event::Answered(_)) {
+                        buf.push((at_ms, event));
+                        return Ok(0);
+                    }
+                    return Err(Fault("second red is not in yet".into()));
+                }
+                GateState::Cancelled => return Err(Fault("second look passed".into())),
+                GateState::Confirmed => {}
+            }
+        }
+        self.inner.append(at_ms, event)
+    }
+
+    fn append_all(&self, at_ms: u64, events: Vec<Event>) -> Result<(), Fault> {
+        {
+            let mut st = held(&self.gate.state);
+            match &mut *st {
+                GateState::Waiting(buf) => {
+                    if events.iter().all(|e| matches!(e, Event::Answered(_))) {
+                        for e in events {
+                            buf.push((at_ms, e));
+                        }
+                        return Ok(());
+                    }
+                    return Err(Fault("second red is not in yet".into()));
+                }
+                GateState::Cancelled => return Err(Fault("second look passed".into())),
+                GateState::Confirmed => {}
+            }
+        }
+        self.inner.append_all(at_ms, events)
+    }
+
+    fn after(&self, seq: u64, limit: usize) -> Result<Vec<Entry>, Fault> {
+        if self.gate.is_cancelled() {
+            return Err(Fault("second look passed".into()));
+        }
+        self.inner.after(seq, limit)
+    }
+}
 
 /// Safety valve: if one hunt does unusually slow local work while others wait with a free job slot, dispatch anyway
 /// after this long so the broker can never starve. Normal local work finishes in microseconds (`thinking == 0`).
@@ -45,11 +180,12 @@ type Away = (Oid, Vec<(Oid, Oid)>);
 pub(super) struct SharedTrees<'a> {
     inner: &'a dyn Trees,
     cache: Mutex<BTreeMap<Away, Place>>,
+    with_cache: Mutex<BTreeMap<(Oid, Oid, Oid), Place>>,
 }
 
 impl<'a> SharedTrees<'a> {
     pub(super) fn new(inner: &'a dyn Trees) -> Self {
-        Self { inner, cache: Mutex::default() }
+        Self { inner, cache: Mutex::default(), with_cache: Mutex::default() }
     }
 }
 
@@ -70,8 +206,24 @@ impl Trees for SharedTrees<'_> {
         Ok(made)
     }
 
+    fn with(&self, older: &Place, one: &Landed) -> Result<Made, Fault> {
+        let key = (older.commit.clone(), one.place.commit.clone(), one.place.parent.clone());
+        if let Some(place) = held(&self.with_cache).get(&key).cloned() {
+            return Ok(Made::Place(place));
+        }
+        let made = self.inner.with(older, one)?;
+        if let Made::Place(ref place) = made {
+            held(&self.with_cache).insert(key, place.clone());
+        }
+        Ok(made)
+    }
+
     fn tests_alone(&self, one: &Landed, tests_at: &[String]) -> Result<Option<Place>, Fault> {
         self.inner.tests_alone(one, tests_at)
+    }
+
+    fn only_tests(&self, one: &Landed, tests_at: &[String]) -> Result<bool, Fault> {
+        self.inner.only_tests(one, tests_at)
     }
 
     fn lines(&self, change: &Landed) -> Option<String> {
@@ -86,10 +238,15 @@ impl Trees for SharedTrees<'_> {
 enum SlotState {
     Pending,
     InFlight,
-    Done(Box<Proof>),
+    Done,
 }
 
-type ConcreteReady = (Sender<Vec<Proof>>, Vec<Proof>);
+enum ConcreteMsg {
+    Batch(Vec<(usize, Proof)>),
+    Done,
+    Aborted,
+}
+
 type BisectReady = (Sender<Vec<(usize, Proof)>>, Vec<(usize, Proof)>);
 
 struct ConcreteSlot {
@@ -105,7 +262,7 @@ struct ConcreteReq {
     priority: Priority,
     not_on: BTreeSet<String>,
     slots: Vec<ConcreteSlot>,
-    wake: Sender<Vec<Proof>>,
+    stream: Sender<ConcreteMsg>,
 }
 
 struct BisectReq {
@@ -181,6 +338,23 @@ impl Group {
     }
 }
 
+struct RunningJob {
+    tests: BTreeSet<TestId>,
+    reqs: BTreeSet<u64>,
+    has_bisect: bool,
+    look: bool,
+    cancelling: bool,
+    off: Arc<AtomicBool>,
+}
+
+fn mark_off(rj: &mut RunningJob, cancelling: &mut usize) {
+    rj.off.store(true, Ordering::SeqCst);
+    if !rj.look && !rj.cancelling {
+        rj.cancelling = true;
+        *cancelling += 1;
+    }
+}
+
 #[derive(Default)]
 struct State {
     groups: Vec<Group>,
@@ -193,6 +367,8 @@ struct State {
     in_flight: usize,
     /// Those of them with a look at main in them. They take no search place: `max_jobs` (`hunts_at_once`) bounds the others.
     looking: usize,
+    /// Non-look jobs already called off and winding down: they do not hold search places back from the next round.
+    cancelling: usize,
     in_flight_commits: BTreeMap<Oid, usize>,
     concrete: BTreeMap<u64, ConcreteReq>,
     bisect: BTreeMap<u64, BisectReq>,
@@ -204,8 +380,8 @@ struct State {
     closed: BTreeSet<TestId>,
     /// Reds whose look said, while a round of theirs was out, that the search is over ([HuntBroker::call_off]).
     off: BTreeSet<TestId>,
-    /// The jobs that run: the tests whose hunts wait for each, and what calls it off.
-    running: Vec<(BTreeSet<TestId>, Arc<AtomicBool>)>,
+    /// The jobs that run: the tests and concrete requests waiting on each, and what calls it off.
+    running: Vec<RunningJob>,
     stopped: bool,
 }
 
@@ -241,7 +417,7 @@ impl State {
     /// back, and no search holds it back; as many looks again as there are search places run at the most.
     fn can_start(&self, places: usize) -> bool {
         let pending = |r: &ConcreteReq| r.slots.iter().any(|s| matches!(s.state, SlotState::Pending));
-        if self.in_flight - self.looking < places {
+        if self.in_flight.saturating_sub(self.looking + self.cancelling) < places {
             !self.bisect_solo.is_empty() || !self.bisect.is_empty() || self.concrete.values().any(pending)
         } else {
             self.looking < places && self.concrete.values().any(|r| r.priority == Priority::MainFirst && pending(r))
@@ -353,13 +529,13 @@ impl<'a> HuntBroker<'a> {
         let bisect_solo = std::mem::take(&mut st.bisect_solo);
         let woken = concrete.len() + bisect.len() + bisect_solo.len();
         st.thinking += woken;
-        drop(st);
         let _ = why;
         // Return empty proof slices when the broker stops so callers abort with a fault rather than recording a
         // synthetic `Ending::NoAnswer` into the log on engine shutdown.
         for (_, req) in concrete {
-            let _ = req.wake.send(Vec::new());
+            let _ = req.stream.send(ConcreteMsg::Aborted);
         }
+        drop(st);
         for (_, req) in bisect {
             let _ = req.wake.send(Vec::new());
         }
@@ -381,22 +557,53 @@ impl<'a> HuntBroker<'a> {
         Self::give_back(&mut st);
     }
 
-    /// The look beside a round of this red's says that its search is over: what of it waits for a job is given back, a job
-    /// that no other hunt waits for is called off ([Run::run_until]), and until [Self::call_on] nothing more is begun.
-    fn call_off(&self, test: &TestId) {
+    /// Closes this red immediately and calls off any in-flight non-look hunt jobs that serve only closed/off reds.
+    pub(super) fn close_and_call_off(&self, test: &TestId) {
         let mut st = held(&self.state);
-        st.off.insert(test.clone());
+        st.closed.insert(test.clone());
         Self::give_back(&mut st);
-        for (tests, off) in &st.running {
-            if tests.iter().all(|t| st.off.contains(t)) {
-                off.store(true, Ordering::SeqCst);
+        let State { running, closed, off, cancelling, .. } = &mut *st;
+        for rj in running.iter_mut() {
+            if !rj.look && !rj.tests.is_empty() && rj.tests.iter().all(|t| closed.contains(t) || off.contains(t)) {
+                mark_off(rj, cancelling);
             }
         }
         self.wake.notify_all();
     }
 
-    fn call_on(&self, test: &TestId) {
+    /// The look beside a round of this red's says that its search is over: what of it waits for a job is given back, a job
+    /// that no other hunt waits for is called off ([Run::run_until]), and until [Self::call_on] nothing more is begun.
+    pub(super) fn call_off(&self, test: &TestId) {
+        let mut st = held(&self.state);
+        st.off.insert(test.clone());
+        Self::give_back(&mut st);
+        let State { running, off, cancelling, .. } = &mut *st;
+        for rj in running.iter_mut() {
+            if !rj.look && rj.tests.iter().all(|t| off.contains(t)) {
+                mark_off(rj, cancelling);
+            }
+        }
+        self.wake.notify_all();
+    }
+
+    pub(super) fn call_on(&self, test: &TestId) {
         held(&self.state).off.remove(test);
+    }
+
+    /// The caller decided early or a concurrent look called it off. Stop jobs serving no other request or probe.
+    pub(super) fn abort_concrete(&self, req_id: u64) {
+        let mut st = held(&self.state);
+        if let Some(req) = st.concrete.remove(&req_id) {
+            st.thinking += 1;
+            let _ = req.stream.send(ConcreteMsg::Aborted);
+        }
+        let State { running, cancelling, .. } = &mut *st;
+        for rj in running.iter_mut() {
+            if rj.reqs.remove(&req_id) && rj.reqs.is_empty() && !rj.has_bisect {
+                mark_off(rj, cancelling);
+            }
+        }
+        self.wake.notify_all();
     }
 
     /// What waits for a job and is of a red that needs none any more goes back unanswered.
@@ -407,7 +614,7 @@ impl<'a> HuntBroker<'a> {
         let ids: Vec<u64> = concrete.iter().filter(|(_, r)| r.priority != Priority::MainFirst && r.slots.iter().all(waits)).map(|(&id, _)| id).collect();
         for req in ids.iter().filter_map(|id| concrete.remove(id)) {
             *thinking += 1;
-            let _ = req.wake.send(Vec::new());
+            let _ = req.stream.send(ConcreteMsg::Aborted);
         }
         let ids: Vec<u64> = bisect.iter().filter(|(_, r)| done(&r.test)).map(|(&id, _)| id).collect();
         for req in ids.iter().filter_map(|id| bisect.remove(id)) {
@@ -456,15 +663,69 @@ impl<'a> HuntBroker<'a> {
     /// Returns an empty vector if the broker stopped (engine shutdown/dispatcher exit) so no synthetic `NoAnswer`
     /// is recorded, and for the asks of a closed red, but for a look at the newest head.
     pub(super) fn run_concrete(&self, asks: &[Ask], not_on: &BTreeSet<String>, priority: Priority, solo: bool) -> Vec<Proof> {
+        self.run_concrete_gated(asks, not_on, priority, solo, None)
+    }
+
+    pub(super) fn run_concrete_gated(
+        &self,
+        asks: &[Ask],
+        not_on: &BTreeSet<String>,
+        priority: Priority,
+        solo: bool,
+        gate: Option<&Mutex<(bool, Option<u64>)>>,
+    ) -> Vec<Proof> {
         if asks.is_empty() {
             return Vec::new();
         }
+        let collected: Mutex<Vec<Option<Proof>>> = Mutex::new(vec![None; asks.len()]);
+        let ok = self.run_concrete_each(asks, not_on, priority, solo, gate, &|batch| {
+            let mut out = held(&collected);
+            for (idx, proof) in batch {
+                if let Some(slot) = out.get_mut(idx) {
+                    *slot = Some(proof);
+                }
+            }
+            true
+        });
+        if !ok {
+            return Vec::new();
+        }
+        let now = self.engine.time.now_ms();
+        collected
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .zip(asks)
+            .map(|(p, ask)| p.unwrap_or_else(|| no_answer(ask, "missing proof after completion", now)))
+            .collect()
+    }
+
+    /// Streams each finished head-job's `(slot_idx, Proof)` answers to `said` as soon as that job ends rather than
+    /// waiting for all commits in `asks` to finish. If `said` returns `false`, remaining pending and in-flight jobs
+    /// belonging only to this request are called off immediately and this returns `true`. Returns `false` if the
+    /// broker stopped, the red closed, or an external `call_off`/gate aborted the request.
+    pub(super) fn run_concrete_each(
+        &self,
+        asks: &[Ask],
+        not_on: &BTreeSet<String>,
+        priority: Priority,
+        solo: bool,
+        gate: Option<&Mutex<(bool, Option<u64>)>>,
+        said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync),
+    ) -> bool {
+        if asks.is_empty() {
+            return true;
+        }
         let (tx, rx) = channel();
-        {
+        let id = {
+            let mut gate_guard = gate.map(held);
+            if gate_guard.as_ref().is_some_and(|g| g.0) {
+                return false;
+            }
             let mut st = held(&self.state);
             let closed = |a: &Ask| check_test(&a.check).is_some_and(|t| st.closed.contains(t) || st.off.contains(t));
             if st.stopped || priority != Priority::MainFirst && asks.iter().all(closed) {
-                return Vec::new();
+                return false;
             }
             st.next_id += 1;
             let id = st.next_id;
@@ -473,18 +734,36 @@ impl<'a> HuntBroker<'a> {
                 .cloned()
                 .map(|ask| ConcreteSlot { ask, state: SlotState::Pending, solo, retried_solo: false })
                 .collect();
-            st.concrete.insert(id, ConcreteReq { priority, not_on: not_on.clone(), slots, wake: tx });
+            st.concrete.insert(id, ConcreteReq { priority, not_on: not_on.clone(), slots, stream: tx });
             st.thinking = st.thinking.saturating_sub(1);
+            if let Some(g) = gate_guard.as_mut() {
+                g.1 = Some(id);
+            }
             self.wake.notify_all();
-        }
-        match rx.recv() {
-            Ok(proofs) => proofs,
-            Err(_) => {
-                // Broker dropped unexpectedly; restore thinking balance before returning.
-                self.enter_thinking();
-                Vec::new()
+            id
+        };
+        let mut ok = true;
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                ConcreteMsg::Batch(batch) => {
+                    if !said(batch) {
+                        self.abort_concrete(id);
+                        return true;
+                    }
+                }
+                ConcreteMsg::Done => return true,
+                ConcreteMsg::Aborted => {
+                    ok = false;
+                    break;
+                }
             }
         }
+        // Unexpected channel drop (or abort): ensure `thinking` stays balanced if the request was not removed.
+        let mut st = held(&self.state);
+        if st.concrete.remove(&id).is_some() {
+            st.thinking += 1;
+        }
+        ok
     }
 
     /// Submits a flexible bisection probe window and blocks until one shared head from `candidates` is answered.
@@ -566,12 +845,28 @@ impl<'a> HuntBroker<'a> {
                     }
                 }
                 while st.can_start(self.max_jobs) {
-                    let looks_only = st.in_flight - st.looking >= self.max_jobs;
+                    let looks_only = st.in_flight.saturating_sub(st.looking + st.cancelling) >= self.max_jobs;
                     let Some(job) = pick_next_job(&mut st, looks_only) else { break };
                     let waiting = job.claims.iter().zip(&job.asks).filter(|(c, _)| !matches!(c, Claim::Follower));
                     let tests: BTreeSet<TestId> = waiting.filter_map(|(_, a)| check_test(&a.check).cloned()).collect();
-                    job.off.store(tests.iter().all(|t| st.off.contains(t)), Ordering::SeqCst);
-                    st.running.push((tests, job.off.clone()));
+                    let mut reqs = BTreeSet::new();
+                    let mut has_bisect = false;
+                    for claim in job.claims.iter().chain(job.twins.iter().map(|(c, _)| c)) {
+                        match claim {
+                            Claim::Concrete { req_id, .. } => {
+                                reqs.insert(*req_id);
+                            }
+                            Claim::Bisect { .. } => has_bisect = true,
+                            Claim::Follower => {}
+                        }
+                    }
+                    let already_off = !job.look && !tests.is_empty() && tests.iter().all(|t| st.off.contains(t));
+                    job.off.store(already_off, Ordering::SeqCst);
+                    let cancelling = already_off && !job.look;
+                    if cancelling {
+                        st.cancelling += 1;
+                    }
+                    st.running.push(RunningJob { tests, reqs, has_bisect, look: job.look, cancelling, off: job.off.clone() });
                     jobs.push(job);
                 }
             }
@@ -619,7 +914,11 @@ impl<'a> HuntBroker<'a> {
         }
     }
 
-    fn finish_job(&self, mut job: HeadJob, raw: Vec<Proof>, now: u64) {
+    fn finish_job(&self, job: HeadJob, raw: Vec<Proof>, now: u64) {
+        self.finish_job_then(job, raw, now, || {});
+    }
+
+    fn finish_job_then(&self, mut job: HeadJob, raw: Vec<Proof>, now: u64, after_unlock: impl FnOnce()) {
         let mut matched = match_proofs(&job.asks, raw, now);
         for (claim, i) in std::mem::take(&mut job.twins) {
             job.asks.push(job.asks[i].clone());
@@ -628,13 +927,18 @@ impl<'a> HuntBroker<'a> {
         }
         let multi_test = job.asks.iter().filter_map(|a| check_test(&a.check)).collect::<BTreeSet<_>>().len() > 1;
 
-        let mut concrete_ready: Vec<ConcreteReady> = Vec::new();
         let mut bisect_ready: Vec<BisectReady> = Vec::new();
         {
             let mut st = held(&self.state);
+            let mut was_cancelling = false;
+            if let Some(pos) = st.running.iter().position(|rj| Arc::ptr_eq(&rj.off, &job.off)) {
+                was_cancelling = st.running.swap_remove(pos).cancelling;
+            }
             st.in_flight = st.in_flight.saturating_sub(1);
             st.looking -= usize::from(job.look);
-            st.running.retain(|(_, off)| !Arc::ptr_eq(off, &job.off));
+            if was_cancelling {
+                st.cancelling = st.cancelling.saturating_sub(1);
+            }
             let off = job.off.load(Ordering::SeqCst);
             if let Some(n) = st.in_flight_commits.get_mut(&job.place.commit) {
                 *n = n.saturating_sub(1);
@@ -642,29 +946,41 @@ impl<'a> HuntBroker<'a> {
                     st.in_flight_commits.remove(&job.place.commit);
                 }
             }
-            // Before the search reads its own answer, so that who leaves is told by all of this job.
-            for ((claim, ask), proof) in job.claims.iter().zip(&job.asks).zip(&matched) {
-                if let (Claim::Follower, Some(t), Answer::Passed | Answer::Failed) = (claim, check_test(&ask.check), &proof.answer) {
-                    st.answers.entry(t.clone()).or_default().insert(ask.place.commit.clone(), proof.clone());
+            // A job called off counts as no answer and no red: never store follower answers, quarantine, or log it.
+            if !st.stopped && !off {
+                // Before the search reads its own answer, so that who leaves is told by all of this job.
+                for ((claim, ask), proof) in job.claims.iter().zip(&job.asks).zip(&matched) {
+                    if let (Claim::Follower, Some(t), Answer::Passed | Answer::Failed) = (claim, check_test(&ask.check), &proof.answer) {
+                        st.answers.entry(t.clone()).or_default().insert(ask.place.commit.clone(), proof.clone());
+                    }
                 }
             }
-            let mut touched_concrete = BTreeSet::new();
+            let mut concrete_batches: BTreeMap<u64, Vec<(usize, Proof)>> = BTreeMap::new();
+            let mut woken = 0usize;
             for ((claim, ask), proof) in job.claims.into_iter().zip(job.asks).zip(matched) {
                 if st.stopped || off {
-                    // Engine is stopping, or the job was called off: wake in-flight callers with empty results so no synthetic
-                    // `NoAnswer` lands in the log.
+                    // Engine is stopping, or the job was called off: wake still-waiting callers with Aborted so no synthetic
+                    // `NoAnswer` or red lands in the log.
                     match claim {
                         Claim::Concrete { req_id, .. } => {
                             if let Some(req) = st.concrete.remove(&req_id) {
-                                concrete_ready.push((req.wake, Vec::new()));
+                                woken += 1;
+                                let _ = req.stream.send(ConcreteMsg::Aborted);
                             }
                         }
                         Claim::Bisect { wake, .. } => {
+                            woken += 1;
                             bisect_ready.push((wake, Vec::new()));
                         }
                         Claim::Follower => {}
                     }
                     continue;
+                }
+                // Skip claims for concrete requests that already decided early and cancelled.
+                if let Claim::Concrete { req_id, .. } = &claim {
+                    if !st.concrete.contains_key(req_id) {
+                        continue;
+                    }
                 }
                 let not_answered = matches!(proof.answer, Answer::NotAnswered(_));
                 if not_answered {
@@ -698,8 +1014,8 @@ impl<'a> HuntBroker<'a> {
                                     slot.retried_solo = true;
                                     slot.state = SlotState::Pending;
                                 } else {
-                                    slot.state = SlotState::Done(Box::new(proof));
-                                    touched_concrete.insert(req_id);
+                                    slot.state = SlotState::Done;
+                                    concrete_batches.entry(req_id).or_default().push((slot_idx, proof));
                                 }
                             }
                         }
@@ -708,34 +1024,28 @@ impl<'a> HuntBroker<'a> {
                         if not_answered && multi_test && !retried_solo {
                             st.bisect_solo.push_back(BisectSoloRetry { req_id, test, place, wall_ms, point_idx, wake });
                         } else {
+                            woken += 1;
                             bisect_ready.push((wake, vec![(point_idx, proof)]));
                         }
                     }
                 }
             }
-            for req_id in touched_concrete {
-                let complete = st.concrete.get(&req_id).is_some_and(|r| r.slots.iter().all(|s| matches!(s.state, SlotState::Done(_))));
-                if complete {
-                    if let Some(req) = st.concrete.remove(&req_id) {
-                        let proofs = req
-                            .slots
-                            .into_iter()
-                            .map(|s| match s.state {
-                                SlotState::Done(p) => *p,
-                                _ => no_answer(&s.ask, "missing proof after completion", now),
-                            })
-                            .collect();
-                        concrete_ready.push((req.wake, proofs));
-                    }
+            // Publish under the same lock as SlotState::Done: the last worker must not send Done ahead of
+            // another worker's batch. The channel is unbounded; only its receiver runs the caller's callback.
+            for (req_id, batch) in concrete_batches {
+                let Some(req) = st.concrete.get(&req_id) else { continue };
+                let _ = req.stream.send(ConcreteMsg::Batch(batch));
+                if req.slots.iter().all(|s| matches!(s.state, SlotState::Done)) {
+                    let _ = req.stream.send(ConcreteMsg::Done);
+                    st.concrete.remove(&req_id);
+                    woken += 1;
                 }
             }
-            // Account for every woken hunt in `thinking` BEFORE sending answers so the next dispatch waits for all of them.
-            st.thinking += concrete_ready.len() + bisect_ready.len();
+            // Account for every woken hunt before the dispatcher can reacquire the lock.
+            st.thinking += woken;
             self.wake.notify_all();
         }
-        for (wake, proofs) in concrete_ready {
-            let _ = wake.send(proofs);
-        }
+        after_unlock();
         for (wake, res) in bisect_ready {
             let _ = wake.send(res);
         }
@@ -817,7 +1127,7 @@ fn pick_next_job(st: &mut State, looks_only: bool) -> Option<HeadJob> {
             }
             if req.priority == Priority::MainFirst {
                 main_first_commits.insert(c.clone());
-                groups.insert((c, BTreeSet::new()));
+                groups.insert((c, req.not_on.clone()));
             } else {
                 if req.not_on.len() == 1 {
                     single_not_on.entry(c.clone()).or_insert_with(|| req.not_on.clone());
@@ -844,7 +1154,7 @@ fn pick_next_job(st: &mut State, looks_only: bool) -> Option<HeadJob> {
 
     let can_join = |commit: &Oid, group_not_on: &BTreeSet<String>, req_not_on: &BTreeSet<String>, is_main_first: bool| -> bool {
         if is_main_first {
-            return group_not_on.is_empty();
+            return req_not_on == group_not_on;
         }
         if req_not_on == group_not_on {
             return true;
@@ -1122,14 +1432,52 @@ pub(super) struct BatchedRun<'a> {
     board: &'a Board,
     broker: &'a HuntBroker<'a>,
     participant: &'a Participant<'a>,
+    spec: Option<&'a SpecGate>,
 }
 
 impl<'a> BatchedRun<'a> {
     pub(super) fn new(engine: &'a Engine<'a>, board: &'a Board, broker: &'a HuntBroker<'a>, participant: &'a Participant<'a>) -> Self {
-        Self { engine, board, broker, participant }
+        Self::new_with_spec(engine, board, broker, participant, None)
+    }
+
+    pub(super) fn new_with_spec(
+        engine: &'a Engine<'a>,
+        board: &'a Board,
+        broker: &'a HuntBroker<'a>,
+        participant: &'a Participant<'a>,
+        spec: Option<&'a SpecGate>,
+    ) -> Self {
+        Self { engine, board, broker, participant, spec }
+    }
+
+    /// Whether main has this red still, asked at this pace.
+    fn looked(&self, red: &Red, pace: Pace) -> Result<StillRed, Fault> {
+        self.looked_cancelable(red, pace, None)
+    }
+
+    fn looked_cancelable(&self, red: &Red, pace: Pace, gate: Option<&Mutex<(bool, Option<u64>)>>) -> Result<StillRed, Fault> {
+        match self.engine.look_cancelable(self.board, self.broker, self.participant, std::slice::from_ref(red), pace, gate)? {
+            Look::TimedOut(why) => Ok(StillRed::TimedOut(why)),
+            Look::Checked(mut map) => {
+                let spared = map.remove(&red.test);
+                if let Some(Now::Gone { on, news: true }) = &spared {
+                    (self.engine.say)(&format!("{}: no such test ran on {on}: deleted, renamed, or it skips itself there. Its search ends", red.test));
+                }
+                Ok(match spared {
+                    None => StillRed::Red(held(&self.board.looked).get(&red.test).filter(|l| l.red).map(|l| l.head.clone())),
+                    // Before a round nothing was found yet, so it is written down as a red that was not searched.
+                    Some(now) if pace != Pace::BeforeOut => StillRed::Spared(now.why()),
+                    Some(Now::Green(head, _)) => StillRed::Cured(Some(head)),
+                    Some(Now::Gone { .. }) => StillRed::Cured(None),
+                })
+            }
+        }
     }
 
     fn run_mode(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool) -> Vec<Proof> {
+        if self.spec.is_some_and(SpecGate::is_cancelled) {
+            return Vec::new();
+        }
         if matches!(asks.first(), Some(Ask { check: Check::Types(_), .. })) {
             return self.participant.away(|| {
                 let seen = Seen { engine: self.engine, waits: &self.board.waits };
@@ -1168,6 +1516,56 @@ impl Run for BatchedRun<'_> {
         self.run_mode(asks, not_on, true)
     }
 
+    fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        if self.spec.is_some_and(SpecGate::is_cancelled) {
+            return;
+        }
+        if matches!(asks.first(), Some(Ask { check: Check::Types(_), .. })) {
+            self.participant.away(|| {
+                let seen = Seen { engine: self.engine, waits: &self.board.waits };
+                seen.run_each(asks, not_on, solo, said);
+            });
+            return;
+        }
+        let spec_round = self.spec.filter(|s| s.armed.swap(false, Ordering::SeqCst));
+        let mut used = BTreeSet::new();
+        let mut known_batch = Vec::new();
+        let mut left = Vec::new();
+        let mut left_idx = Vec::new();
+        for (i, a) in asks.iter().enumerate() {
+            let known = check_test(&a.check)
+                .filter(|t| !solo && not_on.is_empty() && used.insert(((*t).clone(), a.place.commit.clone())))
+                .and_then(|t| self.broker.answer(t, &a.place.commit));
+            match known {
+                Some(proof) => known_batch.push((i, proof)),
+                None => {
+                    left.push(a.clone());
+                    left_idx.push(i);
+                }
+            }
+        }
+        if !known_batch.is_empty() && !said(known_batch) {
+            if let Some(spec) = spec_round {
+                let _ = self.participant.away(|| spec.wait_confirmed());
+            }
+            return;
+        }
+        if !left.is_empty() {
+            let gate = spec_round.map(|s| &s.req_gate);
+            let _ = self.broker.run_concrete_each(&left, not_on, Priority::Normal, solo, gate, &|batch| {
+                let mapped: Vec<(usize, Proof)> = batch.into_iter().map(|(k, p)| (left_idx[k], p)).collect();
+                said(mapped)
+            });
+        }
+        if let Some(spec) = spec_round {
+            let _ = self.participant.away(|| spec.wait_confirmed());
+        }
+    }
+
+    fn one_place(&self) -> bool {
+        self.engine.shop.one_place()
+    }
+
     fn words(&self, proof: &Proof) -> Option<String> {
         self.engine.shop.words(proof)
     }
@@ -1176,7 +1574,7 @@ impl Run for BatchedRun<'_> {
 impl BisectPick for BatchedRun<'_> {
     fn room(&self) -> usize {
         let st = held(&self.broker.state);
-        self.broker.max_jobs.saturating_sub(st.in_flight - st.looking)
+        self.broker.max_jobs.saturating_sub(st.in_flight.saturating_sub(st.looking + st.cancelling))
     }
 
     fn known(&self, test: &TestId, commit: &Oid) -> Option<Proof> {
@@ -1188,46 +1586,136 @@ impl BisectPick for BatchedRun<'_> {
     }
 
     fn still_red(&self, red: &Red, paced: bool) -> Result<StillRed, Fault> {
-        let pace = if paced { Pace::Search } else { Pace::BeforeOut };
-        match self.engine.look(self.board, self.broker, self.participant, std::slice::from_ref(red), pace)? {
-            Look::TimedOut(why) => Ok(StillRed::TimedOut(why)),
-            Look::Checked(mut map) => {
-                let spared = map.remove(&red.test);
-                if let Some(Now::Gone { on, news: true }) = &spared {
-                    (self.engine.say)(&format!("{}: no such test ran on {on}: deleted, renamed, or it skips itself there. Its search ends", red.test));
-                }
-                Ok(match spared {
-                    None => StillRed::Red,
-                    // Before a round nothing was found yet, so it is written down as a red that was not searched.
-                    Some(now) if paced => StillRed::Spared(now.why()),
-                    Some(Now::Green(head, _)) => StillRed::Cured(Some(head)),
-                    Some(Now::Gone { .. }) => StillRed::Cured(None),
-                })
+        // A clash can get here before run_each. The look follows main and writes directly to its log.
+        if self.spec.is_some_and(|gate| !self.participant.away(|| gate.wait_confirmed())) {
+            return Err(Fault("second look not confirmed".into()));
+        }
+        if paced {
+            return self.looked(red, Pace::Search);
+        }
+        let said = self.looked(red, Pace::BeforeOut)?;
+        // The look takes minutes. Where the test's own file or an undo landed behind its head, that may be the cure: one more
+        // look, on the newest head, decides. Once only, so that a busy main cannot hold a take-out for ever.
+        if let StillRed::Red(Some(head)) = &said {
+            // What landed while it looked may not be in the log yet.
+            self.follow()?;
+            let rows = self.engine.log.after(0, usize::MAX)?;
+            let behind = rows.iter().rev().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None }).take_while(|l| l.place.commit != *head);
+            if behind.into_iter().any(|l| l.undoes.is_some() || crate::heads::own_file(&red.test, &l.touched.paths).is_some()) {
+                return self.looked(red, Pace::BeforeOut);
             }
         }
+        Ok(said)
     }
 
-    fn beside(&self, red: &Red, round: &mut dyn FnMut()) -> Result<StillRed, Fault> {
+    fn beside(&self, red: &Red, proves: bool, round: &mut dyn FnMut() -> bool) -> Result<StillRed, Fault> {
+        let spec_gate = self.spec.filter(|s| s.armed.load(Ordering::SeqCst));
         // Its own place among those that think, taken before the round is sent, so that both reach the broker.
-        let looks = self.broker.register(1);
+        let (looks, pace) = (self.broker.register(1), if proves { Pace::Proof } else { Pace::Search });
+        let look_gate: Arc<Mutex<(bool, Option<u64>)>> = Arc::default();
+        let look_gate_bg = Arc::clone(&look_gate);
+        let nudge_slot = proves.then(|| Arc::new(BesideNudge::default()));
+        struct ClearNudge<'a>(&'a Board, &'a TestId);
+        impl Drop for ClearNudge<'_> {
+            fn drop(&mut self) {
+                held(&self.0.beside_nudges).remove(self.1);
+            }
+        }
+        let _clear_nudge = nudge_slot.as_ref().map(|slot| {
+            held(&self.board.beside_nudges).insert(red.test.clone(), Arc::clone(slot));
+            ClearNudge(self.board, &red.test)
+        });
+        let nudge_bg = nudge_slot.clone();
         std::thread::scope(|s| {
             let look = s.spawn(move || {
-                let said = looks.first().map(|part| BatchedRun::new(self.engine, self.board, self.broker, part).still_red(red, true));
-                let said = said.unwrap_or_else(|| Err(Fault("no place for the look".into())));
-                if !matches!(said, Ok(StillRed::Red)) {
+                let Some(part) = looks.first() else {
+                    return Err(Fault("no place for the look".into()));
+                };
+                if let Some(spec) = spec_gate {
+                    if !part.away(|| spec.wait_confirmed()) {
+                        return Ok(StillRed::Red(None));
+                    }
+                }
+                let runner = BatchedRun::new(self.engine, self.board, self.broker, part);
+                let mut said = runner.looked_cancelable(red, pace, Some(&look_gate_bg));
+                while matches!(said, Ok(StillRed::Red(_))) && !held(&look_gate_bg).0 {
+                    let Some(slot) = &nudge_bg else { break };
+                    let recheck = part.away(|| {
+                        let mut st = held(&slot.state);
+                        while !st.0 && !st.1 {
+                            st = slot.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+                        }
+                        if st.1 && !st.0 {
+                            st.1 = false;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if !recheck || held(&look_gate_bg).0 {
+                        break;
+                    }
+                    let next = runner.looked_cancelable(red, pace, Some(&look_gate_bg));
+                    match next {
+                        Ok(StillRed::Red(Some(head))) => said = Ok(StillRed::Red(Some(head))),
+                        Ok(StillRed::Red(None)) => {}
+                        other => said = other,
+                    }
+                }
+                if !held(&look_gate_bg).0 && !matches!(said, Ok(StillRed::Red(_))) {
                     self.broker.call_off(&red.test);
                 }
                 said
             });
-            round();
+            // Also where the round panics: the look waits for its end, and the scope for the look.
+            struct RoundOver<'a>(&'a BesideNudge);
+            impl Drop for RoundOver<'_> {
+                fn drop(&mut self) {
+                    held(&self.0.state).0 = true;
+                    self.0.wake.notify_all();
+                }
+            }
+            let over = nudge_slot.as_deref().map(RoundOver);
+            let keep_look = round();
+            drop(over);
+            if !keep_look {
+                let req_id = {
+                    let mut g = held(&look_gate);
+                    g.0 = true;
+                    g.1.take()
+                };
+                if let Some(id) = req_id {
+                    self.broker.abort_concrete(id);
+                }
+            }
             let said = self.participant.away(|| look.join());
             self.broker.call_on(&red.test);
             said.unwrap_or_else(|_| Err(Fault("the look ended in a panic".into())))
         })
     }
 
+    fn nudge_look(&self, test: &TestId) {
+        if let Some(slot) = held(&self.board.beside_nudges).get(test).cloned() {
+            held(&slot.state).1 = true;
+            slot.wake.notify_all();
+        }
+    }
+
     fn wait_confirm_head(&self) -> Result<Option<Confirm>, Fault> {
         self.engine.wait_latest_confirm_head(self.board, self.participant)
+    }
+
+    fn follow(&self) -> Result<(), Fault> {
+        self.participant.away(|| (self.engine.follow)())
+    }
+
+    fn built_since(&self, since: &Oid) -> Result<Option<Confirm>, Fault> {
+        self.engine.sync_builds(self.board)?;
+        let state = held(&self.board.builds);
+        Ok(state.builds.pos(since).and_then(|n| match state.builds.confirm_head(n) {
+            crate::joined::ConfirmHead::Good(at, l) => Some(Confirm::Head { at, landed: Box::new(l.clone()), fallback: false }),
+            _ => None,
+        }))
     }
 }
 
@@ -1236,16 +1724,25 @@ impl BisectPick for BatchedRun<'_> {
 pub(super) struct BatchedEnter<'a> {
     seen: Seen<'a>,
     participant: &'a Participant<'a>,
+    spec: Option<&'a SpecGate>,
 }
 
 impl<'a> BatchedEnter<'a> {
-    pub(super) fn new(engine: &'a Engine<'a>, board: &'a Board, participant: &'a Participant<'a>) -> Self {
-        Self { seen: Seen { engine, waits: &board.waits }, participant }
+    pub(super) fn new_with_spec(engine: &'a Engine<'a>, board: &'a Board, participant: &'a Participant<'a>, spec: Option<&'a SpecGate>) -> Self {
+        Self { seen: Seen { engine, waits: &board.waits }, participant, spec }
+    }
+
+    fn require_confirmed(&self) -> Result<(), Fault> {
+        if self.spec.is_some_and(|s| !s.is_confirmed()) {
+            return Err(Fault("second look not confirmed".into()));
+        }
+        Ok(())
     }
 }
 
 impl Enter for BatchedEnter<'_> {
     fn enter(&self, change: &Change) -> Result<Entered, Fault> {
+        self.require_confirmed()?;
         self.participant.away(|| self.seen.enter(change))
     }
     fn worded(&self, change: &Change) -> Result<Change, Fault> {
@@ -1254,11 +1751,32 @@ impl Enter for BatchedEnter<'_> {
     fn still_unread(&self, change: &Change) -> Result<Option<BTreeSet<Danger>>, Fault> {
         self.seen.still_unread(change)
     }
+    fn standing_no(&self, change: &Change) -> Result<Option<crate::words::No>, Fault> {
+        self.seen.standing_no(change)
+    }
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
+        self.require_confirmed()?;
         self.participant.away(|| self.seen.undo(change, because))
     }
+    fn undo_read_first(&self, change: &ChangeId, because: &Because, read_first: bool) -> Result<Entered, Fault> {
+        self.require_confirmed()?;
+        self.participant.away(|| self.seen.undo_read_first(change, because, read_first))
+    }
     fn undo_at(&self, change: &ChangeId, commit: &Oid, because: &Because) -> Result<Option<Entered>, Fault> {
+        self.require_confirmed()?;
         self.participant.away(|| self.seen.undo_at(change, commit, because))
+    }
+    fn undo_at_read_first(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool) -> Result<Option<Entered>, Fault> {
+        self.require_confirmed()?;
+        self.participant.away(|| self.seen.undo_at_read_first(change, commit, because, read_first))
+    }
+    fn undo_unless(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
+        self.require_confirmed()?;
+        self.participant.away(|| self.seen.undo_unless(change, commit, because, read_first, cure))
+    }
+    fn reenter(&self, change: &ChangeId, commit: &Oid) -> Result<Option<Entered>, Fault> {
+        self.require_confirmed()?;
+        self.participant.away(|| self.seen.reenter(change, commit))
     }
     fn brought(&self, tip: &Oid) -> Result<Option<Landed>, Fault> {
         self.seen.brought(tip)
@@ -1304,7 +1822,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None };
+        let whole = Landed { change: ChangeId("bad".into()), author: "ann".into(), place: place(5), touched: Default::default(), chosen: vec![], asked_at_ms: 1, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
         let mut part = whole.clone();
         part.place.parent = oid(8);
         let trees = SharedTrees::new(&ByParent);
@@ -1313,6 +1831,65 @@ mod tests {
             Made::Clash(paths) => panic!("{paths:?}"),
         };
         assert_ne!(without(&part), without(&whole));
+    }
+
+    /// danger: revert: a clash can ask main before the first streamed run, even after the second box passed.
+    #[test]
+    fn cancelled_speculation_cannot_look_at_main_on_a_clash() {
+        use super::super::tests::{test_conf, Idle};
+        let log = crate::log::Rows::default();
+        let engine = Engine {
+            conf: test_conf(), enter: &Idle, follow: &|| panic!("cancelled look followed main"), shop: &Idle, types: &Idle, types_wall_ms: 60_000,
+            lints: false, trees: &Idle, reach: &Idle, log: &log, time: &Idle, over: &|| false, say: &|_| {},
+        };
+        let board = Board::default();
+        let broker = HuntBroker::new(&engine, &board, 2);
+        let part = broker.register(1).pop().unwrap();
+        let spec = SpecGate::new();
+        let run = BatchedRun::new_with_spec(&engine, &board, &broker, &part, Some(&spec));
+        let mark = |n: usize| crate::clocks::Mark { head: n as u64, commit: oid(n), at_ms: 1 };
+        let red = Red { test: test("red"), old_words: None, last_green: Some(mark(0)), first_red: mark(1), between: vec![] };
+        spec.cancel(&broker, &red.test);
+        assert!(run.still_red(&red, true).is_err());
+        assert_eq!(held(&broker.state).thinking, 1);
+    }
+
+    /// danger: revert: Done overtakes a completed head's batch, hiding evidence from the hunt.
+    #[test]
+    fn last_head_cannot_send_done_ahead_of_an_earlier_batch() {
+        use super::super::tests::{test_conf, Idle};
+        let log = crate::log::Rows::default();
+        let engine = Engine {
+            conf: test_conf(), enter: &Idle, follow: &|| Ok(()), shop: &Idle, types: &Idle, types_wall_ms: 60_000,
+            lints: false, trees: &Idle, reach: &Idle, log: &log, time: &Idle, over: &|| false, say: &|_| {},
+        };
+        let board = Board::default();
+        let broker = HuntBroker::new(&engine, &board, 2);
+        let (stream, rx) = channel();
+        let slots = (1..=2).map(|n| ConcreteSlot {
+            ask: Ask { check: Check::Test(test("red")), place: place(n), why: For::Blame, change: None, wall_ms: 1000 },
+            state: SlotState::Pending, solo: false, retried_solo: false,
+        }).collect();
+        let mut st = held(&broker.state);
+        st.concrete.insert(1, ConcreteReq { priority: Priority::Normal, not_on: BTreeSet::new(), slots, stream });
+        let first = pick_next_job(&mut st, false).unwrap();
+        let last = pick_next_job(&mut st, false).unwrap();
+        drop(st);
+        let proof = |job: &HeadJob, answer| {
+            let ask = &job.asks[0];
+            vec![Proof { check: ask.check.clone(), place: ask.place.clone(), answer, inputs: None, runner: "box".into(), job: "job".into(), started_ms: 1, ended_ms: 2, core_ms: 1 }]
+        };
+        let pass = proof(&first, Answer::Passed);
+        let fail = proof(&last, Answer::Failed);
+        // Deschedule the first worker exactly at unlock until the last worker has sent Done.
+        broker.finish_job_then(first, pass, 2, || {
+            std::thread::scope(|s| {
+                s.spawn(|| broker.finish_job(last, fail, 2));
+            });
+        });
+        assert!(matches!(rx.try_recv(), Ok(ConcreteMsg::Batch(b)) if b[0].1.answer == Answer::Passed));
+        assert!(matches!(rx.try_recv(), Ok(ConcreteMsg::Batch(b)) if b[0].1.answer == Answer::Failed));
+        assert!(matches!(rx.try_recv(), Ok(ConcreteMsg::Done)));
     }
 
     #[test]
@@ -1372,7 +1949,7 @@ mod tests {
                     ConcreteSlot { ask: mk_ask("proof_t"), state: SlotState::Pending, solo: true, retried_solo: false },
                     ConcreteSlot { ask: mk_ask("proof_t"), state: SlotState::Pending, solo: true, retried_solo: false },
                 ],
-                wake: tx1,
+                stream: tx1,
             },
         );
         // Req 2: shared `MainFirst` with a quarantined `hangs_t` and healthy `ok_t` on the same commit 10.
@@ -1386,7 +1963,7 @@ mod tests {
                     ConcreteSlot { ask: mk_ask("hangs_t"), state: SlotState::Pending, solo: false, retried_solo: false },
                     ConcreteSlot { ask: mk_ask("ok_t"), state: SlotState::Pending, solo: false, retried_solo: false },
                 ],
-                wake: tx2,
+                stream: tx2,
             },
         );
         // Req 3: healthy bisect candidate on the same commit 10.
@@ -1436,7 +2013,7 @@ mod tests {
                 priority: Priority::MainFirst,
                 not_on: BTreeSet::new(),
                 slots: vec![ConcreteSlot { ask: mk_ask("follow_t"), state: SlotState::Pending, solo: false, retried_solo: false }],
-                wake: tx1,
+                stream: tx1,
             },
         );
         st.concrete.insert(
@@ -1445,7 +2022,7 @@ mod tests {
                 priority: Priority::Normal,
                 not_on: BTreeSet::new(),
                 slots: vec![ConcreteSlot { ask: mk_ask("lead_t"), state: SlotState::Pending, solo: false, retried_solo: false }],
-                wake: tx2,
+                stream: tx2,
             },
         );
         let job = pick_next_job(&mut st, false).expect("should pick batched job");

@@ -298,7 +298,7 @@ impl Planner {
                 body: Box::new(modetell::Pass::new(root, seams.tell.clone())),
             }),
             (planlead::PASS_ID, Mount {
-                inputs: Vec::new(),
+                inputs: vec![fleetd_bones::clock::Input::Event(fleetd_tasks::resident::after::FREED.into())],
                 due_in: None,
                 at_start: true,
                 doc: planlead::PASS_DOC.to_owned(),
@@ -396,7 +396,8 @@ impl Planner {
                 let reader: FactReader = Arc::new(move |args: &Value, payload: &Value| {
                     if name == facts::CAPACITY_LINE {
                         if let Some(wall) = args.get("wall") {
-                            return Ok(Value::from(reading::line_with_wall(args, wall.as_str())));
+                            let px = r.seat_px(args);
+                            return Ok(Value::from(reading::line_with_wall(args, wall.as_str(), px)));
                         }
                     }
                     if name == facts::READ {

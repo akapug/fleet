@@ -33,10 +33,11 @@ fn rate_clause(m: &Mode) -> String {
     parts.join(", ")
 }
 
-fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row]) -> String {
+fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row], own: Option<(u64, Option<&str>)>) -> String {
+    let own = own.filter(|_| !matches!(m.mode.as_str(), "WALLED" | "UNKNOWN" | "EMPTY"));
     let lanes = match m.lanes {
         None => format!("lanes UNKNOWN ({})", if m.lanes_why.is_empty() { "no lane count" } else { &m.lanes_why }),
-        Some(n) => format!("{n} child lanes for the family ({} used{})", m.used.map_or_else(|| "?".to_owned(), |u| u.to_string()),
+        Some(n) => format!("{n} child lanes for the family{} ({} used{})", if own.is_some() { " by the plan" } else { "" }, m.used.map_or_else(|| "?".to_owned(), |u| u.to_string()),
                            if m.lanes_why.is_empty() { String::new() } else { format!("; {}", m.lanes_why) }),
     };
     let said: Vec<&str> = m.events.iter().map(|e| e.1.as_str()).collect();
@@ -49,8 +50,13 @@ fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row]) -> String {
         ("WALLED", _) => format!("its seats are refused: {WALL_CHECK}"),
         ("UNKNOWN", _) => format!("reading unavailable, which is not a wall: {KEEP_WORKING}"),
         (_, None) => KEEP_WORKING.to_owned(),
-        (mode, Some(n)) => format!("lanes {} {n}; {KEEP_WORKING}",
-                                   if mode == "EMPTY" || table.is_some_and(|t| !t.quiet) { "reduced to" } else { "at" }),
+        (mode, Some(n)) => match own {
+            Some((places, until)) => format!("your places: {places}, by a word in force{}; the plan's {n} for the family is not \
+                                              in force for you; {KEEP_WORKING}",
+                                             until.map_or_else(String::new, |u| format!(" until {u}"))),
+            None => format!("lanes {} {n}; {KEEP_WORKING}",
+                            if mode == "EMPTY" || table.is_some_and(|t| !t.quiet) { "reduced to" } else { "at" }),
+        },
     };
     let flip = was.filter(|w| *w != m.mode).map_or_else(String::new, |w| format!("{w} -> "));
     let events = if said.is_empty() { String::new() } else { format!("; events: {}", said.join("; ")) };
@@ -61,6 +67,12 @@ fn row_text(m: &Mode, was: Option<&str>, rows: &[modes::Row]) -> String {
 fn lead_line(m: &Mode, seat: &str) -> String {
     m.lead_model.as_deref().map_or_else(String::new, |model| format!(
         " Lead seats run {model} in {mode}: `fleet seat model {seat} {model} --because 'capacity mode {} {mode}'`.", m.family, mode = m.mode))
+}
+
+/// What one seat is sent for a family's edge: the row as it reads for that seat, and a lead's line.
+fn seat_text(m: &Mode, was: Option<&str>, rows: &[modes::Row], inputs: &Inputs, seat: &str, lead: bool) -> String {
+    let row = row_text(m, was, rows, inputs.width_over_plan(seat, m.lanes));
+    format!("{row}{}", if lead { lead_line(m, seat) } else { String::new() })
 }
 
 fn ledger_row(m: &Mode, kinds: &[String], hold_room: Option<f64>, was: Option<&str>) -> Value {
@@ -161,7 +173,7 @@ fn told_of<'a>(seats: &'a [Known], m: &Mode, s: &Settings) -> (BTreeSet<&'a str>
                                                     &m.not_projects, s, false))
 }
 
-/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed) is said ONCE, to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
+/// A refill (modes.rs reading_events' `windfall`: room rose past capacity.mode.band_tol_pct with no dated reset passed, or a member's weekly reset moved later while its old date is still ahead — the week began anew) is said ONCE, to `incidents.lead_seat`, the keeper of the tokens layer and each lead who draws the pool: the row that carries it is always recorded, so the next pass compares with the refilled reading.
 fn refill_page(m: &Mode) -> Option<(String, String)> {
     let said: Vec<&str> = m.events.iter().filter(|e| e.0 == "windfall").map(|e| e.1.as_str()).collect();
     if said.is_empty() {
@@ -243,7 +255,7 @@ impl Pass {
             }));
         }
         let table = modes::table(&s);
-        let quiet = s.number("capacity.mode.notice_quiet_s").unwrap_or(0.0);
+        let quiet = s.number("capacity.mode.notice_quiet_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.mode.notice_quiet_s"));
         let seats = known(&self.root, &inputs, &room, &s, now);
         let mut sent = 0;
         let lead_seat = s.text("incidents.lead_seat");
@@ -301,10 +313,9 @@ impl Pass {
             if let Some(pending) = retry {
                 names.retain(|name| pending.contains(*name));
             }
-            let text = row_text(m, was.as_deref(), &table);
             let mut pending = BTreeSet::new();
             for name in &names {
-                let body = format!("{text}{}", if leads.contains(name) { lead_line(m, name) } else { String::new() });
+                let body = seat_text(m, was.as_deref(), &table, &inputs, name, leads.contains(name));
                 // Read ages, rates and even the lead suffix can change without moving `since`.
                 let digest = fleetd_infra::crypto::sha256_hex(body.as_bytes());
                 let key = format!("capacity-mode/{}@{}/{name}/{digest}", m.family, m.since as i64);

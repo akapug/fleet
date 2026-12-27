@@ -36,11 +36,17 @@ pub fn busy_row(
     }
     let live = fleetd_infra::spawnreserve::takes(state_root, ttl, at)?;
     for row in rows {
-        if let Some(existing) = live.iter().find(|t| t.holds_row(row)) {
-            return Ok(Some((row.clone(), existing.owner_words())));
+        if let Some((held, existing)) = live.iter().find_map(|t| t.conflicting_row(row).map(|h| (h, t))) {
+            return Ok(Some((held.to_owned(), existing.owner_words())));
         }
     }
     Ok(None)
+}
+
+/// Whether the take of this call ends with its helper's own record: the record is found by the harness's call id under
+/// the transcript folder Claude Code names. Antigravity's `toolCall` helpers write no such record.
+pub fn settles_by_record(payload: &Map<String, Value>) -> bool {
+    has_tool_use_id(payload) && session_root(payload).is_some() && !payload.contains_key("toolCall")
 }
 
 /// This launch's take id: the harness's `tool_use_id` when it names one, else a random token.
@@ -78,6 +84,8 @@ pub fn knobs(settings: &BTreeMap<String, Value>) -> (bool, f64) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReserveRowResult {
     Reserved(Take),
+    /// This very call already holds its place (one call asked twice): no second take, and nothing to give back.
+    Held,
     RowBusy { row: String, holder: String },
     Full,
 }
@@ -129,11 +137,19 @@ pub fn reserve_counted(
         // Prune first: an expired or recorded take holds no lane, and this is what keeps the file from growing past
         // one TTL's launches.
         takes.retain(|_, t| t.holds(at, ttl));
-        // A row already held by another in-flight launch (in-agent or lane-fill) is never started a second time.
         for row in rows {
-            if let Some(existing) = takes.values().find(|t| t.id != take.id && t.holds_row(row)) {
-                return Ok(ReserveRowResult::RowBusy { row: row.clone(), holder: existing.owner_words() });
+            if let Some((held, existing)) = takes
+                .values()
+                .filter(|t| t.id != take.id)
+                .find_map(|t| t.conflicting_row(row).map(|h| (h, t)))
+            {
+                return Ok(ReserveRowResult::RowBusy { row: held.to_owned(), holder: existing.owner_words() });
             }
+        }
+        // A second successful take would give two answers the same release effect.
+        // An undelivered retry could then free the original launch's lane.
+        if takes.contains_key(&take.id) {
+            return Ok(ReserveRowResult::Held);
         }
         // Disk-live subagents (`census()`) and unappeared takes belonging to THIS session/seat are disjoint once
         // appeared takes are pruned above; add them so concurrent launches on top of existing disk-live children
@@ -143,11 +159,6 @@ pub fn reserve_counted(
             .filter(|t| t.belongs_to(take.session.as_deref(), take.seat.as_deref()))
             .count() as i64;
         let Some(live) = census(own_held) else { return Ok(ReserveRowResult::Full) };
-        // A second successful take would give two answers the same release effect.
-        // An undelivered retry could then free the original launch's lane.
-        if takes.contains_key(&take.id) {
-            return Ok(ReserveRowResult::Full);
-        }
         if live.saturating_add(own_held) >= cap {
             return Ok(ReserveRowResult::Full);
         }
@@ -175,7 +186,7 @@ pub fn reserve(
 ) -> Result<Option<Take>, String> {
     match reserve_with_rows(state_root, cap, census, payload, seat, &[], None, ttl, at)? {
         ReserveRowResult::Reserved(take) => Ok(Some(take)),
-        ReserveRowResult::RowBusy { .. } | ReserveRowResult::Full => Ok(None),
+        ReserveRowResult::Held | ReserveRowResult::RowBusy { .. } | ReserveRowResult::Full => Ok(None),
     }
 }
 

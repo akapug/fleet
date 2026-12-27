@@ -409,7 +409,8 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
     let base_from = helper_sender_label(m).unwrap_or_else(|| dsan_field(m, "from", "?"));
-    let from = base_from + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK));
+    let from = base_from + &his.map_or(String::new(), |id| format!(" {}{id})", crate::names::TYPED_MARK))
+        + &if crate::needs_act::by_phone(m, &v.store.settings()) { format!(" {}", crate::names::PHONE_MARK) } else { String::new() };
     if truthy(m.get("dm")) {
         let to = if truthy(m.get("dm_display")) { dsan_field(m, "dm_display", "") } else { dsan_field(m, "dm", "") };
         return format!("{stamp} {from}{quote} -> @{to} (dm): {text}{thread}{tag}");

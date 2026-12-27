@@ -184,6 +184,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "touch_seen", phase: Phase::After, args: &[("path", Arg::Text)] },
     OpSpec { op: "chat_delivery_publish", phase: Phase::After, args: &[("path", Arg::Text), ("entry", Arg::Json)] },
     OpSpec { op: "chat_delivery_spend", phase: Phase::After, args: &[("moves", Arg::Json)] },
+    OpSpec { op: "helper_row_comments_seen", phase: Phase::After, args: &[("session", Arg::Text), ("helper_agent", Arg::Text), ("row_id", Arg::Text), ("watermark", Arg::Json), ("seen", Arg::Json), ("only_if_absent", Arg::Bool)] },
     OpSpec { op: "saecho_sweep", phase: Phase::After, args: &[("agent_id", Arg::Text), ("chat_dir", Arg::Text), ("session_id", Arg::Json), ("transcript_path", Arg::TextOrNull), ("agent_transcript_path", Arg::TextOrNull), ("seat", Arg::Text)] },
     OpSpec { op: "subagent_tombstone", phase: Phase::After, args: &[("agent", Arg::Text), ("chat_dir", Arg::Text), ("session", Arg::Text)] },
     OpSpec { op: "stopreply_latch", phase: Phase::After, args: &[("path", Arg::Text), ("digest", Arg::Text)] },
@@ -213,7 +214,7 @@ pub const DECLARED_EFFECTS: &[OpSpec] = &[
     OpSpec { op: "panetyped_record", phase: Phase::After, args: &[("via", Arg::Text), ("to", Arg::TextOrNull), ("text", Arg::TextOrNull)] },
     OpSpec { op: "swallow_log", phase: Phase::After, args: &[("where", Arg::Text), ("exc", Arg::Text), ("msg", Arg::Text)] },
     // An edit-check finding shown on an answer: the settlement moves the session's delivered cursor past it.
-    OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text)] },
+    OpSpec { op: "editcheck_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text), ("held", Arg::Json)] },
     // An edit-check advisory hint shown (or suppressed) on an answer: moves the hint cursor, records dedup/turn state, and bumps hints_told.
     OpSpec { op: "editcheck_hint_spend", phase: Phase::After, args: &[("session", Arg::Text), ("offset", Arg::Text), ("told", Arg::Json)] },
     OpSpec { op: "editcheck_forget", phase: Phase::After, args: &[("command", Arg::Text), ("path", Arg::Text), ("sha256", Arg::Text)] },

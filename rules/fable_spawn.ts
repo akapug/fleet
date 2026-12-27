@@ -21,7 +21,8 @@ export const descriptor: RungDescriptor = {
     "payload:transcript_path", "transcript.model", "seat.of", "seat.record", "seat.chat_name",
     "setting:capacity.fable_reasoned_spawns_per_day", "setting:capacity.fable_reason_min_chars", "friction.bypass_prefix",
     "friction.passes", "payload:tool_use_id", "payload:session_id", "setting:seat.helper_kind_models",
-    "setting:seat.model_tier_models", "env:FLEET_MODEL_BACKEND", "env:ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "setting:seat.model_tier_models", "setting:seat.model_tiers", "setting:seat.helper_kind_model_wins",
+    "env:FLEET_MODEL_BACKEND", "env:ANTHROPIC_DEFAULT_OPUS_MODEL",
     "env:ANTHROPIC_DEFAULT_SONNET_MODEL", "env:ANTHROPIC_DEFAULT_HAIKU_MODEL", "env:ANTHROPIC_DEFAULT_FABLE_MODEL"],
   effects: ["friction_record"],
 };
@@ -381,6 +382,9 @@ function reasoned(host: Host, tool: Json, model: string, named: string): Verdict
 
 const KINDS = "seat.helper_kind_models";
 const TIERS = "seat.model_tier_models";
+/** The tier words smallest first: the order a dearer model is judged by, the seat's own list and no rule of my own. */
+const ORDER = "seat.model_tiers";
+const WINS = "seat.helper_kind_model_wins";
 /** The words the Agent tool's `model` takes, each with the variable that pins it. */
 const PINS: readonly (readonly [string, string])[] = [
   ["opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"], ["sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"],
@@ -388,6 +392,24 @@ const PINS: readonly (readonly [string, string])[] = [
 ];
 /** The brief's own line, in capitals: a `kind:` inside quoted YAML is no answer. */
 const KIND_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?KIND`?[ \t]*:[ \t]*([^\n]*)/u;
+
+/** The brief's own line saying WHY this spawn wants a dearer model than its kind: `MODEL: <word> because <reason>`, the
+ * reason at least `MODEL_WHY_MIN` characters. A `model:` inside quoted YAML is no answer, as `KIND` is not. */
+const MODEL_LINE = /(?<![^\n])[ \t]*(?:[-*][ \t]+)?`?MODEL`?[ \t]*:[ \t]*(\S+)[ \t]+because[ \t]+([^\n]+)/iu;
+/** The fewest characters the reason must hold: the same door `capacity.fable_reason_min_chars` holds for Fable. */
+const MODEL_WHY_MIN = 20;
+
+/** `stated_model_why`: the brief's `MODEL: <word> because <reason>` line as [word, reason], or null. The word is the model
+ * it names, stripped of its case and of any `[1m]` window suffix, as the spawn's own `model` field is read. */
+function statedModelWhy(fields: { readonly [key: string]: Json }): readonly [string, string] | null {
+  const prompt = fields["prompt"];
+  if (typeof prompt !== "string") return null;
+  const found = MODEL_LINE.exec(prompt);
+  if (found === null) return null;
+  const word = strip(found[1]).replace(SUFFIX, "").toLowerCase();
+  const reason = strip(found[2]);
+  return word === "" || reason === "" ? null : [word, reason];
+}
 
 /** The brief's stated kind as the setting spells it (`Long build | two days` is `long-build`), or null. The transcript fold
  * reads the same line the same way (rust/crates/fleetd-planner/src/agentcost.rs `stated_kind`). */
@@ -399,6 +421,28 @@ function statedKind(fields: { readonly [key: string]: Json }): string | null {
   // `KIND: build. CLASS: x` states build; a full stop inside a word (`v1.2`) is no separator.
   const word = strip(found[1].split(/[|,;(]|\.(?=[ \t]|$)/)[0]).replace(/^[`'"]+|[`'".]+$/g, "");
   return word === "" ? null : word.toLowerCase().replace(/[ \t_]+/g, "-");
+}
+
+/** True when `named` runs a model DEARER than `want` in `order` (the seat's own tier words, smallest first), judged by
+ * the tier word each id holds as a whole word, as rust/crates/fleetd-seats/src/model.rs `tier` does. An id holding no
+ * tier word is judged by nothing: no dearer, no cheaper, and it runs as asked. */
+function dearerThan(named: string, want: string, order: readonly string[]): boolean {
+  const at = (id: string): number => {
+    const hay = key(id);
+    let found = -1;
+    for (let i = 0; i < order.length; i++) {
+      const word = order[i];
+      if (word === "" || !hay.includes(word)) continue;
+      const before = hay[hay.indexOf(word) - 1] ?? "";
+      const after = hay[hay.indexOf(word) + word.length] ?? "";
+      const edge = (c: string) => c === "" || !/[a-z0-9]/i.test(c);
+      if (edge(before) && edge(after)) found = i;
+    }
+    return found;
+  };
+  const a = at(named);
+  const b = at(want);
+  return a >= 0 && b >= 0 && a > b;
 }
 
 /** `<name>=<id>` words as pairs, the later word of a name standing; a word that does not read sets nothing. */
@@ -492,6 +536,9 @@ function helper(facts: Facts, host: Host, fields: { readonly [key: string]: Json
     const id = key(host.fact("env", name) ?? "") || set.get(word);
     if (id !== undefined) runs.set(word, id);
   }
+  const order = (Array.isArray(host.fact("setting", ORDER)) ? host.fact("setting", ORDER) as Json[] : [])
+    .filter((w): w is string => typeof w === "string").map((w) => strip(w).toLowerCase());
+  const wins = host.fact("setting", WINS) !== false;
   const model = named === null ? null : runs.get(named) ?? (named.startsWith("claude-") ? named : null);
   const said: string[] = [];
   let ask: string | null = null;
@@ -502,8 +549,21 @@ function helper(facts: Facts, host: Host, fields: { readonly [key: string]: Json
     } else if (model !== want) {
       const word = PINS.map(([w]) => w).find((w) => runs.get(w) === want);
       if (named !== null) {
-        said.push("KIND " + kind + " is set to " + want + (word === undefined ? "" : " (model \"" + word + "\")") + "; this spawn names " +
-          repr(named) + (model === null || model === named ? "" : ", which runs " + model) + ", and runs as asked.");
+        const why = statedModelWhy(fields);
+        const dearer = dearerThan(named, want, order);
+        // The brief's own line is the door: a reason of at least MODEL_WHY_MIN characters stands, and the spawn runs the
+        // model it names. A line naming another model than the call names is no line for this call.
+        const saidWhy = why !== null && why[1].length >= MODEL_WHY_MIN && why[0] === key(named);
+        if (dearer && wins && !saidWhy) {
+          ask = word ?? named;
+          said.push("KIND " + kind + " runs " + want + " (" + KINDS + "): this spawn names " + repr(named) +
+            ", which is dearer, so it now asks for model \"" + ask + "\". To run " + repr(named) + " anyway add a line: MODEL: " + named +
+            " because <at least " + MODEL_WHY_MIN + " characters of why>.");
+        } else {
+          said.push("KIND " + kind + " is set to " + want + (word === undefined ? "" : " (model \"" + word + "\")") + "; this spawn names " +
+            repr(named) + (model === null || model === named ? "" : ", which runs " + model) + ", and runs as asked." +
+            (saidWhy ? " It says why: " + why[1] + "." : ""));
+        }
       } else if (word === undefined) {
         said.push("KIND " + kind + " is set to " + want + ", and no model word runs it here (" + TIERS + "), so none was chosen.");
       } else if (namesFable(want)) {

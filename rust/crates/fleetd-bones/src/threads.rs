@@ -1570,9 +1570,14 @@ impl Threads {
         Self { looker }
     }
 
-    /// An unreadable cadence still looks, at the catalog's shipped 300 s, and the look itself names the bad key.
+    /// An unreadable cadence still looks, at the catalog's shipped default, and the look itself names the bad key.
     fn look_s(&self) -> Duration {
-        crate::clock::safe_duration_secs(self.looker.float("bones.threads.look_s").unwrap_or(300.0).max(1.0))
+        crate::clock::safe_duration_secs(
+            self.looker
+                .float("bones.threads.look_s")
+                .unwrap_or_else(|_| fleetd_infra::settings_read::fleet_default_f64("bones.threads.look_s"))
+                .max(1.0),
+        )
     }
 }
 

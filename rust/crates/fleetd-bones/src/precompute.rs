@@ -62,6 +62,7 @@ const MAX_SMALL_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PROC_BYTES: u64 = 1024 * 1024;
 const MIN_TAIL_BYTES: usize = 65_536;
 const MAX_TAIL_BYTES: usize = 1_073_741_824;
+#[cfg(test)]
 const DEFAULT_TAIL_BYTES: usize = 67_108_864;
 
 pub const USAGE: &str = "usage: fleet precompute [status] [--json]\n       fleet precompute refresh [--due] [--dry-run] [--json]\n  status reads each account home's precompute flags and each opted-in seat; refresh runs one pass of fleetd's\n  refresher now (--due: fetch only when precompute.interval_s has passed; --dry-run: write nothing). the served front\n  runs the same pass on its own thread every bones.precompute.watch_s, so no timer or watch is needed.";
@@ -1824,31 +1825,25 @@ impl PrecomputeRefresher {
 
     // -- settings helpers ---------------------------------------------------
 
-    fn setting_bool(&self, key: &str, default: bool) -> bool {
+    fn setting_bool(&self, key: &str) -> bool {
         (self.setting)(key)
             .and_then(|v| v.as_bool())
-            .unwrap_or(default)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool(key))
     }
 
-    fn setting_i64(&self, key: &str, default: i64) -> i64 {
+    fn setting_i64(&self, key: &str) -> i64 {
         (self.setting)(key)
             .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
-            .unwrap_or(default)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_i64(key))
     }
 
-    fn setting_str(&self, key: &str, default: &str) -> String {
+    fn setting_str(&self, key: &str) -> String {
         (self.setting)(key)
             .and_then(|v| v.as_str().map(String::from))
-            .unwrap_or_else(|| default.to_string())
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text(key))
     }
 
     pub fn words(&self, key: &str) -> Vec<String> {
-        let default: &[&str] = match key {
-            "precompute.force_flags" => &["tengu_sepia_moth"],
-            "precompute.seats" | "precompute.proxy_seats" => &["all"],
-            "precompute.exclude_seats" => &["none"],
-            _ => &[],
-        };
         let raw: Vec<String> = match (self.setting)(key) {
             Some(Value::Array(items)) => items
                 .into_iter()
@@ -1857,7 +1852,7 @@ impl PrecomputeRefresher {
             Some(Value::String(s)) => {
                 s.split_whitespace().map(String::from).collect()
             }
-            _ => default.iter().map(|s| (*s).to_string()).collect(),
+            _ => fleetd_infra::settings_read::fleet_default_words(key),
         };
         raw.into_iter()
             .filter(|w| !w.is_empty() && w != "none")
@@ -1876,7 +1871,7 @@ impl PrecomputeRefresher {
     }
 
     fn notify_seat(&self) -> String {
-        let s = self.setting_str("precompute.notify_seat", "");
+        let s = self.setting_str("precompute.notify_seat");
         if s.is_empty() {
             "?".into()
         } else {
@@ -1885,12 +1880,12 @@ impl PrecomputeRefresher {
     }
 
     fn tail_bytes(&self) -> usize {
-        let raw = self.setting_i64("bones.latch.tail_bytes", DEFAULT_TAIL_BYTES as i64);
+        let raw = self.setting_i64("bones.latch.tail_bytes");
         (raw.max(0) as usize).clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES)
     }
 
     pub fn watch_s(&self) -> f64 {
-        let s = self.setting_i64("bones.precompute.watch_s", 15);
+        let s = self.setting_i64("bones.precompute.watch_s");
         (s as f64).clamp(1.0, 600.0)
     }
 
@@ -2132,7 +2127,7 @@ impl PrecomputeRefresher {
     // -- homes & coverage ---------------------------------------------------
 
     fn orca_homes(&self) -> Vec<PathBuf> {
-        let spelled = self.setting_str("seats.orca_user_data", "~/.config/orca");
+        let spelled = self.setting_str("seats.orca_user_data");
         let root = expand_tilde(&spelled, &self.user_home);
         let profiles = root.join("claude-profiles");
         let Ok(entries) = fs::read_dir(&profiles) else {
@@ -2199,7 +2194,7 @@ impl PrecomputeRefresher {
                 }
             }
         }
-        if self.setting_bool("precompute.force_all_homes", false) {
+        if self.setting_bool("precompute.force_all_homes") {
             if state.covered.is_none() {
                 state.covered = Some(self.coverage());
             }
@@ -2216,7 +2211,7 @@ impl PrecomputeRefresher {
     fn unheard(&self, words: &[String]) -> Vec<String> {
         let seats = (self.seat_names)();
         let mut families: BTreeSet<String> = seats.iter().filter_map(|s| Some((self.seat_record)(s)?.get("family")?.as_str()?.to_owned())).collect();
-        families.insert(self.setting_str("seats.native_family", "claude"));
+        families.insert(self.setting_str("seats.native_family"));
         words.iter().filter(|word| {
             let who = word.split_once('=').map_or(word.as_str(), |(who, _)| who).trim();
             match who.strip_prefix('@') {
@@ -2239,7 +2234,7 @@ impl PrecomputeRefresher {
                 Some("claude-native") => false,
                 _ => continue,
             };
-            let native = (!proxy).then(|| self.setting_str("seats.native_family", "claude"));
+            let native = (!proxy).then(|| self.setting_str("seats.native_family"));
             let family = text("family").map(str::to_owned).or(native);
             let Some(home) = text("config_home").filter(|_| self.opted_in(Some(&seat), family.as_deref(), proxy)) else { continue };
             let who = fleetd_infra::scoped_words::Who { seat: Some(&seat), family: family.as_deref(), tier: None };
@@ -2281,7 +2276,7 @@ impl PrecomputeRefresher {
                 candidates.push(PathBuf::from(h));
             }
         }
-        if self.setting_bool("precompute.force_all_homes", false) {
+        if self.setting_bool("precompute.force_all_homes") {
             if let Some(cov) = &state.covered {
                 for h in cov.keys() {
                     candidates.push(PathBuf::from(h));
@@ -2374,7 +2369,7 @@ impl PrecomputeRefresher {
             );
         };
         let exp = exp_ms / 1000.0;
-        let margin = self.setting_i64("precompute.fetch_login_margin_s", 1800) as f64;
+        let margin = self.setting_i64("precompute.fetch_login_margin_s") as f64;
         if exp <= now {
             return (
                 None,
@@ -2396,7 +2391,7 @@ impl PrecomputeRefresher {
                 )),
             );
         }
-        let claude_name = self.setting_str("bones.precompute.claude", "claude");
+        let claude_name = self.setting_str("bones.precompute.claude");
         let Some(program) = which_program(&claude_name) else {
             return (
                 None,
@@ -2404,7 +2399,7 @@ impl PrecomputeRefresher {
                 Some(format!("no `{claude_name}` on PATH")),
             );
         };
-        let timeout_s = self.setting_i64("precompute.fetch_timeout_s", 60).clamp(1, 600) as u64;
+        let timeout_s = self.setting_i64("precompute.fetch_timeout_s").clamp(1, 600) as u64;
 
         // Seed scratch config dir with only SEED_KEYS (`oauthAccount`, `userID`).
         let doc = read_json_object_bounded(&config_path(Path::new(home)), MAX_CONFIG_BYTES);
@@ -2493,7 +2488,7 @@ impl PrecomputeRefresher {
 
     // writes: fleet's own
     fn sweep_scratch(&self, now: f64) {
-        let timeout = self.setting_i64("precompute.fetch_timeout_s", 60).max(1) as f64;
+        let timeout = self.setting_i64("precompute.fetch_timeout_s").max(1) as f64;
         let cut = now - 2.0 * timeout;
         let state_root = self.global_dir.join(".state");
         let Ok(entries) = fs::read_dir(&state_root) else {
@@ -2523,7 +2518,7 @@ impl PrecomputeRefresher {
     /// Claude Code gets its flags only while its telemetry is on (2.1.358: 1,984 with it, none with DISABLE_TELEMETRY or
     /// DO_NOT_TRACK), so the start that fetches them waits for the owner's word.
     fn telemetry_off(&self) -> bool {
-        self.setting_bool("seats.do_not_track", true)
+        self.setting_bool("seats.do_not_track")
     }
 
     pub fn fetch_due(&self, st: &JsonMap, now: f64) -> bool {
@@ -2538,8 +2533,8 @@ impl PrecomputeRefresher {
         let Some(last) = last else {
             return true;
         };
-        let interval = self.setting_i64("precompute.interval_s", 21_600);
-        let guard = self.setting_i64("precompute.guard_interval_s", 600);
+        let interval = self.setting_i64("precompute.interval_s");
+        let guard = self.setting_i64("precompute.guard_interval_s");
         now - last >= (interval - guard).max(0) as f64
     }
 
@@ -2582,7 +2577,7 @@ impl PrecomputeRefresher {
         self.sweep_scratch(now);
         let force = self.words("precompute.force_flags");
         let mut st = self.read_state_cached(state);
-        state.covered = if self.setting_bool("precompute.force_all_homes", false) {
+        state.covered = if self.setting_bool("precompute.force_all_homes") {
             Some(self.coverage())
         } else {
             Some(BTreeMap::new())
@@ -3156,7 +3151,7 @@ impl PrecomputeRefresher {
         let mut rows: Vec<JsonMap> = seated.to_vec();
         self.add_outcomes(state, &mut rows, now);
         let notify = self.notify_seat();
-        let window_s = self.setting_i64("precompute.outcome_window_s", 86_400) as f64;
+        let window_s = self.setting_i64("precompute.outcome_window_s") as f64;
         let mut named = Vec::new();
         for r in &rows {
             let (Some(seat), Some(red)) = (r.get("seat").and_then(Value::as_str), slow_red(r, now, window_s)) else {
@@ -3176,7 +3171,7 @@ impl PrecomputeRefresher {
     fn name_lost(&self, guards: &[JsonMap], now: f64) -> Option<bool> {
         let st = self.read_state();
         let named = st.get(GUARD_KEY).and_then(Value::as_object);
-        let interval = self.setting_i64("precompute.interval_s", 21_600) as f64;
+        let interval = self.setting_i64("precompute.interval_s") as f64;
         let due: Vec<&JsonMap> = guards
             .iter()
             .filter(|g| {
@@ -3336,7 +3331,7 @@ impl PrecomputeRefresher {
     /// `flagsrefresh.py` `tick(now)`.
     pub fn tick(&self, now: f64) -> Option<JsonMap> {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.setting_bool("bones.precompute.enabled", true) {
+        if !self.setting_bool("bones.precompute.enabled") {
             return None;
         }
         state.stamps.clear();
@@ -3344,7 +3339,7 @@ impl PrecomputeRefresher {
         if self.fetch_due(&st, now) {
             return Some(self.run_pass_inner(&mut state, now, true));
         }
-        let guard_interval = self.setting_i64("precompute.guard_interval_s", 600) as f64;
+        let guard_interval = self.setting_i64("precompute.guard_interval_s") as f64;
         if state
             .last_guard
             .is_none_or(|lg| now - lg >= guard_interval)
@@ -3400,7 +3395,7 @@ impl PrecomputeRefresher {
     fn add_outcomes(&self, state: &mut RefresherState, seats: &mut [JsonMap], now: f64) {
         let budget = self.tail_bytes();
         let force = self.words("precompute.force_flags");
-        let window_s = self.setting_i64("precompute.outcome_window_s", 86_400) as f64;
+        let window_s = self.setting_i64("precompute.outcome_window_s") as f64;
         let mut outcomes = self.outcomes.lock().unwrap_or_else(|e| e.into_inner());
         for row in seats.iter_mut() {
             let Some(pid) = row.get("pid").and_then(Value::as_i64) else {
@@ -3550,7 +3545,7 @@ impl PrecomputeRefresher {
 
     pub fn dry_run(&self, now: f64) -> JsonMap {
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.covered = if self.setting_bool("precompute.force_all_homes", false) {
+        state.covered = if self.setting_bool("precompute.force_all_homes") {
             Some(self.coverage())
         } else {
             Some(BTreeMap::new())
@@ -3615,7 +3610,7 @@ impl PrecomputeRefresher {
             join_or_none("precompute.seats"),
             join_or_none("precompute.proxy_seats"),
             join_or_none("precompute.exclude_seats"),
-            if self.setting_bool("precompute.force_all_homes", false) {
+            if self.setting_bool("precompute.force_all_homes") {
                 "on"
             } else {
                 "off"
@@ -3749,7 +3744,7 @@ impl PrecomputeRefresher {
             ParsedCmd::Status { as_json } => {
                 let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 state.stamps.clear();
-                state.covered = if self.setting_bool("precompute.force_all_homes", false) {
+                state.covered = if self.setting_bool("precompute.force_all_homes") {
                     Some(self.coverage())
                 } else {
                     Some(BTreeMap::new())
@@ -3936,14 +3931,14 @@ pub fn is_write_call(args: &[String]) -> bool {
     )
 }
 
-fn read_words(setting: &SettingsFn, key: &str, default: &[&str]) -> Vec<String> {
+fn read_words(setting: &SettingsFn, key: &str) -> Vec<String> {
     let raw: Vec<String> = match setting(key) {
         Some(Value::Array(items)) => items
             .into_iter()
             .filter_map(|v| v.as_str().map(String::from))
             .collect(),
         Some(Value::String(s)) => s.split_whitespace().map(String::from).collect(),
-        _ => default.iter().map(|s| (*s).to_string()).collect(),
+        _ => fleetd_infra::settings_read::fleet_default_words(key),
     };
     raw.into_iter().filter(|w| !w.is_empty() && w != "none").collect()
 }
@@ -4217,7 +4212,7 @@ impl Detector {
             return (None, None);
         }
         let home = realpath_lossy(Path::new(dir));
-        let force = read_words(&self.setting, "precompute.force_flags", &["tengu_sepia_moth"]);
+        let force = read_words(&self.setting, "precompute.force_flags");
         let (features, mut launch_env) = self.homes.flags_and_compact_env(&home);
         if !all_true(features.as_deref(), &force) {
             return (
@@ -4270,7 +4265,7 @@ impl Detector {
         let budget = {
             let raw = (self.setting)("bones.latch.tail_bytes")
                 .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
-                .unwrap_or(DEFAULT_TAIL_BYTES as i64);
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_i64("bones.latch.tail_bytes"));
             (raw.max(0) as usize).clamp(MIN_TAIL_BYTES, MAX_TAIL_BYTES)
         };
         let kept = outcomes.read(&path, budget); // the newest `window` auto compactions, oldest first

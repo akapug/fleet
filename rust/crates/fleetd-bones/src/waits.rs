@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-const MIN_S: f64 = 600.0;
 const GATE_HOURS: f64 = 24.0;
 
 pub type Lands = Box<dyn Fn(f64) -> Result<Vec<Value>, String> + Send>;
@@ -50,7 +49,9 @@ impl Body for View {
         let now = secs(SystemTime::now());
         let hours = flag_str(args, "--hours").and_then(|s| s.parse().ok()).unwrap_or(GATE_HOURS);
         let seat = flag_str(args, "--seat").filter(|s| !s.is_empty());
-        let floor = (self.setting)("bones.waits.min_s").as_f64().unwrap_or(MIN_S);
+        let floor = (self.setting)("bones.waits.min_s")
+            .as_f64()
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.waits.min_s"));
         let max_bytes = self.live.now().ledger_read_max_bytes;
         let mut why = BTreeMap::new();
         let lands = read((self.lands)(now), "land", &mut why);

@@ -2,7 +2,8 @@
 //!   lands on the lead naming the pain, the seats, and whether an owned row already exists; it clears when one does
 //!   or fewer seats name it;
 //!   (2b) when any seat rates `mood.obligation_low_rating` (3) or under, or says an unhappy word, `mood-low/<seat>`,
-//!   owned by the keeper of agents (`fleet expert who agents`), else its lead; only the seat's own better rating
+//!   owned by the keeper of the trouble's area in the seat's project, else the keeper of agents
+//!   (`fleet expert who agents`), else its lead; only the seat's own better rating
 //!   ends it, and after 30 minutes with no row answering it the lead is told;
 //!   (3)  when the cure for a named pain is in the live release, the seats that named it are asked once to check in again.
 
@@ -26,6 +27,18 @@ pub const PREFIX_LOW: &str = "mood-low/";
 pub const PREFIX_BLOCKER: &str = "mood-blocker/";
 pub const PREFIX_ASK: &str = "mood-ask/";
 pub const REMEDY: &str = "mood-wake";
+
+pub type CommentRow = Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+
+pub type CloseMoodAsk = Arc<dyn Fn(&str, &str, &str) -> Result<(), String> + Send + Sync>;
+
+/// Optional write/close doors for `moodsub` bound by `fleetd-front` (`landtasks::comment_row`,
+/// `landtell::mood_ask_close`).
+#[derive(Clone, Default)]
+pub struct MoodDoors {
+    pub comment_row: Option<CommentRow>,
+    pub close_mood_ask: Option<CloseMoodAsk>,
+}
 const HELPER_WAIT_S: u64 = 1800;
 /// A rating at or under this is unhappy when `mood.obligation_low_rating` is not set.
 const LOW_RATING: f64 = 3.0;
@@ -53,7 +66,7 @@ impl Measured {
     }
 }
 
-pub const LEVELS: [(i64, &str); 5] = [(5, "happy"), (4, "content"), (3, "so-so"), (2, "unhappy"), (1, "very unhappy")];
+pub const LEVELS: [(i64, &str); 5] = crate::mood::LEVEL_PAIRS;
 
 
 fn word_ok(w: &str) -> bool {
@@ -550,6 +563,33 @@ pub fn extract_pains(r: &Report, known: &[String]) -> Vec<String> {
     slugs.into_iter().collect()
 }
 
+/// One ask a trouble's words offer [`Shared::trouble_keeper`], trimmed of the punctuation a check-in wraps it in;
+/// skipped when empty, an URL, or already asked.
+fn push_trouble_ask(asks: &mut Vec<String>, ask: &str) {
+    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
+    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
+        asks.push(ask.to_owned());
+    }
+}
+
+fn trouble_asks(blocker: Option<&str>, why: Option<&str>, pains: &[String]) -> Vec<String> {
+    let text = [blocker, why].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    let mut asks = Vec::new();
+    for pain in pains {
+        push_trouble_ask(&mut asks, pain);
+    }
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')));
+        if token.contains('/') {
+            push_trouble_ask(&mut asks, token);
+        }
+    }
+    for word in crate::realms::words(&text) {
+        push_trouble_ask(&mut asks, &word);
+    }
+    asks
+}
+
 
 #[derive(Clone, Debug)]
 pub struct Low {
@@ -566,7 +606,8 @@ pub struct LiveRow {
     pub seat: String,
     pub checkin_at: Option<f64>,
     pub word: Option<String>,
-    pub measured_at: f64,
+    /// `None`: no current measured reading, and `state` is the words saying so.
+    pub measured_at: Option<f64>,
     pub state: String,
     pub working: bool,
     pub stale: bool,
@@ -598,6 +639,8 @@ pub struct MoodState {
     pub asked: BTreeMap<String, Vec<f64>>,
     pub counts: BTreeMap<i64, i64>,
     pub pain_seats: BTreeMap<String, Vec<String>>,
+    /// When each `(slug, seat)` of `pain_seats` last named its pain: the check-in that carries the word.
+    pub pain_named: BTreeMap<(String, String), f64>,
     pub low_ratings: Vec<Low>,
     pub flagged: Vec<Flagged>,
     pub ask_stale: Vec<AskStale>,
@@ -614,6 +657,18 @@ fn held_aside(global: &Path, seat: &str, now: f64) -> bool {
         return true;
     }
     matches!(crate::record::archive_live(global, seat), Ok((Some(_), None)))
+}
+
+fn rest_at(global: &Path, seat: &str) -> Option<f64> {
+    use crate::wake::{read::rest_record, Reader};
+    match rest_record(global, seat) {
+        Reader::Read(r) => Some(r.at),
+        _ => None,
+    }
+}
+
+fn owes_nobody(rating: Option<i64>, pains: &[String]) -> bool {
+    pains.is_empty() && rating.is_some_and(|r| r >= 4)
 }
 
 /// A measurement can refresh the mood level, never the words that opened a blocker.
@@ -640,6 +695,32 @@ impl Verdict {
 fn verdict_of(r: &Report, unhappy: &BTreeSet<String>) -> Option<Verdict> {
     (r.rating.is_some() || unhappy.contains(&r.word))
         .then(|| Verdict { word: r.word.clone(), rating: r.rating, blocker: r.blocker.clone(), why: r.why.clone(), at: r.at })
+}
+
+fn first_low_at(history: &HistoryMap, seat: &str, latest: &Verdict, low_bar: i64, unhappy: &BTreeSet<String>) -> f64 {
+    let from = format!("{RATED}{}{RATED}", seat.to_lowercase());
+    let mut entries: Vec<(&Value, f64)> = history.range(from.clone()..)
+        .take_while(|(k, _)| k.starts_with(&from))
+        .map(|(_, (row, at))| (row, *at))
+        .collect();
+    let mut first = latest.at;
+    for (row, at) in entries.drain(..).rev() {
+        if at > latest.at + 2.0 {
+            continue;
+        }
+        let rating = row.get("rating").and_then(Value::as_i64);
+        let word = row.get("word").and_then(Value::as_str).unwrap_or("");
+        if rating.is_none() && !unhappy.contains(word) {
+            continue;
+        }
+        let is_low = rating.map_or_else(|| unhappy.contains(word), |r| r <= low_bar);
+        if is_low {
+            first = first.min(at);
+        } else {
+            break;
+        }
+    }
+    first
 }
 
 /// The seat's last rated check-in in the history.
@@ -736,23 +817,25 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
         let Some(r) = report else { continue };
         let pains = extract_pains(&r, &known);
         let blocked = r.blocker.is_some() || !pains.is_empty();
-        let low = verdict_of(&r, &unhappy).or_else(|| last_rated(&history, seat)).filter(|v| v.low(low_bar, &unhappy));
-        if stale && !blocked && low.is_none() {
-            continue;
-        }
-        if (blocked || low.is_some()) && !blocker_current(global, s, seat, r.at, now, fresh_s) {
+        let blocked_now = blocked && blocker_current(global, s, seat, r.at, now, fresh_s);
+        let low = verdict_of(&r, &unhappy)
+            .or_else(|| last_rated(&history, seat))
+            .filter(|v| v.low(low_bar, &unhappy) && !held_aside(global, seat, now));
+        if stale && !blocked_now && low.is_none() {
             continue;
         }
         if !stale {
             for slug in &pains {
                 st.pain_seats.entry(slug.clone()).or_default().push(seat.clone());
+                st.pain_named.insert((slug.clone(), seat.clone()), r.at);
             }
         }
         if let Some(v) = low {
             let pains = extract_pains(&v.report(), &known);
-            st.low_ratings.push(Low { seat: seat.clone(), at: v.at, rating: v.rating.unwrap_or(2), blocker: v.blocker, why: v.why, pains });
+            let since = first_low_at(&history, seat, &v, low_bar, &unhappy);
+            st.low_ratings.push(Low { seat: seat.clone(), at: since, rating: v.rating.unwrap_or(2), blocker: v.blocker, why: v.why, pains });
         }
-        if blocked {
+        if blocked_now {
             st.flagged.push(Flagged { seat: seat.clone(), at: r.at, rating: r.rating, blocker: r.blocker.clone(),
                                       why: r.why.clone(), pains });
         }
@@ -761,20 +844,36 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     st.top_pain = ranked.first().map(|(k, n)| ((*k).clone(), *n));
     st.stale_s = num(s, "mood.checkin_stale_s", 43_200.0);
-    let measured_names: BTreeSet<String> = listed.iter().filter_map(|n| n.strip_suffix(MEASURED)).map(str::to_owned).collect();
-    for seat in measured_names {
-        if is_test(&seat) || !crate::record::record_exists(seats_root, &seat) {
+    let measured_names = listed.iter().filter_map(|n| n.strip_suffix(MEASURED));
+    let names: BTreeSet<String> = measured_names.chain(seats.iter().map(String::as_str)).map(str::to_owned).collect();
+    let rests = crate::lifecycle::rest_dir(global);
+    let guest_words = s(crate::duty::GUEST_SESSIONS_KEY);
+    for seat in names {
+        if !crate::record::record_exists(seats_root, &seat) {
             continue;
         }
         let meas = cache.raw_measured(&mdir, &listed_set, &seat, &mut pass_measured)
-            .and_then(|m| levels.get(&m.state).map(|&mlvl| (m, mlvl)));
-        let Some((meas, _)) = meas.filter(|(m, _)| now - m.at <= st.stale_s) else { continue };
+            .filter(|m| levels.contains_key(&m.state) && now - m.at <= st.stale_s);
         let own_report = cache.own_report(&mdir, &listed_set, &seat, &mut pass_json);
         let entry = combine_latest(own_report, &seat, &history);
         let checkin_at = real_checkin_at(entry.as_ref(), &seat, &history);
-        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at: meas.at, state: meas.state.clone(),
-                               working: measured_working_reading(s, meas.cause.as_deref(), meas.at, now),
-                               stale: checkin_at.is_none_or(|c| now - c > st.stale_s), checkin_at });
+        let stale = checkin_at.is_none_or(|c| now - c > st.stale_s);
+        if meas.is_none() && stale {
+            continue;
+        }
+        let record = crate::record::record_read(seats_root, &seat).ok().flatten().unwrap_or_default();
+        let archived = matches!(crate::record::archive_live(global, &seat), Ok((Some(_), None)));
+        let state = if archived { crate::state::ARCHIVED } else { "" };
+        if crate::record::is_test_seat(&record) || crate::home::left(&rests, &seat, &record, state, now) {
+            continue;
+        }
+        let working = meas.as_ref().is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now));
+        let (state, measured_at) = match meas {
+            Some(m) => (m.state, Some(m.at)),
+            None if crate::duty::guest_of(Some(&guest_words), global, &seat).is_some() => ("not measured (another computer)".into(), None),
+            None => ("not measured".into(), None),
+        };
+        st.live.push(LiveRow { seat, word: entry.map(|(r, _)| r.word), measured_at, state, working, stale, checkin_at });
     }
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
         .unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.seat.cmp(&b.seat)));
@@ -788,12 +887,18 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
         }
     }
     let ask_bar = num(s, "mood.obligation_unanswered_asks", 2.0).max(1.0) as usize;
+    // The working seat's second bar never sits under the ordinary one: a working agent is let out MORE rope, never less.
+    let work_bar = num(s, "mood.obligation_working_unanswered_asks", 3.0).max(ask_bar as f64) as usize;
     let seat_words = words(s, fleetd_infra::seatkeeps::KEY);
     let asked_for_mood = |seat: &str| !fleetd_infra::seatkeeps::drops(seat_words.iter().map(String::as_str), seat, "mood");
-    for row in st.live.iter().filter(|r| r.stale && !r.working && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
+    for row in st.live.iter().filter(|r| r.stale && asked_for_mood(&r.seat) && !held_aside(global, &r.seat, now)) {
         let asks = cache.asked_times(&mdir, Some(&listed_set), &row.seat);
-        let unanswered = asks.iter().filter(|a| row.checkin_at.is_none_or(|c| **a > c)).count();
-        if unanswered >= ask_bar {
+        let bound = rest_at(global, &row.seat);
+        let unanswered = asks.iter()
+            .filter(|a| row.checkin_at.is_none_or(|c| **a > c) && bound.is_none_or(|r| **a > r))
+            .count();
+        let bar = if row.working { work_bar } else { ask_bar };
+        if unanswered >= bar {
             st.ask_stale.push(AskStale { seat: row.seat.clone(), unanswered, occasion: row.checkin_at.unwrap_or(0.0) });
         }
     }
@@ -827,8 +932,12 @@ pub fn lines(st: &MoodState, now: f64) -> Vec<String> {
     out.push(format!("  check-ins: {stale} of {} live seats stale (older than {}, mood.checkin_stale_s)", st.live.len(), ago(st.stale_s)));
     let age = |at: Option<f64>| at.map_or_else(|| "never".into(), |a| format!("{} ago", ago(now - a)));
     for r in &st.live {
-        out.push(format!("    {:<36} check-in {:<8} {:<12} measured {} {}{}", r.seat, age(r.checkin_at), r.word.as_deref().unwrap_or("-"),
-                         r.state, age(Some(r.measured_at)), if r.stale { "  STALE" } else { "" }));
+        let measured = match r.measured_at {
+            Some(at) => format!("measured {} {}", r.state, age(Some(at))),
+            None => r.state.clone(),
+        };
+        out.push(format!("    {:<36} check-in {:<8} {:<12} {measured}{}", r.seat, age(r.checkin_at), r.word.as_deref().unwrap_or("-"),
+                         if r.stale { "  STALE" } else { "" }));
     }
     out
 }
@@ -968,35 +1077,112 @@ fn live_release(global: &Path, s: &Setting) -> Option<(String, f64)> {
     Some((commit, rel_at))
 }
 
-fn cured_in_live_release(rows: &Union, slug: &str, rel_commit: &str, rel_at: f64) -> Option<(String, f64)> {
+/// Whether `r` names `pain:<slug>`: a pain ref, or the slug as a word of its title (`hang` is not in `change`).
+fn names_pain(r: &Map<String, Value>, slug: &str) -> bool {
+    if has_ref(r, &format!("friction-cause:pain|{slug}")) || has_ref(r, &format!("mood:{slug}")) {
+        return true;
+    }
+    let title = r.get("title").and_then(Value::as_str).unwrap_or("").to_lowercase();
+    !slug.is_empty() && title.match_indices(slug).any(|(at, _)| {
+        !title[..at].ends_with(|c: char| c.is_alphanumeric()) && !title[at + slug.len()..].starts_with(|c: char| c.is_alphanumeric())
+    })
+}
+
+/// The commits `(checkout, sha)` that cure `pain:<slug>`: of each row naming it that a commit closed, newest close first.
+/// A duplicate, fold, withdrawal or abandon is no cure. None at all while a row naming the pain, or the row a duplicate
+/// of one was folded into, is still open.
+fn pain_cures(rows: &Union, slug: &str) -> Vec<(String, String)> {
     #[cfg(test)]
     CURED_SCAN_CALLS.with(|c| c.set(c.get() + 1));
-    let fc_ref = format!("friction-cause:pain|{slug}");
-    let mood_ref = format!("mood:{slug}");
-    let seat_pain = format!("seat pain: {slug}");
-    let pain_tag = format!("pain:{slug}");
-    for r in rows.values() {
-        let state = r.get("state").or_else(|| r.get("status")).and_then(Value::as_str).unwrap_or("");
-        if !CLOSED.contains(&state) {
+    let text = |v: Option<&Value>, k: &str| v.and_then(|v| v.get(k)).and_then(Value::as_str).unwrap_or("").to_owned();
+    let state = |r: &Map<String, Value>| r.get("state").or_else(|| r.get("status")).and_then(Value::as_str).unwrap_or("").to_owned();
+    let open = |r: &Map<String, Value>| !CLOSED.contains(&state(r).as_str());
+    let mut cures: Vec<(f64, String, String)> = Vec::new();
+    for r in rows.values().filter(|r| names_pain(r, slug)) {
+        let why = text(r.get("closed"), "why");
+        let folded_into = why.strip_prefix("duplicate-of ").and_then(|w| w.split_whitespace().next());
+        if open(r) || folded_into.and_then(|id| rows.get(id)).is_some_and(|t| open(t)) {
+            return Vec::new();
+        }
+        if !matches!(state(r).as_str(), "done" | "closed")
+            || ["duplicate-of ", "folded", "owner-withdrawn "].iter().any(|p| why.starts_with(p))
+        {
             continue;
         }
-        let closed_at = r.get("closed")
-            .and_then(Value::as_object)
-            .and_then(|c| c.get("at"))
-            .filter(|v| v.is_number())
-            .and_then(Value::as_f64)
-            .filter(|t| t.is_finite());
-        if !closed_at.is_some_and(|at| at <= rel_at) {
-            continue;
-        }
-        let matches = has_ref(r, &fc_ref)
-            || has_ref(r, &mood_ref)
-            || title_matches_pain(r, &seat_pain, &pain_tag, slug);
-        if matches {
-            return Some((rel_commit.to_owned(), rel_at));
+        let proof = r.get("closed_commit").or_else(|| r.get("observed").and_then(|o| o.get("commit")));
+        let sha = text(proof, "sha");
+        if crate::record::is_release_commit(&sha) {
+            let at = r.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
+            cures.push((at, text(proof, "repo"), sha));
         }
     }
-    None
+    cures.sort_by(|a, b| b.0.total_cmp(&a.0));
+    cures.into_iter().map(|(_, repo, sha)| (repo, sha)).collect()
+}
+
+/// Whether `release` holds `sha` in checkout `repo` (cached: git is asked once per commit and release).
+fn release_holds(repo: &str, sha: &str, release: &str) -> Result<bool, String> {
+    if sha == release {
+        return Ok(true);
+    }
+    fleetd_infra::revlist_cache::is_ancestor(Path::new(repo), sha, release, || {
+        let ran = crate::experts::git(repo, &["merge-base", "--is-ancestor", sha, release]);
+        match ran.as_ref().and_then(|r| r.code()) {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(ran.map_or_else(|| "git did not answer".to_owned(), |r| r.err_text().trim().to_owned())),
+        }
+    })
+}
+
+/// The release that was live when an agent spoke at `at`: the newest other release laid down by then, else the oldest kept.
+fn release_before<'a>(releases: &'a [(f64, String)], live: &str, at: f64) -> Option<&'a str> {
+    let others = || releases.iter().filter(|(_, sha)| sha != live);
+    others().filter(|(t, _)| *t <= at).max_by(|a, b| a.0.total_cmp(&b.0))
+        .or_else(|| others().min_by(|a, b| a.0.total_cmp(&b.0)))
+        .map(|(_, sha)| sha.as_str())
+}
+
+/// Whether a `release_holds` error means `repo` is an existing checkout that simply does not know the object
+/// (another project's repo without fleet's release commit), not a missing dir, non-git dir, timeout, or spawn failure.
+fn is_unknown_git_object(repo: &str, err: &str) -> bool {
+    if !Path::new(repo).is_dir() {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not a valid object name")
+        || lower.contains("not a valid commit")
+        || lower.contains("bad object")
+}
+
+/// The estate's kept releases, each with the time its folder was laid down.
+fn kept_releases(global: &Path, s: &Setting) -> Result<Vec<(f64, String)>, String> {
+    let Some(root) = estate_root(global, s) else {
+        return Ok(Vec::new());
+    };
+    let dir = root.join("releases");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    };
+    let mut releases = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let Some(sha) = entry.file_name().into_string().ok().filter(|n| crate::record::is_release_commit(n)) else {
+            continue;
+        };
+        let at = match entry.metadata().and_then(|m| m.modified()) {
+            Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => d.as_secs_f64(),
+                Err(_) => continue,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("{}: {e}", entry.path().display())),
+        };
+        releases.push((at, sha));
+    }
+    Ok(releases)
 }
 
 fn phrase(shared: &Shared, seat: Option<&str>, now: f64) -> Option<String> {
@@ -1052,7 +1238,7 @@ struct OwnedCache {
     union: std::sync::Weak<BTreeMap<String, Arc<Map<String, Value>>>>,
     entries: BTreeMap<(Owned, String), Option<(String, String)>>,
     cured_release: Option<(String, u64)>,
-    cured_entries: BTreeMap<String, bool>,
+    cured_entries: BTreeMap<String, Vec<(String, String)>>,
 }
 
 impl OwnedCache {
@@ -1084,27 +1270,19 @@ impl OwnedCache {
         res
     }
 
-    fn lookup_cured(
-        &mut self,
-        rows: &Union,
-        slug: &str,
-        rel_commit: &str,
-        rel_at: f64,
-        compute: impl FnOnce() -> Option<(String, f64)>,
-    ) -> Option<(String, f64)> {
+    fn cures(&mut self, rows: &Union, slug: &str, release: (&str, f64)) -> Vec<(String, String)> {
         self.ensure_union(rows);
-        let rel_bits = if rel_at == 0.0 { 0.0_f64.to_bits() } else { rel_at.to_bits() };
-        let rel_key = (rel_commit.to_owned(), rel_bits);
-        if self.cured_release.as_ref() != Some(&rel_key) {
+        let release = (release.0.to_owned(), release.1.to_bits());
+        if self.cured_release.as_ref() != Some(&release) {
             self.cured_entries.clear();
-            self.cured_release = Some(rel_key);
+            self.cured_release = Some(release);
         }
-        if let Some(&is_cured) = self.cured_entries.get(slug) {
-            return is_cured.then(|| (rel_commit.to_owned(), rel_at));
+        if let Some(hit) = self.cured_entries.get(slug) {
+            return hit.clone();
         }
-        let res = compute();
+        let res = pain_cures(rows, slug);
         if self.cured_entries.len() < OWNED_CACHE_CAP {
-            self.cured_entries.insert(slug.to_owned(), res.is_some());
+            self.cured_entries.insert(slug.to_owned(), res.clone());
         }
         res
     }
@@ -1115,6 +1293,7 @@ struct Shared {
     state_root: PathBuf,
     chat_dir: Option<PathBuf>,
     seams: Seams,
+    doors: MoodDoors,
     state: Mutex<MoodState>,
     cache: Mutex<MoodCache>,
     owned_cache: Mutex<OwnedCache>,
@@ -1292,13 +1471,14 @@ fn is_selfcheck(text: &str) -> bool {
 
 impl Shared {
     /// The shared state `mount` and the sub tests build alike: every cache cold, the routes lock free.
-    fn new(global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams) -> Shared {
+    fn new(global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams, doors: MoodDoors) -> Shared {
         Shared {
             global: global.to_path_buf(),
             state_root: state_root.to_path_buf(),
             chat_dir: chat_dir.map(Path::to_path_buf),
             selfchecks: Mutex::new(SelfCheckCache::default()),
             seams,
+            doors,
             state: Mutex::new(MoodState::default()),
             cache: Mutex::new(MoodCache::default()),
             owned_cache: Mutex::new(OwnedCache::default()),
@@ -1309,7 +1489,8 @@ impl Shared {
         }
     }
 
-    fn route(&self, kind: &str, name: &str, words: &str, at: f64, to: &Result<String, String>, body: &str) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    fn route(&self, tag: &str, kind: &str, name: &str, words: &str, at: f64, to: &Result<String, String>, body: &str) -> Result<(), String> {
         let (Ok(to), Some(tell)) = (to, &self.seams.tell) else { return Ok(()) };
         let _held = hold(&self.routes);
         let who = if kind == "pain" { format!("pain:{name}") } else { name.to_owned() };
@@ -1318,7 +1499,7 @@ impl Shared {
             return Ok(());
         }
         let ms = (at * 1000.0) as i64;
-        tell(to, &format!("[ACT] @{to} seat mood: {body}"), &format!("mood/{kind}/{name}/{ms}"))?;
+        tell(to, &format!("[{tag}] @{to} seat mood: {body}"), &format!("mood/{kind}/{name}/{ms}"))?;
         rows.insert(who, json!({"words": words, "at_ms": ms, "to": to}));
         write_rows(&self.global, ROUTES, &rows)
     }
@@ -1336,17 +1517,148 @@ impl Shared {
         write_rows(&self.global, ROUTES, &rows)
     }
 
-    /// Drop the routes of what no longer stands, so the same words met again are news.
-    fn forget_routes(&self, st: &MoodState) -> Result<(), String> {
+    fn forget_routes(&self, st: &MoodState, open_rows: Option<&Union>) -> Result<(), String> {
+        let cleared_asks: Vec<String> = {
+            let _held = hold(&self.routes);
+            let rows = read_rows(&self.global, ROUTES);
+            rows.keys()
+                .filter_map(|who| who.strip_prefix(ASK_SENT))
+                .filter(|seat| !st.ask_stale.iter().any(|a| a.seat.eq_ignore_ascii_case(seat)))
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut close_errs = Vec::new();
+        let mut failed_asks = BTreeSet::new();
+        for seat in &cleared_asks {
+            let why = format!("@{seat} mood arrived or seat is no longer ask-stale");
+            if let Err(e) = self.close_ask_reminders(seat, None, &why) {
+                failed_asks.insert(seat.to_lowercase());
+                close_errs.push(format!("{ASK_SENT}{seat}: {e}"));
+            }
+        }
+        let write_res = {
+            let _held = hold(&self.routes);
+            let mut rows = read_rows(&self.global, ROUTES);
+            let before = rows.len();
+            rows.retain(|who, _| {
+                if let Some(slug) = who.strip_prefix("pain:") {
+                    return st.pain_seats.contains_key(slug);
+                }
+                if who.starts_with(ROW_WORDS) {
+                    // What a row was routed with outlives the report: without it an old row would own the seat's next blocker.
+                    return true;
+                }
+                if let Some(rest) = who.strip_prefix(COMMENT_KEY) {
+                    // Keep one-comment-per-cause dedup while the target row is open (or when rows weren't loaded this pass).
+                    return open_rows.is_none_or(|u| {
+                        let id = rest.split_once(':').map_or(rest, |(id, _)| id);
+                        u.get(id).is_some_and(|r| {
+                            let state = r.get("state").or_else(|| r.get("status")).and_then(Value::as_str).unwrap_or("");
+                            !CLOSED.contains(&state)
+                        })
+                    });
+                }
+                if let Some(seat) = who.strip_prefix(ASK_SENT) {
+                    return st.ask_stale.iter().any(|a| a.seat.eq_ignore_ascii_case(seat))
+                        || failed_asks.contains(&seat.to_lowercase());
+                }
+                st.flagged.iter().any(|f| f.seat == *who) || st.low_ratings.iter().any(|l| l.seat == *who)
+            });
+            if rows.len() == before { Ok(()) } else { write_rows(&self.global, ROUTES, &rows) }
+        };
+        if !close_errs.is_empty() {
+            return Err(close_errs.join("; "));
+        }
+        write_res
+    }
+
+    fn comment_cause(&self, row_id: &str, cause_key: &str, text: &str) -> Result<(), String> {
+        let Some(comment) = self.doors.comment_row.as_ref() else { return Ok(()) };
+        let key = format!("{COMMENT_KEY}{row_id}:{cause_key}");
+        {
+            let _held = hold(&self.routes);
+            if read_rows(&self.global, ROUTES).contains_key(&key) {
+                return Ok(());
+            }
+        }
+        comment(row_id, text)?;
         let _held = hold(&self.routes);
         let mut rows = read_rows(&self.global, ROUTES);
-        let before = rows.len();
-        rows.retain(|who, _| match who.strip_prefix("pain:") {
-            Some(slug) => st.pain_seats.contains_key(slug),
-            // What a row was routed with outlives the report: without it an old row would own the seat's next blocker.
-            None => who.starts_with(ROW_WORDS) || st.flagged.iter().any(|f| f.seat == *who) || st.low_ratings.iter().any(|l| l.seat == *who),
-        });
-        if rows.len() == before { Ok(()) } else { write_rows(&self.global, ROUTES, &rows) }
+        rows.insert(key, json!({"row": row_id, "cause": cause_key, "text": text}));
+        write_rows(&self.global, ROUTES, &rows)
+    }
+
+    fn record_ask_recipient(&self, seat: &str, to: &str) -> Result<(), String> {
+        let key = format!("{ASK_SENT}{}", seat.to_lowercase());
+        let _held = hold(&self.routes);
+        let mut rows = read_rows(&self.global, ROUTES);
+        let mut list: Vec<String> = rows
+            .get(&key)
+            .and_then(|v| v.get("to"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        if list.iter().any(|r| r.eq_ignore_ascii_case(to)) {
+            return Ok(());
+        }
+        list.push(to.to_owned());
+        rows.insert(key, json!({"to": list}));
+        write_rows(&self.global, ROUTES, &rows)
+    }
+
+    fn close_ask_reminders(&self, seat: &str, extra_recipient: Option<&str>, why: &str) -> Result<(), String> {
+        let Some(closer) = self.doors.close_mood_ask.as_ref() else { return Ok(()) };
+        let key = format!("{ASK_SENT}{}", seat.to_lowercase());
+        let mut recipients: Vec<String> = {
+            let _held = hold(&self.routes);
+            read_rows(&self.global, ROUTES)
+                .get(&key)
+                .and_then(|v| v.get("to"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        };
+        if let Some(extra) = extra_recipient.filter(|s| !s.is_empty() && *s != "unowned") {
+            if !recipients.iter().any(|r| r.eq_ignore_ascii_case(extra)) {
+                recipients.push(extra.to_owned());
+            }
+        }
+        if recipients.is_empty() {
+            return Ok(());
+        }
+        let mut closed = Vec::new();
+        let mut failed = Vec::new();
+        for recipient in &recipients {
+            match closer(recipient, seat, why) {
+                Ok(()) => closed.push(recipient.clone()),
+                Err(e) => failed.push(format!("@{recipient}: {e}")),
+            }
+        }
+        if !closed.is_empty() {
+            let _held = hold(&self.routes);
+            let mut rows = read_rows(&self.global, ROUTES);
+            if let Some(remaining) = rows.get(&key).and_then(|v| v.get("to")).and_then(Value::as_array) {
+                let left: Vec<String> = remaining
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|r| !closed.iter().any(|c| c.eq_ignore_ascii_case(r)))
+                    .map(str::to_owned)
+                    .collect();
+                if left.is_empty() {
+                    rows.remove(&key);
+                } else {
+                    rows.insert(key, json!({"to": left}));
+                }
+                let _ = write_rows(&self.global, ROUTES, &rows);
+            }
+        }
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
 
     /// Who hears a seat's report: the owner of the row that already has it when that owner is another seat with a record
@@ -1377,9 +1689,9 @@ impl Shared {
         let Some(words) = blocker else { return Some(first) };
         let _held = hold(&self.routes);
         let mut kept = read_rows(&self.global, ROUTES);
+        let pains = pains_of(words);
         let other = |id: &str| {
-            kept.get(&format!("{ROW_WORDS}{id}")).or_else(|| kept.get(seat).filter(|r| r["row"] == id))
-                .and_then(|r| r["words"].as_str()).is_some_and(|w| w != words)
+            kept_words(&kept, seat, id).is_some_and(|w| w != words && !pains_of(w).iter().any(|p| pains.contains(p)))
         };
         let found = if other(&first.0) { owned_for_seat_where(rows, seat, |id| !other(id))? } else { first };
         let key = format!("{ROW_WORDS}{}", found.0);
@@ -1435,10 +1747,40 @@ impl Shared {
         None
     }
 
-    fn cured_in_live_release(&self, rows: &Union, slug: &str, rel_commit: &str, rel_at: f64) -> Option<(String, f64)> {
-        hold(&self.owned_cache).lookup_cured(rows, slug, rel_commit, rel_at, || {
-            cured_in_live_release(rows, slug, rel_commit, rel_at)
-        })
+    /// Whom to ask about a cure now, as `(slug, seat, cure sha)`, and what did not read. A seat is asked when a commit
+    /// that closed its pain's row is in the live release and was not in the one live when the seat last named the pain.
+    fn cure_asks(&self, st: &MoodState, rows: &Union, live: &str, live_at: f64) -> (Vec<(String, String, String)>, Vec<String>) {
+        let releases = match kept_releases(&self.global, &self.seams.setting) {
+            Ok(releases) => releases,
+            Err(e) => return (Vec::new(), vec![format!("mood-cure: kept releases did not read, nothing is asked: {e}")]),
+        };
+        let (mut asks, mut unread) = (Vec::new(), Vec::new());
+        for (slug, seats) in &st.pain_seats {
+            let cures = hold(&self.owned_cache).cures(rows, slug, (live, live_at));
+            for seat in seats {
+                let Some(&named) = st.pain_named.get(&(slug.clone(), seat.clone())).filter(|named| **named < live_at) else { continue };
+                let Some(before) = release_before(&releases, live, named) else { continue };
+                for (repo, sha) in &cures {
+                    // A checkout that does not know the live release holds another project's commit: not in it.
+                    match release_holds(repo, sha, live) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(e) if is_unknown_git_object(repo, &e) => continue,
+                        Err(e) => {
+                            unread.push(format!("mood-cure/{slug}: whether {live} held {sha} did not read, nothing is asked: {e}"));
+                            break;
+                        }
+                    }
+                    match release_holds(repo, sha, before) {
+                        Ok(true) => continue,
+                        Ok(false) => asks.push((slug.clone(), seat.clone(), sha.clone())),
+                        Err(e) => unread.push(format!("mood-cure/{slug}: whether {before} held {sha} did not read, nothing is asked: {e}")),
+                    }
+                    break;
+                }
+            }
+        }
+        (asks, unread)
     }
 
     /// The seat's latest check-in report and whether it is stale, with no `read_dir` over unrelated seats: a report
@@ -1478,9 +1820,56 @@ impl Shared {
         }
     }
 
+    fn project_checkout(&self, seat: &str) -> Option<PathBuf> {
+        let record = crate::record::record_read(&self.state_root, seat).ok().flatten()?;
+        let field = |key: &str| record.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        let by_name = |project: &str| crate::duty::project_repo_from_global(&self.global, project).ok().flatten();
+        if let Some(project) = field("project") {
+            if let Some(path) = by_name(&project) { return Some(path); }
+        }
+        if let Some(room) = field("room") {
+            if let Some(key) = crate::duty::project_key_from_global(&self.global, &room).ok().flatten() {
+                if let Some(path) = by_name(&key) { return Some(path); }
+            }
+        }
+        let worktree = field("worktree")?;
+        let fold = &self.seams.setting;
+        let setting = |key: &str| { let v = fold(key); (!v.is_null()).then_some(v) };
+        let realms = crate::realms::Realms { global: &self.global, state_root: &self.state_root,
+            chat_dir: self.chat_dir.as_deref(), setting: &setting, now: fleetd_infra::time::now_epoch() };
+        realms.project_at(Path::new(&worktree)).and_then(|project| by_name(&project))
+    }
+
+    fn trouble_keeper(&self, seat: &str, asks: &[String], now: f64) -> Option<String> {
+        if asks.is_empty() { return None; }
+        let root = self.project_checkout(seat)?;
+        let fold = &self.seams.setting;
+        let setting = |key: &str| { let v = fold(key); (!v.is_null()).then_some(v) };
+        let realms = crate::realms::Realms { global: &self.global, state_root: &self.state_root,
+            chat_dir: self.chat_dir.as_deref(), setting: &setting, now };
+        let ask_refs: Vec<&str> = asks.iter().map(String::as_str).collect();
+        realms.kept(ask_refs.iter().copied(), Some(root.as_path())).ok().map(|(seat, _)| seat)
+            .filter(|keeper| !keeper.eq_ignore_ascii_case(seat))
+    }
+
+    fn pain_keeper(&self, slug: &str, seats: &[String], now: f64) -> Option<String> {
+        let mut checkouts = BTreeSet::new();
+        for seat in seats {
+            checkouts.insert(self.project_checkout(seat)?);
+        }
+        if checkouts.len() != 1 { return None; }
+        let root = checkouts.into_iter().next()?;
+        let fold = &self.seams.setting;
+        let setting = |key: &str| { let v = fold(key); (!v.is_null()).then_some(v) };
+        let realms = crate::realms::Realms { global: &self.global, state_root: &self.state_root,
+            chat_dir: self.chat_dir.as_deref(), setting: &setting, now };
+        realms.kept([slug], Some(root.as_path())).ok().map(|(seat, _)| seat)
+    }
+
     fn seat_is_low(&self, seat: &str, now: f64) -> bool {
-        let unhappy: BTreeSet<String> = words(&self.seams.setting, "mood.unhappy_words").into_iter().collect();
-        let low_bar = num(&self.seams.setting, "mood.obligation_low_rating", LOW_RATING) as i64;
+        let s = &self.seams.setting;
+        let unhappy: BTreeSet<String> = words(s, "mood.unhappy_words").into_iter().collect();
+        let low_bar = num(s, "mood.obligation_low_rating", LOW_RATING) as i64;
         if held_aside(&self.global, seat, now) {
             return false;
         }
@@ -1493,7 +1882,9 @@ impl Shared {
     fn seat_is_flagged(&self, seat: &str, now: f64) -> bool {
         let s = &self.seams.setting;
         self.seat_report_state(seat, now).is_some_and(|(r, _)| {
-            (r.blocker.is_some() || !extract_pains(&r, &words(s, "mood.known_pains")).is_empty())
+            let pains = extract_pains(&r, &words(s, "mood.known_pains"));
+            (r.blocker.is_some() || !pains.is_empty())
+                && !owes_nobody(r.rating, &pains)
                 && blocker_current(&self.global, s, seat, r.at, now, num(s, "mood.fresh_s", 86_400.0))
         })
     }
@@ -1564,9 +1955,11 @@ impl Shared {
         let working = cache
             .raw_measured_direct(&mdir, seat)
             .is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now));
-        if working {
-            return false;
-        }
+        let bar = if working {
+            num(s, "mood.obligation_working_unanswered_asks", 3.0).max(ask_bar as f64) as usize
+        } else {
+            ask_bar
+        };
         let history = cache.checkins(&state_dir);
         let own = cache.own_report_direct(&mdir, seat);
         let entry = combine_latest(own, seat, &history);
@@ -1575,9 +1968,12 @@ impl Shared {
             return false;
         }
         let asks = cache.asked_times(&mdir, None, seat);
-        let unanswered = asks.iter().filter(|a| checkin_at.is_none_or(|c| **a > c)).count();
+        let bound = rest_at(&self.global, seat);
+        let unanswered = asks.iter()
+            .filter(|a| checkin_at.is_none_or(|c| **a > c) && bound.is_none_or(|r| **a > r))
+            .count();
         drop(cache);
-        unanswered >= ask_bar && !self.said_itself(seat, now)
+        unanswered >= bar && !self.said_itself(seat, now)
     }
 
     /// Whether `seat` checked in after the check-in its asks went unanswered since (0: it had none).
@@ -1602,6 +1998,20 @@ impl Shared {
             Ok(None) => "no owned row exists".into(),
             Err(why) => format!("whether an owned row exists is UNKNOWN ({why})"),
         }
+    }
+
+    /// [`Self::owned_info`] for a seat's own report: when its ref row was passed by for another blocker, name that row.
+    fn owned_info_seat(&self, found: &Result<Option<(String, String)>, String>, rows: Option<&Result<Union, String>>, seat: &str) -> String {
+        if let (Ok(None), Some(Ok(rows))) = (found, rows) {
+            if let Some((id, owner)) = self.owned_seat(rows, seat) {
+                let _held = hold(&self.routes);
+                if let Some(words) = kept_words(&read_rows(&self.global, ROUTES), seat, &id) {
+                    let words: String = words.chars().take(80).collect();
+                    return format!("{id} (@{owner}) has an earlier one: {words}; this one has no row");
+                }
+            }
+        }
+        self.owned_info(found.clone())
     }
 
     fn ask_lead(&self, seat: &str, now: f64) -> Option<String> {
@@ -1649,6 +2059,7 @@ struct KeyContext {
     key: String,
     rel: Option<Option<(String, f64)>>,
     rows: Option<Result<Union, String>>,
+    cure_unread: bool,
 }
 
 impl Sub {
@@ -1662,23 +2073,31 @@ impl Sub {
         let pains: Vec<(String, usize)> = st.pain_seats.iter().filter(|(_, v)| v.len() >= n).map(|(k, v)| (k.clone(), v.len())).collect();
         let mut lows: Vec<(String, i64)> = st.low_ratings.iter().map(|l| (l.seat.clone(), l.rating)).collect();
         lows.sort();
-        let mut flagged: Vec<(String, Vec<String>, Option<String>)> = st.flagged.iter()
-            .map(|f| (f.seat.clone(), f.pains.clone(), f.blocker.clone().or_else(|| f.why.clone()))).collect();
+        let mut flagged: Vec<(String, Vec<String>, Option<String>, bool)> = st.flagged.iter()
+            .map(|f| (f.seat.clone(), f.pains.clone(), f.blocker.clone().or_else(|| f.why.clone()), owes_nobody(f.rating, &f.pains))).collect();
         flagged.sort();
         let mut asks: Vec<(String, usize, i64)> = st.ask_stale.iter().map(|a| (a.seat.clone(), a.unanswered, occasion_ms(a.occasion))).collect();
         asks.sort();
         let mut cured: Vec<(String, String)> = Vec::new();
         let mut rel_opt: Option<Option<(String, f64)>> = None;
         let mut rows_opt: Option<Result<Union, String>> = None;
+        let mut cure_unread = false;
         if !st.pain_seats.is_empty() {
             let rel = live_release(&self.shared.global, &self.shared.seams.setting);
             if let Some((rel_commit, rel_at)) = &rel {
                 let rows = self.shared.rows();
-                if let Ok(rows_ref) = &rows {
-                    for slug in st.pain_seats.keys() {
-                        if let Some((commit, _)) = self.shared.cured_in_live_release(rows_ref, slug, rel_commit, *rel_at) {
-                            cured.push((slug.clone(), commit));
+                match &rows {
+                    Ok(rows_ref) => {
+                        let (asks, unread) = self.shared.cure_asks(st, rows_ref, rel_commit, *rel_at);
+                        if !unread.is_empty() {
+                            cure_unread = true;
                         }
+                        for (slug, _, _) in asks {
+                            cured.push((slug, rel_commit.clone()));
+                        }
+                    }
+                    Err(_) => {
+                        cure_unread = true;
                     }
                 }
                 rows_opt = Some(rows);
@@ -1686,10 +2105,12 @@ impl Sub {
             rel_opt = Some(rel);
         }
         cured.sort();
+        cured.dedup();
         KeyContext {
             key: format!("{pains:?}|{lows:?}|{flagged:?}|{asks:?}|{cured:?}|{}", on(&self.shared.seams.setting, "alive.mood")),
             rel: rel_opt,
             rows: rows_opt,
+            cure_unread,
         }
     }
 
@@ -1715,12 +2136,12 @@ impl Sub {
         let fleet = fleet_owner(s);
         let n = num(s, "mood.obligation_seats", 3.0) as usize;
         let mut failed = Vec::new();
-        let keeper = (!st.low_ratings.is_empty())
-            .then(|| self.shared.keeper_of_agents(now))
-            .flatten();
         let low_seats: BTreeSet<&str> = st.low_ratings.iter().map(|l| l.seat.as_str()).collect();
         let has_pains_bar = st.pain_seats.values().any(|v| v.len() >= n);
         let has_flagged = st.flagged.iter().any(|f| !low_seats.contains(f.seat.as_str()));
+        let keeper = (!st.low_ratings.is_empty() || has_flagged || !st.ask_stale.is_empty() || has_pains_bar)
+            .then(|| self.shared.keeper_of_agents(now))
+            .flatten();
         let rel = if !st.pain_seats.is_empty() && self.shared.seams.tell.is_some() {
             prefetched_rel.unwrap_or_else(|| live_release(&self.shared.global, s))
         } else {
@@ -1736,7 +2157,8 @@ impl Sub {
                                   Input::Dir(self.shared.global.join(".state").join("seat-mood"))];
         let deadline = at + Duration::from_secs(86_400);
         // The tell goes to the obligation's owner; an unowned obligation tells nobody and its why says so.
-        if let Err(e) = self.shared.forget_routes(st) {
+        let open_rows = rows.as_ref().and_then(|r| r.as_ref().ok());
+        if let Err(e) = self.shared.forget_routes(st, open_rows) {
             failed.push(format!("{ROUTES}: {e}"));
         }
         let owner_name = |owner: &Result<String, String>| owner.clone().unwrap_or_else(|_| "unowned".into());
@@ -1750,14 +2172,17 @@ impl Sub {
                 Some(Err(e)) => Err(e.clone()),
                 None => Err("no task union is bound here".into()),
             };
-            let info = self.shared.owned_info(found);
+            let info = self.shared.owned_info(found.clone());
+            let target = self.shared.pain_keeper(slug, seats, now)
+                .or_else(|| keeper.clone())
+                .map_or_else(|| fleet.clone(), Ok);
             let mut sorted = seats.clone();
             sorted.sort();
-            let why = format!("pain:{slug} named by {} seats ({}); {info}{}", seats.len(), sorted.join(", "), unowned_why(&fleet));
+            let why = format!("pain:{slug} named by {} seats ({}); {info}{}", seats.len(), sorted.join(", "), unowned_why(&target));
             let (shared, slug_d) = (Arc::clone(&self.shared), slug.clone());
             let ob = Obligation {
-                id: format!("{PREFIX_PAIN}{slug}"), owner: owner_name(&fleet), deadline,
-                remedy: REMEDY.into(), args: json!({"slug": slug, "seats": seats, "lead": fleet.as_ref().ok()}), why: why.clone(),
+                id: format!("{PREFIX_PAIN}{slug}"), owner: owner_name(&target), deadline,
+                remedy: REMEDY.into(), args: json!({"slug": slug, "seats": seats, "lead": target.as_ref().ok()}), why: why.clone(),
                 keep_breached: false, revisable: None, inputs: mood_inputs(),
                 discharge: Box::new(move |t| {
                     let st = shared.refresh(crate::bodies::epoch(t));
@@ -1770,8 +2195,13 @@ impl Sub {
                 }),
             };
             let body = format!("pain:{slug} named by {} seats ({}); {info}. Obligation {PREFIX_PAIN}{slug}", seats.len(), sorted.join(", "));
-            if let Err(e) = self.opener.obligate(ob).and_then(|_| self.shared.route("pain", slug, slug, now, &fleet, &body)) {
+            if let Err(e) = self.opener.obligate(ob).and_then(|_| self.shared.route("ACT", "pain", slug, slug, now, &target, &body)) {
                 failed.push(format!("{PREFIX_PAIN}{slug}: {e}"));
+            } else if let Ok(Some((ref row_id, _))) = found {
+                let text = format!("mood: pain:{slug} named by {} seats ({})", seats.len(), sorted.join(", "));
+                if let Err(e) = self.shared.comment_cause(row_id, &format!("pain:{slug}"), &text) {
+                    failed.push(format!("{PREFIX_PAIN}{slug} comment {row_id}: {e}"));
+                }
             }
         }
         for low in &st.low_ratings {
@@ -1780,28 +2210,47 @@ impl Sub {
                 Some(Err(e)) => Err(e.clone()),
                 None => Err("no task union is bound here".into()),
             };
-            let info = format!("{}{}", self.shared.owned_info(found.clone()), unowned_hint(&found, &low.seat));
+            let info = format!("{}{}", self.shared.owned_info_seat(&found, rows.as_ref(), &low.seat), unowned_hint(&found, &low.seat));
             let reason = low.blocker.clone().or_else(|| low.why.clone()).unwrap_or_else(|| "no reason".into());
-            // The keeper of agents helps first; a keeper is never its own helper, and with none the seat's lead is.
             let lead = self.shared.seat_owner(&low.seat, now);
-            let owner = keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&low.seat)).map_or_else(|| lead.clone(), Ok);
+            let asks = trouble_asks(low.blocker.as_deref(), low.why.as_deref(), &low.pains);
+            let owner = self.shared.trouble_keeper(&low.seat, &asks, now)
+                .or_else(|| keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&low.seat)))
+                .map_or_else(|| lead.clone(), Ok);
             let to = self.shared.hearer(&found, &low.seat, &owner);
             let why = format!("@{} rated {}/5 ({reason}); {info}{}", low.seat, low.rating, unowned_why(&owner));
-            let (shared, seat_d) = (Arc::clone(&self.shared), low.seat.clone());
+            let (shared, seat_d, blocker_d, pains_d) = (Arc::clone(&self.shared), low.seat.clone(), low.blocker.clone(), low.pains.clone());
             let ob = Obligation {
                 id: format!("{PREFIX_LOW}{}", low.seat), owner: owner_name(&owner),
                 deadline: at + Duration::from_secs(HELPER_WAIT_S),
-                remedy: REMEDY.into(), args: json!({"seat": low.seat, "rating": low.rating, "lead": lead.as_ref().ok()}), why,
+                remedy: REMEDY.into(), args: json!({"seat": low.seat, "rating": low.rating, "pains": low.pains, "lead": lead.as_ref().ok()}), why,
                 keep_breached: true, revisable: None, inputs: mood_inputs(),
-                // Only the seat ends it, by a better rating of its own; a row about it is help under way, not the end.
                 discharge: Box::new(move |t| {
-                    Ok((!shared.seat_is_low(&seat_d, crate::bodies::epoch(t)))
-                        .then(|| format!("@{seat_d} rates itself better, or rests or is retired")))
+                    let now = crate::bodies::epoch(t);
+                    if held_aside(&shared.global, &seat_d, now) {
+                        return Ok(Some(format!("@{seat_d} rests or is retired")));
+                    }
+                    if shared.seat_is_low(&seat_d, now) {
+                        return Ok(None);
+                    }
+                    if shared.seams.rows.is_some() {
+                        let rows = shared.rows()?;
+                        if shared.owned_mood(&rows, &seat_d, blocker_d.as_deref(), &pains_d).is_some() {
+                            return Ok(None);
+                        }
+                    }
+                    Ok(Some(format!("@{seat_d} rates itself better and no open cure row remains")))
                 }),
             };
             let body = format!("@{} rated {}/5 ({reason}); {info}. Obligation {PREFIX_LOW}{}", low.seat, low.rating, low.seat);
-            if let Err(e) = self.open_for(ob, &found).and_then(|_| self.shared.route("low", &low.seat, &reason, low.at, &to, &body)) {
+            if let Err(e) = self.open_for(ob, &found).and_then(|_| self.shared.route("ACT", "low", &low.seat, &reason, low.at, &to, &body)) {
                 failed.push(format!("{PREFIX_LOW}{}: {e}", low.seat));
+            } else if let Ok(Some((ref row_id, _))) = found {
+                let cause = cause_key_for(&low.seat, &low.pains);
+                let text = format!("mood: @{} rated {}/5 ({reason})", low.seat, low.rating);
+                if let Err(e) = self.shared.comment_cause(row_id, &cause, &text) {
+                    failed.push(format!("{PREFIX_LOW}{} comment {row_id}: {e}", low.seat));
+                }
             }
         }
         // A fresh check-in carrying a blocker or a pain slug opens an obligation on the lead even under the N-seat
@@ -1814,10 +2263,16 @@ impl Sub {
                 Some(Err(e)) => Err(e.clone()),
                 None => Err("no task union is bound here".into()),
             };
-            let info = format!("{}{}", self.shared.owned_info(owned.clone()), unowned_hint(&owned, &seat_d));
+            let info = format!("{}{}", self.shared.owned_info_seat(&owned, rows.as_ref(), &seat_d), unowned_hint(&owned, &seat_d));
             let reason = f.blocker.clone().or_else(|| f.why.clone()).unwrap_or_else(|| "no reason".into());
-            let pain_txt = if f.pains.is_empty() { String::new() } else { format!("; {}", f.pains.iter().map(|p| format!("pain:{p}")).collect::<Vec<_>>().join(", ")) };
-            let owner = self.shared.seat_owner(&f.seat, now);
+            let said = pains_of(&reason);
+            let unsaid: Vec<String> = f.pains.iter().filter(|p| !said.contains(p)).map(|p| format!("pain:{p}")).collect();
+            let pain_txt = if unsaid.is_empty() { String::new() } else { format!("; {}", unsaid.join(", ")) };
+            let lead = self.shared.seat_owner(&f.seat, now);
+            let asks = trouble_asks(f.blocker.as_deref(), f.why.as_deref(), &f.pains);
+            let owner = self.shared.trouble_keeper(&f.seat, &asks, now)
+                .or_else(|| keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&f.seat)))
+                .map_or_else(|| lead.clone(), Ok);
             let to = self.shared.hearer(&owned, &f.seat, &owner);
             let why = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{}", f.seat, unowned_why(&owner));
             let shared = Arc::clone(&self.shared);
@@ -1838,16 +2293,24 @@ impl Sub {
                         .then(|| format!("@{seat_d}'s check-in no longer carries a blocker or pain")))
                 }),
             };
-            let body = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}. Obligation {PREFIX_BLOCKER}{}", f.seat, f.seat);
-            if let Err(e) = self.open_for(ob, &owned).and_then(|_| self.shared.route("blocker", &f.seat, &reason, f.at, &to, &body)) {
+            let news = owes_nobody(f.rating, &f.pains);
+            let ends = if news { String::new() } else { format!(". Obligation {PREFIX_BLOCKER}{}", f.seat) };
+            let body = format!("@{} check-in carries a blocker or pain ({reason}{pain_txt}); {info}{ends}", f.seat);
+            let opened = if news { Ok(false) } else { self.open_for(ob, &owned) };
+            let tag = if news { "FYI" } else { "ACT" };
+            if let Err(e) = opened.and_then(|_| self.shared.route(tag, "blocker", &f.seat, &reason, f.at, &to, &body)) {
                 failed.push(format!("{PREFIX_BLOCKER}{}: {e}", f.seat));
+            } else if let Ok(Some((ref row_id, _))) = owned {
+                let cause = cause_key_for(&f.seat, &f.pains);
+                let text = format!("mood: @{} blocker ({reason}{pain_txt})", f.seat);
+                if let Err(e) = self.shared.comment_cause(row_id, &cause, &text) {
+                    failed.push(format!("{PREFIX_BLOCKER}{} comment {row_id}: {e}", f.seat));
+                }
             }
         }
         let ask_stale: Vec<&AskStale> = st.ask_stale.iter().filter(|a| !self.shared.cannot_answer(&a.seat, now)
             && !self.shared.said_itself(&a.seat, now) && !self.shared.checked_in_since(&a.seat, a.occasion)).collect();
-        // A reminder about moods is the keeper of agents' to act on, never another project's lead's.
-        let ask_keeper = (!ask_stale.is_empty()).then(|| self.shared.keeper_of_agents(now)).flatten();
-        let hears_ask = |seat: &str| ask_keeper.clone().filter(|k| !k.eq_ignore_ascii_case(seat));
+        let hears_ask = |seat: &str| keeper.clone().filter(|k| !k.eq_ignore_ascii_case(seat));
         for a in &ask_stale {
             let seat_d = a.seat.clone();
             let owner = hears_ask(&a.seat).map_or_else(|| self.shared.seat_owner(&a.seat, now), Ok);
@@ -1855,20 +2318,27 @@ impl Sub {
             let shared = Arc::clone(&self.shared);
             let occasion = occasion_ms(a.occasion);
             let ob_id = format!("{PREFIX_ASK}{}/{}", a.seat, occasion);
+            let lead_d = owner.as_ref().ok().cloned();
             let ob = Obligation {
                 id: ob_id.clone(), owner: owner_name(&owner), deadline,
                 remedy: REMEDY.into(), args: json!({"seat": a.seat, "unanswered": a.unanswered, "occasion": occasion, "lead": owner.as_ref().ok()}), why: why.clone(),
                 keep_breached: false, revisable: None, inputs: vec![Input::Job(PROJECTION.into())],
                 discharge: Box::new(move |t| {
-                    Ok((!shared.seat_is_ask_stale(&seat_d, crate::bodies::epoch(t)))
-                        .then(|| format!("@{seat_d} answered its asks, its check-in is fresh, or it rests or is stopped")))
+                    if shared.seat_is_ask_stale(&seat_d, crate::bodies::epoch(t)) {
+                        return Ok(None);
+                    }
+                    let done = format!("@{seat_d} answered its asks, its check-in is fresh, or it rests or is stopped");
+                    shared.close_ask_reminders(&seat_d, lead_d.as_deref(), &done)?;
+                    Ok(Some(done))
                 }),
             };
             match self.opener.obligate(ob) {
                 // One obligation per seat per spell; a later spell is a later occasion and reaches the lead the same
                 // way, while the day-keyed ask row below still pages once a day for as long as it stands.
                 Ok(true) => if let (Ok(lead), Some(tell)) = (&owner, &self.shared.seams.tell) {
-                    let _ = tell(lead, &format!("[ACT] @{lead} seat mood: {why}. Obligation {ob_id}"), &format!("mood/ask/{}/{}", a.seat, occasion));
+                    if tell(lead, &format!("[ACT] @{lead} seat mood: {why}. Obligation {ob_id}"), &format!("mood/ask/{}/{}", a.seat, occasion)).is_ok() {
+                        let _ = self.shared.record_ask_recipient(&a.seat, lead);
+                    }
                 },
                 Ok(false) => {}
                 Err(e) => failed.push(format!("{ob_id}: {e}")),
@@ -1892,6 +2362,7 @@ impl Sub {
                                a.seat, a.unanswered);
             let key = format!("mood/askrow/{}/{}", a.seat.to_lowercase(), day);
             if tell(&seat_lead, &format!("[ACT] @{seat_lead} seat mood: {text}"), &key).is_ok() {
+                let _ = self.shared.record_ask_recipient(&a.seat, &seat_lead);
                 askrows.insert(a.seat.clone(), Value::String(day.clone()));
                 askrows_dirty = true;
             }
@@ -1901,27 +2372,22 @@ impl Sub {
                 failed.push(e);
             }
         }
-        if let (Some((rel_commit, rel_at)), Some(Ok(rows)), Some(tell)) = (
-            rel,
-            rows.as_ref(),
-            &self.shared.seams.tell,
-        ) {
+        if let (Some((rel_commit, rel_at)), Some(rows), Some(tell)) = (rel, rows.as_ref(), &self.shared.seams.tell) {
             let tpl_raw = text(s, "mood.recheck_message");
             let tpl = if tpl_raw.is_empty() { DEFAULT_RECHECK_MESSAGE } else { tpl_raw.as_str() };
-            for (slug, seats) in &st.pain_seats {
-                let Some((commit, _)) = self.shared.cured_in_live_release(rows, slug, &rel_commit, rel_at) else { continue };
-                let rel_label: String = if commit.is_empty() {
-                    "current".to_owned()
-                } else {
-                    commit.chars().take(10).collect()
-                };
-                let msg = tpl.replace("%(slug)s", slug).replace("%(release)s", &rel_label);
-                for seat in seats {
-                    let dedup = format!("mood-cure/{slug}/{seat}/{rel_label}");
-                    let fresh = hold(&self.shared.asked_cures).insert(dedup.clone());
-                    if fresh && tell(seat, &format!("[ACT] @{seat} {msg}"), &dedup).is_err() {
-                        hold(&self.shared.asked_cures).remove(&dedup);
-                    }
+            let rel_label: String = rel_commit.chars().take(10).collect();
+            let (asks, unread) = match rows {
+                Ok(rows) => self.shared.cure_asks(st, rows, &rel_commit, rel_at),
+                Err(e) => (Vec::new(), vec![format!("mood-cure: the task record did not read, no cure is asked about: {e}")]),
+            };
+            failed.extend(unread);
+            for (slug, seat, sha) in asks {
+                let msg = tpl.replace("%(slug)s", &slug).replace("%(release)s", &rel_label);
+                let cure: String = sha.chars().take(10).collect();
+                let dedup = format!("mood-cure/{slug}/{seat}/{cure}");
+                let fresh = hold(&self.shared.asked_cures).insert(dedup.clone());
+                if fresh && tell(&seat, &format!("[ACT] @{seat} {msg}"), &dedup).is_err() {
+                    hold(&self.shared.asked_cures).remove(&dedup);
                 }
             }
         }
@@ -1932,11 +2398,14 @@ impl Sub {
     fn run_at(&mut self, now: f64, at: std::time::SystemTime) -> Outcome {
         let st = hold(&self.shared.state).clone();
         let ctx = self.key_with_context(&st);
-        if self.last_key.as_deref() == Some(ctx.key.as_str()) {
+        let alive = on(&self.shared.seams.setting, "alive.mood");
+        if (!ctx.cure_unread || !alive || self.shared.seams.tell.is_none())
+            && self.last_key.as_deref() == Some(ctx.key.as_str())
+        {
             return Outcome::Unchanged;
         }
         self.last_key = Some(ctx.key);
-        if !on(&self.shared.seams.setting, "alive.mood") {
+        if !alive {
             return Outcome::Changed;
         }
         let failed = self.fire_with_context(&st, now, at, ctx.rel, ctx.rows);
@@ -1996,6 +2465,16 @@ fn program_of(record: Option<&Map<String, Value>>) -> String {
         (Some("claude-proxy"), Some("local"), _) => "qwen4".into(),
         (Some("vendor-cli"), _, Some(cli)) => cli.into(),
         (Some(_), Some(provider), _) => provider.into(),
+        (Some(_), None, None) => {
+            let model = get("model").unwrap_or("").to_lowercase();
+            if model.starts_with("gemini") { "gemini".into() }
+            else if model.starts_with("grok") { "grok".into() }
+            else if model.starts_with("devin") { "devin".into() }
+            else if model.starts_with("qwen") { "qwen4".into() }
+            else if model.starts_with("claude") { "claude".into() }
+            else if model.starts_with("gpt") || model.starts_with("codex") { "codex".into() }
+            else { "unknown".into() }
+        }
         _ => "unknown".into(),
     }
 }
@@ -2040,17 +2519,29 @@ impl Shared {
         let mut missing: Vec<(String, u64)> = missing.into_iter().collect();
         missing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let keeper = self.keeper_of_agents(now);
+        let rows = (!st.low_ratings.is_empty()).then(|| self.rows().ok()).flatten();
+        let (mut unhelped, mut longest_without_help_s) = (0u64, None::<u64>);
         let unhappy: Vec<Value> = st.low_ratings.iter().map(|l| {
             let lead = self.seat_owner(&l.seat, now).ok();
             let helper = keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&l.seat)).or_else(|| lead.clone());
-            let lead_told_at = (now - l.at >= HELPER_WAIT_S as f64
-                && self.rows().ok().and_then(|r| self.owned_mood(&r, &l.seat, None, &[])).is_none())
+            let owned = rows.as_ref().and_then(|r| self.owned_mood(r, &l.seat, l.blocker.as_deref(), &l.pains));
+            if owned.is_none() {
+                unhelped += 1;
+                let dur = (now - l.at).max(0.0) as u64;
+                longest_without_help_s = Some(longest_without_help_s.map_or(dur, |prev| prev.max(dur)));
+            }
+            let lead_told_at = (now - l.at >= HELPER_WAIT_S as f64 && owned.is_none())
                 .then(|| (l.at + HELPER_WAIT_S as f64).round());
             json!({"seat": l.seat, "rating": l.rating, "reason": l.blocker.clone().or_else(|| l.why.clone()),
-                   "since": l.at.round(), "helper": helper, "lead_told_at": lead_told_at})
+                   "since": l.at.round(), "helper": helper, "row": owned.as_ref().map(|(id, _)| id.as_str()),
+                   "lead_told_at": lead_told_at})
         }).collect();
+        let unhappy_now = unhappy.len() as u64;
         json!({"at": now.round(), "window_s": WINDOW_S, "asked": asked, "answered": answered, "rated": rated, "fives": fives,
                "fives_share": (rated > 0).then(|| (fives as f64 / rated as f64 * 100.0).round() / 100.0),
+               "unhappy_now": unhappy_now,
+               "unhappy_without_help": unhelped,
+               "longest_unhappy_without_help_s": longest_without_help_s,
                "unhappy": unhappy,
                "missing": missing.into_iter().take(5).map(|(cause, count)| json!({"cause": cause, "count": count})).collect::<Vec<_>>(),
                "programs": programs.into_iter().map(|(program, (a, n))| json!({"program": program, "asked": a, "answered": n})).collect::<Vec<_>>()})
@@ -2060,7 +2551,17 @@ impl Shared {
 /// [`Shared::number`] as `fleet q mood` prints it.
 fn number_lines(v: &Value, now: f64) -> Vec<String> {
     let n = |k: &str| v[k].as_u64().unwrap_or(0);
-    let mut out = vec![format!("  last 24 h: asked {}, answered {}; {} of {} ratings were a 5", n("asked"), n("answered"), n("fives"), n("rated"))];
+    let (rated, fives) = (n("rated"), n("fives"));
+    let pct = if rated > 0 { format!(" ({}%)", ((fives as f64 / rated as f64) * 100.0).round() as u64) } else { String::new() };
+    let unhappy_n = v["unhappy_now"].as_u64().unwrap_or_else(|| v["unhappy"].as_array().map_or(0, Vec::len) as u64);
+    let sad = if unhappy_n == 0 {
+        "0 unhappy now".to_owned()
+    } else if let Some(s) = v["longest_unhappy_without_help_s"].as_u64() {
+        format!("{unhappy_n} unhappy now (longest without help {})", ago(s as f64))
+    } else {
+        format!("{unhappy_n} unhappy now (all helped)")
+    };
+    let mut out = vec![format!("  last 24 h: asked {}, answered {}; {fives} of {rated} ratings were a 5{pct}; {sad}", n("asked"), n("answered"))];
     for u in v["unhappy"].as_array().into_iter().flatten() {
         out.push(format!("  unhappy: @{} ({}/5) for {}, helped by @{}: {}", u["seat"].as_str().unwrap_or("?"), u["rating"],
                          ago(now - u["since"].as_f64().unwrap_or(now)), u["helper"].as_str().unwrap_or("nobody"),
@@ -2090,7 +2591,11 @@ fn post(tell: Option<&fleetd_bones::bnw::Tell>, b: &Breach) -> Answer {
 /// `state_root` holds the seat records the per-seat lead resolution reads; `chat_dir` the roster its
 /// stand-in walk reads.
 pub fn mount(bones: &Bones, global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams) -> Result<(), String> {
-    let shared = Arc::new(Shared::new(global, state_root, chat_dir, seams));
+    mount_with_doors(bones, global, state_root, chat_dir, seams, MoodDoors::default())
+}
+
+pub fn mount_with_doors(bones: &Bones, global: &Path, state_root: &Path, chat_dir: Option<&Path>, seams: Seams, doors: MoodDoors) -> Result<(), String> {
+    let shared = Arc::new(Shared::new(global, state_root, chat_dir, seams, doors));
     let mood_shared = Arc::clone(&shared);
     bones.bind_pulse_mood(Arc::new(move |seat, now| phrase(&mood_shared, seat, now)));
     let tell = shared.seams.tell.clone();
@@ -2098,7 +2603,9 @@ pub fn mount(bones: &Bones, global: &Path, state_root: &Path, chat_dir: Option<&
     bones.remedy(REMEDY, true, Box::new(move |b: &Breach| {
         // A low rating a row already answers is being helped: the lead is not told.
         let seat = b.id.starts_with(PREFIX_LOW).then(|| b.args.get("seat").and_then(Value::as_str)).flatten();
-        match seat.and_then(|seat| helped.rows().ok().and_then(|r| helped.owned_mood(&r, seat, None, &[]))) {
+        let pains: Vec<String> = b.args.get("pains").and_then(Value::as_array)
+            .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        match seat.and_then(|seat| helped.rows().ok().and_then(|r| helped.owned_mood(&r, seat, None, &pains))) {
             Some((id, owner)) => Answer::Done(format!("answered by {id} (@{owner})")),
             None => post(tell.as_ref(), b),
         }
@@ -2136,6 +2643,17 @@ const ASKROWS: &str = "mood-askrows.json";
 const ROUTES: &str = "mood-routes.json";
 /// The [`ROUTES`] keys that keep the blocker words a ref row was first routed with.
 const ROW_WORDS: &str = "row:";
+const COMMENT_KEY: &str = "comment:";
+const ASK_SENT: &str = "ask:";
+
+fn cause_key_for(seat: &str, pains: &[String]) -> String {
+    pains.first().map_or_else(|| format!("seat:{}", seat.to_lowercase()), |p| format!("pain:{p}"))
+}
+
+/// The blocker words ref row `id` was first routed with.
+fn kept_words<'a>(kept: &'a Map<String, Value>, seat: &str, id: &str) -> Option<&'a str> {
+    kept.get(&format!("{ROW_WORDS}{id}")).or_else(|| kept.get(seat).filter(|r| r["row"] == id)).and_then(|r| r["words"].as_str())
+}
 
 fn read_rows(global: &Path, name: &str) -> Map<String, Value> {
     read_json(&global.join(".state").join(name))
@@ -2610,7 +3128,7 @@ mod sub_cache_tests {
 
     /// The `Shared` the sub tests fire over: the scratch `global` as state root, no chat dir, the given seams.
     fn test_shared(global: &Path, setting: Setting, tell: fleetd_bones::bnw::Tell, rows: Option<fleetd_bones::bnw::Rows>) -> Arc<Shared> {
-        Arc::new(Shared::new(global, global, None, Seams { setting, relaunch: None, tell: Some(tell), rows, lands: None }))
+        Arc::new(Shared::new(global, global, None, Seams { setting, relaunch: None, tell: Some(tell), rows, lands: None, stood_down: None }, MoodDoors::default()))
     }
 
     /// A tell that records every (to, body, key) it is asked to say.
@@ -2625,15 +3143,28 @@ mod sub_cache_tests {
         (told, tell)
     }
 
+    /// danger: false-green: failed task-union, git, or release-dir reads must surface as Failed/unread, never Unchanged or clean empty
     #[test]
     fn sub_key_and_fire_cache_cured_and_owned_scans_and_invalidate_on_union_or_release_change() {
         let (root, global) = workdir("cache");
         let estate = root.join("estate");
-        let sha1 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let sha2 = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        // Three commits in line: what was live before, the cure, the release after it.
+        let repo = root.join("repo").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let all = [&["-c", "user.name=a", "-c", "user.email=a@example.com"], args].concat();
+            crate::experts::git(&repo, &all).filter(|ran| ran.ok()).unwrap_or_else(|| panic!("git {args:?}")).out_text().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let [sha0, sha1, sha2] = ["before", "cure", "after"].map(|word| {
+            git(&["commit", "-q", "--allow-empty", "-m", word]);
+            git(&["rev-parse", "HEAD"])
+        });
+        let (sha0, sha1, sha2) = (sha0.as_str(), sha1.as_str(), sha2.as_str());
         std::fs::create_dir_all(global.join(".state/seat-mood")).unwrap();
-        std::fs::create_dir_all(estate.join("releases").join(sha1)).unwrap();
-        std::fs::create_dir_all(estate.join("releases").join(sha2)).unwrap();
+        for sha in [sha0, sha1, sha2] {
+            std::fs::create_dir_all(estate.join("releases").join(sha)).unwrap();
+        }
         let live_link = estate.join("live");
         std::os::unix::fs::symlink(estate.join("releases").join(sha1), &live_link).unwrap();
 
@@ -2644,16 +3175,30 @@ mod sub_cache_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
+        for (sha, ago) in [(sha0, 1000.0), (sha1, 5.0), (sha2, 4.0)] {
+            let at = std::time::UNIX_EPOCH + Duration::from_secs_f64(rel_at - ago);
+            std::fs::File::open(estate.join("releases").join(sha)).unwrap().set_modified(at).unwrap();
+        }
+        let named = rel_at - 10.0;
+        let closed_by = {
+            let repo = repo.clone();
+            move |why: &str, sha: Option<&str>| {
+                let mut row = make_row("done", "Fix — PAIN:Slow-Land regression", Some("lead-1"), None);
+                let m = Arc::make_mut(&mut row);
+                m.insert("closed".into(), json!({"at": rel_at - 60.0, "why": why, "by": "lead-1"}));
+                if let Some(sha) = sha {
+                    m.insert("closed_commit".into(), json!({"repo": repo, "sha": sha}));
+                }
+                row
+            }
+        };
 
         // Include non-ASCII titles (em-dash) to verify exact non-ASCII title matching parity.
         let mut map = BTreeMap::new();
-        map.insert(
-            "task/1".to_owned(),
-            make_row("done", "Fix — PAIN:Slow-Land regression", Some("lead-1"), Some(rel_at - 60.0)),
-        );
+        map.insert("task/1".to_owned(), closed_by("cured", Some(sha1)));
         map.insert(
             "task/2".to_owned(),
-            make_row("open", "Investigate — slow-land latency", Some("lead-1"), None),
+            make_row("open", "Investigate — slow-landing latency", Some("lead-1"), None),
         );
         map.insert(
             "task/3".to_owned(),
@@ -2687,6 +3232,7 @@ mod sub_cache_tests {
 
         let mut st = MoodState::default();
         st.pain_seats.insert("slow-land".to_owned(), vec!["seat-alpha".to_owned()]);
+        st.pain_named.insert(("slow-land".to_owned(), "seat-alpha".to_owned()), named);
         st.low_ratings.push(Low {
             seat: "seat-alpha".to_owned(),
             at: rel_at,
@@ -2763,6 +3309,101 @@ mod sub_cache_tests {
             "new live release commit must invalidate cured cache even on the same Arc<Union>"
         );
         assert!(k_new_rel.contains(sha2), "key must reflect new live release commit {sha2}: {k_new_rel}");
+        let _f3 = sub_runner.fire(&st, rel_at + 30.0, instant(rel_at + 30.0));
+        let cure_tells = told.lock().unwrap().iter().filter(|(_, _, k)| k.starts_with("mood-cure/")).count();
+        assert_eq!(cure_tells, 1, "one cure is asked about once, not once per release");
+
+        // What is no cure: a duplicate close, one whose target is still open, an open sibling, a cure live before the naming.
+        let asks = |rows: Vec<(&str, Arc<Map<String, Value>>)>, st: &MoodState| {
+            let union: Union = Arc::new(rows.into_iter().map(|(id, r)| (id.to_owned(), r)).collect());
+            shared.cure_asks(st, &union, sha2, rel_at + 1.0).0.len()
+        };
+        let open = |title: &str| make_row("open", title, Some("lead-1"), None);
+        let cure = || closed_by("cured", Some(sha1));
+        let duplicate = || closed_by("duplicate-of task/9", None);
+        assert_eq!(asks(vec![("task/1", cure())], &st), 1, "control: a commit close that came live since the naming");
+        assert_eq!(asks(vec![("task/4", duplicate())], &st), 0, "a duplicate close is no cure");
+        assert_eq!(asks(vec![("task/1", cure()), ("task/4", duplicate()), ("task/9", open("one shared store"))], &st), 0,
+                   "the row a duplicate was folded into is open");
+        assert_eq!(asks(vec![("task/1", cure()), ("task/5", open("slow-land again"))], &st), 0, "an open sibling");
+        assert_eq!(asks(vec![("task/1", closed_by("cured", Some(sha0)))], &st), 0, "a cure that was live when the seat named it");
+
+        let other_repo = root.join("other-project").to_string_lossy().into_owned();
+        let non_git = root.join("not-a-git-repo").to_string_lossy().into_owned();
+        let deleted = root.join("deleted-worktree").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&other_repo).unwrap();
+        std::fs::create_dir_all(&non_git).unwrap();
+        let ogit = |args: &[&str]| {
+            let all = [&["-c", "user.name=a", "-c", "user.email=a@example.com"], args].concat();
+            crate::experts::git(&other_repo, &all).filter(|r| r.ok()).unwrap().out_text().trim().to_owned()
+        };
+        ogit(&["init", "-q"]);
+        ogit(&["commit", "-q", "--allow-empty", "-m", "other"]);
+        let other_sha = ogit(&["rev-parse", "HEAD"]);
+        let closed_in = |r: &str, sha: &str| {
+            let mut row = closed_by("cured", Some(sha));
+            Arc::make_mut(&mut row).insert("closed_commit".into(), json!({"repo": r, "sha": sha}));
+            row
+        };
+        for (tag, r, sha, expect_unread) in [
+            ("other-project", other_repo.as_str(), other_sha.as_str(), false),
+            ("deleted-dir", deleted.as_str(), sha1, true),
+            ("non-git-dir", non_git.as_str(), sha1, true),
+        ] {
+            let u: Union = Arc::new(BTreeMap::from([("task/1".to_owned(), closed_in(r, sha))]));
+            let (a, un) = shared.cure_asks(&st, &u, sha2, rel_at + 1.0);
+            assert!(a.is_empty() && un.is_empty() != expect_unread, "{tag}: asks={a:?} unread={un:?}");
+        }
+
+        // (a) run_at must bypass last_key Unchanged on rows Err or cure_asks unread when cured == [].
+        let mut st_pain = MoodState::default();
+        st_pain.pain_seats.insert("slow-land".to_owned(), vec!["seat-alpha".to_owned()]);
+        st_pain.pain_named.insert(("slow-land".to_owned(), "seat-alpha".to_owned()), named);
+        let empty_u: Union = Arc::new(BTreeMap::new());
+        let del_u: Union = Arc::new(BTreeMap::from([("task/1".to_owned(), closed_in(&deleted, sha1))]));
+        let rows_res: Arc<Mutex<Result<Union, String>>> = Arc::new(Mutex::new(Ok(Arc::clone(&empty_u))));
+        let rr = Arc::clone(&rows_res);
+        let estate_s2 = estate.to_string_lossy().into_owned();
+        let s2: Setting = Arc::new(move |k: &str| match k {
+            "alive.mood" => json!(true),
+            "mood.lead_seat" => json!("lead-1"),
+            "mood.obligation_seats" => json!(3),
+            k if k == crate::seathooks::ESTATE_ROOT_KEY => json!(estate_s2),
+            _ => Value::Null,
+        });
+        let shared2 = test_shared(&global, s2, recorder().1, Some(Arc::new(move || rr.lock().unwrap().clone())));
+        *hold(&shared2.state) = st_pain.clone();
+        let mut sub2 = Sub { shared: Arc::clone(&shared2), opener: bones.opener(), last_key: None };
+        for (fault, needle) in [(Err("task union unavailable".to_owned()), "task union unavailable"), (Ok(del_u), "did not read")] {
+            *rows_res.lock().unwrap() = Ok(Arc::clone(&empty_u));
+            assert!(matches!(sub2.run_at(rel_at + 40.0, instant(rel_at + 40.0)), Outcome::Changed));
+            assert!(matches!(sub2.run_at(rel_at + 41.0, instant(rel_at + 41.0)), Outcome::Unchanged));
+            *rows_res.lock().unwrap() = fault;
+            let out = sub2.run_at(rel_at + 42.0, instant(rel_at + 42.0));
+            assert!(matches!(out, Outcome::Failed(ref m) if m.contains(needle)), "{needle}: {out:?}");
+            assert!(sub2.last_key.is_none());
+        }
+
+        // (c) kept_releases: ENOTDIR surfaces as Err/unread; NotFound and unset estate_root stay clean.
+        let bad_estate = root.join("estate-file");
+        std::fs::create_dir_all(&bad_estate).unwrap();
+        std::fs::write(bad_estate.join("releases"), b"file").unwrap();
+        let estate_setting = |p: Option<PathBuf>| -> Setting {
+            Arc::new(move |k: &str| match (k, &p) {
+                (k, Some(path)) if k == crate::seathooks::ESTATE_ROOT_KEY => json!(path.to_string_lossy()),
+                _ => Value::Null,
+            })
+        };
+        let (s_bad, s_miss, s_unset) = (estate_setting(Some(bad_estate)), estate_setting(Some(root.join("no-estate"))), estate_setting(None));
+        assert!(kept_releases(&global, &s_bad).is_err(), "ENOTDIR read_dir must Err");
+        assert!(kept_releases(&global, &s_miss).unwrap().is_empty(), "NotFound releases/ stays clean");
+        let unset_global = root.join("unset-global");
+        std::fs::create_dir_all(&unset_global).unwrap();
+        std::fs::write(unset_global.join("settings.json"), b"{").unwrap();
+        assert!(estate_root(&unset_global, &s_unset).is_none() && kept_releases(&unset_global, &s_unset).unwrap().is_empty());
+        let u_cure: Union = Arc::new(BTreeMap::from([("task/1".to_owned(), cure())]));
+        assert!(!test_shared(&global, s_bad, recorder().1, None).cure_asks(&st_pain, &u_cure, sha2, rel_at + 1.0).1.is_empty());
+        assert!(test_shared(&global, s_miss, recorder().1, None).cure_asks(&st_pain, &u_cure, sha2, rel_at + 1.0).1.is_empty());
 
         bones.stop();
         let _ = std::fs::remove_dir_all(&root);
@@ -2788,14 +3429,20 @@ mod sub_cache_tests {
         std::fs::write(mdir.join(format!("real-agent{MEASURED}")),
             json!({"state": "flowing", "at": now - 60.0}).to_string()).unwrap();
 
+        // An agent on another computer: its record and its own check-in, no meter.
+        std::fs::write(seats.join("far-agent.json"), json!({"name": "far-agent"}).to_string()).unwrap();
+        std::fs::write(mdir.join("far-agent.json"), json!({"word": "content", "at": now - 30.0}).to_string()).unwrap();
+
         let setting: Setting = Arc::new(|k: &str| match k {
             "mood.measured_levels" => json!(["flowing=4"]),
+            "seats.guest_sessions" => json!(["far-agent=1"]),
             _ => Value::Null,
         });
         let st = refresh(&global, &setting, now);
         let live: Vec<&str> = st.live.iter().map(|r| r.seat.as_str()).collect();
-        assert_eq!(live, ["real-agent"], "a name with no seat record is no agent, and a TEST seat is none: {live:?}");
+        assert_eq!(live, ["real-agent", "far-agent"], "a name with no seat record is no agent, and a TEST seat is none: {live:?}");
         let said = lines(&st, now).join("\n");
+        assert!(said.contains("not measured (another computer)"), "{said}");
         for ghost in ["hook-decision-probe", "seat-a", "seat-b", "test-stand-in"] {
             assert!(!said.contains(ghost), "`fleet q mood` names {ghost}, which no seat record names:\n{said}");
         }
@@ -2871,7 +3518,8 @@ mod sub_cache_tests {
             &global,
             &global,
             Some(&chat_dir),
-            Seams { setting, relaunch: None, tell: None, rows: None, lands: None },
+            Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None },
+            MoodDoors::default(),
         );
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
 
@@ -2928,7 +3576,7 @@ mod sub_cache_tests {
             "mood.measured_levels" => json!(["quiet=3"]),
             _ => Value::Null,
         });
-        let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None });
+        let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
         assert!(shared.cannot_answer("standin-a", now), "test-marked seat must not be asked for mood");
         assert!(shared.cannot_answer("standin-b", now), "TEST-titled seat must not be asked for mood");
         assert!(!shared.cannot_answer("real-seat", now), "control: live real seat is still checked");
@@ -2938,5 +3586,16 @@ mod sub_cache_tests {
         assert_eq!(st.asked.keys().map(String::as_str).collect::<Vec<_>>(), ["real-seat"],
                    "TEST stand-ins leave number()'s asks too: {:?}", st.asked.keys().collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: false-green: vendor-cli seats without a cli field must not disappear into program=unknown in fleet q mood --json
+    #[test]
+    fn program_of_identifies_vendor_cli_models_without_cli_field() {
+        let rec = |v: Value| v.as_object().cloned().unwrap();
+        assert_eq!(program_of(Some(&rec(json!({"harness": "vendor-cli", "model": "gemini-4-neon-high"})))), "gemini");
+        assert_eq!(program_of(Some(&rec(json!({"harness": "vendor-cli", "model": "grok-4.7-xhigh"})))), "grok");
+        assert_eq!(program_of(Some(&rec(json!({"harness": "vendor-cli", "cli": "devin", "model": "devin/swe-2-flash"})))), "devin");
+        assert_eq!(program_of(Some(&rec(json!({"harness": "claude-native", "model": "claude-opus-5-6[1m]"})))), "claude");
+        assert_eq!(program_of(Some(&rec(json!({"harness": "claude-proxy", "provider": "local"})))), "qwen4");
     }
 }

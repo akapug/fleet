@@ -469,22 +469,36 @@ func artifactLibcLine(raw json.RawMessage) string {
 // seconds before the first retry (default 2) and doubling; a refusal is not retried. -> false when anything asked for did
 // not arrive.
 func fetchArtifacts(b *fabd.Binding, project, jobID string, say func(string)) bool {
+	return fetchDelivery(b, project, jobID, nil, say)
+}
+
+// oneArtifact is `--file PATH [--to FILE]`: one entry of the job's artifacts, and where it goes ("": beside the whole
+// delivery's folder, never in it, so a later whole fetch still finds its name free).
+type oneArtifact struct{ path, to string }
+
+func fetchDelivery(b *fabd.Binding, project, jobID string, one *oneArtifact, say func(string)) bool {
 	base := os.Getenv("FAB_ARTIFACT_DIR")
 	if base == "" {
 		base = fabd.ArtifactBase
+	}
+	if one != nil && one.to != "" {
+		// The download lies beside FILE: the room is read on its disk, and the rename stays on it.
+		base = filepath.Dir(one.to)
 	}
 	if err := os.MkdirAll(base, 0o755); err != nil {
 		errf("artifact delivery FAILED for %s: %v", jobID, err)
 		return false
 	}
-	fabd.ExcludeArtifacts(base)
+	if one == nil || one.to == "" {
+		fabd.ExcludeArtifacts(base)
+	}
 	tries := int(envNumber("FAB_ARTIFACT_TRIES", 3, true))
 	if tries < 1 {
 		tries = 1
 	}
 	pause := envNumber("FAB_ARTIFACT_RETRY_S", 2, false)
 	for attempt := 1; attempt <= tries; attempt++ {
-		if done, ok := fetchArtifactsOnce(b, project, jobID, base, say, attempt < tries); ok {
+		if done, ok := fetchArtifactsOnce(b, project, jobID, base, one, say, attempt < tries); ok {
 			return done
 		}
 		errf("artifact delivery of %s arrived cut or damaged (try %d of %d); fetching it again", jobID, attempt, tries)
@@ -525,13 +539,7 @@ var diskFree = func(path string) (int64, error) {
 	return int64(st.Bavail) * int64(st.Bsize), nil
 }
 
-// sizeWords is client.py's _size.
-func sizeWords(n int64) string {
-	if n >= 1<<30 || n <= -(1<<30) {
-		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
-	}
-	return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
-}
+func sizeWords(n int64) string { return fabd.SizeWords(n) }
 
 // artifactRoom is client.py's artifact_room: the most bytes one fetch into base may write and the words naming
 // that bound, or a refusal line when no byte fits. fabd sends no size ahead of the stream, so the bound is the
@@ -591,7 +599,7 @@ func tarPayload(tarPath string) (int64, error) {
 
 // fetchArtifactsOnce is one fetch (client.py _fetch_artifacts_once): (delivered, true), or (_, false) when the stream was
 // cut or damaged and quiet asks the caller to try again; its errors are then the caller's one line, not each file's.
-func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(string), quiet bool) (bool, bool) {
+func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, one *oneArtifact, say func(string), quiet bool) (bool, bool) {
 	fail := func(err error) (bool, bool) {
 		errf("artifact delivery FAILED for %s: %v", jobID, err)
 		return false, true
@@ -614,6 +622,9 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 	defer os.RemoveAll(scratch)
 	tarPath := filepath.Join(scratch, "artifacts.tar")
 	request := proto.Request{Op: "job.artifacts", Fields: map[string]any{"project": project, "job": jobID}}
+	if one != nil {
+		request.Fields["file"] = one.path
+	}
 	reply, err := fabd.CallSink(b, request, tarPath, most, dataTimeout)
 	if err != nil {
 		var refused *fabd.Refused
@@ -627,6 +638,9 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 			return fail(err)
 		}
 		return retry(err)
+	}
+	if one != nil && reply["file"] != one.path {
+		return fail(errors.New("this fabd does not serve --file: it answered with the whole delivery, which was deleted"))
 	}
 	// Unpacking writes the files again beside the tar: they too keep the cushion.
 	need, err := tarPayload(tarPath)
@@ -657,6 +671,14 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 		return retry(err)
 	}
 	tree := filepath.Join(scratch, "tree")
+	if one != nil {
+		want, ok := manifest.Files[one.path]
+		if !ok {
+			return retry(fmt.Errorf("the delivery's manifest does not name %q", one.path))
+		}
+		// The other files were not asked for, and what another selector failed to collect is not about this one.
+		manifest.Files, manifest.Failed = map[string]string{one.path: want}, nil
+	}
 	bad := map[string]string{}
 	for name, why := range manifest.Failed {
 		bad[name] = why
@@ -675,6 +697,28 @@ func fetchArtifactsOnce(b *fabd.Binding, project, jobID, base string, say func(s
 	}
 	for name, why := range bad {
 		errf("artifact %s: %s", name, why)
+	}
+	if one != nil {
+		if len(bad) != 0 {
+			return false, true
+		}
+		destination := one.to
+		if destination == "" {
+			destination = filepath.Join(base, jobID+".files", one.path)
+		}
+		err := os.MkdirAll(filepath.Dir(destination), 0o755)
+		if err == nil {
+			// A rename: a second asker of the same file finds a whole one, its own or the first's.
+			err = os.Rename(filepath.Join(tree, one.path), destination)
+		}
+		if err != nil {
+			return fail(err)
+		}
+		if say != nil {
+			say(artifactLibcLine(manifest.BuildHostLibc))
+			say("artifact " + one.path + " in " + destination)
+		}
+		return true, true
 	}
 	destination := filepath.Join(base, jobID)
 	// A damaged copy never takes the name, or the retry that would have arrived whole would find it there.

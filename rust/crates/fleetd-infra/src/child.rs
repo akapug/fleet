@@ -408,6 +408,52 @@ fn spawn_retry_until(cmd: &mut Command, deadline: Deadline) -> io::Result<Child>
 
 pub const QUIET_GIT: &[&str] = &["--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.preloadIndex=false"];
 
+/// Variables of git's that change nothing about where a worktree's top is; any other `GIT_*` sends the question to git.
+const TOPLEVEL_BLIND_ENV: [&str; 12] = [
+    "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS",
+    "GIT_NO_REPLACE_OBJECTS", "GIT_NO_LAZY_FETCH", "GIT_EDITOR", "GIT_PAGER", "GIT_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND",
+];
+
+pub fn toplevel_unstarted(cmd: &Command) -> Option<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt;
+    let args: Vec<&OsStr> = cmd.get_args().collect();
+    let [globals @ .., verb, flag] = args.as_slice() else { return None };
+    // The name alone: a caller that names a program by path, or gives it its own PATH, means that program.
+    if *verb != "rev-parse" || *flag != "--show-toplevel" || cmd.get_program() != "git" {
+        return None;
+    }
+    let named = |name: &OsStr| name.to_str().is_some_and(|n| n == "PATH" || (n.starts_with("GIT_") && !TOPLEVEL_BLIND_ENV.contains(&n)));
+    if cmd.get_envs().any(|(name, value)| named(name) && (value.is_some() || name == "PATH"))
+        || std::env::vars_os().any(|(name, _)| name != "PATH" && named(&name) && !cmd.get_envs().any(|(n, v)| n == name && v.is_none()))
+    {
+        return None;
+    }
+    let mut dir = match cmd.get_current_dir() {
+        // A directory to start in that is gone fails the start, whatever `-C` says.
+        Some(at) if !at.is_dir() => return None,
+        Some(at) => std::env::current_dir().ok()?.join(at),
+        None => std::env::current_dir().ok()?,
+    };
+    let mut globals = globals.iter();
+    while let Some(word) = globals.next() {
+        match word.to_str()? {
+            "--no-optional-locks" | "--no-replace-objects" | "--no-pager" => {}
+            "-C" => dir.push(globals.next()?),
+            "-c" => {
+                let (key, _) = globals.next()?.to_str()?.split_once('=')?;
+                let quiet = ["maintenance.auto", "gc.auto", "core.preloadindex", "core.fsmonitor", "submodule.recurse", "core.hookspath"];
+                if !quiet.iter().any(|q| key.eq_ignore_ascii_case(q)) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut out = crate::revlist_cache::certain_toplevel(&dir)?.into_os_string().into_vec();
+    out.push(b'\n');
+    Some(out)
+}
+
 /// A bounded call's answer. `status` is None when the child or its pipes missed the deadline; then both streams are
 /// empty, never a partial answer.
 #[derive(Clone, Debug)]
@@ -436,11 +482,11 @@ pub fn bounded(cmd: &mut Command, stdin: Option<&[u8]>, timeout: Duration) -> io
 /// in the suite_c retire replay (fab job_9ddc8786cb669bab67a22ae1, forked, vs job_c7b462b818e50cef00abf63a). So the
 /// child is not armed to die with the caller (`PR_SET_PDEATHSIG` is a pre-exec hook).
 ///
-/// The contract is narrower than the hook's, not equivalent to it. Now a child is ended only by: - the deadline's
-/// group kill, while the caller lives to enforce it; - a front's stop and its reload's exit tail
-/// (`proc::end_children_except`, which walks process groups); - the unit's cgroup, which systemd kills whole when
-/// the unit stops or its main process dies (`KillMode=control-group`; a spawned child stays in its caller's
-/// cgroup).
+/// The contract is narrower than the hook's, not equivalent to it. Now a child is ended only by:
+/// - the deadline's group kill, while the caller lives to enforce it;
+/// - a front's stop and its reload's exit tail (`proc::end_children_except`, which walks process groups);
+/// - the unit's cgroup, which systemd kills whole when the unit stops or its main process dies
+///   (`KillMode=control-group`; a spawned child stays in its caller's cgroup).
 ///
 /// So an ordinary child does NOT die promptly with its parent when the caller runs outside a managed unit (a `fleet` or
 /// `fab` CLI killed mid-call leaves its child to run to its own end), or when a reload's exit tail runs out of time (a
@@ -484,6 +530,10 @@ fn capped_inner(
 ) -> io::Result<(Bounded, IoCounters)> {
     let pending = take_pending_subcommand();
     let deadline = Deadline::after(timeout).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "unrepresentable child deadline"))?;
+    if let Some(out) = stdin.is_none().then(|| toplevel_unstarted(cmd)).flatten().filter(|out| out.len() <= cap) {
+        use std::os::unix::process::ExitStatusExt;
+        return Ok((Bounded { status: Some(ExitStatus::from_raw(0)), out, err: Vec::new() }, IoCounters::default()));
+    }
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
     { use std::os::unix::process::CommandExt; cmd.process_group(0); }
     let retry_deadline = Deadline::after(ETXTBSY_RETRY_BUDGET).map_or(deadline, |d| if d.instant() < deadline.instant() { d } else { deadline });

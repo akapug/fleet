@@ -1,12 +1,8 @@
-//! Only the configured integrator (`seats.integrator_seat`) or an owner (`chat.owner_names`),
-//! proved by an authenticated principal identity, is admitted. Materialization refuses any
-//! `origin/main` commit that does not descend from the live release commit, writes a durable
-//! `intent` row to `<state_dir>/ack-breakglass.jsonl` BEFORE running main's door, always releases
-//! the temporary worktree, and appends an `outcome` row after.
 
 use crate::ackop::Acker;
 use crate::settings::Settings;
 use crate::store::ChatStore;
+pub use fleetd_infra::breakglass::{admit, CallerContext};
 use fleetd_infra::crypto;
 use fleetd_infra::fs::{open_no_follow, read_regular};
 use serde_json::{json, Map, Value};
@@ -26,13 +22,6 @@ pub const REF: &str = "origin/main";
 /// The temp parent each break-glass tree sits in is named this plus a random tag (`<tmp>/breakglass-<tag>/<sha12>`); work
 /// gc reads it to leave these rooms to their owner (fleetd_tasks::retire::lifecycles).
 pub const TREE_PARENT_PREFIX: &str = "breakglass-";
-
-/// Authenticated caller context proved on the fleetd socket.
-#[derive(Debug, Clone)]
-pub struct CallerContext {
-    pub name: String,
-    pub principal_id: Option<String>,
-}
 
 /// Output of materializing `origin/main` into a temporary detached worktree.
 #[derive(Debug, Clone)]
@@ -70,22 +59,6 @@ fn is_sha40(s: &str) -> bool {
 
 fn err_outcome(why: impl Into<String>) -> EntryOutcome {
     EntryOutcome { lines: Vec::new(), notes: Vec::new(), rc: 1, why: Some(why.into()) }
-}
-
-/// `breakglass.admit`: `None` when `ctx` carries a proved identity matching `integrator` or one of
-/// `owners`; otherwise the refusal reason.
-pub fn admit(ctx: &CallerContext, integrator: &str, owners: &[String], what: &str) -> Option<String> {
-    let name = ctx.name.trim();
-    if name.is_empty() || ctx.principal_id.as_deref().is_none_or(|p| p.trim().is_empty()) {
-        let who = if name.is_empty() { "an unnamed caller" } else { name };
-        return Some(format!("{who} carries no proved identity; {what}"));
-    }
-    let integ = integrator.trim();
-    if (!integ.is_empty() && name == integ) || owners.iter().any(|o| o.eq_ignore_ascii_case(name)) {
-        return None;
-    }
-    let shown = if integ.is_empty() { "unset" } else { integ };
-    Some(format!("{name} is neither the integrator (seats.integrator_seat: {shown}) nor the owner; {what}"))
 }
 
 /// Append one durable JSONL row to `<state_dir>/<ledger>` (`breakglass.record`).
@@ -299,8 +272,9 @@ pub fn serve(
 ) -> (Vec<String>, Vec<String>, i64) {
     let integrator = settings.foreign("seats.integrator_seat")
         .and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-    let owners = settings.words("chat.owner_names");
-    if let Some(denied) = admit(ctx, &integrator, &owners, "break glass acks with origin/main's unreleased code") {
+    // The owner's positive evidence is the administrator's own enrolled key; an absent file admits nobody as him.
+    let admin = fleetd_infra::breakglass::estate_admin_public_key(&store.global_dir).unwrap_or_default();
+    if let Some(denied) = admit(ctx, &integrator, &admin, "break glass acks with origin/main's unreleased code") {
         return (Vec::new(), vec![format!("{VERB}: refused - {denied}; nothing was acked")], 1);
     }
     let Some(repo) = hooks.repo(settings).filter(|p| p.is_dir()) else {
@@ -476,13 +450,32 @@ mod timeout_tests {
     }
 
     #[test]
-    fn admit_enforces_proved_identity_integrator_and_owner_case_insensitively() {
-        let unproved = CallerContext { name: "alice".into(), principal_id: Some("  ".into()) };
-        assert!(admit(&unproved, "alice", &[], "act").unwrap().contains("no proved identity"));
-        let owner = CallerContext { name: "Owner".into(), principal_id: Some("p-1".into()) };
-        assert_eq!(admit(&owner, "integ", &["owner".into()], "act"), None);
-        let denied = CallerContext { name: "bob".into(), principal_id: Some("p-2".into()) };
-        assert!(admit(&denied, "", &[], "act").unwrap().contains("seats.integrator_seat: unset"));
+    fn admit_takes_the_owner_only_on_his_own_key() {
+        let admin = "aa".repeat(32);
+        let unit = "bb".repeat(32);
+        let ctx = |name: &str, seated: bool, key: Option<&str>| CallerContext {
+            name: name.into(), principal_id: Some("p-1".into()), seated, public_key_hex: key.map(str::to_owned) };
+        // The owner: no seat, an owner name, HIS key.
+        assert_eq!(admit(&ctx("Pat", false, Some(&admin)), "", &admin, "act"), None);
+        // A seat under the owner's name: a seat's key is not his.
+        assert!(admit(&ctx("Pat", true, Some(&admin)), "", &admin, "act").unwrap().contains("neither the integrator"));
+        // An existing unit login under its own name: proved, but neither integrator nor owner.
+        assert!(admit(&ctx("fleet-gc.service", false, Some(&unit)), "", &admin, "act").unwrap().contains("neither the integrator"));
+        // A renamed unit carrying the owner's name on its own key.
+        assert!(admit(&ctx("Pat", false, Some(&unit)), "", &admin, "act").unwrap().contains("neither the integrator"));
+        // The integrator keeps his name-match admission; an unnamed or keyless caller still proves nothing.
+        assert_eq!(admit(&ctx("seat-b", true, Some(&unit)), "seat-b", &admin, "act"), None);
+        assert!(admit(&ctx("Pat", false, None), "", &admin, "act").unwrap().contains("neither the integrator"));
+        // No admin-key.json on disk: the owner branch admits nobody, never a guess.
+        assert!(admit(&ctx("Pat", false, Some(&admin)), "", "", "act").unwrap().contains("neither the integrator"));
+    }
+
+    #[test]
+    fn admit_still_refuses_an_unproved_caller() {
+        let unproved = CallerContext { name: "alice".into(), principal_id: Some("  ".into()), seated: false, public_key_hex: None };
+        assert!(admit(&unproved, "alice", "", "act").unwrap().contains("no proved identity"));
+        let denied = CallerContext { name: "bob".into(), principal_id: Some("p-2".into()), seated: false, public_key_hex: None };
+        assert!(admit(&denied, "", "", "act").unwrap().contains("seats.integrator_seat: unset"));
     }
 
     #[test]

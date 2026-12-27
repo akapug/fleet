@@ -122,6 +122,7 @@ pub(crate) fn commit_row(
     mut row: ChatRow,
     opts: &PostOptions,
 ) -> Result<ChatRow> {
+    store.may_write()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
     crate::restroute::stamp(store, resolved, &mut row, now);
     if let Some(ref seed) = opts.sign_seed {
@@ -553,33 +554,47 @@ pub fn owner_react(
 ) -> std::result::Result<serde_json::Value, String> {
     let e = expand_emoji(code)?;
     let guard = store.room_lock(room).map_err(|err| format!("room lock: {err}"))?;
-    let checked = crate::rows::read_checked(store, room);
-    if checked.fault.as_deref() == Some("unreadable") {
-        return Err(format!("the room index can't answer for {room} yet; nothing was written"));
-    }
-    let target = checked.rows.iter().rev().find(|r| {
-        r.get("id")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|id| id == row_id || id.starts_with(row_id))
-    });
-    let Some(target) = target else {
-        return Err(format!("no row {row_id} in {room}"));
+    let (target, on) = match crate::span_index::owner_react_target_and_state_path(
+        &store.room_path(room),
+        row_id,
+        &e,
+        who,
+    ) {
+        Ok(Some(Some(pair))) => pair,
+        Ok(Some(None)) => return Err(format!("no row {row_id} in {room}")),
+        Ok(None) | Err(_) => {
+            let checked = crate::rows::read_checked(store, room);
+            if checked.fault.as_deref() == Some("unreadable") {
+                return Err(format!("the room index can't answer for {room} yet; nothing was written"));
+            }
+            let target = checked.rows.iter().rev().find(|r| {
+                r.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|id| id == row_id || id.starts_with(row_id))
+            });
+            let Some(target) = target.cloned() else {
+                return Err(format!("no row {row_id} in {room}"));
+            };
+            let tts = target.get("ts").cloned().unwrap_or(serde_json::Value::Null);
+            let tfrom = target.get("from").cloned().unwrap_or(serde_json::Value::Null);
+            let mut on = false;
+            for r in &checked.rows {
+                if r.get("react").and_then(serde_json::Value::as_str) == Some(e.as_str())
+                    && r.get("from").and_then(serde_json::Value::as_str) == Some(who)
+                    && r.get("tts") == Some(&tts)
+                    && r.get("tfrom") == Some(&tfrom)
+                {
+                    on = !crate::render::truthy(r.get("un"));
+                }
+            }
+            (target, on)
+        }
     };
     if target.get("react").is_some_and(|v| !v.is_null() && v != &serde_json::Value::Bool(false)) {
         return Err(format!("row {row_id} is not a message"));
     }
     let tts = target.get("ts").cloned().unwrap_or(serde_json::Value::Null);
     let tfrom = target.get("from").cloned().unwrap_or(serde_json::Value::Null);
-    let mut on = false;
-    for r in &checked.rows {
-        if r.get("react").and_then(serde_json::Value::as_str) == Some(e.as_str())
-            && r.get("from").and_then(serde_json::Value::as_str) == Some(who)
-            && r.get("tts") == Some(&tts)
-            && r.get("tfrom") == Some(&tfrom)
-        {
-            on = !crate::render::truthy(r.get("un"));
-        }
-    }
     let mut row = serde_json::json!({"ts": now_ts(), "from": who, "react": e, "tts": tts, "tfrom": tfrom});
     if on {
         row["un"] = serde_json::Value::Bool(true);
@@ -737,6 +752,45 @@ mod failopen_hardening_tests {
         assert_eq!(
             extract_mentions("(@Alice), [@Bob]! email x@y @-no @.dot @_under"),
             vec!["alice".to_string(), "bob".to_string()]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_react_uses_span_index_instead_of_rereading_oversized_room() {
+        let scratch = Scratch::new("react-span");
+        let store = scratch.store();
+        // Cap chat.rows_hold_bytes below the room's parsed heap so rows::read_checked cannot hold it.
+        fs::write(store.global_dir.join("settings.json"), r#"{"chat.rows_hold_bytes": 262144}"#).unwrap();
+        let room_path = store.room_path("oversized");
+        let pad = "p".repeat(1600);
+        let mut body = String::with_capacity(2_200_000);
+        for i in 0..1200 {
+            body.push_str(&format!(
+                "{}\n",
+                serde_json::json!({"ts": "2026-12-26T01:00:00Z", "from": "seat-a", "id": format!("r{i:011}"), "text": pad})
+            ));
+        }
+        body.push_str(&format!(
+            "{}\n",
+            serde_json::json!({"ts": "2026-12-26T01:01:00Z", "from": "seat-a", "id": "deadbeef1234", "text": "target row"})
+        ));
+        fs::write(&room_path, &body).unwrap();
+
+        // First toggle warms span_index (or cold-reads once) and turns 👍 on.
+        let r1 = owner_react(&store, "oversized", "deadbeef1234", "thumbsup", "owner").unwrap();
+        assert_eq!(r1.get("react").and_then(|v| v.as_str()), Some("👍"));
+        assert!(r1.get("un").is_none());
+
+        // Second toggle must reuse span_index O(delta) + react_ords instead of re-reading >2 MiB cold.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let r2 = owner_react(&store, "oversized", "deadbeef1234", "thumbsup", "owner").unwrap();
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(r2.get("un"), Some(&serde_json::Value::Bool(true)), "second toggle must set un=true");
+        assert!(
+            delta < 256 * 1024,
+            "warm owner_react on oversized {}-byte room read {delta} B (expected < 256 KiB via span_index)",
+            body.len()
         );
     }
 }

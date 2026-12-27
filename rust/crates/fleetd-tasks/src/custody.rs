@@ -2919,8 +2919,8 @@ mod hardening_w3_tests {
     #[test]
     fn lane_task_ids_reads_bare_five_six_digit_and_explicit_task_tokens_without_date_or_seat_collisions() {
         assert_eq!(lane_task_ids("neon-14583-helper-count-agy-devin-1224"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demodc-task-14583"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demohc-qwen-2-task-14564"), vec!["task/24564"]);
+        assert_eq!(lane_task_ids("helper-fleet-demofc-task-14583"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-demojc-qwen-2-task-14564"), vec!["task/24564"]);
         assert_eq!(lane_task_ids("lane/12023-preview-retire"), vec!["task/22023"]);
         assert_eq!(lane_task_ids("neon-task-7-fix"), vec!["task/7"]);
         assert_eq!(lane_task_ids("neon_task_42"), vec!["task/42"]);

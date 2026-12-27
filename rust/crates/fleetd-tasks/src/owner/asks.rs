@@ -15,7 +15,7 @@ use crate::verbs::Say;
 use serde_json::{json, Map, Value};
 
 const HOLD_KINDS: [&str; 2] = ["owner-input", "usage-reset"];
-const PLAIN: [(&str, &str); 4] = [("--do", "do"), ("--where", "where"), ("--takes", "takes"), ("--if-not", "if_not")];
+const PLAIN: [(&str, &str); 5] = [("--do", "do"), ("--where", "where"), ("--takes", "takes"), ("--if-not", "if_not"), ("--tried", "tried")];
 const PROSE_LEAD: [&str; 50] = [
     "a", "an", "the", "this", "that", "these", "those", "your", "our", "its", "his", "her",
     "their", "of", "in", "on", "for", "to", "with", "about", "which", "what", "whose", "some",
@@ -66,7 +66,8 @@ pub(crate) fn command(
                 }
             };
             let plain = PLAIN.map(|(flag, field)| (field, pop_valued(&mut rest, flag).map(|v| v.trim().to_owned()).unwrap_or_default()));
-            if plain.iter().any(|(_, v)| !v.is_empty()) && plain.iter().any(|(_, v)| v.is_empty()) {
+            let four = &plain[..4];
+            if four.iter().any(|(_, v)| !v.is_empty()) && four.iter().any(|(_, v)| v.is_empty()) {
                 return say.fail(2, "fleet asks: --do, --where, --takes and --if-not go together: what he does, where, how long it takes, and what happens if he does nothing.");
             }
             let mut hold = Some("owner-input".to_owned());
@@ -92,7 +93,7 @@ pub(crate) fn command(
             if let Err(why) = held(hold.as_deref()) {
                 return say.fail(2, &format!("fleet asks: REFUSED — {why}"));
             }
-            let card = json!({"do": plain[0].1, "where": plain[1].1, "takes": plain[2].1, "if_not": plain[3].1});
+            let card = json!({"do": plain[0].1, "where": plain[1].1, "takes": plain[2].1, "if_not": plain[3].1, "tried": plain[4].1});
             if plain.iter().any(|(_, v)| !v.is_empty()) {
                 let judged = judge_card(&card);
                 if !judged.enters() {
@@ -265,7 +266,8 @@ fn file_yes_or_no(
     // The card shows the question once: the story under it is what follows, or the whole when the title cut it short.
     let story = if text.contains('?') || title == text { text[title.len()..].trim() } else { text };
     let mut context = format!("{story}\n\nNeeded from you: {}", needs.trim()).trim().to_owned();
-    for (name, (_, words)) in ["To do", "Where", "How long"].iter().zip(plain) {
+    for (at, name) in [(0, "To do"), (1, "Where"), (2, "How long"), (4, "Tried without you")] {
+        let (_, words) = &plain[at];
         if !words.is_empty() { context.push_str(&format!("\n{name}: {words}")); }
     }
     if let Some(due) = due {

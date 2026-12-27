@@ -7,6 +7,10 @@
 .fact small{display:block;font-size:var(--t-xs);overflow-wrap:anywhere}
 .fact.warn b{color:var(--warn)}
 .fact.unread b{font-size:var(--t-md);color:var(--mut)}
+.fact.health{grid-column:span 2;display:flex;align-items:center}
+.fact.health:hover{border-color:var(--line);background:none}
+.fact.health p{margin:0}
+.fact.health .notice{border:0;padding:0;background:none}
 .left{display:inline-block;width:72px;height:8px;border-radius:4px;background:var(--line2);overflow:hidden;margin-right:8px;vertical-align:middle}
 .left i{display:block;height:8px;background:var(--ok)}
 .left.low i{background:var(--bad)}

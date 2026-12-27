@@ -973,17 +973,17 @@ pub fn settings_from(
     values: &Map<String, Value>,
     (lock_wait, lock_poll): (Duration, Duration),
 ) -> LoopsSettings {
-    let get = |key: &str, default: f64| {
+    let get = |key: &str| {
         values
             .get(key)
             .and_then(parse_setting_secs)
-            .unwrap_or(default)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
     };
     LoopsSettings {
-        short_h: get("heal.loops.short_h", 24.0),
-        long_days: get("heal.loops.long_days", 7.0),
-        stale_multiple: get("heal.loops.stale_multiple", 3.0),
-        hand_join_s: get("heal.loops.hand_join_s", 3600.0),
+        short_h: get("heal.loops.short_h"),
+        long_days: get("heal.loops.long_days"),
+        stale_multiple: get("heal.loops.stale_multiple"),
+        hand_join_s: get("heal.loops.hand_join_s"),
         lock_wait,
         lock_poll,
     }

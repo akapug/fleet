@@ -1716,11 +1716,23 @@ fn table(global: &Path, settings: &Settings, deps: &[DependencySpec], now_s: i64
             let ago = fleetd_infra::time::age_dh((now_s - l.get("at").and_then(Value::as_i64).unwrap_or(now_s)) as f64);
             format!("{} {}, {ago} ago", part("version"), part("end"))
         });
+        let stale_rules: Vec<String> = have
+            .as_ref()
+            .map(|h| crate::upgrades::stale_rules_for_dep(global, &dep.name, &h.version, now_s).into_iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        let waits = if stale_rules.is_empty() {
+            waits
+        } else {
+            let n = stale_rules.len();
+            let note = format!("{n} rule{} seen on older version", if n == 1 { "" } else { "s" });
+            if waits.is_empty() { note } else { format!("{waits}; {note}") }
+        };
         rows.push(json!({
             "name": dep.name, "have": have.as_ref().map(|h| h.version.clone()).unwrap_or_else(|_| "not read".into()),
             "newest": if newest.is_empty() { "not read".to_owned() } else { newest }, "mode": dep.mode,
             "last": last.unwrap_or_else(|| "none".into()), "waits": waits,
             "can_go_back": book.swaps(&dep.name).last().map(|s| s.from.clone()),
+            "stale_rules": stale_rules,
         }));
     }
     let heads = ["name", "have", "newest", "mode", "last", "waits"];

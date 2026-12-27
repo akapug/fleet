@@ -389,6 +389,15 @@ pub fn clear_agy_signin_refusal(global_dir: &Path, seat: &str) -> Result<bool, S
     Ok(true)
 }
 
+/// The newest request agy sent its model, as its store `<home>/.gemini/antigravity-cli/conversations/<session>.db` keeps it: the
+/// system prompt, with the rules file in it, is whole in that row alone.
+pub fn newest_request(store: &Path) -> Result<Vec<u8>, String> {
+    use rusqlite::{Connection, OpenFlags};
+    Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .and_then(|con| con.query_row("select data from gen_metadata order by idx desc limit 1", [], |row| row.get(0)))
+        .map_err(|e| format!("its store did not read ({e})"))
+}
+
 fn norm_home(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() { "/".to_owned() } else { trimmed.to_owned() }

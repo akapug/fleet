@@ -209,6 +209,53 @@ fn living_code_note(duty: &SeatsDuty, settings: &Map<String, Value>, topic: &str
 
 fn refuse(why: impl std::fmt::Display) -> Value { CliAnswer::refuse(1, format!("fleet expert open: {why}; nothing was started")).to_value() }
 
+#[allow(clippy::too_many_arguments)]
+fn open_agent(
+    duty: &SeatsDuty, call: &Call<'_>, k: &experts::Knobs, topic: &str, sid: &str,
+    seat: &str, seat_rec: &Map<String, Value>, goal: &str, apply: bool, dry: bool, now: f64,
+) -> Value {
+    let Ok(asker) = experts::caller_name(call.caller_text("name")) else {
+        return CliAnswer::refuse(1, experts::UNNAMED_CALLER.into()).to_value();
+    };
+    let gone = crate::wake::relaunch::process_gone(seat, seat_rec, &duty.walk_census(), &duty.proc_root);
+    let held = experts::seat_hold_notice(&duty.global_dir, seat, seat_rec, now);
+    if dry || !apply {
+        let state = match gone {
+            crate::wake::relaunch::ProcessGone::Live => "live (no start needed)",
+            crate::wake::relaunch::ProcessGone::Gone => "down (would start via ordinary `fleet seat start`)",
+            crate::wake::relaunch::ProcessGone::Unknown => "process state unknown (no start)",
+        };
+        let mut lines = vec![format!("fleet expert open {topic}: sends [ACT] goal row to @{seat}; {state}")];
+        if let Some((why, _)) = &held { lines.push(format!("  row would wait: {why}; start refused while held")); }
+        lines.push("  nothing was started; --apply starts it".into());
+        return CliAnswer::out(0, lines).to_value();
+    }
+    let Some((post, _)) = duty.expert_chat() else { return refuse("no chat post door is bound to this front"); };
+    let posted = match experts::post_agent_ask(&duty.global_dir, post, now, k.ask_timeout_s, Some(topic), sid, seat, seat_rec, asker, goal, true) {
+        Ok(p) => p,
+        Err(why) => return refuse(why),
+    };
+    let field = |key| posted.get(key).and_then(Value::as_str).unwrap_or("");
+    let row_line = format!("fleet expert open {topic}: sent [ACT] goal row {} in {} to @{seat} as {}", field("row_id"), field("room"), field("ask_id"));
+    let status_line = format!("  `fleet expert ask --status {}` reads its reply (`--wait` waits for it)", field("ask_id"));
+    if let Some((why, _)) = &held {
+        return CliAnswer::out(0, vec![row_line, format!("  row waits (start held): {why}"), status_line]).to_value();
+    }
+    match gone {
+        crate::wake::relaunch::ProcessGone::Live => CliAnswer::out(0, vec![row_line, format!("  {seat} is already live; row wakes it"), status_line]).to_value(),
+        crate::wake::relaunch::ProcessGone::Unknown => CliAnswer::out(0, vec![row_line, format!("  {seat}'s process state is unknown; no duplicate start ran"), status_line]).to_value(),
+        crate::wake::relaunch::ProcessGone::Gone => {
+            let full: Vec<String> = ["seat", "start", seat].iter().map(|w| (*w).to_owned()).collect();
+            let mut answer = super::start::seat_start_verb(duty, call, &full, &full[2..], StartMode::Start);
+            if let Some(lines) = answer.get_mut("lines").and_then(Value::as_array_mut) {
+                lines.insert(0, json!(status_line));
+                lines.insert(0, json!(row_line));
+            }
+            answer
+        }
+    }
+}
+
 // writes: fleet's own
 pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value {
     let (mut words, mut goal, mut apply, mut dry, mut allow_compact, mut at) = (Vec::new(), None, false, false, false, rest.iter());
@@ -235,9 +282,24 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     let k = match expert_knobs(&duty.global_dir, &duty.state_root) { Ok(k) => k, Err(why) => return refuse(format!("its settings did not read: {why}")) };
     let now = record::now_epoch();
     let table = match experts::read(&duty.global_dir) { Ok(t) => t, Err(why) => return refuse(why) };
-    let Some((sid, row)) = experts::find_expert(&table, &topic) else { return refuse(format!("no expert session is registered for {topic} (`fleet expert build {topic}` makes one)")) };
+    let (sid, row) = match experts::find_expert(&table, &topic) {
+        Some(found) => found,
+        None => {
+            if let Some((seat, seat_rec)) = experts::direct_non_claude_seat(Some(&duty.state_root), &topic) {
+                let sid = seat_rec.get("session").and_then(Value::as_str).unwrap_or(&seat).to_owned();
+                return open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, apply, dry, now);
+            }
+            return refuse(format!("no expert session is registered for {topic} (`fleet expert build {topic}` makes one)"));
+        }
+    };
     let said = |key: &str| row.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
-    if said("harness").is_some_and(|h| !h.to_lowercase().starts_with("claude")) { return refuse("only a Claude Code session can be woken"); }
+    let agent = experts::resolve_agent_record(Some(&duty.state_root), &table, &sid, Some(&row));
+    if experts::row_is_non_claude(&row) || agent.as_ref().is_some_and(|(_, rec)| experts::seat_is_non_claude(rec)) {
+        return match agent {
+            Some((seat, seat_rec)) => open_agent(duty, call, &k, &topic, &sid, &seat, &seat_rec, &goal, apply, dry, now),
+            None => refuse("only a Claude Code session can be woken"),
+        };
+    }
     let mut homes = crate::home::config_homes(&k.hook_homes, duty.global_dir.parent().unwrap_or(&duty.global_dir));
     // A conversation begun here is filed under its own login home, whatever homes the hooks read.
     homes.extend(said("config_home").map(PathBuf::from));
@@ -295,6 +357,8 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
         Err(err) => return refuse(format!("its folder trust did not read: {err}")),
     }
     let seat = seat_of(&topic);
+    // A held expert skips seat add and enrols its key before seat start checks the name.
+    if let Some(why) = record::owner_name_refusal(&duty.global_dir, &seat) { return refuse(why); }
     let held = match duty.register().get_map(&seat) { Ok(r) => r, Err(why) => return refuse(format!("the register did not read: {why}")) };
     // The project its own record names (`fleet seat set`) stands over every later waking; a first one takes that of the
     // repository itself (shared with `fleet seat add` autofill).
@@ -374,6 +438,11 @@ pub(super) fn open(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Value 
     if let Err(why) = duty.register().update_map(&seat, |m| {
         for (key, value) in [(MARK, mark.clone()), ("worktree", json!(cwd)), ("config_home", json!(home)), ("model", json!(model))] { m.insert(key.into(), value); }
         if let Some(proj) = &project { m.insert("project".into(), json!(proj)); }
+        // Its role says what it is and brings its key no right: whoever wants it to hold one gives it by name.
+        if crate::keycheck::role_word(m).is_none() {
+            m.insert("role".into(), json!("expert"));
+            m.insert(crate::keycheck::ROLE_RIGHTS.into(), json!([]));
+        }
         true
     }) { return refuse(format!("{seat}'s record did not take the goal's end: {why}")); }
     let seat_rec = match duty.register().get_map(&seat) {
@@ -1015,6 +1084,33 @@ mod tests {
         (root, duty, host)
     }
 
+    // danger: login: a held expert skips seat add and could enrol a key under the owner's name before start refuses.
+    #[test]
+    fn a_held_expert_with_an_owner_name_keeps_its_record_and_gets_no_key() {
+        let (root, duty, host) = launchable_expert_estate("owner-name");
+        let mut held = json!({"seat": "expert-land", "harness": "claude-native", "pane_host": "headless",
+            "expert": {"topic": "land", "sid": SID, "until": 1.0}});
+        record::put_map(&duty.register(), "expert-land", held.as_object_mut().unwrap()).unwrap();
+        let before = duty.register().get_map("expert-land").unwrap().unwrap();
+        let settings = duty.global_dir.join("settings.json");
+        let mut doc: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        doc["chat.owner_names"] = json!(["Expert-Land"]);
+        std::fs::write(settings, doc.to_string()).unwrap();
+
+        for mode in ["--apply", "--dry-run"] {
+            let request = json!({"op": WORDS_OP, "words": ["expert", "open", "land", "--goal", "check queue", mode]});
+            let answer = super::super::as_kernel("tester", |call| duty.call(&Call {
+                op: WORDS_OP, request: request.as_object().unwrap(), caller: call.caller, roster: call.roster, deadline: call.deadline,
+            })).unwrap();
+            assert_eq!(duty.register().get_map("expert-land").unwrap().unwrap(), before, "{mode}: {answer}");
+            assert!(!duty.global_dir.join("keys/expert-land.json").exists(), "{mode}: {answer}");
+            assert!(host.starts.lock().unwrap().is_empty());
+            assert_eq!(answer["rc"], json!(1), "{mode}: {answer}");
+            assert!(answer.to_string().contains("fleet expert open: expert-land is a name of the owner, no agent can carry it; take another name"), "{mode}: {answer}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     // danger: refusal: opening an expert without minting and enrolling its seat key leaves it with no FLEETD_KEY_FILE so its beacon and first DM are refused
     #[test]
     fn an_open_mints_and_enrols_the_experts_seat_key_and_sets_fleetd_key_file() {
@@ -1032,6 +1128,9 @@ mod tests {
             .unwrap();
         let row = enrolled.get(seat_key.public_hex()).unwrap_or_else(|| panic!("expert-land key must be enrolled in identity store; keys={:?}", enrolled.keys().collect::<Vec<_>>()));
         assert_eq!(row.name.as_deref(), Some("expert-land"));
+        let record = duty.register().get_map("expert-land").unwrap().unwrap();
+        assert_eq!((&record["role"], &record["role_rights"]), (&json!("expert"), &json!([])), "its role is recorded, without rights");
+        assert!(!row.capabilities.iter().any(|c| c == "seats.manage" || c == "settings.set"), "an opening gave a right: {:?}", row.capabilities);
         assert!(row.seat_id.is_some(), "enrolled as seat: {row:?}");
         let starts = host.starts.lock().unwrap();
         assert_eq!(starts.len(), 1, "one pane start recorded");
@@ -1221,30 +1320,30 @@ mod tests {
         let (root, duty, _host) = launchable_expert_estate("start-log-asker");
         let log_path = duty.state_root.join("seats/expert-land.relaunch.log");
         let words: Vec<String> = ["land", "--goal", "check queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
-        let opened = super::super::as_kernel("fleet-demoqc-expert", |call| open(&duty, call, &words));
+        let opened = super::super::as_kernel("fleet-demorc-expert", |call| open(&duty, call, &words));
         assert_eq!(opened["rc"], json!(0), "open must succeed: {opened}");
         let log_after_open = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_open.contains("fleet seat start by fleet-demoqc-expert:"),
+            log_after_open.contains("fleet seat start by fleet-demorc-expert:"),
             "start log must name the asker of fleet seat start: {log_after_open:?}"
         );
 
         let resume_words: Vec<String> = ["seat", "resume", "expert-land", "--no-first-turn"].iter().map(|w| (*w).to_owned()).collect();
-        let resumed = super::super::as_kernel("fleet-demodc", |call| {
+        let resumed = super::super::as_kernel("fleet-demofc", |call| {
             super::start::seat_start_verb(&duty, call, &resume_words, &resume_words[2..], StartMode::Resume)
         });
         assert_eq!(resumed["rc"], json!(0), "resume must succeed: {resumed}");
         let log_after_resume = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_resume.contains("fleet seat resume by fleet-demodc:"),
+            log_after_resume.contains("fleet seat resume by fleet-demofc:"),
             "start log must name the asker of fleet seat resume: {log_after_resume:?}"
         );
 
-        let (relaunched, _) = duty.relaunch_as_kernel("fleet-democc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
+        let (relaunched, _) = duty.relaunch_as_kernel("fleet-demodc-expert", &["expert-land".to_owned(), "--no-first-turn".to_owned()]);
         assert_eq!(relaunched.rc, 0, "relaunch must succeed: {relaunched:?}");
         let log_after_relaunch = std::fs::read_to_string(&log_path).unwrap_or_default();
         assert!(
-            log_after_relaunch.contains("asked by fleet-democc-expert"),
+            log_after_relaunch.contains("asked by fleet-demodc-expert"),
             "start log must name the asker of fleet seat relaunch: {log_after_relaunch:?}"
         );
         let _ = std::fs::remove_dir_all(root);
@@ -1330,6 +1429,40 @@ mod tests {
             turn.contains("fab work claim"),
             "first turn must tell the expert to open a fresh room of the living repo: {turn}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // danger: refusal: open --goal for a non-Claude seat must post the goal in chat, never in shell argv, and must not start a resting seat.
+    #[test]
+    fn open_goal_for_non_claude_agent_posts_row_without_goal_in_argv_and_respects_rest() {
+        let (root, duty, host) = launchable_expert_estate("non-claude-open");
+        let codex_bin = root.join("bin/codex");
+        std::fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        { std::fs::set_permissions(&codex_bin, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap(); }
+        let (repo, codex_sid) = (root.join("repo"), "c0de0000-0000-4000-8000-000000000077");
+        let mut seat = json!({"seat": "fleet-demovb-codex", "harness": "vendor-cli", "family": "codex", "cli": "codex", "model": "gpt-6.3-astra", "worktree": repo, "pane_host": "orca", "session": codex_sid}).as_object().unwrap().clone();
+        record::put_map(&duty.register(), "fleet-demovb-codex", &mut seat).unwrap();
+        std::fs::write(duty.global_dir.join(experts::FILE), json!({(codex_sid): {"domain": "codex-land", "topic": "codex-land", "harness": "codex", "seat": "fleet-demovb-codex", "repo": repo}}).to_string()).unwrap();
+
+        let posted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let posted_ref = Arc::clone(&posted);
+        duty.bind_expert_chat(
+            Arc::new(move |target, _, _, text| { posted_ref.lock().unwrap().push(text.to_owned()); Ok(experts::ExpertPosted { row_id: "123456789abc".into(), room: format!("dm-{target}") }) }),
+            Arc::new(|_| Ok(None)),
+        );
+        let words: Vec<String> = ["codex-land", "--goal", "SECRET_GOAL_TOKEN_9911 explain the queue", "--apply"].iter().map(|w| (*w).to_owned()).collect();
+
+        let until = record::now_epoch() + 3600.0;
+        crate::wake::rest::mark(&duty.global_dir, "fleet-demovb-codex", "wall rest", "owner", "owner", Some(until), record::now_epoch()).unwrap();
+        let held = super::super::as_kernel("fleet-demofc", |call| open(&duty, call, &words));
+        assert!(held["rc"] == json!(0) && held.to_string().contains("row waits") && held.to_string().contains(&record::epoch_ts(until).unwrap()), "{held}");
+        assert!(host.starts.lock().unwrap().is_empty() && posted.lock().unwrap().len() == 1 && posted.lock().unwrap()[0].contains("SECRET_GOAL_TOKEN_9911"));
+
+        std::fs::remove_file(crate::lifecycle::rest_path(&duty.global_dir, "fleet-demovb-codex")).unwrap();
+        let started = super::super::as_kernel("fleet-demofc", |call| open(&duty, call, &words));
+        let starts = host.starts.lock().unwrap();
+        assert!(started["rc"] == json!(0) && starts.len() == 1 && !starts[0].line.contains("SECRET_GOAL_TOKEN_9911"), "{started}; {starts:?}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

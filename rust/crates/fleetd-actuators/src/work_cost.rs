@@ -1187,20 +1187,12 @@ mod tests {
                 seq,
                 at_ms,
                 Event::Landed(Landed {
-                    change: ChangeId(lane.into()),
-                    author: "seat-a".into(),
-                    place: Place {
+                    touched: Touched { parts: ["rust".into()].into_iter().collect(), ..Default::default() },
+                    ..Landed::plain(ChangeId(lane.into()), "seat-a".into(), Place {
                         commit: Oid::try_from(commit.to_owned()).unwrap(),
                         tree: Oid::try_from("2222222222222222222222222222222222222222".to_owned()).unwrap(),
                         parent: Oid::try_from(parent.to_owned()).unwrap(),
-                    },
-                    touched: Touched { paths: Default::default(), parts: ["rust".into()].into_iter().collect(), dangers: Default::default(), unnamed: 0 },
-                    chosen: Vec::new(),
-                    asked_at_ms: at_ms - 1000,
-                    waited: Vec::new(),
-                    undoes: None,
-                    unread: false,
-                    none_owed: None,
+                    }, at_ms - 1000)
                 }),
             );
             serde_json::to_string(&entry).unwrap()

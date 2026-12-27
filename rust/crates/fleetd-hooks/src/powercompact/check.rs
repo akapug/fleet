@@ -651,9 +651,12 @@ struct HelperFolds {
     /// Those that brought back more than half of its lines.
     whole: usize,
     lines: (usize, usize),
+    /// Lines (back, orders) summed over short (`!whole`) compactions only, for the `helper-orders` finding.
+    short_lines: (usize, usize),
     /// Helpers whose transcript or start did not read.
     unread: usize,
-    last: (f64, String),
+    /// Latest failing (short) helper compaction: `(at, agent_id, session)`.
+    last: (f64, String, String),
 }
 
 fn helper_files(dir: &Path, since: f64, depth: usize, out: &mut Vec<std::path::PathBuf>) {
@@ -671,7 +674,7 @@ fn helper_files(dir: &Path, since: f64, depth: usize, out: &mut Vec<std::path::P
 
 /// Read one helper's transcript: a compaction in (since, until] is counted, by what its hooks said within `settle_s`
 /// and by any `answer_limit` handover delivered on the first tool/prompt answers after it.
-fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut HelperFolds) {
+fn read_helper(path: &Path, session: &str, (since, until): (f64, f64), knobs: &Knobs, out: &mut HelperFolds) {
     let lines = open_transcript(path).and_then(|file| {
         let from = file.metadata()?.len().saturating_sub(knobs.transcript_bytes);
         Lines::from_offset(file, from).map(|lines| (lines, from == 0))
@@ -750,10 +753,21 @@ fn read_helper(path: &Path, (since, until): (f64, f64), knobs: &Knobs, out: &mut
             continue;
         }
         out.of += 1;
-        out.whole += usize::from(fold.back.len() * 2 > fold.orders.len());
+        let is_whole = fold.back.len() * 2 > fold.orders.len();
+        out.whole += usize::from(is_whole);
         out.lines = (out.lines.0 + fold.back.len(), out.lines.1 + fold.orders.len());
-        if fold.at >= out.last.0 {
-            out.last = (fold.at, path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("agent-").to_owned()).unwrap_or_default());
+        if !is_whole {
+            out.short_lines = (out.short_lines.0 + fold.back.len(), out.short_lines.1 + fold.orders.len());
+            if fold.at >= out.last.0 {
+                let agent = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(stem)
+                    .map(|s| s.trim_start_matches("agent-").to_owned())
+                    .or_else(|| path.file_stem().map(|s| s.to_string_lossy().trim_start_matches("agent-").to_owned()))
+                    .unwrap_or_default();
+                out.last = (fold.at, agent, session.to_owned());
+            }
         }
     }
 }
@@ -839,8 +853,17 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
         }
     }
     let ids = |ids: &[String]| ids.iter().take(IDS_NAMED).map(String::as_str).collect::<Vec<_>>().join(", ");
-    if !unmet.is_empty() { out.lost.push(("answer-owed", format!("{} owner messages called answered with no reply ({})", unmet.len(), ids(&unmet)))); }
-    if !reopened.is_empty() { out.lost.push(("answered-mark", format!("{} owner messages called unanswered though answered ({})", reopened.len(), ids(&reopened)))); }
+    let marks = unmet.len() + reopened.len();
+    if marks > 0 {
+        let mut what = format!("{marks} owner messages with a wrong answered mark");
+        if !reopened.is_empty() {
+            what.push_str(&format!(" ({} called unanswered though answered: {})", reopened.len(), ids(&reopened)));
+        }
+        if !unmet.is_empty() {
+            what.push_str(&format!(" ({} called answered with no reply: {})", unmet.len(), ids(&unmet)));
+        }
+        out.doubt.push(("answered-mark", what));
+    }
     if !flipped.is_empty() {
         out.doubt.push(("answer-owed", format!("{} owner messages called unanswered at the compaction before and answered at this one, with only a short text in between: check that he got an answer ({})", flipped.len(), ids(&flipped))));
     }
@@ -939,6 +962,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
     let mut positions: Map<String, Value> = last.get("sessions").and_then(Value::as_object).cloned().unwrap_or_default();
     positions.retain(|_, p| p.get("at").and_then(Value::as_f64).is_some_and(|at| now - at < KEEP_POSITION_S));
     let (mut good, mut bad, mut unknown, mut partly, mut machine, mut secrets_left_out) = (0usize, 0usize, 0usize, 0usize, 0u64, 0usize);
+    let mut answered_marks = 0usize;
     let (mut words, mut helpers) = ((0usize, 0usize), (0usize, 0usize));
     let mut bests = Bests::default();
     let mut findings: Vec<Value> = Vec::new();
@@ -998,6 +1022,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
             bests.silent += said.bests.silent;
             bests.early += said.bests.early;
             machine += row.and_then(|r| r.get("fidelity")).and_then(|f| f.get("owner_words_machine")).and_then(Value::as_u64).unwrap_or(0);
+            answered_marks += said.lost.iter().chain(&said.doubt).filter(|(class, _)| *class == "answered-mark").filter_map(|(_, what)| what.split_whitespace().next().and_then(|n| n.parse::<usize>().ok())).sum::<usize>();
             if !said.lost.is_empty() {
                 bad += 1;
                 said.lost.append(&mut said.doubt);
@@ -1044,6 +1069,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
         "v": 1, "at": now, "since": since, "late_after": now + 2.0 * knobs.every_s, "state": state, "cursor": cursor, "sessions": positions,
         "seats": seats.len(), "compactions": {"good": good, "bad": bad, "unknown": unknown, "partly": partly},
         "words": {"held": words.0, "of": words.1}, "secrets_left_out": secrets_left_out, "helpers": {"held": helpers.0, "of": helpers.1},
+        "answered_marks": answered_marks,
         "bests": {"right": bests.right, "wrong": bests.wrong, "silent": bests.silent, "early": bests.early},
         "helper_folds": {"of": helper_folds.of, "whole": helper_folds.whole, "lines": {"back": helper_folds.lines.0, "of": helper_folds.lines.1}, "unread": helper_folds.unread},
         "machine_words": machine, "findings": findings, "owed": owed,
@@ -1056,7 +1082,7 @@ pub fn run(front_root: &Path, global: &Path, knobs: &Knobs, tasks: &dyn Fn() -> 
 /// the counts, and one finding for each seat whose helpers got less than half of their standing orders back. True: some did.
 fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut Vec<Value>) -> (HelperFolds, bool) {
     let (mut all, mut short) = (HelperFolds::default(), false);
-    let mut by_seat: BTreeMap<String, (String, HelperFolds)> = BTreeMap::new();
+    let mut by_seat: BTreeMap<String, HelperFolds> = BTreeMap::new();
     let mut read: BTreeSet<std::path::PathBuf> = BTreeSet::new();
     for entry in std::fs::read_dir(store_dir(global)).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -1070,14 +1096,13 @@ fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut 
         let Some(session_name) = transcript.file_name().and_then(|n| n.to_str()).and_then(stem) else { continue };
         helper_files(&transcript.with_file_name(format!("{session_name}/subagents")), window.0, 3, &mut files);
         let seat = by_seat.entry(str_of(&manifest, "seat").to_owned()).or_default();
-        session.clone_into(&mut seat.0);
         for file in files {
             if read.insert(file.clone()) {
-                read_helper(&file, window, knobs, &mut seat.1);
+                read_helper(&file, session, window, knobs, seat);
             }
         }
     }
-    for (seat, (session, folds)) in by_seat {
+    for (seat, folds) in by_seat {
         all.of += folds.of;
         all.whole += folds.whole;
         all.lines = (all.lines.0 + folds.lines.0, all.lines.1 + folds.lines.1);
@@ -1086,9 +1111,9 @@ fn helper_pass(global: &Path, window: (f64, f64), knobs: &Knobs, findings: &mut 
             short = true;
             let what = format!(
                 "{} of {} compactions inside its helpers brought back less than half of their standing orders ({} of {} lines came back)",
-                folds.of - folds.whole, folds.of, folds.lines.0, folds.lines.1,
+                folds.of - folds.whole, folds.of, folds.short_lines.0, folds.short_lines.1,
             );
-            findings.push(json!({"seat": if seat.is_empty() { "?" } else { &seat }, "session": session, "fold": folds.last.1, "at": folds.last.0, "state": "bad", "what": [what], "of": ["helper-orders"]}));
+            findings.push(json!({"seat": if seat.is_empty() { "?" } else { &seat }, "session": folds.last.2, "fold": folds.last.1, "at": folds.last.0, "state": "bad", "what": [what], "of": ["helper-orders"]}));
         }
     }
     (all, short)
@@ -1126,9 +1151,13 @@ fn head(doc: &Value) -> String {
     if all == 0 {
         return format!("no compaction since the check before{tail}");
     }
+    let marks = doc["answered_marks"].as_u64().unwrap_or(0);
+    let marks = if marks > 0 { format!(", {} with a wrong answered mark", marks) } else { String::new() };
+    let (held, of) = (doc["words"]["held"].as_u64().unwrap_or(0), doc["words"]["of"].as_u64().unwrap_or(0));
+    let (helpers_held, helpers_of) = (doc["helpers"]["held"].as_u64().unwrap_or(0), doc["helpers"]["of"].as_u64().unwrap_or(0));
     format!(
-        "{all} compactions of {} agents: {} lost something, {} could not be told, {} kept what was recorded but not all of it in context, {} kept everything. Owner messages in context: {} of {}. Running helpers kept: {} of {}. Machine lines counted as the owner's: {}{tail}",
-        doc["seats"], n("bad"), n("unknown"), n("partly"), n("good"), doc["words"]["held"], doc["words"]["of"], doc["helpers"]["held"], doc["helpers"]["of"], doc["machine_words"],
+        "{all} compactions of {} agents: {} lost something{marks}, {} could not be told, {} kept what was recorded but not all of it in context, {} kept everything. Owner messages in context: {held} of {of}. Running helpers kept: {helpers_held} of {helpers_of}. Machine lines counted as the owner's: {}{tail}",
+        doc["seats"], n("bad"), n("unknown"), n("partly"), n("good"), doc["machine_words"],
     )
 }
 
@@ -1214,4 +1243,56 @@ pub fn report(doc: &Value) -> String {
         said.push_str(&format!("  {} {}\n", f["state"].as_str().unwrap_or(""), finding_line(f)));
     }
     said
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // danger: false-green: a later healthy helper fold must not overwrite an earlier failing short fold's id, timestamp, session, or line ratio.
+    #[test]
+    fn helper_pass_attributes_short_fold_not_later_healthy_fold() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-helper-attr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = store_dir(&dir);
+        std::fs::create_dir_all(&store).unwrap();
+
+        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
+        let jsonl = |agent: &str, fold_at: f64, orders: &[String], back: &[String]| {
+            let h = |id: &str, ev: &str, body: &str, at: f64| {
+                json!({"type": "attachment", "isSidechain": true, "sessionId": agent, "uuid": format!("{agent}-{id}"), "timestamp": ts(at),
+                    "attachment": {"type": "hook_additional_context", "hookEvent": ev, "content": [body]}}).to_string()
+            };
+            let b = json!({"type": "system", "subtype": "compact_boundary", "isSidechain": true, "sessionId": agent,
+                "uuid": format!("{agent}-fold"), "timestamp": ts(fold_at), "compactMetadata": {"postTokens": 900}}).to_string();
+            format!("{}\n{b}\n{}\n", h("s", "SubagentStart", &orders.join("\n"), fold_at - 50.0), h("b", "SessionStart", &back.join("\n"), fold_at + 1.0))
+        };
+
+        let now = fleetd_infra::time::now_epoch().floor();
+        let (since, t_short, t_healthy) = (now - 300.0, now - 200.0, now - 100.0);
+        let orders: Vec<String> = (1..=35).map(|i| format!("standing order line {i}")).collect();
+
+        for (sess, agent, at, back) in [
+            ("sess-short", "agent-a2ac53ff6e21f8a30", t_short, &orders[..1]),
+            ("sess-healthy", "agent-aca3e81a9890e92e5", t_healthy, &orders[..]),
+        ] {
+            let sub = dir.join(format!("projects/-w/{sess}/subagents"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(store.join(format!("{sess}.manifest.json")),
+                json!({"seat": "helper-seat", "transcript_path": dir.join(format!("projects/-w/{sess}.jsonl")).display().to_string()}).to_string()).unwrap();
+            std::fs::write(sub.join(format!("{agent}.jsonl")), jsonl(agent, at, &orders, back)).unwrap();
+        }
+
+        let mut findings = Vec::new();
+        let (all, short) = helper_pass(&dir, (since, now), &Knobs::of(&|_| Value::Null), &mut findings);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(short);
+        assert_eq!((all.of, all.whole, all.lines), (2, 1, (36, 70)));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let f = &findings[0];
+        assert_eq!((f["fold"].as_str(), f["at"].as_f64(), f["session"].as_str()), (Some("a2ac53ff6e21f8a30"), Some(t_short), Some("sess-short")), "{f}");
+        assert!(f["what"][0].as_str().unwrap_or("").contains("1 of 2 compactions inside its helpers brought back less than half of their standing orders (1 of 35 lines came back)"), "{f}");
+    }
+
 }

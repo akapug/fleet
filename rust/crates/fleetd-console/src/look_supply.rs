@@ -25,14 +25,15 @@ pub(crate) fn facts(items: &[Fact]) -> String {
 
 /// What is left of a whole, as a bar. A part past the whole fills it.
 pub(crate) fn left_bar(left: f64, whole: f64, low: bool) -> String {
-    let share = if whole > 0.0 { (left / whole * 100.0).clamp(0.0, 100.0) } else { 0.0 };
-    format!("<i class=\"left{}\"><i style=\"width:{share:.0}%\"></i></i>", if low { " low" } else { "" })
+    let pct = if whole > 0.0 { share(left, Some(whole)) } else { 0.0 };
+    format!("<i class=\"left{}\"><i style=\"width:{pct:.0}%\"></i></i>", if low { " low" } else { "" })
 }
 
 /// How much of a pool is left, as a share of the whole pool, on every page that says it: a pool of three accounts holds 300,
 /// so 101 left is a third. `left` and `whole` are in the pool's own points, 100 an account.
 pub(crate) fn share(left: f64, whole: Option<f64>) -> f64 {
-    (left / whole.filter(|w| *w > 0.0).unwrap_or(100.0) * 100.0).clamp(0.0, 100.0)
+    let pct = (left / whole.filter(|w| *w > 0.0).unwrap_or(100.0) * 100.0).clamp(0.0, 100.0);
+    if pct == 0.0 { 0.0 } else { pct }
 }
 
 /// Something quiet, folded to one line.

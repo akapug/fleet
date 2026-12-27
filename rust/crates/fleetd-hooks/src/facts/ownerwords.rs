@@ -1780,7 +1780,7 @@ mod hardening_tests {
             let row = json!({
                 "id": format!("row-{n:05}"),
                 "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
-                "seat": "fleet-demodc",
+                "seat": "fleet-demofc",
                 "session": "sess-main",
                 "speaker": "default",
                 "speaker_by": "console",

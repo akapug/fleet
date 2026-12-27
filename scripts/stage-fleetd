@@ -128,9 +128,11 @@ fi
     [ ! -e "$dest/culture" ] && [ ! -L "$dest/culture" ] &&
     [ ! -e "$dest/plugins/fleet-carry" ] && [ ! -L "$dest/plugins/fleet-carry" ] &&
     [ ! -e "$dest/plugins/fleet-orca-status" ] && [ ! -L "$dest/plugins/fleet-orca-status" ] &&
+    [ ! -e "$dest/plugins/computer-use" ] && [ ! -L "$dest/plugins/computer-use" ] &&
     [ ! -e "$dest/lander" ] && [ ! -L "$dest/lander" ] &&
     [ ! -e "$dest/bin/mac-job" ] && [ ! -L "$dest/bin/mac-job" ] &&
     [ ! -e "$dest/contrib/cultures" ] && [ ! -L "$dest/contrib/cultures" ] &&
+    [ ! -e "$dest/contrib/phone-call" ] && [ ! -L "$dest/contrib/phone-call" ] &&
     [ ! -e "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] && [ ! -L "$dest/docs/fleet/NEW_AGENT_GUIDE.md" ] &&
     [ ! -e "$dest/docs/fleet/CONSTITUTION.md" ] && [ ! -L "$dest/docs/fleet/CONSTITUTION.md" ] || {
     printf 'fleetd assets already exist in %s\n' "$dest" >&2
@@ -188,8 +190,8 @@ if [ -n "$client" ]; then
         }
     fi
     build_go_client go fabclient ./cmd/fabclient
-    # The public export omits the checks module and lander but retains a reduced settings file.
-    # Only an internal release ships the Edit/Write advisory, never the rest of checks/.
+    # The public export carries the push scan's part of the checks module with a policy of its own (checks/scan.go), and no
+    # lander: its bin/checks answers --pushed and judges no commit and no edit.
     # Where neither the tree nor its commit has the module, the manifest says so (no_checks_program): on that word alone the
     # push hook goes on without its scan (fleetd-gates commitguard/hooks.rs PUSH_CHECKS). A module lost from the disk is no such word.
     if [ -f "$repo/checks/go.mod" ]; then
@@ -202,7 +204,9 @@ if [ -n "$client" ]; then
         # name when the tree's checks/ has moved on and a refusal may be the stale checker's own. The digest is the
         # clientSum convention scripts/build-kept-fleet stamps the client with — per-file sha256 lines summed again —
         # over the *.go/go.mod/go.sum sources alone: the module's data files are read live at run time.
-        checks_sum=$(cd -- "$repo/checks" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
+        # The push scan alone has no edit preview and no stamp, and needs none of these GNU tools.
+        checks_sum=
+        [ ! -f "$repo/checks/stamp.go" ] || checks_sum=$(cd -- "$repo/checks" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum)
         build_go_client checks checks . "-X main.sourceStamp=${checks_sum%% *}"
     elif module=$(GIT_CONFIG_GLOBAL=/dev/null git -C "$repo" ls-tree HEAD -- checks/go.mod) && [ -z "$module" ]; then
         no_checks=1
@@ -220,7 +224,15 @@ cp -R -- "$repo/culture" "$dest/culture"
 mkdir -p -- "$dest/plugins"
 cp -R -- "$repo/plugins/fleet-carry" "$dest/plugins/fleet-carry"
 cp -R -- "$repo/plugins/fleet-orca-status" "$dest/plugins/fleet-orca-status"
+# Held from the public copy (export/manifest.json): without the folder, computer.use "ours" says it is not here.
+if [ -d "$repo/plugins/computer-use" ]; then
+    cp -R -- "$repo/plugins/computer-use" "$dest/plugins/computer-use"
+fi
 cp -R -- "$repo/contrib/cultures" "$dest/contrib/cultures"
+# The program of a phone call with the voice front, started by the console. Held from the public copy like computer-use.
+if [ -d "$repo/contrib/phone-call" ]; then
+    cp -R -- "$repo/contrib/phone-call" "$dest/contrib/phone-call"
+fi
 # What fleet seat guest sends another person's agent, filtered once here. A test's release has none.
 if [ -z "${CARGO_MANIFEST_DIR:-}" ]; then
     python3 -I "$repo/scripts/stage-guest-culture" "$repo" "$dest/guest-culture"

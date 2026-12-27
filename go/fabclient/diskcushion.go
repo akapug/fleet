@@ -64,6 +64,31 @@ func readDiskCushion() (diskCushionPolicy, error) {
 	return p, nil
 }
 
+// The bounds Sending weighs a folder's untracked files by (untracked.go).
+const (
+	looseWarnKey = "fab.loose_files_warn_mb"
+	looseMaxKey  = "fab.loose_files_max_mb"
+)
+
+// LooseLimits reads both bounds, in MiB, from the settings the disk cushion reads; 0 is off.
+func LooseLimits() (warnMB, maxMB int64, err error) {
+	home, err := FabHome()
+	if err != nil {
+		return 0, 0, err
+	}
+	reader := newRouteSettings("", home)
+	for key, into := range map[string]*int64{looseWarnKey: &warnMB, looseMaxKey: &maxMB} {
+		value, err := reader.Setting(key, "")
+		if err != nil {
+			return 0, 0, err
+		}
+		if *into, err = value.(json.Number).Int64(); err != nil {
+			return 0, 0, fmt.Errorf("%s: %w", key, err)
+		}
+	}
+	return warnMB, maxMB, nil
+}
+
 // A filesystem's size and space available to an unprivileged writer (f_bavail).
 func diskBytes(path string) (size, free int64, err error) {
 	var st syscall.Statfs_t

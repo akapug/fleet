@@ -430,7 +430,7 @@ fn planted_07_a_test_that_ran_nothing() {
     let ids = git(&shop, &["rev-parse", "HEAD", "HEAD^{tree}"]).unwrap();
     let (commit, tree) = ids.split_once('\n').unwrap();
     let answer = |name: &str| {
-        let run = next::ByFab { fab: w.0.join("client"), repo: shop.clone(), project: fleetd_land::project::fixed(project.clone()), over: Arc::default(), lost: Arc::default() };
+        let run = next::ByFab { fab: w.0.join("client"), repo: shop.clone(), fleet_home: PathBuf::new(), fab_home: PathBuf::new(), project: fleetd_land::project::fixed(project.clone()), over: Arc::default(), lost: Arc::default(), places: Arc::default() };
         let test: TestId = serde_json::from_value(json!(["app", "run.sh", name])).unwrap();
         let place = Place { commit: oid(commit), tree: oid(tree), parent: oid(commit) };
         fleetd_land::seams::Run::run(&run, &[fleetd_land::seams::Ask { check: Check::Test(test), place, why: fleetd_land::seams::For::Door, change: None, wall_ms: 60_000 }]).remove(0).answer

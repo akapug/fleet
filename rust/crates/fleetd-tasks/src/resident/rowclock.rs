@@ -340,8 +340,6 @@ fn weigh_named_shas(next: &mut BTreeMap<String, Clocked>, rows: &BTreeMap<String
     }
 }
 
-/// The rows on the clock at `now`, pure: open owned rows whose priority has a window, filed inside the horizon.
-/// `commits` is (sha, message) on any lane or main; `bound` the row ids a lane is bound to in the checkout's config.
 pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(String, String)], bound: &BTreeSet<String>, now: f64, k: &Knobs) -> BTreeMap<String, Clocked> {
     let mut out = BTreeMap::new();
     for (id, row) in rows {
@@ -355,6 +353,9 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         if matches!(status, "closed" | "archived")
             || (status.is_empty() && (row.get("closed").is_some_and(|c| !c.is_null()) || row.get("closed_at").is_some_and(|c| !c.is_null())))
         {
+            continue;
+        }
+        if super::offer::is_waiting(row, now).is_some() {
             continue;
         }
         let owner = s(row, "owner");
@@ -420,13 +421,8 @@ fn git_fed(repo: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<String, S
     Ok(got.out_text())
 }
 
-/// One read of the checkout: (sha, message) of every commit on a branch or remote since `since`, at most `max`.
-fn commits_since(repo: &Path, since: f64, max: usize) -> Result<Vec<(String, String)>, String> {
-    let since = format!("--since=@{}", since.floor() as i64);
-    let n = format!("-n{max}");
-    let text = git_out(repo, &["log", "--branches", "--remotes", &since, &n, "--format=%H%x1f%B%x1e"])?;
-    Ok(commit_records(&text))
-}
+/// Max `--grep=<id>` patterns per `git log` call so argv stays small even with many unstarted rows.
+const CITED_GREP_BATCH: usize = 100;
 
 /// The (sha, message) records of a `--format=%H%x1f%B%x1e` `git log` listing.
 fn commit_records(text: &str) -> Vec<(String, String)> {
@@ -438,30 +434,46 @@ fn commit_records(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Read `(sha, message)` of commits on `refs` whose message carries any of `ids` as a literal (`--fixed-strings`),
+/// chunked by [`CITED_GREP_BATCH`] so argv stays bounded. Whole-token matching stays [`first_citing_commits`]'s.
+fn cited_commits_in(
+    repo: &Path,
+    refs: &[&str],
+    since: f64,
+    max: usize,
+    ids: &BTreeSet<String>,
+) -> Result<Vec<(String, String)>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id_list: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut out = Vec::new();
+    for chunk in id_list.chunks(CITED_GREP_BATCH) {
+        let mut owned: Vec<String> = Vec::with_capacity(refs.len() + chunk.len() + 5);
+        owned.push("log".to_owned());
+        owned.extend(refs.iter().map(|r| (*r).to_owned()));
+        owned.push("--fixed-strings".to_owned());
+        if since > 0.0 {
+            owned.push(format!("--since=@{}", since.floor() as i64));
+        }
+        owned.push(format!("-n{max}"));
+        for id in chunk {
+            owned.push(format!("--grep={id}"));
+        }
+        owned.push("--format=%H%x1f%B%x1e".to_owned());
+        let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+        let text = git_out(repo, &args)?;
+        out.extend(commit_records(&text));
+    }
+    Ok(out)
+}
+
 /// One read of a project's own checkout: (sha, message) of every commit on ANY ref whose message carries one of `ids`
 /// as a literal, at most `max`. `--all` covers every lane, remote and tag the checkout holds; one `--grep` per wanted
 /// row id keeps it a single call per checkout for the whole pass's rows of that checkout, never one per row. The
 /// whole-token rule stays [`first_citing_commits`]'s: the grep only bounds what git prints.
 fn cited_commits(repo: &Path, since: f64, max: usize, ids: &BTreeSet<String>) -> Result<Vec<(String, String)>, String> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut owned: Vec<String> = vec![
-        "log".to_owned(),
-        "--all".to_owned(),
-        "--fixed-strings".to_owned(),
-    ];
-    if since > 0.0 {
-        owned.push(format!("--since=@{}", since.floor() as i64));
-    }
-    owned.push(format!("-n{max}"));
-    for id in ids {
-        owned.push(format!("--grep={id}"));
-    }
-    owned.push("--format=%H%x1f%B%x1e".to_owned());
-    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-    let text = git_out(repo, &args)?;
-    Ok(commit_records(&text))
+    cited_commits_in(repo, &["--all"], since, max, ids)
 }
 
 /// The row ids a lane is bound to in the checkout's config (`branch.lane/<name>.fabTask`).
@@ -496,21 +508,28 @@ pub fn started_with_grants(
     bound: Option<&Path>,
     row: &Map<String, Value>,
     cutoff: Option<f64>,
-    grants: Option<&Map<String, Value>>,
+    index: Option<&super::lanefill::GrantTaskIndex>,
 ) -> Result<Began, String> {
     let id = s(row, "id");
     if !id.is_empty() {
         let owned;
-        let rows = match grants {
-            Some(g) => g,
-            None => { owned = crate::custody::read_grants_raw(root)?; &owned }
+        let rows = match index {
+            Some(_) => None,
+            None => { owned = crate::custody::read_grants_raw(root)?; Some(&owned) }
         };
         let now = crate::clock::now();
         let mut cache = super::lanefill::StandingLaneCache::default();
-        let mut live = super::lanefill::blocking_lanes_for_row(root, rows, now, id, None, &mut cache);
+        let mut live = match index {
+            Some(ix) => super::lanefill::blocking_lanes_for_row_indexed(root, ix, now, id, None, &mut cache),
+            None => super::lanefill::blocking_lanes_for_row(root, rows.unwrap(), now, id, None, &mut cache),
+        };
         let owner = s(row, "owner");
         if live.is_empty() && !owner.is_empty() {
-            live = super::lanefill::blocking_lanes_for_row(root, rows, now, id, Some(owner), &mut cache);
+            let by_owner = match index {
+                Some(ix) => super::lanefill::blocking_lanes_for_row_indexed(root, ix, now, id, Some(owner), &mut cache),
+                None => super::lanefill::blocking_lanes_for_row(root, rows.unwrap(), now, id, Some(owner), &mut cache),
+            };
+            live = by_owner;
         }
         if !live.is_empty() {
             let noun = if live.len() == 1 { "lane" } else { "lanes" };
@@ -557,8 +576,13 @@ pub fn started_with_grants(
         let known = if asked_shas.is_empty() { HashSet::new() } else { known_commits(repo, &asked_shas)? };
         if let Some(since) = cutoff {
             for sha in &known {
-                let at = git_out(repo, &["log", "-1", "--format=%ct", sha])?;
-                if at.trim().parse::<f64>().map_err(|_| format!("the date of commit {sha} did not read"))? >= since {
+                // goal/12: a commit's time is immutable, so the shared `revlist_cache::commit_time` answers a
+                // repeat with no git (a short hex word bypasses the cache and reads live, exactly as before).
+                let at = fleetd_infra::revlist_cache::commit_time(repo, sha, || {
+                    git_out(repo, &["log", "-1", "--format=%ct", sha])
+                        .and_then(|t| t.trim().parse::<i64>().map_err(|_| format!("the date of commit {sha} did not read")))
+                })?;
+                if at as f64 >= since {
                     return Ok(Began::Stands(format!("commit {sha}, which it names, is younger than runnext.began_stale_h")));
                 }
                 left.insert(format!("commit {sha}"));
@@ -603,6 +627,318 @@ pub fn started_with_grants(
         }
     }
     Ok(Began::Left(left.into_iter().collect()))
+}
+
+pub struct PlaceFacts {
+    /// The newest tip epoch of each lane ref the place holds (`lane/<name>` under heads and remotes), from ONE
+    /// `git for-each-ref` of the place.
+    lane_tips: BTreeMap<String, f64>,
+    /// (sha, epoch, message) of the commits on ANY ref whose message cites any row id of the pass, from ONE
+    /// `git log --all` of the place (the `-n` cap keeps it bounded, as [`cited_commits_in`]'s does).
+    cited: Vec<(String, f64, String)>,
+    /// Epoch of each sha the pass's rows name (next/note/owner comments) that this place knows, from ONE
+    /// `git cat-file --batch-check` and ONE `git log --no-walk`.
+    named: HashMap<String, f64>,
+    /// The row ids lanes of this place's config are bound to (`fab work claim --task`), read from its files.
+    bound: BTreeSet<String>,
+}
+
+/// What one judged row resolved to: the project it names and the indexes of that project's registered places.
+struct RowPlaces {
+    project: Option<String>,
+    places: Vec<usize>,
+}
+
+/// The git a whole pass needs, read ONCE per registered place: one `git for-each-ref`, one `git log --all`, one
+/// `git cat-file` and one `git log --no-walk` per place, and NOTHING per row. [`PassIndex::judge`] answers every
+/// row from these reads, so a pass over N rows starts the same git processes as a pass over one.
+pub struct PassIndex {
+    /// The oldest cutoff among the rows the pass judges (kept for the caller's record; the reads take no since).
+    pub since: Option<f64>,
+    places: Vec<PlaceFacts>,
+    rows: HashMap<String, RowPlaces>,
+    /// Lanes a live lease holds (the `worktree:<repo>:<lane>` resources of the lease book), read once with the
+    /// pass's own `now`, as [`started_with_grants`]'s per-row check read it per lane.
+    leased: BTreeSet<String>,
+}
+
+impl PassIndex {
+    /// Read the git the judged rows need, once: the registered places of the projects the rows name (the registry's
+    /// own checkouts and their declared extras — never every checkout under a folder), one set of git reads per
+    /// place, and the row ids, named shas and projects the rows carry. A place whose git does not read fails the
+    /// pass, as [`started_with_grants`] always did; a project with no registered place answers nothing and fails
+    /// nothing. `grants` is the lease book the pass read once; `now` the pass's own clock.
+    pub fn build(
+        root: &Path,
+        rows: &BTreeMap<String, Arc<Map<String, Value>>>,
+        settings: &Map<String, Value>,
+        grants: &Map<String, Value>,
+        now: f64,
+    ) -> Result<Self, String> {
+        let mut since: Option<f64> = None;
+        let mut ids = BTreeSet::new();
+        let mut named_shas = BTreeSet::new();
+        let mut projects: BTreeSet<String> = BTreeSet::new();
+        let mut rows_out: HashMap<String, RowPlaces> = HashMap::new();
+        for (id, row) in rows {
+            if super::row_ended(row) { continue; }
+            let state = row.get("state").and_then(Value::as_str).unwrap_or("").trim();
+            if !matches!(state, "active" | "in_progress") { continue; }
+            // A row filed with neither tag is asked in its owner's project, as [`started_with_grants`] reads it.
+            let owners = fleetd_seats::record::record_read(root, s(row, "owner")).ok().flatten()
+                .and_then(|r| r.get("project").and_then(Value::as_str).map(str::to_owned));
+            let project = [s(row, "project"), s(row, "about"), owners.as_deref().unwrap_or("")].into_iter()
+                .find(|p| !p.is_empty()).map(str::to_owned);
+            if let Some(p) = &project { projects.insert(p.clone()); }
+            rows_out.insert(id.clone(), RowPlaces { project, places: Vec::new() });
+            // The reads cover every active row's ids and named shas; `since` is the oldest cutoff of the rows a
+            // cutoff judges (a P0 row or a setting of 0 judges none, and holds its row for ever).
+            let priority = row.get("priority").and_then(Value::as_str);
+            if let Some(cutoff) = began_cutoff(settings, priority, now) {
+                since = Some(since.map_or(cutoff, |m: f64| m.min(cutoff)));
+                ids.insert(id.clone());
+                named_shas.extend(proofs(s(row, "next")).filter(|t| !t.starts_with("job_")).map(str::to_owned));
+                named_shas.extend(proofs(s(row, "note")).filter(|t| !t.starts_with("job_")).map(str::to_owned));
+                named_shas.extend(owner_proofs(row, s(row, "owner")).filter(|t| !t.starts_with("job_")).map(str::to_owned));
+            }
+        }
+        // The lanes a live lease holds: the lease book read once, judged at the pass's own `now`.
+        let mut leased = BTreeSet::new();
+        for (k, v) in grants {
+            if let Some((_, lane)) = k.strip_prefix("worktree:").and_then(|r| r.rsplit_once(':')) {
+                if !lane.is_empty() && fleetd_infra::claimsbook::live(v, now) {
+                    leased.insert(lane.to_owned());
+                }
+            }
+        }
+        let git_max = Knobs::of(settings).git_max;
+        if ids.is_empty() {
+            return Ok(Self { since, places: Vec::new(), rows: rows_out, leased });
+        }
+        let since_arg: Vec<String> = since.map(|t| vec![format!("--since=@{}", t as i64)]).unwrap_or_default();
+        let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
+        // The registered places only: the projects the rows name, each resolved to its key, read through
+        // [`crate::commitproof::project_checkouts`] (registered checkout + declared extras). Deduped by git common
+        // dir, so a worktree and its main are read once; two projects that name one checkout share its reads.
+        let mut places: Vec<Place> = Vec::new();
+        let mut common_to_idx: BTreeMap<PathBuf, usize> = BTreeMap::new();
+        let mut place_of_project: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for project in &projects {
+            let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.clone());
+            let mut idx = Vec::new();
+            for repo in crate::commitproof::project_checkouts(root, &key, fab_home) {
+                let Some((_, common)) = crate::vcs::common_of(&repo) else { continue };
+                let at = match common_to_idx.get(&common) {
+                    Some(at) => *at,
+                    None => {
+                        let at = places.len();
+                        places.push(Place { repo, common: common.clone() });
+                        common_to_idx.insert(common, at);
+                        at
+                    }
+                };
+                if !idx.contains(&at) { idx.push(at); }
+            }
+            place_of_project.insert(project.clone(), idx);
+        }
+        for rp in rows_out.values_mut() {
+            if let Some(p) = &rp.project {
+                if let Some(idx) = place_of_project.get(p) { rp.places = idx.clone(); }
+            }
+        }
+        let named: BTreeSet<&str> = named_shas.iter().map(String::as_str).collect();
+        let mut out = Vec::with_capacity(places.len());
+        for place in &places {
+            out.push(PlaceFacts {
+                lane_tips: lane_tip_times(&place.repo)?,
+                cited: cited_commits_pass(&place.repo, git_max, &ids, &since_arg)?,
+                named: named_commit_dates(&place.repo, &named)?,
+                bound: bound_rows(&place.common),
+            });
+        }
+        Ok(Self { since, places: out, rows: rows_out, leased })
+    }
+
+    /// Judge one row from the reads [`PassIndex::build`] made: the answers [`started_with_grants`] gives, from
+    /// the index instead of git. `gindex` is the lease book's task index and `standing` the shared standing-lane
+    /// cache the pass holds, so a lane several rows hold is read once for the whole pass (its git is cached by
+    /// [`super::lanefill::StandingLaneCache`], never per row).
+    pub fn judge(
+        &self,
+        root: &Path,
+        row: &Map<String, Value>,
+        cutoff: Option<f64>,
+        gindex: &super::lanefill::GrantTaskIndex,
+        standing: &mut super::lanefill::StandingLaneCache,
+    ) -> Result<Began, String> {
+        let id = s(row, "id");
+        if !id.is_empty() {
+            let now = crate::clock::now();
+            let bl_started = std::time::Instant::now();
+            let mut live = super::lanefill::blocking_lanes_for_row_indexed(root, gindex, now, id, None, standing);
+            let owner = s(row, "owner");
+            if live.is_empty() && !owner.is_empty() {
+                live = super::lanefill::blocking_lanes_for_row_indexed(root, gindex, now, id, Some(owner), standing);
+            }
+            if std::env::var("NOTWHOLE_JUDGE_TIMING").is_ok() && bl_started.elapsed().as_secs_f64() > 0.2 {
+                eprintln!("judge {id}: blocking_lanes {:.2} s", bl_started.elapsed().as_secs_f64());
+            }
+            if !live.is_empty() {
+                let noun = if live.len() == 1 { "lane" } else { "lanes" };
+                let named: Vec<String> = live.iter().map(|(lane, holder)| {
+                    if holder.is_empty() { lane.clone() } else { format!("{lane} ({holder})") }
+                }).collect();
+                return Ok(Began::Stands(format!("live {noun} {} stands for it", named.join(", "))));
+            }
+        }
+        if cutoff.is_none() {
+            if let Some(why) = row_evidence(row, s(row, "owner")) {
+                return Ok(Began::Stands(why));
+            }
+        }
+        let Some(rp) = self.rows.get(id) else {
+            return Err(format!("{id}: the pass did not judge this row"));
+        };
+        let Some(project) = rp.project.as_deref() else { return Err("the row names no project".into()) };
+        if rp.places.is_empty() {
+            return Err(format!("no checkout of {project} reads"));
+        }
+        let next_shas: Vec<&str> = proofs(s(row, "next")).filter(|t| !t.starts_with("job_")).collect();
+        let note_shas: Vec<&str> = proofs(s(row, "note")).filter(|t| !t.starts_with("job_")).collect();
+        // An aged row's owner comments are not taken at their word: git says how old each commit they name is.
+        let said: Vec<&str> = cutoff.map_or_else(Vec::new, |_| owner_proofs(row, s(row, "owner")).filter(|t| !t.starts_with("job_")).collect());
+        let mut lanes: BTreeSet<String> = cutoff.map_or_else(BTreeSet::new, |_| crate::commitproof::row_lanes(row).into_iter().collect());
+        let mut left = BTreeSet::new();
+        for &pi in &rp.places {
+            let facts = &self.places[pi];
+            let of_row: Vec<String> = facts.bound.iter().filter(|t| *t == id).cloned().collect();
+            if cutoff.is_none() && !of_row.is_empty() {
+                return Ok(Began::Stands("a lane is bound to it (fab work claim)".to_owned()));
+            }
+            lanes.extend(of_row);
+            if let Some(since) = cutoff {
+                // The shas this row names that the place knows, with their dates: one younger than the cutoff
+                // stands; the rest is named and left.
+                let mut named_here: Vec<(&str, f64)> = Vec::new();
+                for sha in next_shas.iter().chain(&note_shas).chain(&said) {
+                    if let Some(at) = facts.named.get(*sha) { named_here.push((*sha, *at)); }
+                }
+                for (sha, at) in named_here {
+                    if at >= since {
+                        return Ok(Began::Stands(format!("commit {sha}, which it names, is younger than runnext.began_stale_h")));
+                    }
+                    left.insert(format!("commit {sha}"));
+                }
+                if facts.cited.iter().any(|(_, at, msg)| *at >= since && cites(msg, id)) {
+                    return Ok(Began::Stands("a commit younger than runnext.began_stale_h names it".to_owned()));
+                }
+            } else {
+                // `.copied()` because the iterator's Item is already `&str`: find's predicate gets `&&str`,
+                // and `contains_key` wants a `&str` (String: Borrow<str>), never a `&&str`.
+                if let Some(t) = next_shas.iter().copied().find(|t| facts.named.contains_key(*t)) {
+                    return Ok(Began::Stands(format!("its next step names commit {t}")));
+                }
+                if let Some(t) = note_shas.iter().copied().find(|t| facts.named.contains_key(*t)) {
+                    return Ok(Began::Stands(format!("its note names commit {t}")));
+                }
+            }
+            if let Some((sha, _, _)) = facts.cited.iter().find(|(_, _, msg)| cites(msg, id)) {
+                let sha = sha.get(..12).unwrap_or(sha);
+                if cutoff.is_none() {
+                    return Ok(Began::Stands(format!("commit {sha} names it")));
+                }
+                left.insert(format!("commit {sha}"));
+            }
+        }
+        let Some(since) = cutoff else { return Ok(Began::Left(Vec::new())) };
+        if !lanes.is_empty() {
+            for lane in &lanes {
+                if self.leased.contains(lane) {
+                    return Ok(Began::Stands(format!("lane/{lane} is leased")));
+                }
+                let newest = rp.places.iter().filter_map(|&pi| self.places[pi].lane_tips.get(lane).copied()).fold(f64::NEG_INFINITY, f64::max);
+                if newest.is_finite() && newest >= since {
+                    return Ok(Began::Stands(format!("lane/{lane} has a commit younger than runnext.began_stale_h")));
+                }
+                left.insert(format!("lane/{lane}"));
+            }
+        }
+        Ok(Began::Left(left.into_iter().collect()))
+    }
+}
+
+/// A registered place the pass reads: a registered checkout that is a git repository.
+struct Place {
+    repo: PathBuf,
+    common: PathBuf,
+}
+
+/// The newest tip epoch of each lane ref of `repo` (`lane/<name>` under heads and remotes), ONE `git for-each-ref`.
+fn lane_tip_times(repo: &Path) -> Result<BTreeMap<String, f64>, String> {
+    let text = git_out(repo, &["for-each-ref", "--format=%(refname)%09%(committerdate:unix)", "refs/heads/lane/*", "refs/remotes/*/lane/*"])?;
+    let mut out: BTreeMap<String, f64> = BTreeMap::new();
+    for line in text.lines() {
+        let Some((name, at)) = line.split_once('\t') else { continue };
+        let Ok(at) = at.trim().parse::<f64>() else { continue };
+        let bare = name.split_once("/lane/").map_or(name, |(_, bare)| bare);
+        if bare.is_empty() { continue; }
+        if at >= *out.get(bare).unwrap_or(&f64::NEG_INFINITY) {
+            out.insert(bare.to_owned(), at);
+        }
+    }
+    Ok(out)
+}
+
+/// (sha, epoch, message) of the commits on ANY ref of `repo` whose message carries any of `ids`, ONE `git log --all` capped by `-n` and (when the pass gives a window) bounded by `--since`, with the date in the record so a row can ask how old it is.
+fn cited_commits_pass(repo: &Path, max: usize, ids: &BTreeSet<String>, since: &[String]) -> Result<Vec<(String, f64, String)>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut owned: Vec<String> = vec!["log".to_owned(), "--all".to_owned(), "--fixed-strings".to_owned()];
+    owned.extend(since.iter().cloned());
+    owned.push(format!("-n{max}"));
+    for id in ids {
+        owned.push(format!("--grep={id}"));
+    }
+    owned.push("--format=%H%x1f%ct%x1f%B%x1e".to_owned());
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let text = git_out(repo, &args)?;
+    let mut out = Vec::new();
+    for rec in text.split('\x1e') {
+        let rec = rec.trim_start_matches('\n');
+        let Some((sha, rest)) = rec.split_once('\x1f') else { continue };
+        let Some((at, msg)) = rest.split_once('\x1f') else { continue };
+        let Ok(at) = at.trim().parse::<f64>() else { continue };
+        if sha.is_empty() { continue; }
+        out.push((sha.to_owned(), at, msg.to_owned()));
+    }
+    Ok(out)
+}
+
+/// The epochs of the shas of `shas` that `repo` knows, ONE `git cat-file --batch-check` and ONE
+/// `git log --no-walk` (the names the place knows are exactly the ones it can date).
+fn named_commit_dates(repo: &Path, shas: &BTreeSet<&str>) -> Result<HashMap<String, f64>, String> {
+    if shas.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let known = known_commits(repo, shas)?;
+    let mut out = HashMap::new();
+    if known.is_empty() {
+        return Ok(out);
+    }
+    let named: Vec<&str> = known.iter().copied().collect();
+    let mut owned: Vec<String> = vec!["log".to_owned(), "--no-walk".to_owned(), "--format=%H%x1f%ct".to_owned()];
+    owned.extend(named.iter().map(|t| (*t).to_owned()));
+    let args: Vec<&str> = owned.iter().map(String::as_str).collect();
+    let text = git_out(repo, &args)
+        .map_err(|e| format!("the dates of the named commits did not read in {}: {e}", repo.display()))?;
+    for line in text.lines() {
+        let Some((sha, at)) = line.split_once('\x1f') else { continue };
+        let Ok(at) = at.trim().parse::<f64>() else { continue };
+        if sha.is_empty() { continue; }
+        out.insert(sha.to_owned(), at);
+    }
+    Ok(out)
 }
 
 fn obligation_id(c: &Clocked, rung: &str) -> String {
@@ -666,7 +1002,7 @@ impl Look {
             discharge: Box::new(move |_| {
                 let guard = hold(&state);
                 Ok(match guard.rows.get(&id) {
-                    None => Some("off the clock: closed, past tasks.first_commit.horizon_hours, or its priority has no window".into()),
+                    None => Some("off the clock: closed, past tasks.first_commit.horizon_hours, its priority has no window, or it waits".into()),
                     Some(cur) if cur.start != start => Some("its custody changed: a new clock runs for the new owner".into()),
                     Some(cur) => cur.started.clone(),
                 })
@@ -674,6 +1010,31 @@ impl Look {
         };
         self.opener.obligate(ob)
     }
+}
+
+/// Apply lane bindings and git commit citations from the bound checkout `repo` to unstarted entries of `next`.
+fn apply_bound_repo_evidence(
+    repo: &Path,
+    next: &mut BTreeMap<String, Clocked>,
+    git_max: usize,
+) -> Result<(), String> {
+    if !next.values().any(|c| c.started.is_none()) {
+        return Ok(());
+    }
+    let bound = bound_rows(repo);
+    apply_git_evidence(next, &[], &bound);
+    let mut oldest = f64::INFINITY;
+    let mut unstarted = BTreeSet::new();
+    for (id, c) in next.iter().filter(|(_, c)| c.started.is_none()) {
+        oldest = oldest.min(c.start);
+        unstarted.insert(id.clone());
+    }
+    if unstarted.is_empty() || !oldest.is_finite() {
+        return Ok(());
+    }
+    let commits = cited_commits_in(repo, &["--branches", "--remotes"], oldest - 60.0, git_max, &unstarted)?;
+    apply_git_evidence(next, &commits, &BTreeSet::new());
+    Ok(())
 }
 
 impl Body for Look {
@@ -701,17 +1062,10 @@ impl Body for Look {
         let finished = crate::finished::Finished::of(&self.root, rows.values().map(|r| &**r), now, Duration::from_secs(30), None);
         next.retain(|id, _| rows.get(id).is_none_or(|row| !finished.row(row)));
         weigh_named_shas(&mut next, &rows, &self.root, settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or(""), self.repo.as_deref());
-        let oldest = next.values().filter(|c| c.started.is_none()).map(|c| c.start).fold(f64::INFINITY, f64::min);
-        if let (Some(repo), true) = (&self.repo, oldest.is_finite()) {
-            match commits_since(repo, oldest - 60.0, k.git_max) {
-                Ok(commits) => {
-                    let bound = bound_rows(repo);
-                    apply_git_evidence(&mut next, &commits, &bound);
-                }
-                Err(why) => {
-                    hold(&self.state).unread = Some(why.clone());
-                    return Outcome::Failed(format!("UNKNOWN, nothing opens: {why}"));
-                }
+        if let Some(repo) = &self.repo {
+            if let Err(why) = apply_bound_repo_evidence(repo, &mut next, k.git_max) {
+                hold(&self.state).unread = Some(why.clone());
+                return Outcome::Failed(format!("UNKNOWN, nothing opens: {why}"));
             }
         }
         // A commit naming a row can sit in the row's OWN project's checkout, never the bound one: a batch lane of the
@@ -974,6 +1328,12 @@ mod tests {
             make("task/2", json!([])),
             make("task/3", json!([])),
             make("task/4", json!([])),
+            ("task/5".to_owned(), Arc::new(json!({"id": "task/5", "kind": "task", "status": "open", "owner": "seat-a",
+                "priority": "P1", "title": "title task/5", "created": now - 100.0, "waits_for": "a person at the hub",
+                "due": now + 3600.0}).as_object().unwrap().clone())),
+            ("task/6".to_owned(), Arc::new(json!({"id": "task/6", "kind": "task", "status": "open", "owner": "seat-a",
+                "priority": "P1", "title": "title task/6", "created": now - 100.0, "waits_for": "a person at the hub",
+                "due": now - 3600.0}).as_object().unwrap().clone())),
         ]
         .into_iter()
         .collect();
@@ -991,5 +1351,70 @@ mod tests {
         assert_eq!(single["task/2"].started.as_deref(), Some("a lane is bound to it (fab work claim)"));
         assert_eq!(single["task/3"].started.as_deref(), Some("commit 111111111111 names it"));
         assert_eq!(single["task/4"].started, None);
+        assert!(!single.contains_key("task/5"), "a row waiting until a due ahead is off the clock: {single:#?}");
+        assert!(single.contains_key("task/6"), "a row whose due has come is asked as any other: {single:#?}");
+    }
+
+    /// danger: stuck: `Look::run` previously ran unfiltered `git log --branches --remotes` over the bound repo
+    /// (~2.1 MiB/pass every 5 min) instead of filtering to still-unstarted row ids after `bound_rows`.
+    #[test]
+    fn row_first_commit_look_filters_bound_repo_git_log_to_unstarted_rows() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-rowclock-grep-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-C", repo.to_str().unwrap()])
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        let pad = "filler body line ".repeat(240);
+        for i in 0..260 {
+            let msg = format!("chore: unrelated commit {i}\n\n{pad}");
+            git(&["commit", "--allow-empty", "-m", &msg]);
+        }
+        git(&["commit", "--allow-empty", "-m", "feat: cites task/9002 cleanly"]);
+        git(&["commit", "--allow-empty", "-m", "feat: prefix collision task/90031 only"]);
+        git(&["config", "branch.lane/bound-9001.fabTask", "task/9001"]);
+
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let k = Knobs::of(&Map::new());
+        let make = |id: &str| {
+            let Value::Object(m) = json!({
+                "id": id, "kind": "task", "status": "open", "owner": "seat-a",
+                "priority": "P1", "title": format!("title {id}"), "created": now - 600.0,
+            }) else { unreachable!() };
+            (id.to_owned(), Arc::new(m))
+        };
+        let rows: BTreeMap<String, Arc<Map<String, Value>>> =
+            [make("task/9001"), make("task/9002"), make("task/9003")].into_iter().collect();
+        let mut next = clocked(&rows, &[], &BTreeSet::new(), now, &k);
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        apply_bound_repo_evidence(&repo, &mut next, k.git_max).unwrap();
+        let read_mixed = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        assert_eq!(next["task/9001"].started.as_deref(), Some("a lane is bound to it (fab work claim)"));
+        assert!(next["task/9002"].started.as_deref().is_some_and(|s| s.starts_with("commit ") && s.ends_with(" names it")));
+        assert_eq!(next["task/9003"].started, None, "task/90031 must not match whole-token task/9003");
+        assert!(read_mixed < 128 * 1024, "bound repo Look::run must filter git log to unstarted rows (< 128 KiB), read {read_mixed} B");
+
+        // When all rows are already started by `bound_rows`, `git log` is skipped completely.
+        let rows_bound: BTreeMap<String, Arc<Map<String, Value>>> = [make("task/9001")].into_iter().collect();
+        let mut next_bound = clocked(&rows_bound, &[], &BTreeSet::new(), now, &k);
+        let r1 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        apply_bound_repo_evidence(&repo, &mut next_bound, k.git_max).unwrap();
+        let read_all_bound = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r1);
+        assert_eq!(next_bound["task/9001"].started.as_deref(), Some("a lane is bound to it (fab work claim)"));
+        assert!(read_all_bound < 32 * 1024, "all-bound Look::run must skip git log (< 32 KiB), read {read_all_bound} B");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

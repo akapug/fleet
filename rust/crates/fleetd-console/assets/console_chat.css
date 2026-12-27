@@ -5,7 +5,7 @@ main[data-page=chat] p{max-width:none}
 .chat{flex:1;min-width:0;display:grid;grid-template:minmax(0,1fr)/var(--railw,minmax(14rem,22rem)) 6px minmax(0,1fr);background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
 .raildrag{cursor:col-resize;touch-action:none;border-left:1px solid var(--line)}.raildrag:hover{background:var(--soft)}
 .list,.room{display:flex;flex-direction:column;min-width:0;min-height:0}.list{padding:10px 8px}.room{position:relative}
-.list h1{margin:0 0 4px;font-size:var(--t-md)}.list .find input{max-width:none;width:100%}.list .tabs{margin:0 0 8px;border-bottom:1px solid var(--line2)}.list .tabs .pill{display:inline-flex;gap:3px;padding:6px 4px;font-size:var(--t-xs)}.list .tabs{gap:0;justify-content:space-between}.list .tabs small{font-size:inherit}.tabs b{color:var(--bad)}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
+.list h1{margin:0 0 4px;font-size:var(--t-md)}.list .find input{max-width:none;width:100%}.list .tabs{margin:0 0 8px;border-bottom:1px solid var(--line2)}.list .tabs .pill{display:inline-flex;gap:3px;padding:6px 4px;font-size:var(--t-xs)}.list .tabs{gap:0;justify-content:space-between}.list .tabs small{font-size:inherit}.tabs b{color:var(--bad)}.list .tabs .markall{align-self:center;padding:4px 8px;font:inherit;font-size:var(--t-xs);color:var(--accent);background:var(--elev);border:1px solid var(--accent);border-radius:8px;cursor:pointer;white-space:nowrap}.list .find{margin:0 0 8px}.list .stats{padding:8px 9px 0}
 .items,#rows{flex:1;min-height:0;overflow-y:auto}
 .items a{display:block;padding:7px 9px;border-radius:8px}.items a:hover{background:var(--hover)}.items a.on{background:var(--soft)}
 .items details{margin:8px 0}.items summary{padding:4px 9px;font-size:var(--t-sm);color:var(--mut)}
@@ -18,7 +18,7 @@ main[data-page=chat] p{max-width:none}
 .room button{padding:5px 12px;font:inherit;font-size:var(--t-sm);color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px;cursor:pointer}.room button:hover{background:var(--hover)}
 .here{margin:0;padding:0 16px 8px;font-size:var(--t-sm);color:var(--mut);border-bottom:1px solid var(--line)}.here summary{font-weight:400}.here p{margin:4px 0}
 /* Layers: the page, the list on a card, the room sunk behind it, each message on a card of its own with its speaker's
-   colour down the side (chat.rs tones): the chart series' (console_look.css), but for its green and orange, which are states. */
+   colour down the side (chat.rs tones): the chart series' (console_charts.css), but for its green and orange, which are states. */
 .chat{--sunk:var(--bg)}@media (prefers-color-scheme:light){.chat{--sunk:var(--hover)}}
 [data-tone="0"]{--c:var(--c-build)}[data-tone="1"]{--c:var(--c-review)}[data-tone="2"]{--c:color-mix(in srgb,var(--c-build),var(--c-land))}[data-tone="3"]{--c:var(--c-other)}[data-tone="4"]{--c:var(--mut)}[data-tone="5"]{--c:color-mix(in srgb,var(--c-review),var(--c-other))}[data-tone="6"]{--c:color-mix(in srgb,var(--c-build),var(--c-other))}
 #rows{padding:12px;background:var(--sunk)}
@@ -43,6 +43,8 @@ form.post{display:flex;gap:8px;align-items:flex-end;padding:10px 12px;border-top
 form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-sizing:content;resize:none;padding:8px 12px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:8px}form.post textarea::placeholder{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}form.post textarea:focus{outline:2px solid var(--accent);outline-offset:-1px}
 .room form.post button{min-height:2.6rem;color:var(--bg);background:var(--accent);border:0;font-weight:600}.room form.post [data-picture]{color:var(--mut);background:none;font-weight:400}
 .said:not(:empty),.replying,.readonly{margin:0;padding:8px 16px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere}.said{margin:0}.said.bad{color:var(--bad)}.readonly{border-top:1px solid var(--line)}.replying button{margin-left:6px}
+form.post{position:relative}.quoted{position:absolute;bottom:100%;left:0;right:0;display:flex;align-items:center;gap:6px;margin:0;padding:4px 12px;font-size:var(--t-sm);color:var(--mut);overflow-wrap:anywhere;background:var(--elev);border-top:1px solid var(--line);border-left:4px solid var(--accent)}.quoted span{flex:1;min-width:0;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.room form.post .quoted button{min-height:2.2rem;min-width:2.2rem;color:var(--mut);background:none}@media (hover:none){#rows .turn:not(.asked) .txt{cursor:pointer}}
+.room:has(>.readonly) #rows:empty{flex:0 0 auto;padding:0;background:none}.room:has(>.readonly) #rows:empty~.readonly{border-top:0;padding-top:12px}
 .ac{margin:0 12px;padding:4px;border:1px solid var(--line2);border-radius:8px;background:var(--elev)}.ac div{padding:6px 10px;border-radius:6px;cursor:pointer}.ac div.on{background:var(--soft);color:var(--accent)}
 /* Wide windows: the space works, as a column beside the room; from 2200 px also larger type, and a second column while
    messages wait for the reader. */

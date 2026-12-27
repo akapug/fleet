@@ -225,6 +225,14 @@ pub fn exclude_self_stall(slice: Option<f64>, attempts: &[f64], host: Option<f64
     Some(host.filter(|h| h.is_finite()).map_or(siblings, |h| siblings.max(h)).min(s))
 }
 
+fn next_job_stall(lines: &[&str]) -> Option<f64> {
+    let slice = own_pct(lines, "fab_io_psi_full_avg60")?;
+    let words = tagged(lines, "fab_att_io_psi_full_avg60").filter(|w| !w.is_empty())?;
+    let mut read = words.into_iter().map(psi_pct).collect::<Option<Vec<f64>>>()?;
+    read.sort_by(|a, b| b.total_cmp(a));
+    Some(read.get(1).map_or(0.0, |second| second.min(slice)))
+}
+
 /// Count logical CPUs from `<proc_root>/stat` `cpuN` lines, falling back to `available_parallelism`
 /// only when `<proc_root>/stat` is absent or lists no per-CPU lines. Symlinked, non-regular, or
 /// non-UTF-8 `<proc_root>/stat` fails closed (`None`).
@@ -470,6 +478,10 @@ pub struct RemoteAnswer {
     pub memory_unread: bool,
     /// `hot_disk_kb`: the node's hot disk as (size, available) bytes, `None` unread.
     pub hot_disk_bytes: Option<(u64, u64)>,
+    /// The mount point of that hot disk, the name its small synced writes are read by (engine one_jobs_stall).
+    pub hot_disk_mount: Option<String>,
+    /// `next_job_stall`: the I/O stall of the second-most stalled attempt, `None` unread.
+    pub io_next_job_pct: Option<f64>,
     /// Scheduler time before issuing the remote df. Direct point samples use `at_ms`.
     pub disk_probe_started_ms: Option<u64>,
     /// `work_disk_kb SIZE AVAIL DEV`: the overflow work volume as (size, available) bytes with its device id, `None`
@@ -499,6 +511,8 @@ pub struct RemoteAnswer {
     pub hot_io_memory: bool,
     /// `cpu_idle_pct`: the node's idle percent over the probe's one-second /proc/stat window, `None` unread.
     pub cpu_idle_pct: Option<f64>,
+    /// `cpu_weight FAB OTHERS` (`CPU_WEIGHTS_KEY`), `None` unread.
+    pub cpu_weights: Option<(u32, u32)>,
     pub at_ms: u64,
     pub cpu_pressure_some_pct: Option<f64>,
     pub io_pressure_full_pct: Option<f64>,
@@ -744,10 +758,13 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 .and_then(|w| match w { [v] => v.parse::<u64>().ok(), _ => None })
                 .filter(|&kb| kb > 0)
                 .and_then(|kb| kb.checked_mul(1024));
-            let hot_disk_bytes = tagged(&tags, "hot_disk_kb")
-                .and_then(|w| match w.as_slice() { [s, a] => Some((s.parse::<u64>().ok()?, a.parse::<u64>().ok()?)), _ => None })
+            let hot_words = tagged(&tags, "hot_disk_kb");
+            let hot_disk_bytes = hot_words.as_deref()
+                .and_then(|w| match w { [s, a, ..] => Some((s.parse::<u64>().ok()?, a.parse::<u64>().ok()?)), _ => None })
                 .filter(|&(s, a)| s > 0 && a <= s)
                 .and_then(|(s, a)| Some((s.checked_mul(1024)?, a.checked_mul(1024)?)));
+            let hot_disk_mount = hot_disk_bytes.and(hot_words.as_deref())
+                .and_then(|w| w.get(2..)).map(|m| m.join(" ")).filter(|m| m.starts_with('/'));
             // The overflow work volume beside the hot disk: size and avail in KiB, then its device id and its mount point
             // (an older probe printed none). The probe already drops it when its device is hot's, so a reading here is a
             // volume of its own.
@@ -761,13 +778,14 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
             let (io_pressure_full_pct, memory_pressure_full_pct, stall_source) = remote_stall_psi(&tags, &stall);
             ProbeOutcome::Answered(RemoteAnswer {
                 boot_id: boot.to_owned(), load_1m, mem_avail_bytes, memory_unread: memory.is_some() && mem_avail_bytes.is_none(),
-                hot_disk_bytes, work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
+                hot_disk_bytes, hot_disk_mount, io_next_job_pct: next_job_stall(&tags), work_disk_bytes, work_disk_mount, work_slot_idle_bytes: idle_lines(&tags, "work_slot_idle"),
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
                 book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
                 slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), slot_held: slot_held_lines(&tags), hot_io: hot_io(&tags, boot),
                 hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
                     && !tags.iter().any(|line| line.starts_with("hot_io ")),
                 cpu_idle_pct: tagged_pct(&tags, "cpu_idle_pct"), at_ms: now_ms(),
+                cpu_weights: tagged(&tags, "cpu_weight").and_then(|w| match w.as_slice() { [f, o] => Some((f.parse().ok()?, o.parse().ok()?)), _ => None }),
                 disk_probe_started_ms: Some(start),
                 cpu_pressure_some_pct: tagged_pct(&tags, "cpu_psi_some_avg10"),
                 io_pressure_full_pct, memory_pressure_full_pct, stall_source,
@@ -953,6 +971,9 @@ pub(crate) const WORK_SLOT_IDLE_KEY: &str = "slot_idle_bytes";
 /// A node record's node-wide I/O full stall (avg60 %) as its last answered probe read it, `{pct, at_ms}`, the probe's
 /// `io_psi_full_avg60` whatever placement.stall_psi_scope reads for its own stall (engine overflow_health).
 pub(crate) const HOST_IO_FULL_KEY: &str = "host_io_full";
+/// A node record whose I/O stall was one job's while its hot disk wrote quickly (engine one_jobs_stall): `{io_pct, fsync_ms}`,
+/// the stall as the slice read it and the small synced write's wait. Its `io_pressure_full_pct` is then the next job's.
+pub(crate) const ONE_JOB_STALL_KEY: &str = "one_job_stall";
 /// A node record's leased warm slots as its last answered probe read them, beside the hot disk it read (`SlotNow`).
 pub(crate) const SLOT_NOW_KEY: &str = "slot_now";
 pub(crate) const BROWSERS_KEY: &str = "browsers";
@@ -983,6 +1004,9 @@ impl SlotNow {
 
 /// A node record whose measured idle is a remote probe's /proc/stat window (`cpu_idle_pct`), not the local sensors.
 pub(crate) const IDLE_WINDOW_KEY: &str = "idle_window";
+/// `[fab, others]`: the cpu.weight of the fab login's user slice and the sum of the other user slices' beside it, as the
+/// node's probe read them; absent when either is unread.
+pub(crate) const CPU_WEIGHTS_KEY: &str = "cpu_weights";
 /// The hub time when the remote probe carrying `cpu_idle_pct` began, paired to `measured_at_ms` so a later update
 /// cannot inherit a stale bound (`idle_window_covered_at_ms`).
 pub(crate) const IDLE_WINDOW_START_MS_KEY: &str = "idle_window_start_ms";
@@ -1127,6 +1151,10 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
             }
             // The probe's own CPU window is the node's measured idle, as the local sensors' is the hub's: claims stretch
             // on it and the measured bound caps them (engine claim_limit). Unread is no reading, never the last one.
+            match answer.cpu_weights {
+                Some(weights) => { node.extra.insert(CPU_WEIGHTS_KEY.to_owned(), json!(weights)); }
+                None => { node.extra.remove(CPU_WEIGHTS_KEY); }
+            }
             match answer.cpu_idle_pct {
                 Some(idle) => {
                     // The probe's /proc/stat window runs during the SSH flight. Its reply time cannot order it after a start dispatched mid-flight.
@@ -1315,6 +1343,7 @@ fn forget_stall(node: &mut NodeRecord) {
     node.io_pressure_full_pct = None;
     node.memory_pressure_full_pct = None;
     node.stall_source = None;
+    node.extra.remove(ONE_JOB_STALL_KEY);
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,6 +1555,11 @@ fn note_tools_asked(node: &mut NodeRecord, got: &RustTargetInventory, heard: boo
 /// The node's next probe asks its slow facts: a job was refused for one, or failed as on a box that lacks a tool.
 pub(crate) fn ask_tools_again(node: &mut NodeRecord) { node.extra.remove(TOOLS_READ); }
 
+/// The same once the last answer is `age_ms` old: somebody is expected to change one of them soon.
+pub(crate) fn ask_tools_again_after(node: &mut NodeRecord, age_ms: u64) {
+    if tools_read(node).is_some_and(|r| now_ms().saturating_sub(r.at_ms) >= age_ms) { ask_tools_again(node); }
+}
+
 /// What fabd keeps of a node's slow facts over its own restart, and puts back.
 pub(crate) fn kept_tools(node: &NodeRecord) -> Value {
     let caps: serde_json::Map<String, Value> = node.extra.get("capabilities").and_then(Value::as_object).into_iter().flatten()
@@ -1588,7 +1622,7 @@ impl NodeProbeRunner {
     }
 
     pub(crate) fn with_remote(mut self, runner: Arc<NodeRunner>) -> Self {
-        self.remote = runner.is_remote_enabled().then_some(runner);
+        self.remote = Some(runner);
         self
     }
 
@@ -1596,7 +1630,7 @@ impl NodeProbeRunner {
         let Ok(guard) = self.store.lock() else { return Vec::new(); };
         guard.snapshot().nodes.keys().filter_map(|host| {
             let local = self.prober.handles(host);
-            (local || (self.remote.is_some() && !self.visited.contains(host) && !self.contact.left(host))).then(|| (host.clone(), local))
+            (local || (self.remote.as_ref().is_some_and(|r| r.reaches(host)) && !self.visited.contains(host) && !self.contact.left(host))).then(|| (host.clone(), local))
         }).collect()
     }
 
@@ -1815,7 +1849,8 @@ impl NodeProbeRunner {
         if elapsed < deadline || self.deadline_noted.load(Ordering::SeqCst) { return; }
         let missing: Vec<_> = {
             let Ok(guard) = self.store.lock() else { return; };
-            guard.snapshot().nodes.values().filter(|n| !seen.contains(&n.host)).map(|node| {
+            // A visited computer is never asked (crate::visit), so no probe of it is missing.
+            guard.snapshot().nodes.values().filter(|n| !seen.contains(&n.host) && !self.visited.contains(&n.host)).map(|node| {
                 let why = if late.contains(node.host.as_str()) { "first UP arrived after the deadline" }
                     else { node.extra.get("reason").and_then(serde_json::Value::as_str).unwrap_or("no timely UP observation") };
                 (node.host.clone(), why.to_owned())
@@ -1843,6 +1878,7 @@ impl NodeProbeRunner {
             }
         }
         if let Ok(mut guard) = store.lock() {
+            let one_job = match outcome { ProbeOutcome::Answered(a) => engine.one_jobs_stall(guard.snapshot(), host, a, now_ms()), _ => None };
             if let Some(node) = guard.snapshot_mut().nodes.get_mut(host) {
                 let capabilities_only = matches!(outcome, ProbeOutcome::Skipped);
                 let observed_before = (!local).then(|| node.clone());
@@ -1851,6 +1887,11 @@ impl NodeProbeRunner {
                 apply_probe_outcome(node, outcome);
                 if let ProbeOutcome::Answered(answer) = outcome {
                     crate::write_rate::device(node, answer.hot_io.as_ref());
+                    node.extra.remove(ONE_JOB_STALL_KEY);
+                    if let Some((next, fsync_ms)) = one_job {
+                        node.extra.insert(ONE_JOB_STALL_KEY.to_owned(), json!({"io_pct": answer.io_pressure_full_pct, "fsync_ms": fsync_ms}));
+                        node.io_pressure_full_pct = Some(next);
+                    }
                 }
                 let (mut caps_changed, mut asked) = (false, false);
                 if let Some(targets) = targets {
@@ -2196,6 +2237,18 @@ mod failopen_read_tests {
 mod remote_probe_tests {
     use super::*;
 
+    /// A store in memory whose commits always land.
+    struct MemStore(crate::store::StoreSnapshot);
+    impl FabStore for MemStore {
+        fn writer_epoch(&self) -> u64 { 1 }
+        fn writer_instance(&self) -> &str { "probe-test" }
+        fn snapshot(&self) -> &crate::store::StoreSnapshot { &self.0 }
+        fn snapshot_mut(&mut self) -> &mut crate::store::StoreSnapshot { &mut self.0 }
+        fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+        fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<crate::store::AuditEntry, FabError> { unreachable!() }
+        fn verify_audit_chain(&self) -> Result<u64, FabError> { unreachable!() }
+    }
+
     fn ssh_ok(stdout: &str) -> SshOutput {
         SshOutput { rc: 0, stdout: stdout.to_owned(), stderr: String::new(), via_watch: false }
     }
@@ -2338,6 +2391,45 @@ mod remote_probe_tests {
         writes.lock().unwrap().1 = true;
         assert!(publish(0.0).is_none(), "a failed commit cannot publish a new pressure reading");
         assert_eq!(store.lock().unwrap().snapshot().nodes["worker"].io_pressure_full_pct, Some(80.0));
+    }
+
+    // danger: reached-people: jobs wait beside an idle node, or writers pile onto a disk that already answers slowly
+    #[test]
+    fn one_jobs_disk_stall_holds_nobody_back_while_small_writes_are_quick() {
+        let dir = std::env::temp_dir().join(format!("fab-one-stall-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sync.json");
+        let judged = |samples: Value, ago_s: u64, attempts: &str, set: Value| {
+            fs::write(&file, json!({"worker:/hot disk": {"samples": samples, "at": now_ms() / 1000 - ago_s}}).to_string()).unwrap();
+            let mut snap = crate::store::StoreSnapshot::new("one-stall-test", 1, "one-stall-test".into());
+            snap.nodes.insert("worker".into(), serde_json::from_value(json!({
+                "host": "worker", "total_cores": 32, "status": "online", "labels": {}, "last_seen_ms": 1000,
+                "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
+            })).unwrap());
+            let mut cfg = FabConfig::for_dir(dir.join("state"));
+            cfg.extra.insert(crate::engine::OVERFLOW_HEALTH_FILE.to_owned(), json!(file));
+            cfg.extra.extend(set.as_object().unwrap().clone());
+            let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore(snap))));
+            let engine = Arc::new(JobEngine::new(cfg, store.clone(), Arc::new(crate::engine::LocalProcessExecutor::new(dir.join("results"), 1))));
+            let reply = ssh_ok(&format!("boot-w\n8.0 8.0 8.0 9/900 1\nhot_disk_kb 1000 400 /hot disk\nio_psi_full_avg60 27.00\nmem_psi_full_avg60 0.00\nfab_io_psi_full_avg60 24.40\nfab_att_io_psi_full_avg60{attempts}\nfab_mem_psi_full_avg60 0.00\n"));
+            let outcome = remote_outcome(Some(&Ok(reply)), 10, 5000, "fab");
+            NodeProbeRunner::commit_outcome(&store, &engine, "worker", &outcome, 0, None, false);
+            let node = store.lock().unwrap().snapshot().nodes["worker"].clone();
+            assert_eq!(node.extra.contains_key(ONE_JOB_STALL_KEY), node.io_pressure_full_pct != Some(24.4));
+            (node.io_pressure_full_pct, crate::engine::node_stalls(&node, 20.0, 20.0).is_empty())
+        };
+        let (quick, one, on) = (json!([90.0, 15.9, 4.7, 21.5]), " 41.20 2.10 0.00 0.00", json!({}));
+        assert_eq!(judged(quick.clone(), 60, one, on.clone()), (Some(2.1), true), "one writer among four");
+        assert_eq!(judged(quick.clone(), 60, " 41.20", on.clone()), (Some(0.0), true), "the only job there");
+        let held = (Some(24.4), false);
+        assert_eq!(judged(quick.clone(), 60, " 41.20 38.00 0.00", on.clone()), held, "two of three stall");
+        assert_eq!(judged(json!([4.0, 87.5, 367.2, 4.7, 574.6]), 60, one, on.clone()), held, "its small writes wait");
+        assert_eq!(judged(quick.clone(), 3600, one, on.clone()), held, "a stale reading");
+        assert_eq!(judged(quick.clone(), 60, " 41.20 -", on.clone()), held, "an attempt unread");
+        assert_eq!(judged(quick.clone(), 60, "", on.clone()), held, "no attempt named");
+        assert_eq!(judged(quick.clone(), 60, one, json!({"placement.disk_stall_fsync_ms": 0})), held, "switched off");
+        assert_eq!(judged(quick, 60, one, json!({"placement.overflow_health_file": ""})), held, "no readings file");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// PROBE_SH run by bash over a fixture tree: the fab slice of this login's uid and the system one, "0" when the
@@ -2847,6 +2939,8 @@ mod remote_probe_tests {
         let answered = |stdout: &str| match remote_outcome(Some(&Ok(ssh_ok(stdout))), 1, 1000, "fab") { ProbeOutcome::Answered(a) => a, other => panic!("{other:?}") };
         let read = answered("boot-build-b\n13.0 1.0 1.0 1/1 1\ncpu_idle_pct 64.50\n");
         assert_eq!(read.cpu_idle_pct, Some(64.5));
+        assert_eq!(answered("boot-build-b\n1.0 1.0 1.0 1/1 1\ncpu_weight 100 1100\n").cpu_weights, Some((100, 1100)));
+        assert_eq!(answered("boot-build-b\n1.0 1.0 1.0 1/1 1\ncpu_weight 100 -\n").cpu_weights, None);
         for bad in ["cpu_idle_pct -", "cpu_idle_pct 101", "cpu_idle_pct x", ""] {
             assert_eq!(answered(&format!("boot-build-b\n1.0 1.0 1.0 1/1 1\n{bad}\n")).cpu_idle_pct, None, "{bad}");
         }
@@ -3543,16 +3637,6 @@ mod remote_probe_tests {
             "host": "box", "total_cores": 4, "status": "online",
             "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap());
-        struct MemStore(crate::store::StoreSnapshot);
-        impl FabStore for MemStore {
-            fn writer_epoch(&self) -> u64 { 1 }
-            fn writer_instance(&self) -> &str { "capprobe-test" }
-            fn snapshot(&self) -> &crate::store::StoreSnapshot { &self.0 }
-            fn snapshot_mut(&mut self) -> &mut crate::store::StoreSnapshot { &mut self.0 }
-            fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
-            fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<crate::store::AuditEntry, FabError> { unreachable!() }
-            fn verify_audit_chain(&self) -> Result<u64, FabError> { unreachable!() }
-        }
         let cfg = FabConfig::for_dir(dir.join("state"));
         let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore(snap))));
         let engine = Arc::new(JobEngine::new(cfg, store.clone(), Arc::new(crate::engine::LocalProcessExecutor::new(dir.join("results"), 1))));
@@ -3718,16 +3802,6 @@ mod remote_probe_tests {
             "host": "local", "total_cores": 4, "status": "online",
             "labels": {}, "last_seen_ms": 1000, "disk_total_bytes": 0, "disk_used_bytes": 0, "gc_runs": 0
         })).unwrap());
-        struct MemStore(crate::store::StoreSnapshot);
-        impl FabStore for MemStore {
-            fn writer_epoch(&self) -> u64 { 1 }
-            fn writer_instance(&self) -> &str { "local-browser-test" }
-            fn snapshot(&self) -> &crate::store::StoreSnapshot { &self.0 }
-            fn snapshot_mut(&mut self) -> &mut crate::store::StoreSnapshot { &mut self.0 }
-            fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
-            fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<crate::store::AuditEntry, FabError> { unreachable!() }
-            fn verify_audit_chain(&self) -> Result<u64, FabError> { unreachable!() }
-        }
         let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore(snap))));
         let engine = Arc::new(JobEngine::new(cfg.clone(), store.clone(), Arc::new(
             crate::engine::LocalProcessExecutor::new(dir.join("results"), 1),

@@ -51,12 +51,14 @@ export const descriptor: RungDescriptor = {
     "door.unread_routes",
     "door.sensor_admit",
     "door.said",
+    "seat.names",
   ],
   effects: ["mark_scope_note", "sensorgate_log"],
 };
 
 const PREFIX = "[fleet door] ";
 const SENSOR_PREFIX = "[fleet sensor] ";
+const AGENT_NOTE = " is an agent, not a helper of yours: fleet dm ";
 const WRITES: readonly string[] = ["Write", "Edit", "NotebookEdit", "MultiEdit"];
 const SHELL: readonly string[] = ["Bash", "Monitor"];
 const CLI_NAMES: readonly string[] = ["fab", "fleet"];
@@ -666,7 +668,9 @@ export function judge(facts: Facts, host: Host): Verdict {
   // The private Rust caller decodes Note as data, never as a live hook answer. Replay keeps
   // `store.acts.stands` order (spawn first); only the live consumer moves it to the end.
   if (routeIndex.status === "route_replay") return { kind: "note", text: JSON.stringify(stands) };
-  if (stands.length === 0) return ABSTAIN;
+  // The note stands on its own: a send to an agent has no door entry to read, so it is said even when `stands` is empty.
+  const agentNote = agentNoteOf(tool, inputsOf, host);
+  if (stands.length === 0) return agentNote === null ? ABSTAIN : { kind: "note", text: agentNote };
 
   // Stable partition putting `act.spawn` last, matching Python `sorted(stands, key=lambda row: row[0] == "act.spawn")`.
   stands = [
@@ -775,8 +779,25 @@ export function judge(facts: Facts, host: Host): Verdict {
       }
     }
   }
+  if (agentNote !== null) lines.push(agentNote);
   if (lines.length === 0) return effects.length > 0 ? { kind: "abstain", effects } : ABSTAIN;
   return effects.length > 0
     ? { kind: "note", text: lines.join("\n"), effects }
     : { kind: "note", text: lines.join("\n") };
+}
+
+/** The note for a SendMessage whose `to` names a seat the register holds a record for, else null. The register is read
+ *  only for that tool, so a call that is not one reads no fact it did not read before. */
+function agentNoteOf(tool: string, inputsOf: () => { readonly [key: string]: Json }, host: Host): string | null {
+  if (tool !== "SendMessage") return null;
+  const to = inputsOf().to;
+  if (typeof to !== "string" || to === "") return null;
+  const names = host.fact("seat.names");
+  if (!Array.isArray(names)) return null;
+  for (const name of names) {
+    if (typeof name === "string" && name !== "" && name.toLowerCase() === to.toLowerCase()) {
+      return PREFIX + to + AGENT_NOTE + to + " -- TEXT";
+    }
+  }
+  return null;
 }

@@ -1,6 +1,11 @@
 
 #![forbid(unsafe_code)]
 
+// A `git` too old for a flag, for the tests that prove the flagless path (rust/testsupport/oldgit.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/oldgit.rs"]
+mod oldgit;
+
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fire, team tools, actuators";
 
@@ -27,6 +32,10 @@ pub use duty14::{reads_caller_env, SecretsNotify, CALLER_ENV};
 mod elder;
 pub use elder::Elder;
 pub mod fire;
+mod cure_beside;
+mod cure_edits;
+mod cure_land;
+pub mod cure_rules;
 pub mod fire_cure;
 mod fire_chain;
 pub mod fire_stop_verb;

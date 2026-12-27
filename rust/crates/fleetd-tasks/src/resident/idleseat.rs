@@ -12,7 +12,8 @@
 use super::{secs, values_arc, Lead, Rows, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
-use fleetd_bones::lane_passes::{lanefill_decide, lanefill_seat_state, lanefill_stopped_line, LaneFillDecision};
+use fleetd_bones::lane_passes::lanefill_stopped_line;
+use fleetd_bones::say::{SayBook, SayOutcome, Still};
 use fleetd_bones::seat_passes::format_span;
 use fleetd_bones::seat_passes::lifecycle::{
     idleseat_undercap_wake_text, idleseat_wake_text, IdleIndex, IdleSeatState, IDLE_SEAT_CAP_PREFIX, IDLE_SEAT_PREFIX,
@@ -21,8 +22,9 @@ use fleetd_bones::seat_passes::lifecycle::{
 use fleetd_bones::{Bones, Opener};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 pub type Half = Arc<dyn Fn(&mut Ctx) -> Outcome + Send + Sync>;
 
@@ -103,6 +105,92 @@ pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 #[derive(Clone)]
 pub struct BlockerAcks {
     store: fleetd_chat::store::ChatStore,
+}
+
+const DM_UNDERCAP_CACHE_CAP: usize = 256;
+
+#[derive(Clone, Default)]
+struct DmUndercapSummary {
+    row_ids: BTreeSet<String>,
+    bones_undercap: Vec<(String, BTreeSet<String>)>,
+}
+
+impl DmUndercapSummary {
+    fn fold_line(&mut self, raw: &[u8]) {
+        let stripped = raw.strip_suffix(b"\n").unwrap_or(raw);
+        let stripped = stripped.strip_suffix(b"\r").unwrap_or(stripped);
+        if stripped.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(stripped) else {
+            return;
+        };
+        let Ok(row) = serde_json::from_str::<fleetd_chat::types::ChatRow>(text) else {
+            return;
+        };
+        let Some(rid) = row.id else {
+            return;
+        };
+        self.row_ids.insert(rid.clone());
+        if row.from == "bones" {
+            if let Some(covered) = row.text.as_deref().and_then(parse_undercap_waiting_row_ids) {
+                self.bones_undercap.push((rid, covered));
+            }
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        let ids: usize = self.row_ids.iter().map(|s| s.capacity() + 24).sum();
+        let wakes: usize = self
+            .bones_undercap
+            .iter()
+            .map(|(id, cov)| id.capacity() + 24 + cov.iter().map(|c| c.capacity() + 24).sum::<usize>())
+            .sum();
+        ids.saturating_add(wakes)
+    }
+}
+
+struct DmUndercapEntry {
+    path: PathBuf,
+    probe: fleetd_infra::filecache::AppendProbe,
+    summary: DmUndercapSummary,
+}
+
+static DM_UNDERCAP_CACHE: OnceLock<Mutex<Vec<DmUndercapEntry>>> = OnceLock::new();
+
+fn dm_undercap_cache() -> &'static Mutex<Vec<DmUndercapEntry>> {
+    DM_UNDERCAP_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| Some(vec![dm_undercap_census()]));
+        Mutex::new(Vec::new())
+    })
+}
+
+fn dm_undercap_census() -> fleetd_infra::heap::Reading {
+    use fleetd_infra::heap::Reading;
+    let r = Reading::new(
+        "tasks.idleseat.dm_undercap",
+        "idleseat.rs:DM_UNDERCAP_CACHE",
+        "DM_UNDERCAP_CACHE_CAP (256) incremental DM undercap-wake summary cache",
+    )
+    .bound(DM_UNDERCAP_CACHE_CAP);
+    let Some(held) = DM_UNDERCAP_CACHE.get() else {
+        return r.entries(0).bytes(0);
+    };
+    r.read(held, |r, entries| {
+        let bytes: usize = entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<DmUndercapEntry>())
+            .saturating_add(entries.iter().map(|e| e.path.as_os_str().len() + e.summary.approx_bytes()).sum::<usize>());
+        r.entries(entries.len()).bytes(bytes as u64)
+    })
+}
+
+fn dm_undercap_evict(path: &Path) {
+    if let Some(cache) = DM_UNDERCAP_CACHE.get() {
+        if let Ok(mut held) = cache.lock() {
+            held.retain(|e| e.path != path);
+        }
+    }
 }
 
 fn is_answered_ack_state(state: &str) -> bool {
@@ -262,6 +350,92 @@ impl BlockerAcks {
         self.undercap_suppressed(seat, waiting_ids, &empty, cleared_wake_rows)
     }
 
+    fn dm_undercap_summary(&self, room: &str) -> Result<DmUndercapSummary, String> {
+        use fleetd_infra::filecache::{hold_newest, touch, AppendProbe, FileStamp};
+        let resolved = self.store.resolve_dm_target(room).map_err(|e| e.to_string())?;
+        let path = self.store.room_path(&resolved);
+        if let Some(stamp) = FileStamp::of_file(&path).filter(FileStamp::settled) {
+            if let Ok(mut held) = dm_undercap_cache().lock() {
+                if let Some(pos) = held.iter().position(|e| e.path == path && e.probe.stamp == stamp) {
+                    let out = held[pos].summary.clone();
+                    touch(&mut held, pos);
+                    return Ok(out);
+                }
+            }
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let mut file = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                dm_undercap_evict(&path);
+                return Ok(DmUndercapSummary::default());
+            }
+            Err(e) => {
+                dm_undercap_evict(&path);
+                return Err(e.to_string());
+            }
+        };
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        if !meta.file_type().is_file() {
+            dm_undercap_evict(&path);
+            return Err(format!("DM room {} is not a regular file", path.display()));
+        }
+        let post_stamp = FileStamp::from_meta(&meta);
+        let existing = dm_undercap_cache().lock().ok().and_then(|mut held| {
+            let pos = held.iter().position(|e| e.path == path)?;
+            touch(&mut held, pos);
+            let e = held.last()?;
+            Some((e.probe.clone(), e.summary.clone()))
+        });
+        let (mut summary, mut read_to) = match existing {
+            Some((probe, sum)) if probe.prefix_matches(&mut file, post_stamp) => {
+                if post_stamp.len == probe.read_to {
+                    return Ok(sum);
+                }
+                (sum, probe.read_to)
+            }
+            _ => (DmUndercapSummary::default(), 0u64),
+        };
+        file.seek(SeekFrom::Start(read_to)).map_err(|e| e.to_string())?;
+        let mut reader = BufReader::with_capacity(64 << 10, &file);
+        let mut line = Vec::new();
+        let mut trailing: Option<Vec<u8>> = None;
+        loop {
+            line.clear();
+            let n = reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if line.ends_with(b"\n") {
+                summary.fold_line(&line);
+                read_to = read_to.saturating_add(n as u64);
+            } else {
+                trailing = Some(line.clone());
+                break;
+            }
+        }
+        drop(reader);
+        if read_to > 0
+            && file.metadata().ok().is_some_and(|m| FileStamp::from_meta(&m) == post_stamp)
+        {
+            if let Ok(probe) = AppendProbe::capture(&mut file, post_stamp, read_to) {
+                if let Ok(mut held) = dm_undercap_cache().lock() {
+                    hold_newest(
+                        &mut held,
+                        DM_UNDERCAP_CACHE_CAP,
+                        DmUndercapEntry { path: path.clone(), probe, summary: summary.clone() },
+                        |a, b| a.path == b.path,
+                    );
+                }
+            }
+        }
+        if let Some(last) = trailing {
+            summary.fold_line(&last);
+        }
+        Ok(summary)
+    }
+
     fn undercap_suppressed(
         &self,
         seat: &str,
@@ -277,25 +451,17 @@ impl BlockerAcks {
             return Ok(false);
         }
         let room = self.dm_room_for(seat);
-        let rows = fleetd_chat::read::read_room_all(&self.store, &room).map_err(|e| e.to_string())?;
-        let mut saw_prior_in_dm = false;
-        for row in &rows {
-            let Some(rid) = row.id.as_deref() else {
-                continue;
-            };
-            if prior_row_ids.contains(rid) {
-                saw_prior_in_dm = true;
-            }
-            if row.from != "bones" || cleared_wake_rows.contains(rid) {
+        let summary = self.dm_undercap_summary(&room)?;
+        let saw_prior_in_dm = prior_row_ids.iter().any(|rid| summary.row_ids.contains(rid));
+        for (rid, covered) in &summary.bones_undercap {
+            if cleared_wake_rows.contains(rid) {
                 continue;
             }
             if !latest.get(rid).is_some_and(|state| is_answered_ack_state(state)) {
                 continue;
             }
-            if let Some(covered) = row.text.as_deref().and_then(parse_undercap_waiting_row_ids) {
-                if waiting_ids.iter().all(|w| covered.contains(w)) {
-                    return Ok(true);
-                }
+            if waiting_ids.iter().all(|w| covered.contains(w)) {
+                return Ok(true);
             }
         }
         if !prior_row_ids.is_empty() && !saw_prior_in_dm {
@@ -308,22 +474,8 @@ impl BlockerAcks {
 
     fn undercap_wake_row_ids_in_dm(&self, seat: &str) -> Result<BTreeSet<String>, String> {
         let room = self.dm_room_for(seat);
-        let rows = fleetd_chat::read::read_room_all(&self.store, &room).map_err(|e| e.to_string())?;
-        let mut ids = BTreeSet::new();
-        for row in rows {
-            if row.from == "bones"
-                && row
-                    .text
-                    .as_deref()
-                    .and_then(parse_undercap_waiting_row_ids)
-                    .is_some()
-            {
-                if let Some(id) = row.id {
-                    ids.insert(id);
-                }
-            }
-        }
-        Ok(ids)
+        let summary = self.dm_undercap_summary(&room)?;
+        Ok(summary.bones_undercap.into_iter().map(|(id, _)| id).collect())
     }
 }
 
@@ -436,72 +588,17 @@ struct UnderCapEntry {
     listening: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-struct UnderCapUnchanged {
-    state: Value,
-    count: u64,
-    at: f64,
-    paged: bool,
+const UNDERCAP_SAY_KIND: &str = "idleseat.undercap";
+
+fn undercap_about(seat: &str, running: i64, waiting_ids: &[String]) -> String {
+    let mut sorted: Vec<&str> = waiting_ids.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    format!("{seat}|r={running}|w={}", sorted.join(","))
 }
 
-fn undercap_ledger_path(root: &Path, seat: &str) -> PathBuf {
-    let out: String = seat
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
-        .collect();
-    let slug: String = out.trim_matches('-').to_lowercase().chars().take(60).collect();
-    let name = if slug.is_empty() { "default" } else { slug.as_str() };
-    root.join(".state").join("idleseat-undercap").join(format!("{name}.json"))
-}
-
-fn load_undercap_unchanged(watch: &Held, root: &Path, seat: &str) -> Option<UnderCapUnchanged> {
-    if let Some(cached) = hold(watch).undercap_unchanged.get(seat) {
-        return cached.clone();
-    }
-    let path = undercap_ledger_path(root, seat);
-    let parsed = fleetd_infra::fs::read_regular(&path)
-        .ok()
-        .and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok())
-        .and_then(|v| {
-            let state = v.get("state")?.clone();
-            let count = v.get("count")?.as_u64()?;
-            let at = v.get("at")?.as_f64()?;
-            let paged = v.get("paged").and_then(Value::as_bool).unwrap_or(false);
-            Some(UnderCapUnchanged { state, count, at, paged })
-        });
-    hold(watch).undercap_unchanged.insert(seat.to_owned(), parsed.clone());
-    parsed
-}
-
-fn save_undercap_unchanged(watch: &Held, root: &Path, seat: &str, entry: UnderCapUnchanged) {
-    let bytes = json!({
-        "state": entry.state,
-        "count": entry.count,
-        "at": entry.at,
-        "paged": entry.paged,
-    })
-    .to_string();
-    hold(watch).undercap_unchanged.insert(seat.to_owned(), Some(entry));
-    let path = undercap_ledger_path(root, seat);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = fleetd_infra::fs::replace_atomic(&path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
-}
-
-fn clear_undercap_unchanged(watch: &Held, root: &Path, seat: &str) {
-    let already_none = {
-        let mut w = hold(watch);
-        if matches!(w.undercap_unchanged.get(seat), Some(None)) {
-            true
-        } else {
-            w.undercap_unchanged.insert(seat.to_owned(), None);
-            false
-        }
-    };
-    if !already_none {
-        let _ = std::fs::remove_file(undercap_ledger_path(root, seat));
-    }
+fn undercap_seat_prefix(seat: &str) -> String {
+    format!("{seat}|")
 }
 
 #[derive(Default)]
@@ -509,10 +606,8 @@ struct Watch {
     proj: IdleSeatState,
     brief: Option<Brief>,
     undercap: BTreeMap<String, UnderCapEntry>,
-    undercap_last_woken: BTreeMap<String, f64>,
     undercap_wakes: BTreeMap<String, (i64, Vec<i64>)>,
     undercap_cleared_rows: BTreeMap<String, BTreeSet<String>>,
-    undercap_unchanged: BTreeMap<String, Option<UnderCapUnchanged>>,
 }
 
 type Held = Arc<Mutex<Watch>>;
@@ -580,6 +675,7 @@ where
 
 struct Tick {
     watch: Held,
+    say: SayBook,
     seats: Seats,
     rows: Rows,
     headroom: Headroom,
@@ -617,12 +713,13 @@ impl Body for Tick {
             let prefetched = prefetched.clone();
             Arc::new(move || prefetched.clone())
         };
-        let index = resolve_idle_index_with_aliases(
-            &rows_for_index,
-            &seat_aliases,
-            &mut self.cached_index,
-            k.stale_s.is_some(),
-            |rows, stale| {
+        let (index, index_spent) = fleetd_bones::clock::Spent::of(|| {
+            resolve_idle_index_with_aliases(
+                &rows_for_index,
+                &seat_aliases,
+                &mut self.cached_index,
+                k.stale_s.is_some(),
+                |rows, stale| {
                 let mut proj_cache: std::collections::HashMap<String, String> = std::collections::HashMap::new();
                 let mut canon = |raw: &str| -> String {
                     if let Some(hit) = proj_cache.get(raw) {
@@ -640,18 +737,26 @@ impl Body for Tick {
                     |proj, by| crate::actuator::is_lead_unblocker(root, proj, by),
                 )
             },
-        );
+            )
+        });
+        if let Some(bytes) = index_spent.read {
+            ctx.note_read("idle_index", bytes);
+        }
         let listeners: Vec<String> = seats
             .iter()
             .filter(|(_, f)| matches!(&f.state, Ok(s) if s == LISTENING) && !not_a_build_slot(f.role.as_deref()))
             .map(|(seat, _)| seat.clone())
             .collect();
-        let scopes = self
-            .scopes
-            .as_ref()
-            .filter(|_| !listeners.is_empty() && !k.advisory.is_empty())
-            .map(|s| s(&listeners, now))
-            .unwrap_or_default();
+        let (scopes, scopes_spent) = fleetd_bones::clock::Spent::of(|| {
+            self.scopes
+                .as_ref()
+                .filter(|_| !listeners.is_empty() && !k.advisory.is_empty())
+                .map(|s| s(&listeners, now))
+                .unwrap_or_default()
+        });
+        if let Some(bytes) = scopes_spent.read {
+            ctx.note_read("seat_scopes", bytes);
+        }
         let advisory = |seat: &str| -> bool {
             if k.advisory.is_empty() {
                 return false;
@@ -717,7 +822,6 @@ impl Body for Tick {
         if let Some(ix) = index {
             if candidates.is_empty() && w.undercap.is_empty() {
                 w.undercap_wakes.clear();
-                w.undercap_last_woken.clear();
             } else if let Ok(room) = (self.headroom)() {
                 let mut brief = Brief { at: now, ..Brief::default() };
                 let mut seen_undercap = BTreeSet::new();
@@ -817,20 +921,24 @@ impl Body for Tick {
                 }
                 w.undercap.retain(|seat, _| seen_undercap.contains(seat));
                 w.undercap_wakes.retain(|seat, _| seen_undercap.contains(seat));
-                w.undercap_last_woken.retain(|seat, _| seen_undercap.contains(seat));
                 w.brief = Some(brief);
             }
         }
         drop(w);
         for seat in clear_unchanged {
-            clear_undercap_unchanged(&self.watch, &self.root, &seat);
+            let _ = self.say.clear_prefix(UNDERCAP_SAY_KIND, &undercap_seat_prefix(&seat), None, now);
         }
         for (seat, running) in check_running_moved {
-            let moved = load_undercap_unchanged(&self.watch, &self.root, &seat)
-                .and_then(|u| u.state.get(0).and_then(Value::as_i64))
-                .is_some_and(|prev_r| prev_r != running);
+            let prefix = undercap_seat_prefix(&seat);
+            let want_running = format!("{seat}|r={running}|");
+            let moved = self
+                .say
+                .active_abouts(UNDERCAP_SAY_KIND)
+                .into_iter()
+                .filter(|a| a.starts_with(&prefix))
+                .any(|a| !a.starts_with(&want_running));
             if moved {
-                clear_undercap_unchanged(&self.watch, &self.root, &seat);
+                let _ = self.say.clear_prefix(UNDERCAP_SAY_KIND, &prefix, None, now);
             }
         }
         if !evicted_undercap.is_empty() {
@@ -909,14 +1017,20 @@ impl Body for Wake {
                     }
                 }
             }
+            let say_book = self.opener.say_book();
             for (seat, entry) in &w.undercap {
                 if !entry.listening || !k.fresh(entry.at, now) || entry.waiting.is_empty() {
                     continue;
                 }
                 let since_us = (entry.since * 1e6).round() as i64;
+                let waiting_ids: Vec<String> = entry.waiting.iter().map(|(rid, _)| rid.clone()).collect();
+                let about = undercap_about(seat, entry.running, &waiting_ids);
                 let since_due = entry.since + wait;
-                let last_woken = w.undercap_last_woken.get(seat).copied().filter(|last| now >= *last);
-                let cooldown_due = last_woken.map(|last| last + wait);
+                let last_sent = say_book
+                    .episode(UNDERCAP_SAY_KIND, &about)
+                    .and_then(|ep| ep.last_sent)
+                    .filter(|last| now >= *last);
+                let cooldown_due = last_sent.map(|last| last + wait);
                 let at = cooldown_due.map_or(since_due, |cd| since_due.max(cd));
                 if now >= at {
                     let prior_wakes = w
@@ -934,7 +1048,6 @@ impl Body for Wake {
                         entry.waiting.clone(),
                         prior_wakes,
                         cleared_rows,
-                        last_woken,
                     ));
                 } else if next.is_none_or(|n| at < n) {
                     next = Some(at);
@@ -979,175 +1092,167 @@ impl Body for Wake {
         }
         let wake_us = (now * 1e6).round() as i64;
         let mut opened_undercap = false;
-        for (seat, since, running, cap, waiting, prior_wakes, cleared_rows, last_woken) in undercap_due {
+        let say_book = self.opener.say_book();
+        for (seat, since, running, cap, waiting, prior_wakes, cleared_rows) in undercap_due {
             let waiting_ids: Vec<String> = waiting.iter().map(|(rid, _)| rid.clone()).collect();
+            let seat_prefix = undercap_seat_prefix(&seat);
             if let Some(acks) = self.acks.as_ref() {
                 let prior_row_ids = stretch_row_ids(&seat, since, &prior_wakes);
                 if matches!(
                     acks.undercap_suppressed(&seat, &waiting_ids, &prior_row_ids, &cleared_rows),
                     Ok(true)
                 ) {
-                    clear_undercap_unchanged(&self.watch, &self.root, &seat);
+                    let _ = say_book.clear_prefix(UNDERCAP_SAY_KIND, &seat_prefix, None, now);
                     continue;
                 }
             }
-            let state = lanefill_seat_state(Some(running), None, &waiting_ids);
-            let prev = load_undercap_unchanged(&self.watch, &self.root, &seat);
-            let (unchanged_count, already_paged, state_anchor) = match prev.as_ref() {
-                Some(u) if u.state == state => (u.count, u.paged, Some(u.at)),
-                _ => (0, false, None),
-            };
-            let last_at = last_woken.or(state_anchor).filter(|&last| now >= last);
-            match lanefill_decide(
-                Some(cap),
-                Some(running),
-                &waiting_ids,
-                last_at,
-                now,
-                wait,
-                unchanged_count,
-                k.stop_after,
-                false,
-            ) {
-                LaneFillDecision::Skip(_) | LaneFillDecision::Start(_) => continue,
-                LaneFillDecision::Page(rows) => {
-                    if already_paged {
-                        continue;
-                    }
-                    let anchor = state_anchor.or(last_at).unwrap_or(now);
-                    let key = format!("idle-seat-cap-stopped/{seat}/{}", (anchor * 1e6).round() as i64);
-                    let text = lanefill_stopped_line(&seat, Some(running), Some(cap), &rows, unchanged_count);
-                    let paged_ok = match &self.lead {
-                        None => true,
-                        Some(lead_fn) => match lead_fn(&seat) {
+            let about = undercap_about(&seat, running, &waiting_ids);
+            let _ = say_book.clear_prefix(UNDERCAP_SAY_KIND, &seat_prefix, Some(&about), now);
+            let existing = say_book.episode(UNDERCAP_SAY_KIND, &about);
+            let current_sent = existing.as_ref().map_or(0, |ep| ep.sent);
+            let escalate_after = (k.stop_after > 0).then(|| (k.stop_after as usize).saturating_add(1));
+            let mut up = Vec::new();
+            if let Some(esc) = escalate_after {
+                if (current_sent as usize) + 1 >= esc {
+                    if let Some(ep) = existing.as_ref().filter(|ep| !ep.told_up.is_empty()) {
+                        up = ep.told_up.clone();
+                    } else if let Some(lead_fn) = &self.lead {
+                        match lead_fn(&seat) {
                             Err(e) => {
                                 failed.push(format!(
-                                    "{seat} (stopped after {unchanged_count} unchanged wake(s); its lead did not read: {e})"
+                                    "{seat} (stopped after {current_sent} unchanged wake(s); its lead did not read: {e})"
                                 ));
-                                false
+                                continue;
                             }
                             Ok(None) => {
                                 failed.push(format!(
-                                    "{seat} (stopped after {unchanged_count} unchanged wake(s); no lead is bound for it)"
+                                    "{seat} (stopped after {current_sent} unchanged wake(s); no lead is bound for it)"
                                 ));
-                                false
+                                continue;
                             }
-                            Ok(Some(lead_seat)) => {
-                                let body = super::page(&lead_seat, &format!("lanefill:{seat}"), &text, &key);
-                                match (self.tell)(&lead_seat, &body, &key) {
-                                    Ok(()) => true,
-                                    Err(e) if e.contains("reused") || e.contains("already used") => true,
-                                    Err(e) => {
-                                        failed.push(format!(
-                                            "{seat} (stopped after {unchanged_count} unchanged wake(s); its lead was not told: {e})"
-                                        ));
-                                        false
-                                    }
-                                }
-                            }
-                        },
-                    };
-                    if paged_ok {
-                        save_undercap_unchanged(
-                            &self.watch,
-                            &self.root,
-                            &seat,
-                            UnderCapUnchanged { state, count: unchanged_count, at: anchor, paged: true },
-                        );
-                        opened_undercap = true;
+                            Ok(Some(lead_seat)) => up.push(lead_seat),
+                        }
                     }
-                    continue;
                 }
-                LaneFillDecision::Nudge(_) => {}
             }
-            let (watch, held_seat, window, clock, discharge_root) = (
-                Arc::clone(&self.watch),
-                seat.clone(),
-                k.look_s * 3.0,
-                self.clock.clone(),
-                self.root.clone(),
-            );
-            let acks = self.acks.clone();
-            let own_row_ids = undercap_row_ids(&seat, since, wake_us);
-            let ob_waiting_ids = waiting_ids;
-            let mut inputs = vec![Input::Job(TICK.into()), Input::Job(SUB.into())];
-            if let Some(acks_ref) = self.acks.as_ref() {
-                inputs.push(Input::File(acks_ref.ack_path(&seat)));
-            }
-            let waiting_json: Vec<Value> = waiting.iter().map(|(rid, title)| json!([rid, title])).collect();
-            let ob = Obligation {
-                id: undercap_ob_id(&seat, since, wake_us),
-                owner: seat.clone(),
-                deadline: ctx.now,
-                remedy: REMEDY.into(),
-                args: json!({"kind": "under_cap", "seat": seat, "running": running, "cap": cap, "waiting": waiting_json}),
-                why: format!("{seat} has {running} of {cap} lanes running with {} waiting row(s)", waiting.len()),
-                keep_breached: true,
-                revisable: None,
-                inputs,
-                discharge: Box::new(move |at| {
-                    let now = now_secs(clock.as_ref(), at);
-                    let (ground, cleared_rows) = {
-                        let w = hold(&watch);
-                        let ground = match w.undercap.get(&held_seat) {
-                            None => Some(format!("{held_seat} is no longer under cap with waiting rows")),
-                            Some(h) if (h.since * 1e6).round() as i64 != since => {
-                                Some(format!("{held_seat}'s under-cap stretch ended"))
-                            }
-                            Some(h) if now - h.at >= window => Some(format!("{held_seat}'s reading went stale")),
-                            Some(_) => match w.undercap_wakes.get(&held_seat) {
-                                Some((s, ws)) if *s == since && ws.last().is_some_and(|&latest| latest > wake_us) => {
-                                    Some(format!("{held_seat}'s under-cap wake was superseded by a newer wake"))
-                                }
-                                _ => None,
-                            },
-                        };
-                        let cleared = w
-                            .undercap_cleared_rows
-                            .get(&held_seat)
-                            .cloned()
-                            .unwrap_or_default();
-                        (ground, cleared)
+            let wake_text = idleseat_undercap_wake_text(&seat, running, cap, &waiting);
+            let lead_text = lanefill_stopped_line(&seat, Some(running), Some(cap), &waiting_ids, current_sent);
+            let still = Still::once(now)
+                .repeat_after(wait)
+                .escalate_after(escalate_after)
+                .up(up)
+                .stop_after_up(true)
+                .escalated_text(lead_text);
+            let outcome = self.opener.say(UNDERCAP_SAY_KIND, &about, &seat, &wake_text, &still, |d| {
+                if d.escalated {
+                    let key = format!("idle-seat-cap-stopped/{seat}/{}", (d.onset * 1e6).round() as i64);
+                    let body = super::page(d.to, &format!("lanefill:{seat}"), d.text, &key);
+                    return match (self.tell)(d.to, &body, &key) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.contains("reused") || e.contains("already used") => Ok(()),
+                        Err(e) => Err(format!(
+                            "{seat} (stopped after {} unchanged wake(s); its lead was not told: {e})",
+                            d.notice.saturating_sub(1)
+                        )),
                     };
-                    if ground.is_some() {
-                        return Ok(ground);
-                    }
-                    if let Some(acks) = acks.as_ref() {
-                        let own_ids: BTreeSet<String> = own_row_ids.iter().cloned().collect();
-                        if acks.stretch_answered(&held_seat, &own_ids)? {
-                            clear_undercap_unchanged(&watch, &discharge_root, &held_seat);
-                            return Ok(Some(format!("{held_seat} acknowledged this under-cap wake")));
+                }
+                let (watch, held_seat, window, clock, discharge_say) = (
+                    Arc::clone(&self.watch),
+                    seat.clone(),
+                    k.look_s * 3.0,
+                    self.clock.clone(),
+                    say_book.clone(),
+                );
+                let acks = self.acks.clone();
+                let own_row_ids = undercap_row_ids(&seat, since, wake_us);
+                let ob_waiting_ids = waiting_ids.clone();
+                let mut inputs = vec![Input::Job(TICK.into()), Input::Job(SUB.into())];
+                if let Some(acks_ref) = self.acks.as_ref() {
+                    inputs.push(Input::File(acks_ref.ack_path(&seat)));
+                }
+                let waiting_json: Vec<Value> = waiting.iter().map(|(rid, title)| json!([rid, title])).collect();
+                let ob = Obligation {
+                    id: undercap_ob_id(&seat, since, wake_us),
+                    owner: seat.clone(),
+                    deadline: ctx.now,
+                    remedy: REMEDY.into(),
+                    args: json!({"kind": "under_cap", "seat": seat, "running": running, "cap": cap, "waiting": waiting_json}),
+                    why: format!("{seat} has {running} of {cap} lanes running with {} waiting row(s)", waiting.len()),
+                    keep_breached: true,
+                    revisable: None,
+                    inputs,
+                    discharge: Box::new(move |at| {
+                        let now = now_secs(clock.as_ref(), at);
+                        let (ground, cleared_rows) = {
+                            let w = hold(&watch);
+                            let ground = match w.undercap.get(&held_seat) {
+                                None => Some(format!("{held_seat} is no longer under cap with waiting rows")),
+                                Some(h) if (h.since * 1e6).round() as i64 != since => {
+                                    Some(format!("{held_seat}'s under-cap stretch ended"))
+                                }
+                                Some(h) if now - h.at >= window => Some(format!("{held_seat}'s reading went stale")),
+                                Some(_) => match w.undercap_wakes.get(&held_seat) {
+                                    Some((s, ws)) if *s == since && ws.last().is_some_and(|&latest| latest > wake_us) => {
+                                        Some(format!("{held_seat}'s under-cap wake was superseded by a newer wake"))
+                                    }
+                                    _ => None,
+                                },
+                            };
+                            let cleared = w
+                                .undercap_cleared_rows
+                                .get(&held_seat)
+                                .cloned()
+                                .unwrap_or_default();
+                            (ground, cleared)
+                        };
+                        if ground.is_some() {
+                            return Ok(ground);
                         }
-                        if acks.waiting_rows_answered(&held_seat, &ob_waiting_ids, &cleared_rows)? {
-                            clear_undercap_unchanged(&watch, &discharge_root, &held_seat);
-                            return Ok(Some(format!("{held_seat} already answered all waiting rows for this under-cap wake")));
+                        if let Some(acks) = acks.as_ref() {
+                            let own_ids: BTreeSet<String> = own_row_ids.iter().cloned().collect();
+                            if acks.stretch_answered(&held_seat, &own_ids)? {
+                                let _ = discharge_say.clear_prefix(
+                                    UNDERCAP_SAY_KIND,
+                                    &undercap_seat_prefix(&held_seat),
+                                    None,
+                                    now,
+                                );
+                                return Ok(Some(format!("{held_seat} acknowledged this under-cap wake")));
+                            }
+                            if acks.waiting_rows_answered(&held_seat, &ob_waiting_ids, &cleared_rows)? {
+                                let _ = discharge_say.clear_prefix(
+                                    UNDERCAP_SAY_KIND,
+                                    &undercap_seat_prefix(&held_seat),
+                                    None,
+                                    now,
+                                );
+                                return Ok(Some(format!(
+                                    "{held_seat} already answered all waiting rows for this under-cap wake"
+                                )));
+                            }
                         }
-                    }
-                    Ok(None)
-                }),
-            };
-            match self.opener.obligate(ob) {
-                Ok(true) => {
-                    {
+                        Ok(None)
+                    }),
+                };
+                match self.opener.obligate(ob) {
+                    Ok(true) => {
                         let mut w = hold(&self.watch);
-                        w.undercap_last_woken.insert(seat.clone(), now);
                         let entry = w.undercap_wakes.entry(seat.clone()).or_insert_with(|| (since, Vec::new()));
                         if entry.0 != since {
                             *entry = (since, vec![wake_us]);
                         } else if !entry.1.contains(&wake_us) {
                             entry.1.push(wake_us);
                         }
+                        Ok(())
                     }
-                    save_undercap_unchanged(
-                        &self.watch,
-                        &self.root,
-                        &seat,
-                        UnderCapUnchanged { state, count: unchanged_count + 1, at: now, paged: false },
-                    );
-                    opened_undercap = true;
+                    Ok(false) => Ok(()),
+                    Err(e) => Err(format!("{seat}: {e}")),
                 }
-                Ok(false) => {}
-                Err(e) => failed.push(format!("{seat}: {e}")),
+            });
+            match outcome {
+                Ok(SayOutcome::Sent { .. }) => opened_undercap = true,
+                Ok(_) => {}
+                Err(e) => failed.push(e),
             }
         }
         if !failed.is_empty() {
@@ -1299,7 +1404,7 @@ pub fn mount_with_lead(
         acks: acks.clone(),
     };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each idle worker seat with room and rows opens idle-seat/<seat>@<since>", Box::new(sub)))?;
-    let tick = Tick { watch, seats, rows, headroom, root, half, clock, acks, scopes, cached_index: None };
+    let tick = Tick { watch, say: bones.say_book(), seats, rows, headroom, root, half, clock, acks, scopes, cached_index: None };
     bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every bones.idleseat.look_s", Box::new(tick)))
 }
 
@@ -1599,5 +1704,71 @@ mod hardening_tests {
 
         let non_undercap = "[ACT] @worker you have read Listening with no claimed rows for 5 min.";
         assert!(parse_undercap_waiting_row_ids(non_undercap).is_none());
+    }
+
+    /// danger: stuck: BlockerAcks::undercap_suppressed and undercap_wake_row_ids_in_dm call read_room_all on every seat DM every 90s idle-seat pass (~5.8 MB/pass live)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn blocker_acks_caches_dm_undercap_rows_across_warm_passes() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "idleseat-dm-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chat = dir.join("chat");
+        let global = dir.join("global");
+        let store = fleetd_chat::store::ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let seat = "worker-a";
+        let dm = fleetd_chat::store::dm_room(seat);
+        let dm_path = store.room_path(&dm);
+        let pad = "p".repeat(520);
+        {
+            let mut f = std::fs::File::create(&dm_path).unwrap();
+            for i in 0..900u64 {
+                let row = serde_json::json!({
+                    "id": format!("dm{i:010}"), "ts": "2026-12-24T01:00:00Z", "from": "other",
+                    "room": &dm, "text": format!("chatter {i} {pad}")
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+            let wake = serde_json::json!({
+                "id": "wake00000001", "ts": "2026-12-24T01:10:00Z", "from": "bones", "room": &dm,
+                "text": format!("[ACT] @{seat} 0 of 4 lanes running, these rows wait: task/101, task/102.{UNDERCAP_ACK_SUFFIX}")
+            });
+            writeln!(f, "{wake}").unwrap();
+        }
+        let keys = ["wake00000001".to_owned()];
+        let act = fleetd_chat::pending::Act { seat, keys: &keys, state: "blocked", session: Some("s1"), note: None, evidence: None };
+        fleetd_chat::pending::record(&store, &dm, &act).unwrap();
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        let acks = BlockerAcks::from_store(store);
+        let waiting = vec!["task/101".to_owned(), "task/102".to_owned()];
+        let cleared = BTreeSet::new();
+        // Warm cache once.
+        assert!(acks.waiting_rows_answered(seat, &waiting, &cleared).unwrap());
+        assert_eq!(acks.undercap_wake_row_ids_in_dm(seat).unwrap(), BTreeSet::from(["wake00000001".to_owned()]));
+
+        // Warm repeat over settled ~550 KiB DM must read < 16 KiB (0 B from DM file).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(acks.waiting_rows_answered(seat, &waiting, &cleared).unwrap());
+        assert_eq!(acks.undercap_wake_row_ids_in_dm(seat).unwrap(), BTreeSet::from(["wake00000001".to_owned()]));
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(delta < 16 * 1024, "warm BlockerAcks DM checks read {delta} B (expected < 16 KiB via incremental cache)");
+
+        // Append a second wake DM and verify incremental pickup.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&dm_path).unwrap();
+        writeln!(f, "{}", serde_json::json!({
+            "id": "wake00000002", "ts": "2026-12-24T01:15:00Z", "from": "bones", "room": &dm,
+            "text": format!("[ACT] @{seat} 0 of 4 lanes running, these rows wait: task/200.{UNDERCAP_ACK_SUFFIX}")
+        })).unwrap();
+        assert_eq!(
+            acks.undercap_wake_row_ids_in_dm(seat).unwrap(),
+            BTreeSet::from(["wake00000001".to_owned(), "wake00000002".to_owned()])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

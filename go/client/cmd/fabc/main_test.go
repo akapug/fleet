@@ -356,7 +356,7 @@ func TestRunJobVerbs(t *testing.T) {
 	for _, r := range s.Seen() {
 		ops = append(ops, r.Op)
 	}
-	want := "job.list job.get job.wait job.log job.cancel job.resize job.resize job.resize job.reconcile job.top job.top config.get"
+	want := "job.list job.get job.wait job.log job.get job.cancel job.resize job.resize job.resize job.reconcile job.top job.top config.get"
 	if strings.Join(ops, " ") != want {
 		t.Fatalf("ops = %q, want %q", strings.Join(ops, " "), want)
 	}
@@ -364,7 +364,7 @@ func TestRunJobVerbs(t *testing.T) {
 	seen := s.Seen()
 	for i, want := range []map[string]any{{"cores": float64(1)}, {"wall_ms": float64(1818 * 60000)},
 		{"cores": float64(2), "wall_ms": float64(30000)}} {
-		got := seen[5+i].Fields
+		got := seen[6+i].Fields
 		for _, name := range []string{"cores", "wall_ms"} {
 			if got[name] != want[name] {
 				t.Fatalf("resize %d %s = %v, want %v (fields %v)", i, name, got[name], want[name], got)
@@ -505,6 +505,8 @@ func TestRunJobGetSaysAFallback(t *testing.T) {
 	}{
 		{map[string]any{"id": "job_x", "node": "node-b", "placement_note": note}, "fab: job job_x: " + note + "\n"},
 		{map[string]any{"id": "job_x", "node": "node-a", "placement_note": nil}, ""},
+		{map[string]any{"id": "job_x", "state": "RUNNING", "terminal": false, "placement_note": note}, "fab: job job_x: " + note + "\n"},
+		{map[string]any{"id": "job_x", "state": "SUCCEEDED", "terminal": true, "placement_note": note}, ""},
 	} {
 		s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
 			return map[string]any{"ok": true, "job": tc.doc}

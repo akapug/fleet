@@ -23,8 +23,9 @@ const nodeUsage = `usage: fab node drain NODE [--reason R] [--within S] [--no-wa
        fab node drain NODE --red-hold --reason 'node-red: ...'  (land and gate work only, no wait)
        fab node maintain NODE [--reason R] [--within S] [--no-wait]
        fab node return NODE [--gen G]
-       fab node status NODE
-       fab node remove NODE
+       fab node status [NODE]
+       fab node add NAME --ssh USER@ADDRESS[:PORT] --project P [--hours N] [--idle MINUTES]
+       fab node remove NODE [--now] [--no-wait]
        fab node list [--json]
 fab node: take a node out of fab for hardware work and put it back.
   drain     hold NODE for maintenance: no new job places or launches there (the holder's own strict pins wait too);
@@ -35,8 +36,12 @@ fab node: take a node out of fab for hardware work and put it back.
             so they pass the drain as this generation's), place one canary job there
             (node.return_canary_command on node.return_canary_cores), then clear the hold, only for the drain
             generation that set it (--gen G, else the one holding now). Any failure leaves NODE held and says why.
-  status    the hold, its generation, and the jobs still running on NODE.
-  remove    drop NODE's record: fab no longer has it. Take its row out of the node inventory first. Refused while a job
+  status    the hold, its generation, and the jobs still running on NODE; without NODE, every computer and its state,
+            a line each.
+  add       make any Linux machine ssh reaches a build machine for a time (fab node add --help).
+  remove    a machine that came by add: its jobs finish or, after a while or with --now, move; then everything of fab's
+            goes from it and this lists what went. One of the node inventory:
+            drop NODE's record: fab no longer has it. Take its row out of the node inventory first. Refused while a job
             runs there or waits pinned to it, or it is booked; a hold on it goes with the record.
 `
 
@@ -99,12 +104,36 @@ var (
 	}
 )
 
+// nodeStates is each computer of node.list on one line: up, NO or LATE (its probe), and the hold on it.
+func nodeStates(nodes []any) string {
+	var b strings.Builder
+	for _, raw := range nodes {
+		row, _ := raw.(map[string]any)
+		up := "NO"
+		switch {
+		case fabd.Str(row["probe_state"]) == "LATE":
+			up = "LATE"
+		case fabd.Truthy(row["up"]):
+			up = "yes"
+		}
+		fmt.Fprintf(&b, "%-12s up %-4s hold %s\n", fabd.PyStr(row["node"]), up, holdWord(row))
+	}
+	return b.String()
+}
+
 func cmdNode(argv []string) int {
 	if len(argv) == 0 {
 		return die(nodeUsage)
 	}
 	if argv[0] == "list" {
 		return cmdNodes(argv[1:])
+	}
+	if argv[0] == "add" {
+		return cmdNodeAdd(argv[1:])
+	}
+	// `fab node status` naming no node: every computer and its state, a line each.
+	if len(argv) == 1 && argv[0] == "status" {
+		return listNodes(nil, nodeStates)
 	}
 	reason, _, argv, err := take(argv, "--reason")
 	if err != nil {
@@ -120,6 +149,7 @@ func cmdNode(argv []string) int {
 	}
 	noWait, argv := flag(argv, "--no-wait")
 	redHold, argv := flag(argv, "--red-hold")
+	atOnce, argv := flag(argv, "--now")
 	binding, err := nodeBinding(&argv)
 	if err != nil {
 		return die(err.Error())
@@ -128,6 +158,9 @@ func cmdNode(argv []string) int {
 		return die(nodeUsage)
 	}
 	action, node := argv[0], argv[1]
+	if atOnce && action != "remove" {
+		return die(nodeUsage)
+	}
 	if redHold {
 		if action != "drain" || !strings.HasPrefix(reason, "node-red:") || withinFound {
 			return die(nodeUsage)
@@ -149,20 +182,36 @@ func cmdNode(argv []string) int {
 	case "return":
 		return nodeReturn(binding, node, gen)
 	case "remove":
-		if reason != "" || withinFound || gen != "" || noWait {
+		if reason != "" || withinFound || gen != "" {
 			return die(nodeUsage)
 		}
-		if _, err := fabd.Call(binding, proto.Request{Op: "node.remove", Fields: map[string]any{"node": node}}, "", 0); err != nil {
+		binding = ownFabd(binding)
+		fields := map[string]any{"node": node}
+		if atOnce {
+			fields["now"] = true
+		}
+		reply, err := fabd.Call(binding, proto.Request{Op: "node.remove", Fields: fields}, "", 0)
+		if err != nil {
 			return answerErr(err)
+		}
+		if fabd.Truthy(reply["leaving"]) {
+			return nodeLeaves(binding, node, reply, noWait)
 		}
 		fmt.Printf("REMOVED %s: fab has no record of it any more\n", node)
 		return 0
 	case "status":
+		last, _ := lentStatus(binding, node) // a refusal: no lent machine, or a fabd that knows none
+		if fabd.Str(last["state"]) == "gone" {
+			return sayGone(node, last) // it has no record any more, only its last word
+		}
 		reply, err := nodeDrainCall(binding, map[string]any{"action": "status", "node": node})
 		if err != nil {
 			return answerErr(err)
 		}
 		fmt.Println(holdLine(node, reply))
+		if lent, _ := last["lent"].(map[string]any); lent != nil {
+			fmt.Printf("  lent, for %s; %s\n", strings.Join(strWords(lent["projects"]), ", "), fabd.Str(lent["end"]))
+		}
 		running := runningRows(reply)
 		for _, line := range running {
 			fmt.Println("  running " + line)
@@ -175,6 +224,9 @@ func cmdNode(argv []string) int {
 func nodeDrainCall(binding *fabd.Binding, fields map[string]any) (map[string]any, error) {
 	if fields["action"] == "status" {
 		return fabd.CallRetrying(binding, proto.Request{Op: "node.drain", Fields: fields}, "")
+	}
+	if by := caller(); len(by) > 0 {
+		fields["from"] = by
 	}
 	return fabd.Call(binding, proto.Request{Op: "node.drain", Fields: fields}, "", 0)
 }

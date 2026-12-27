@@ -78,11 +78,19 @@ struct PhaseRecord<'a> {
     epoch: u64,
     phase: Phase,
     since: f64,
+    /// When this process took the socket at handover, not when readiness was published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     warm_by: Option<f64>,
     /// Where this front's console answers, for a second start to name (`serving`). None while it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     console: Option<&'a str>,
+    /// THE MARK OF A STOP ON PURPOSE: the signal that asked for it (`ControlSignals::asked`), on a `stopping` record alone.
+    /// It stays when the process is gone, and tells the client that a person stopped this server (go/client sock.StoppedAt).
+    /// A crash and a kill -9 leave the record of a front that serves; a reload's `stopping` carries none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    asked: Option<&'a str>,
 }
 
 /// The front that serves `state_root`, as its own record names it: its process, and its console's address when it has one.
@@ -104,6 +112,7 @@ pub struct Publisher {
     start_ticks: u64,
     instance_id: String,
     epoch: u64,
+    asked: std::sync::OnceLock<&'static str>,
     writing: Mutex<()>,
 }
 
@@ -118,6 +127,7 @@ impl Publisher {
             start_ticks: own_start_ticks()?,
             instance_id,
             epoch,
+            asked: std::sync::OnceLock::new(),
             writing: Mutex::new(()),
         })
     }
@@ -136,15 +146,20 @@ impl Publisher {
         self
     }
 
+    /// The `stopping` said from here on is a stop on purpose, asked by `signal`.
+    pub fn asked(&self, signal: &'static str) {
+        self.asked.get_or_init(|| signal);
+    }
+
     /// A whole new record for `phase`, `since` now: no `warm` rides over from the record before it.
     pub fn publish(&self, phase: Phase) -> io::Result<()> {
-        self.publish_record(phase, None)
+        self.publish_record(phase, None, None)
     }
 
     /// `ready`, with the bound its warm mark is owed by (`warm_by`, `warm_within` from now): a caller reads the record
     /// as still starting until it says `warm` or that bound passes.
-    pub fn publish_ready(&self, warm_within: std::time::Duration) -> io::Result<()> {
-        self.publish_record(Phase::Ready, Some(warm_within))?;
+    pub fn publish_ready(&self, warm_within: std::time::Duration, accepted_at: Option<f64>) -> io::Result<()> {
+        self.publish_record(Phase::Ready, Some(warm_within), accepted_at)?;
         if let Some(global) = &self.global_dir {
             if let Err(e) = write_boot_ready_once_in(
                 global,
@@ -158,14 +173,15 @@ impl Publisher {
         Ok(())
     }
 
-    fn publish_record(&self, phase: Phase, warm_within: Option<std::time::Duration>) -> io::Result<()> {
+    fn publish_record(&self, phase: Phase, warm_within: Option<std::time::Duration>, accepted_at: Option<f64>) -> io::Result<()> {
         let _one = self.writing.lock().unwrap_or_else(|e| e.into_inner());
         let since = now_unix()?;
         let record = PhaseRecord {
             pid: std::process::id(), boot_id: &self.boot_id, start_ticks: self.start_ticks,
-            instance_id: &self.instance_id, epoch: self.epoch, phase, since,
+            instance_id: &self.instance_id, epoch: self.epoch, phase, since, accepted_at,
             warm_by: warm_within.map(|w| since + w.as_secs_f64()),
             console: crate::startlog::console_url(),
+            asked: self.asked.get().copied().filter(|_| phase == Phase::Stopping),
         };
         replace(&self.path, &fleetd_infra::json::encode(&record).map_err(io::Error::other)?)
     }
@@ -189,6 +205,29 @@ impl Publisher {
     }
 }
 
+/// A start takes the mark of a stop on purpose away before it does anything else: whoever starts the server wants it to
+/// run, also when this start then fails. Any other record is left as it is, a serving front's above all.
+pub fn forget_stop(state_root: &Path) -> io::Result<()> {
+    let path = state_root.join(PHASE_FILE);
+    let bytes = match read_regular(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        read => read?,
+    };
+    // A record that does not read is no mark for the client either; the start writes a whole one.
+    let Ok(Value::Object(mut record)) = fleetd_infra::json::decode::<Value>(&bytes) else { return Ok(()) };
+    if record.remove("asked").is_none() {
+        return Ok(());
+    }
+    replace(&path, &fleetd_infra::json::encode(&record).map_err(io::Error::other)?)
+}
+
+/// The mark of a stop on purpose for a start that was stopped before it had a record of its own.
+pub fn stopped_mid_start(state_root: &Path, signal: &'static str) -> io::Result<()> {
+    let own = Publisher::new(state_root, String::new(), 0)?;
+    own.asked(signal);
+    own.publish(Phase::Stopping)
+}
+
 fn unset(epoch: &u64) -> bool {
     *epoch == 0
 }
@@ -201,7 +240,7 @@ pub fn announce_start(state_root: &Path) -> io::Result<()> {
 }
 
 /// Unix seconds, from duty 0's clock.
-fn now_unix() -> io::Result<f64> {
+pub(crate) fn now_unix() -> io::Result<f64> {
     UtcTimestamp::now()
         .map(UtcTimestamp::as_unix_f64)
         .ok_or_else(|| io::Error::other("the clock does not read"))
@@ -772,6 +811,25 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
+    /// danger: stuck: the mark of a stop outlives the start that should end it, or a start eats a serving front's record
+    #[test]
+    fn a_start_takes_only_the_mark_of_a_stop_away() {
+        let dir = tmp_dir("asked-to-stop");
+        let path = dir.join(PHASE_FILE);
+        forget_stop(&dir).unwrap();
+        assert!(!path.exists(), "no record is no mark, and none is made");
+        stopped_mid_start(&dir, "interrupt").unwrap();
+        let read = || fleetd_infra::json::decode::<Value>(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(read()["asked"] == "interrupt" && read()["phase"] == "stopping");
+        forget_stop(&dir).unwrap();
+        assert!(read().get("asked").is_none() && read()["phase"] == "stopping", "{}", read());
+        for kept in ["{\"pid\": 7, \"phase\": \"ready\"}", "{\"asked\": \"interr"] {
+            std::fs::write(&path, kept).unwrap();
+            forget_stop(&dir).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), kept);
+        }
+    }
+
     fn plant_boot_env(
         root: &Path,
         boot_id: &str,
@@ -821,7 +879,7 @@ mod tests {
             .unwrap()
             .with_global(&global)
             .with_boot_ready_roots(roots1.clone());
-        pub1.publish_ready(std::time::Duration::from_secs(5)).unwrap();
+        pub1.publish_ready(std::time::Duration::from_secs(5), None).unwrap();
 
         let boot1_path = global.join(".state/boot-ready").join(format!("{boot1}.json"));
         let latest_path = global.join(".state/boot-ready/latest.json");
@@ -842,7 +900,7 @@ mod tests {
             .unwrap()
             .with_global(&global)
             .with_boot_ready_roots(roots1.clone());
-        pub1_swap.publish_ready(std::time::Duration::from_secs(5)).unwrap();
+        pub1_swap.publish_ready(std::time::Duration::from_secs(5), None).unwrap();
 
         let rec1_after: BootReadyRecord = serde_json::from_slice(&std::fs::read(&boot1_path).unwrap()).unwrap();
         let latest_after: BootReadyRecord = serde_json::from_slice(&std::fs::read(&latest_path).unwrap()).unwrap();
@@ -858,7 +916,7 @@ mod tests {
             .unwrap()
             .with_global(&global)
             .with_boot_ready_roots(roots1);
-        pub2.publish_ready(std::time::Duration::from_secs(5)).unwrap();
+        pub2.publish_ready(std::time::Duration::from_secs(5), None).unwrap();
 
         let boot2_path = global.join(".state/boot-ready").join(format!("{boot2}.json"));
         let rec2: BootReadyRecord = serde_json::from_slice(&std::fs::read(&boot2_path).unwrap()).unwrap();

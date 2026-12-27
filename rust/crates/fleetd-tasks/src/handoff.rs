@@ -486,17 +486,28 @@ fn tell_new_owner(t: &Tasks, to: &str, by: &str, because: Option<&str>, ids: &[&
 }
 
 pub(crate) fn post_with(t: &Tasks, owner: &str, text: &str) -> String {
+    post_dm(t, owner, text, None, None)
+}
+
+pub(crate) fn post_keyed_next(t: &Tasks, owner: &str, text: &str, key: &str, next: Option<&str>) -> String {
+    post_dm(t, owner, text, Some(key), next)
+}
+
+fn post_dm(t: &Tasks, owner: &str, text: &str, key: Option<&str>, next: Option<&str>) -> String {
     let store = t.chat_store();
     let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
     let raw_room = fleetd_chat::store::dm_room(owner);
     let room = store.resolve_dm_target(&raw_room).unwrap_or(raw_room);
     // A machine row in a DM room reaches a seat's conversation only when it names the seat (fleetd_chat deliverable.rs).
     let addressed = fleetd_chat::store::address_dm_text(owner, text);
-    match fleetd_chat::post::machine_row(&store, &room, SENDER, &addressed, seed.as_ref(), None) {
+    match fleetd_chat::post::machine_row_next(&store, &room, SENDER, &addressed, seed.as_ref(), key, next) {
         Ok(row) => format!(
             "{owner} is told in its inbox (`fleet chat read --dm`), DM {}",
             row.id.unwrap_or_default()
         ),
+        Err(fleetd_chat::error::ChatError::KeyReused(_)) => {
+            format!("{owner} was already told in its inbox (`fleet chat read --dm`)")
+        }
         Err(why) => format!("{owner} is NOT told: the DM did not leave (ChatError: {why}); tell it yourself"),
     }
 }
@@ -1289,12 +1300,13 @@ fn rest_hand_off(note: &str) -> Option<(&str, &str)> {
     (state.starts_with(RESTS_ON) && !seat.is_empty() && !lead.is_empty()).then_some((seat, lead))
 }
 
-/// The return half of the ordered-rest hand-off. An open row goes back to seat X when: 1. its latest custody
-/// revision (`CUSTODY_EVS`, or its `add`) is the sweep's own hand-off for X's ordered rest (`rest_hand_off`); a
-/// comment, update or observation after it does not count; 2. its owner is still the lead that hand-off gave it to;
-/// and 3. X's verdict read and is not dead, and X's rest record reads and stands as no ordered rest (lifted, past
-/// its `until`, absent, or a derived one since). A record or verdict that does not read is UNKNOWN and moves
-/// nothing.
+/// The return half of the ordered-rest hand-off. An open row goes back to seat X when:
+/// 1. its latest custody revision (`CUSTODY_EVS`, or its `add`) is the sweep's own hand-off for X's ordered rest
+///    (`rest_hand_off`); a comment, update or observation after it does not count;
+/// 2. its owner is still the lead that hand-off gave it to; and
+/// 3. X's verdict read and is not dead, and X's rest record reads and stands as no ordered rest (lifted, past its
+///    `until`, absent, or a derived one since). A record or verdict that does not read is UNKNOWN and moves
+///    nothing.
 ///
 /// The rows go through the bulk hand-off `many` as the sweep (`SWEEP_BY`), ONE [ACT] notice per seat naming every row
 /// and its reason, and the door's own refusals (a seat off the roster, one that reads resting or walled) leave them with

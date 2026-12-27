@@ -92,6 +92,14 @@ pub(crate) fn added_by(global_dir: &Path, seat: &str) -> Option<String> {
     serde_json::from_slice::<Value>(&bytes).ok()?.get("by")?.as_str().map(str::to_owned)
 }
 
+/// The keeper of members: the seat the holders table names for `layer:members` (the duty words of
+/// `incidents.board_owners`, `fleetd_bones::holder::Holders`). None: nobody is named.
+pub(crate) fn members_holder(global_dir: &Path, now: f64) -> Option<String> {
+    // fail-open-allow: a settings file that does not read names no holder, and the next in line stands
+    let doc: Map<String, Value> = serde_json::from_slice(&fleetd_infra::fs::read_regular(&global_dir.join("settings.json")).ok()?).ok()?;
+    fleetd_bones::holder::Holders::read(&doc, now).named("layer:members").map(str::to_owned)
+}
+
 /// What `seat` told last: `Ok(None)` when it has told nothing, `Err` naming why what it told did not read.
 pub fn read(global_dir: &Path, seat: &str, now: f64) -> Result<Option<Told>, String> {
     let name = seat.to_ascii_lowercase();
@@ -161,7 +169,7 @@ impl Told {
         let mut signs = Vec::new();
         let mut sign = |key, verdict, reading: String| {
             signs.push(if self.fresh {
-                Sign { key, verdict, reading: format!("{reading} (it says so)") }
+                Sign { key, verdict, reading: format!("{reading} (it says so itself, {} min ago)", self.age_s / 60) }
             } else {
                 Sign { key, verdict: "unknown", reading: format!("{}: {reading}", self.when()) }
             });

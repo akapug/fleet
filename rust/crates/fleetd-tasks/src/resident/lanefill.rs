@@ -28,6 +28,7 @@
 //! A LANE ITS LAST HELPER LEFT holds its row no longer than [`LEFT_START_KEY`] seconds ([`left_lane`]): the next helper
 //! starts in that same lane and is told where the work stands ([`LeftLane`]). The two rules above still say whether one starts.
 
+use fleetd_infra::roomstatus::{Kept, CLEAN_HOLD, DIRTY_HOLD};
 use super::{secs, values, Tell};
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::lane_passes::{
@@ -36,7 +37,7 @@ use fleetd_bones::lane_passes::{
 use fleetd_bones::{lanecap_sample, Bones};
 use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -272,23 +273,85 @@ impl PassCache {
     }
 }
 
-std::thread_local! {
-    static ACTIVE_PASS: std::cell::RefCell<Option<PassCache>> = const { std::cell::RefCell::new(None) };
+type InAppKey = (PathBuf, PathBuf, String, bool);
+
+#[derive(Default)]
+struct PassReads {
+    headless: HashMap<(PathBuf, PathBuf), Result<Arc<fleetd_seats::duty::HeadlessSnapshot>, String>>,
+    spawn_takes: HashMap<(PathBuf, u64), Option<Arc<Vec<fleetd_infra::spawnreserve::Take>>>>,
+    living_in_app: HashMap<InAppKey, Result<BTreeSet<String>, String>>,
 }
 
-struct PassScope;
+std::thread_local! {
+    static ACTIVE_PASS: std::cell::RefCell<Option<PassCache>> = const { std::cell::RefCell::new(None) };
+    static ACTIVE_PASS_READS: std::cell::RefCell<Option<PassReads>> = const { std::cell::RefCell::new(None) };
+}
+
+struct PassScope {
+    owned: bool,
+}
 
 impl PassScope {
     fn enter() -> Self {
+        let already = ACTIVE_PASS.with(|slot| slot.borrow().is_some());
+        if already {
+            return Self { owned: false };
+        }
         ACTIVE_PASS.with(|slot| *slot.borrow_mut() = Some(PassCache::default()));
-        Self
+        ACTIVE_PASS_READS.with(|slot| *slot.borrow_mut() = Some(PassReads::default()));
+        Self { owned: true }
     }
 }
 
 impl Drop for PassScope {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         ACTIVE_PASS.with(|slot| *slot.borrow_mut() = None);
+        ACTIVE_PASS_READS.with(|slot| *slot.borrow_mut() = None);
     }
+}
+
+/// Run `f` inside a reentrant per-pass scope that shares one headless pane snapshot, spawn-reserve read,
+/// grants read, and standing-lane cache across all seats touched within `f`, dropping them when `f` returns.
+pub fn with_pass_scope<T>(f: impl FnOnce() -> T) -> T {
+    let _pass = PassScope::enter();
+    f()
+}
+
+fn pass_headless(global: &Path, state_root: &Path) -> Result<Arc<fleetd_seats::duty::HeadlessSnapshot>, String> {
+    let key = (global.to_path_buf(), state_root.to_path_buf());
+    let hit = ACTIVE_PASS_READS.with(|slot| {
+        slot.borrow().as_ref().and_then(|reads| reads.headless.get(&key).cloned())
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let fresh = fleetd_seats::duty::HeadlessSnapshot::read(global, state_root).map(Arc::new);
+    ACTIVE_PASS_READS.with(|slot| {
+        if let Some(reads) = slot.borrow_mut().as_mut() {
+            reads.headless.insert(key, fresh.clone());
+        }
+    });
+    fresh
+}
+
+fn pass_spawn_takes(hooks_root: &Path, ttl: f64, now: f64) -> Option<Arc<Vec<fleetd_infra::spawnreserve::Take>>> {
+    let key = (hooks_root.to_path_buf(), ttl.to_bits());
+    let hit = ACTIVE_PASS_READS.with(|slot| {
+        slot.borrow().as_ref().and_then(|reads| reads.spawn_takes.get(&key).cloned())
+    });
+    if let Some(res) = hit {
+        return res;
+    }
+    let fresh = fleetd_infra::spawnreserve::takes(hooks_root, ttl, now).ok().map(Arc::new);
+    ACTIVE_PASS_READS.with(|slot| {
+        if let Some(reads) = slot.borrow_mut().as_mut() {
+            reads.spawn_takes.insert(key, fresh.clone());
+        }
+    });
+    fresh
 }
 
 fn with_pass<R>(f: impl FnOnce(&mut PassCache) -> R) -> R {
@@ -317,6 +380,14 @@ fn invalidate_pass_seat(seat: &str) {
     ACTIVE_PASS.with(|slot| {
         if let Some(pass) = slot.borrow_mut().as_mut() {
             pass.invalidate_seat(seat);
+        }
+    });
+    ACTIVE_PASS_READS.with(|slot| {
+        if let Some(reads) = slot.borrow_mut().as_mut() {
+            let seat_key = seat.to_ascii_lowercase();
+            reads.headless.clear();
+            reads.spawn_takes.clear();
+            reads.living_in_app.retain(|(_, _, s, _), _| s != &seat_key);
         }
     });
 }
@@ -348,11 +419,11 @@ impl StandingLaneCache {
         entry.as_ref().map_err(Clone::clone)
     }
 
-    fn tip(&mut self, repo: &str, lane: &str, lane_state: Option<&LaneState>) -> Result<Option<&LaneTip>, String> {
+    fn tip(&mut self, global: &Path, repo: &str, lane: &str, lane_state: Option<&LaneState>) -> Result<Option<&LaneTip>, String> {
         let key = (repo.to_owned(), lane.to_owned());
         let entry = self.tips.entry(key).or_insert_with(|| match lane_state {
             Some(read) => read(repo, lane),
-            None => lane_tip(repo, lane),
+            None => lane_tip(repo, lane, Some(global)),
         });
         match entry {
             Ok(opt) => Ok(opt.as_ref()),
@@ -384,16 +455,20 @@ fn room_is_clean(room: &Path) -> Result<bool, String> {
     }
     std::fs::symlink_metadata(room.join(".git"))
         .map_err(|e| format!("lane room {} has no readable .git: {e}", room.display()))?;
-    let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
-    let ran = git.call(
-        room,
-        &["status", "--porcelain"],
-        crate::git::How { raw: true, read: true, ..Default::default() },
-    );
-    if !ran.ok() {
-        return Err(format!("git status in {} failed: {}", room.display(), ran.err));
-    }
-    Ok(ran.out.is_empty())
+    static CLEAN: Kept<bool> = Kept::new();
+    let hold = |clean: &bool| if *clean { CLEAN_HOLD } else { DIRTY_HOLD };
+    CLEAN.get(room, hold, || {
+        let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
+        let ran = git.call(
+            room,
+            &["status", "--porcelain"],
+            crate::git::How { raw: true, read: true, ..Default::default() },
+        );
+        if !ran.ok() {
+            return Err(format!("git status in {} failed: {}", room.display(), ran.err));
+        }
+        Ok(ran.out.is_empty())
+    })
 }
 
 /// Find the registered worktree path that currently checks out `lane/<bare>` or `<bare>` under `<common>/worktrees`.
@@ -483,21 +558,71 @@ pub fn seat_living_helper_rows(
     now: f64,
     claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
 ) -> Result<BTreeSet<String>, String> {
-    let duty = fleetd_seats::duty::SeatsDuty::new(global, state_root, None);
-    let mut rows = fleetd_seats::duty::headless_helper_rows(&duty, seat)?;
-    let in_app = if state_root != global.join("fleetd-front") && state_root.join("seats").is_dir() {
-        crate::lane_census::living_in_app_helper_rows_in(
-            global,
-            Some(state_root),
-            seat,
-            now,
-            claude_census,
-            &fleetd_seats::lifecycle::RealStat::at(Path::new("/proc")),
-        )?
-    } else {
-        crate::lane_census::living_in_app_helper_rows(global, seat, now, claude_census)?
+    seat_living_helper_rows_with_headless(global, state_root, seat, now, claude_census, None)
+}
+
+fn seat_living_helper_rows_with_headless(
+    global: &Path,
+    state_root: &Path,
+    seat: &str,
+    now: f64,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+    headless: Option<&fleetd_seats::duty::HeadlessSnapshot>,
+) -> Result<BTreeSet<String>, String> {
+    let mut rows = match headless {
+        Some(snap) => snap.helper_rows(seat),
+        None => pass_headless(global, state_root)?.helper_rows(seat),
     };
-    rows.extend(in_app);
+    let has_census = claude_census.is_some() || crate::lane_census::bound_claude_census(global).is_some();
+    let in_app_key = (
+        global.to_path_buf(),
+        state_root.to_path_buf(),
+        seat.to_ascii_lowercase(),
+        has_census,
+    );
+    let cached = ACTIVE_PASS_READS.with(|slot| {
+        let guard = slot.borrow();
+        let reads = guard.as_ref()?;
+        reads.living_in_app.get(&in_app_key).cloned().or_else(|| {
+            // If an earlier caller in the same pass scope already read this seat with an explicit census
+            // (e.g. plan-lead-tick's carried_map), reuse that result instead of cold-scanning without census.
+            (!has_census)
+                .then(|| {
+                    let census_key = (
+                        in_app_key.0.clone(),
+                        in_app_key.1.clone(),
+                        in_app_key.2.clone(),
+                        true,
+                    );
+                    reads.living_in_app.get(&census_key).cloned()
+                })
+                .flatten()
+        })
+    });
+    let in_app = match cached {
+        Some(res) => res?,
+        None => {
+            let res = if state_root != global.join("fleetd-front") && state_root.join("seats").is_dir() {
+                crate::lane_census::living_in_app_helper_rows_in(
+                    global,
+                    Some(state_root),
+                    seat,
+                    now,
+                    claude_census,
+                    &fleetd_seats::lifecycle::RealStat::at(Path::new("/proc")),
+                )
+            } else {
+                crate::lane_census::living_in_app_helper_rows(global, seat, now, claude_census)
+            };
+            ACTIVE_PASS_READS.with(|slot| {
+                if let Some(reads) = slot.borrow_mut().as_mut() {
+                    reads.living_in_app.insert(in_app_key, res.clone());
+                }
+            });
+            res?
+        }
+    };
+    rows.extend(in_app.into_iter().map(|r| fleetd_infra::helperplaces::split_row_key(&r).0.to_owned()));
     Ok(rows)
 }
 
@@ -545,7 +670,22 @@ pub fn active_helper_owners_for_row_in(
     running: Option<&crate::lane_census::Running<'_>>,
     claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
 ) -> Result<BTreeMap<String, String>, String> {
-    let mut owners = fleetd_seats::duty::headless_helper_owners(global, state_root, None)?;
+    fleetd_bones::clock::note_spent("helper_owners", || {
+        active_helper_owners_for_row_read(global, state_root, seat, row_owner, now, running, claude_census)
+    })
+}
+
+fn active_helper_owners_for_row_read(
+    global: &Path,
+    state_root: &Path,
+    seat: &str,
+    row_owner: Option<&str>,
+    now: f64,
+    running: Option<&crate::lane_census::Running<'_>>,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+) -> Result<BTreeMap<String, String>, String> {
+    let headless = pass_headless(global, state_root)?;
+    let mut owners = headless.helper_owners(None);
     let v = super::values_arc(global);
     let memo_s = v.get("stopguard.slots_memo_s").and_then(Value::as_f64).filter(|n| n.is_finite() && *n > 0.0).unwrap_or(300.0);
     let max_bytes = v.get("planner.slots_memo_max_bytes").and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 1.0).unwrap_or(65536.0) as u64;
@@ -556,7 +696,8 @@ pub fn active_helper_owners_for_row_in(
         if let Ok(Some(session)) = crate::lane_census::session_from_memo(&memo_path, target_seat, now, memo_s, max_bytes) {
             if let Some(knobs) = knobs.as_ref() {
                 for (row, who) in crate::lane_census::running_helper_rows(Some(&session), target_seat, now, knobs, running)? {
-                    owners.entry(row).or_insert(who);
+                    let base = fleetd_infra::helperplaces::split_row_key(&row).0.to_owned();
+                    owners.entry(base).or_insert(who);
                 }
                 let tpath = session.get("transcript_path").and_then(Value::as_str).unwrap_or("");
                 if !tpath.is_empty() && tpath.contains(".gemini") {
@@ -567,13 +708,12 @@ pub fn active_helper_owners_for_row_in(
         if agy_covered {
             // `running_helper_rows` already walked the AGY parent (depth < 4) using the fresh memo;
             // enrich with headless helper cwd/cmdline rows without re-walking AGY transcripts.
-            let duty = fleetd_seats::duty::SeatsDuty::new(global, state_root, None);
-            for row in fleetd_seats::duty::headless_helper_rows(&duty, target_seat)? {
+            for row in headless.helper_rows(target_seat) {
                 owners.entry(row).or_insert_with(|| format!("headless helper of {target_seat}"));
             }
         } else {
             // Fail-closed in-app check for live hook-bearing seats with stale/missing slots memos (`seat_living_helper_rows`).
-            for row in seat_living_helper_rows(global, state_root, target_seat, now, claude_census)? {
+            for row in seat_living_helper_rows_with_headless(global, state_root, target_seat, now, claude_census, Some(&headless))? {
                 owners.entry(row).or_insert_with(|| format!("in-agent helper of {target_seat}"));
             }
         }
@@ -585,10 +725,11 @@ pub fn active_helper_owners_for_row_in(
     }
     let ttl = v.get("subagent_cap.reservation_ttl_s").and_then(Value::as_f64).filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0);
     let hooks_root = global.join(".state/hooks");
-    if let Ok(takes) = fleetd_infra::spawnreserve::takes(&hooks_root, ttl, now) {
-        for take in takes {
+    if let Some(takes) = pass_spawn_takes(&hooks_root, ttl, now) {
+        for take in takes.iter() {
             for row in &take.rows {
-                owners.entry(row.clone()).or_insert_with(|| take.owner_words());
+                let base = fleetd_infra::helperplaces::split_row_key(row).0.to_owned();
+                owners.entry(base).or_insert_with(|| take.owner_words());
             }
         }
     }
@@ -655,7 +796,14 @@ struct LandedProof {
     land_ts: Option<f64>,
 }
 
-fn landed_sha_for_tip(lane: &str, tip: &LaneTip, doc: &crate::workgc::LandDoc) -> Option<LandedProof> {
+fn landed_sha_for_tip(
+    lane: &str,
+    tip: &LaneTip,
+    doc: &crate::workgc::LandDoc,
+    repo: &str,
+    grant_ts: Option<f64>,
+    room: Option<&str>,
+) -> Option<LandedProof> {
     if !tip.on_main || doc.unreadable {
         return None;
     }
@@ -694,7 +842,85 @@ fn landed_sha_for_tip(lane: &str, tip: &LaneTip, doc: &crate::workgc::LandDoc) -
             return Some(LandedProof { sha: t.clone(), land_ts: None });
         }
     }
+    let mut elsewhere = false;
+    let mut land_ts: Option<f64> = None;
+    for (asked, row) in &doc.rows {
+        if row.get("commit").and_then(Value::as_str) != Some(tip.sha.as_str()) {
+            continue;
+        }
+        if doc.out.contains(asked.as_str()) || !row.get("out").is_none_or(Value::is_null) {
+            continue;
+        }
+        elsewhere = true;
+        if let Some(ts) = row_land_ts(doc, asked) {
+            land_ts = Some(land_ts.map_or(ts, |latest| latest.max(ts)));
+        }
+    }
+    if elsewhere && lane_own_work_since(repo, lane, tip, grant_ts, room) {
+        return Some(LandedProof { sha: tip.sha.clone(), land_ts });
+    }
     tip.own_commit.then(|| LandedProof { sha: tip.sha.clone(), land_ts: tip.commit_ts })
+}
+
+fn lane_own_work_since(repo: &str, lane: &str, tip: &LaneTip, grant_ts: Option<f64>, room: Option<&str>) -> bool {
+    let Some(since) = grant_ts.filter(|t| t.is_finite()) else { return false };
+    lane_branch_committed_since(repo, lane, &tip.sha, since)
+        || room.is_some_and(|room| room_head_committed_since(room, &tip.sha, since))
+}
+
+/// Whether the lane's worktree room shows a commit of its own after `since` — the grant's own log half of
+/// [`lane_own_work_since`], covering commits made in the room off the branch's own reflog (detached HEAD).
+/// An unreadable room or absent log answers `false` (no proof, never a guess).
+fn room_head_committed_since(room: &str, tip_sha: &str, since: f64) -> bool {
+    let Some(gitdir) = crate::vcs::gitdir_of(Path::new(room)) else { return false };
+    let Ok(bytes) = crate::retire::read_small(&gitdir.join("logs/HEAD"), 1 << 20, true) else { return false };
+    reflog_committed_after(&String::from_utf8_lossy(&bytes), since, tip_sha)
+}
+
+/// Whether the lane's branch reflog shows a commit of its own after `since` (epoch seconds) — the "branch log
+/// shows a commit after the grant began" half of [`lane_own_work_since`]. Reads `<common>/logs/refs/heads/...`
+/// for `lane/<bare>` and `<bare>`; unread or absent logs answer `false` (no proof, never a guess).
+fn lane_branch_committed_since(repo: &str, lane: &str, tip_sha: &str, since: f64) -> bool {
+    let checkout = repo.strip_suffix("/.git").unwrap_or(repo);
+    let bare = lane.strip_prefix("lane/").unwrap_or(lane);
+    let trimmed = repo.trim_end_matches('/');
+    let common = {
+        let p = Path::new(trimmed);
+        if p.is_dir() && p.join("HEAD").is_file() {
+            Some(p.to_path_buf())
+        } else {
+            crate::vcs::common_of(Path::new(checkout)).map(|(_, c)| c)
+        }
+    };
+    let Some(common) = common else { return false };
+    [format!("refs/heads/lane/{bare}"), format!("refs/heads/{bare}")].iter().any(|branch_ref| {
+        let Ok(bytes) = crate::retire::read_small(&common.join("logs").join(branch_ref), 1 << 20, true) else {
+            return false;
+        };
+        reflog_committed_after(&String::from_utf8_lossy(&bytes), since, tip_sha)
+    })
+}
+
+/// Whether any reflog line commits work onto the branch after `since` — the any-commit form of
+/// [`reflog_made_tip`]'s action test, for every line not only the tip's own transition.
+fn reflog_committed_after(text: &str, since: f64, tip: &str) -> bool {
+    text.lines().any(|line| {
+        let Some((head, said)) = line.split_once('\t') else { return false };
+        // `<old> <new> <ident> <epoch> <tz>`: the epoch is the head's penultimate word.
+        let epoch = head.split_whitespace().rev().nth(1).and_then(|w| w.parse::<f64>().ok());
+        epoch.is_some_and(|t| t.is_finite() && t > since) && reflog_action_committed(said, tip)
+    })
+}
+
+/// Whether a reflog action word commits work onto the branch — the set [`reflog_made_tip`] credits.
+fn reflog_action_committed(said: &str, tip: &str) -> bool {
+    let said = said.to_ascii_lowercase();
+    let tip_lower = tip.to_ascii_lowercase();
+    !said.contains("fast-forward")
+        && (["commit:", "commit (", "cherry-pick:", "revert:"].iter().any(|w| said.starts_with(w))
+            || (said.starts_with("merge ") && said.contains("merge made by"))
+            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w))
+            || (said.starts_with("rebase (finish):") && !said.ends_with(&tip_lower)))
 }
 
 enum GrantStatus {
@@ -719,6 +945,7 @@ fn grant_landed_status(
     explicit_room: Option<&str>,
     helpers: Option<&Helpers>,
     lane_state: Option<&LaneState>,
+    grant_ts: Option<f64>,
     cache: &mut StandingLaneCache,
 ) -> GrantStatus {
     let Some(repo) = repo.filter(|r| !r.is_empty()) else {
@@ -732,7 +959,7 @@ fn grant_landed_status(
             return GrantStatus::Blocked;
         }
     }
-    let Ok(Some(tip)) = cache.tip(repo, lane, lane_state) else {
+    let Ok(Some(tip)) = cache.tip(global, repo, lane, lane_state) else {
         return GrantStatus::Blocked;
     };
     let tip = tip.clone();
@@ -740,7 +967,7 @@ fn grant_landed_status(
         return GrantStatus::Blocked;
     }
     let doc = cache.land_doc(global);
-    let Some(proof) = landed_sha_for_tip(lane, &tip, &doc) else {
+    let Some(proof) = landed_sha_for_tip(lane, &tip, &doc, repo, grant_ts, explicit_room) else {
         return GrantStatus::Blocked;
     };
     if !matches!(cache.room_clean(repo, lane, explicit_room), Ok(true)) {
@@ -773,9 +1000,10 @@ fn grant_landed_sha(
     explicit_room: Option<&str>,
     helpers: Option<&Helpers>,
     lane_state: Option<&LaneState>,
+    grant_ts: Option<f64>,
     cache: &mut StandingLaneCache,
 ) -> Option<String> {
-    match grant_landed_status(global, now, task_id, lane, holder, repo, explicit_room, helpers, lane_state, cache) {
+    match grant_landed_status(global, now, task_id, lane, holder, repo, explicit_room, helpers, lane_state, grant_ts, cache) {
         GrantStatus::Released(sha) => Some(sha),
         GrantStatus::Settling { .. } | GrantStatus::Blocked => None,
     }
@@ -802,12 +1030,13 @@ fn left_lane(
     if now - last < quiet_s || cache.living(global, seat, now, helpers).ok()?.contains(task_id) {
         return None;
     }
-    let tip = cache.tip(repo, lane, lane_state).ok()??.clone();
+    let tip = cache.tip(global, repo, lane, lane_state).ok()??.clone();
     let doc = cache.land_doc(global);
     if doc.unreadable || doc.waits.contains(&tip.sha) || doc.out.contains(&tip.sha) {
         return None;
     }
-    let landed = landed_sha_for_tip(lane, &tip, &doc);
+    let grant_ts = grant.get("ts").and_then(fleetd_bones::seat_passes::parse_ts_epoch);
+    let landed = landed_sha_for_tip(lane, &tip, &doc, repo, grant_ts, grant_room(grant));
     if let Some(proof) = &landed {
         quiet_s = quiet_s.max(cache.settle_s(global));
         last = last.max(proof.land_ts?);
@@ -822,7 +1051,7 @@ fn left_lane(
     if now - last < quiet_s {
         return None;
     }
-    let changed = fleetd_seats::duty::room_changed_at(&room).ok()?;
+    let changed = fleetd_seats::duty::room_changed_at_kept(&room).ok()?;
     // Landed and clean is the settled lane's own question ([`grant_landed_status`]).
     if changed.is_some_and(|at| now - at < quiet_s) || (landed.is_some() && changed.is_none()) {
         return None;
@@ -869,6 +1098,7 @@ struct IndexedGrant {
     repo: Option<String>,
     room: Option<String>,
     end: f64,
+    started: Option<f64>,
 }
 
 /// Inverted index of custody grants by `task/N` id, built once per pass so O(1) lookup replaces scanning
@@ -895,7 +1125,8 @@ impl GrantTaskIndex {
             if ids.is_empty() {
                 continue;
             }
-            let entry = IndexedGrant { lane: lane.to_owned(), holder, repo, room, end };
+            let started = grant.get("ts").and_then(fleetd_bones::seat_passes::parse_ts_epoch);
+            let entry = IndexedGrant { lane: lane.to_owned(), holder, repo, room, end, started };
             for id in ids {
                 by_task.entry(id).or_default().push(entry.clone());
             }
@@ -903,6 +1134,9 @@ impl GrantTaskIndex {
         Self { by_task }
     }
 }
+
+/// The "lane" that stands for an owner whose living helpers did not read.
+pub const HELPERS_UNREAD: &str = "living helpers did not read";
 
 /// Same as [`blocking_lanes_for_row`], using a prebuilt [`GrantTaskIndex`] for O(1) task lookup per row.
 pub fn blocking_lanes_for_row_indexed(
@@ -934,6 +1168,7 @@ pub fn blocking_lanes_for_row_indexed(
                 g.room.as_deref(),
                 None,
                 None,
+                g.started,
                 cache,
             )
             .is_some()
@@ -951,7 +1186,7 @@ pub fn blocking_lanes_for_row_indexed(
             match cache.living(global, holder, now, None) {
                 Ok(living) if living.contains(task_id) => blocking.push(("living helper".to_owned(), holder.to_owned())),
                 Ok(_) => {}
-                Err(_) => blocking.push(("living helpers did not read".to_owned(), holder.to_owned())),
+                Err(_) => blocking.push((HELPERS_UNREAD.to_owned(), holder.to_owned())),
             }
         }
     }
@@ -988,7 +1223,8 @@ pub fn blocking_lanes_for_row(
             continue;
         }
         let repo = grant.get("repo").and_then(Value::as_str);
-        if grant_landed_sha(global, now, task_id, lane, holder, repo, grant_room(grant), None, None, cache).is_some() {
+        let grant_ts = grant.get("ts").and_then(fleetd_bones::seat_passes::parse_ts_epoch);
+        if grant_landed_sha(global, now, task_id, lane, holder, repo, grant_room(grant), None, None, grant_ts, cache).is_some() {
             continue;
         }
         let pair = (lane.to_owned(), holder.to_owned());
@@ -1001,7 +1237,7 @@ pub fn blocking_lanes_for_row(
             match cache.living(global, holder, now, None) {
                 Ok(living) if living.contains(task_id) => blocking.push(("living helper".to_owned(), holder.to_owned())),
                 Ok(_) => {}
-                Err(_) => blocking.push(("living helpers did not read".to_owned(), holder.to_owned())),
+                Err(_) => blocking.push((HELPERS_UNREAD.to_owned(), holder.to_owned())),
             }
         }
     }
@@ -1131,7 +1367,7 @@ pub fn startable_now(global: &Path, sample: &Value) -> Result<Vec<String>, Strin
     let ledger = Ledger::under(global);
     let ready = row.startable.as_ref().unwrap_or(&row.rows);
     let standing = ledger.standing_lanes_checked(seat, Some(ready), None, None)
-        .map_err(|why| format!("standing lanes did not read ({why})"))?;
+        .map_err(|why| format!("{STANDING_UNREAD} ({why})"))?;
     let fresh = ledger.fresh(seat, ready, row, &ledger.started(seat), &standing);
     if fresh.is_empty() {
         if ready.is_empty() {
@@ -1152,6 +1388,51 @@ pub fn startable_now(global: &Path, sample: &Value) -> Result<Vec<String>, Strin
     }
     Ok(fresh)
 }
+
+/// How many of the seat's places its own rows take: those lane-fill would start now ([`startable_now`]). One it holds back
+/// takes none, nor does any while refilling is stopped (`lanefill.headless_fail_stop`). Err: which of them stand on a lane did
+/// not read.
+pub fn own_starts(global: &Path, sample: &Value) -> Result<usize, String> {
+    if sample["headless_helpers"] == true && sample["headless_per_look"].as_u64().is_some_and(|n| n > 1) {
+        let fails = Ledger::under(global).doc(sample["seat"].as_str().unwrap_or_default()).get("fails").and_then(Value::as_u64);
+        if sample["headless_fail_stop"].as_u64().is_some_and(|stop| fails.unwrap_or(0) >= stop) {
+            return Ok(0);
+        }
+    }
+    match startable_now(global, sample) {
+        Err(why) if why.starts_with(STANDING_UNREAD) => Err(why),
+        rows => Ok(rows.map_or(0, |rows| rows.len())),
+    }
+}
+
+/// The starter's answer for a reader that offers a number of starts (the capacity board): how many rows [`own_starts`]
+/// would start, and how many wait for a close or a new step of the seat ([`Ledger::waits`]). None: lane-fill starts no
+/// helper of this seat. Err: it did not read, which is never zero.
+pub fn starter_offer(global: &Path, sample: &Value) -> Option<Result<(usize, usize), String>> {
+    if sample["headless_helpers"] != true {
+        return None;
+    }
+    // A sample with no queue count is one lane-fill could not take; its `why` says what did not read.
+    if sample["startable_unread"] == true || sample["unread"].is_string() || sample["queued_n"].is_null() {
+        return Some(Err(sample["unread"].as_str().or_else(|| sample["why"].as_str()).unwrap_or("which rows can start did not read").to_owned()));
+    }
+    Some(own_starts(global, sample).and_then(|starts| {
+        let seat = sample["seat"].as_str().unwrap_or_default();
+        let mut state = LaneFillState::default();
+        state.apply(0.0, sample);
+        let Some(row) = state.seats.get(seat) else { return Ok((starts, 0)) };
+        let ledger = Ledger::under(global);
+        let standing = ledger.standing_lanes_checked(seat, Some(row.startable.as_ref().unwrap_or(&row.rows)), None, None)
+            .map_err(|why| format!("{STANDING_UNREAD} ({why})"))?;
+        let waits = ledger.waits(seat, row).into_iter()
+            .filter(|(id, .., unread)| !unread && !standing.active.contains_key(id) && !standing.blocking.contains_key(id))
+            .count();
+        Ok((starts, waits))
+    }))
+}
+
+/// How [`startable_now`] says that the seat's standing lanes did not read.
+const STANDING_UNREAD: &str = "standing lanes did not read";
 
 pub struct Ledger {
     dir: PathBuf,
@@ -1400,13 +1681,14 @@ impl Ledger {
                 }
                 let Some(lane) = crate::custody::worktree_lane(resource) else { continue };
                 let repo = grant.get("repo").and_then(Value::as_str);
+                let grant_ts = grant.get("ts").and_then(fleetd_bones::seat_passes::parse_ts_epoch);
                 for id in crate::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
                     if let Some(want) = &filter {
                         if !want.contains(id.as_str()) {
                             continue;
                         }
                     }
-                    match grant_landed_status(&self.global, now, &id, lane, seat, repo, grant_room(grant), helpers, lane_state, &mut pass.standing) {
+                    match grant_landed_status(&self.global, now, &id, lane, seat, repo, grant_room(grant), helpers, lane_state, grant_ts, &mut pass.standing) {
                         GrantStatus::Released(sha) => {
                             let landed = out.landed.entry(id).or_default();
                             let item = LandedLane { lane: lane.to_owned(), sha };
@@ -1783,8 +2065,6 @@ pub struct Owed {
     pub project: String,
     pub changes: Vec<String>,
     pub hold_s: f64,
-    /// The project's oldest owed change is past its due (`due_ms` of its unread settings): the seat's own ready rows do not hold its reader back.
-    pub overdue: bool,
 }
 
 /// What a seat is owed to read, by its own checkout's projects. Err: why its family or the count gives it nothing.
@@ -1941,10 +2221,7 @@ impl Nudge {
         Filling { running, active, fails: doc.get("fails").and_then(Value::as_u64).unwrap_or(0) }
     }
 
-    /// After its own ready rows — a change past its due does not wait for them — a seat that allows headless helpers and
-    /// keeps a place free reads what landed unread: one helper a project, on the path rows take, and never a second while
-    /// it lives. The next one is due at the next look that still finds changes owed; where the last one read none of them,
-    /// after the hold it took them for.
+    /// A seat that allows headless helpers and keeps a place free reads what landed unread: one helper a project, on the path rows take, and never a second while it lives.
     pub fn reading(&self, owed: &ReadingOwed, samples: &BTreeMap<String, Value>, state: &LaneFillState, now: f64, window: f64) -> Reading {
         let mut out = Reading::default();
         for (seat, sample) in samples {
@@ -1982,21 +2259,14 @@ impl Nudge {
                 return Err("which of its own rows can start did not read".into());
             }
             let ready = row.startable.as_ref().unwrap_or(&row.rows);
-            Some((ready, self.ledger.standing_lanes_with_owners(seat, Some(ready), self.helpers.as_ref(), self.active_helpers.as_ref(), self.lane_state.as_ref())?))
+            Some(self.ledger.standing_lanes_with_owners(seat, Some(ready), self.helpers.as_ref(), self.active_helpers.as_ref(), self.lane_state.as_ref())?)
         } else {
             None
         };
-        let mut free = raw_free;
-        if let Some(until) = self.ledger.hand_hold(seat, row, &running, standing.as_ref().map(|(_, s)| s), now) {
+        // A `[fleet hand]` hold keeps one place for the seat's own hand: with one place free the reader waits.
+        if let Some(until) = self.ledger.hand_hold(seat, row, &running, standing.as_ref(), now) {
             if raw_free <= 1 {
                 return Ok(format!("not started: {}", hand_hold_phrase(until)));
-            }
-            free -= 1;
-        }
-        if let (Some(row), Some((ready, standing))) = (row, &standing) {
-            let own = self.ledger.fresh(seat, ready, row, &running, standing).len();
-            if own as i64 >= free && !due.iter().any(|o| o.overdue) {
-                return Ok(format!("not started: the {own} ready rows of {seat} come first"));
             }
         }
         match self.hold.as_ref().map(|hold| hold(seat, now)) {
@@ -2051,16 +2321,12 @@ impl Nudge {
         Ok(waits.join("; "))
     }
 
-    /// Fill the place of each helper that ended since the last look, in every seat this filler already fills: no nudge, the
-    /// same holds. A helper got somewhere when its row left the queue, changed under it past its first look, or it left work of
-    /// its own (its row may then be started again); one that did not is a failure, one whose work did not read is neither, and
-    /// `lanefill.headless_fail_stop` failures in a row leave the seat to its nudges.
     pub fn refill(&self, state: &LaneFillState, now: f64, window: f64, look: f64) -> Result<(), String> {
         let mut failed = Vec::new();
         for (seat, row) in state.seats.iter().filter(|(_, row)| row.headless_helpers && row.headless_per_look > 1) {
             // Rows that did not read judge no helper and offer none.
             let Some(startable) = &row.startable else { continue };
-            match self.open(seat, now) {
+            match self.open_start(seat, now) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(why) => {
@@ -2185,7 +2451,7 @@ impl Nudge {
                 continue;
             }
             for (id, lane, repo) in candidates {
-                let tip = match with_pass(|pass| pass.standing.tip(&repo, &lane, Some(lane_state)).map(|t| t.cloned())) {
+                let tip = match with_pass(|pass| pass.standing.tip(self.ledger.global(), &repo, &lane, Some(lane_state)).map(|t| t.cloned())) {
                     Ok(tip) => tip,
                     Err(why) => {
                         failed.push(format!("{seat} ({lane}: {why})"));
@@ -2403,7 +2669,21 @@ impl Nudge {
                 continue;
             }
             let Some(empty) = self.empty_starts(seat, next, rev, now, &mut failed) else { continue };
-            let note = before_note(next, standing);
+            // The launch gives the row's room away: it and the lanes before it are asked afresh, not from a kept answer.
+            with_pass(|pass| pass.standing.rooms.clear());
+            let only = [next.to_owned()];
+            let asked = fleetd_infra::roomstatus::fresh(|| {
+                self.ledger.standing_lanes_with_owners(seat, Some(&only), self.helpers.as_ref(), self.active_helpers.as_ref(), self.lane_state.as_ref())
+            });
+            let now_standing = match asked {
+                Ok(s) if !s.blocking.contains_key(next) => s,
+                Ok(_) => continue,
+                Err(e) => {
+                    failed.push(format!("{seat} (lanefill Start for {next}: not started, its lanes did not read: {e})"));
+                    continue;
+                }
+            };
+            let note = before_note(next, &now_standing);
             // On disk before the launch: a front that dies during it must not start this row again when it comes back.
             helpers.push(Started { row: next.to_owned(), at: now, handle: String::new(), rev: rev.cloned().unwrap_or_default() });
             if let Err(e) = self.ledger.record_started(seat, &helpers, |_| ()) {
@@ -2462,6 +2742,15 @@ impl Nudge {
     /// typer's own hold gate). A lapsed rest the door did not date is read again from its pane by the wall door's pass, which
     /// rests a still-walled seat again.
     fn open(&self, seat: &str, now: f64) -> Result<bool, String> {
+        self.open_gate(seat, now, true)
+    }
+
+    fn open_start(&self, seat: &str, now: f64) -> Result<bool, String> {
+        self.open_gate(seat, now, false)
+    }
+
+    /// `held`: whether a drain or a promised restart holds this ask; only the telling gate's checks ask that.
+    fn open_gate(&self, seat: &str, now: f64, held: bool) -> Result<bool, String> {
         use fleetd_seats::relaunchqueue::{self as rq, FreshStartDrain};
         use fleetd_seats::walldoor::{wall_state, Records, WallState};
         let records_dir = self.ledger.global.join("fleetd-front/seats");
@@ -2472,12 +2761,14 @@ impl Nudge {
         {
             return Ok(false);
         }
-        let bound_h = rq::fresh_start_drain_h(&super::values_arc(&self.ledger.global));
-        match rq::fresh_start_drain(&records_dir, seat, now, bound_h) {
-            Some(FreshStartDrain::Draining { .. }) => return Ok(false),
-            Some(FreshStartDrain::Expired { .. }) => {}
-            None if rq::promised(&records_dir, seat) => return Ok(false),
-            None => {}
+        if held {
+            let bound_h = rq::fresh_start_drain_h(&super::values_arc(&self.ledger.global));
+            match rq::fresh_start_drain(&records_dir, seat, now, bound_h) {
+                Some(FreshStartDrain::Draining { .. }) => return Ok(false),
+                Some(FreshStartDrain::Expired { .. }) => {}
+                None if rq::promised(&records_dir, seat) => return Ok(false),
+                None => {}
+            }
         }
         match wall_state(&Records::global(&self.ledger.global), seat, now) {
             Ok(wall) => Ok(matches!(wall, WallState::Closed | WallState::Due { confirmed: false, .. })),
@@ -2605,7 +2896,7 @@ fn passed_over_line(seat: &str, row: &str, why: &str, freed: &str) -> String {
         It is named again only when it still stands after a day.")
 }
 
-pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
+pub fn lane_tip(repo: &str, lane: &str, global: Option<&Path>) -> Result<Option<LaneTip>, String> {
     let checkout = repo.strip_suffix("/.git").unwrap_or(repo);
     let at = Path::new(checkout);
     let git = crate::git::Git { timeout: std::time::Duration::from_secs(60) };
@@ -2627,27 +2918,16 @@ pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
     };
     let branches = [format!("refs/heads/lane/{lane}"), format!("refs/heads/{lane}")];
     let Some((branch_ref, tip)) = resolve(&branches)? else { return Ok(None) };
-    let trunks = ["refs/remotes/origin/main".to_owned(), "refs/heads/main".to_owned()];
-    let Some((_, trunk)) = resolve(&trunks)? else { return Err("no trunk (origin/main or main) resolved".to_owned()) };
-    let on_main = fleetd_infra::revlist_cache::is_ancestor(at, &tip, &trunk, || {
-        let ran = git.run(at, &["merge-base", "--is-ancestor", "--end-of-options", &tip, &trunk]);
-        match ran.code {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(format!("git merge-base --is-ancestor: {}", ran.err)),
-        }
-    })?;
-    let ahead = if on_main {
-        0
-    } else {
-        fleetd_infra::revlist_cache::count_one_way(at, &trunk, &tip, || {
-            let got = git.run(at, &["rev-list", "--count", "--end-of-options", &format!("{trunk}..{tip}")]);
-            if !got.ok() {
-                return Err(format!("git rev-list: {}", got.err));
-            }
-            got.out.trim().parse::<u64>().map_err(|_| format!("git rev-list printed no count: {}", got.out))
-        })?
+    let trunk_name = global.and_then(|g| catalog_trunk(at, g)).unwrap_or_else(|| "main".to_owned());
+    let trunks = [format!("refs/remotes/origin/{trunk_name}"), format!("refs/heads/{trunk_name}")];
+    let Some((_, trunk)) = resolve(&trunks)? else {
+        return Err(format!("no trunk (origin/{trunk_name} or {trunk_name}) resolved"));
     };
+    let ahead = match ahead_in_one_walk(&git, at, &tip, &trunk) {
+        Some(ahead) => ahead,
+        None => ahead_asked_alone(&git, at, &tip, &trunk)?,
+    };
+    let on_main = ahead == 0;
     let own_commit = branch_made_tip(repo, at, &branch_ref, &tip);
     let commit_ts = fleetd_infra::revlist_cache::commit_time(at, &tip, || {
         let how = crate::git::How { read: true, ..Default::default() };
@@ -2657,6 +2937,101 @@ pub fn lane_tip(repo: &str, lane: &str) -> Result<Option<LaneTip>, String> {
     .ok()
     .map(|t| t as f64);
     Ok(Some(LaneTip { sha: tip, on_main, ahead, own_commit, commit_ts }))
+}
+
+fn catalog_trunk(at: &Path, global: &Path) -> Option<String> {
+    let vals = super::values_arc(global);
+    let rows = vals.get("land.next.projects")?.as_array()?;
+    let here = fleetd_infra::routeread::project_identity(at);
+    for row in rows.iter().filter_map(Value::as_str) {
+        let Some((_, spec)) = row.split_once('=') else { continue };
+        let Ok(doc) = serde_json::from_str::<Value>(spec.trim()) else { continue };
+        let (Some(url), Some(trunk)) = (
+            doc.get("url").and_then(Value::as_str),
+            doc.get("trunk").and_then(Value::as_str),
+        ) else { continue };
+        if !url.is_empty() && !trunk.is_empty() && fleetd_infra::routeread::normalize_remote(url) == here {
+            return Some(trunk.to_owned());
+        }
+    }
+    None
+}
+
+/// One walk's answer for every tip it was given: each commit a tip has that the trunk lacks, with its parents.
+#[derive(Default)]
+struct Walked {
+    /// Every tip ever asked of this checkout: the next walk answers them all.
+    asked: HashSet<String>,
+    trunk: String,
+    covered: HashSet<String>,
+    lacked: HashMap<String, Vec<String>>,
+}
+
+/// How many commits of `tip` the trunk lacks (0: on the trunk).
+fn ahead_in_one_walk(git: &crate::git::Git, at: &Path, tip: &str, trunk: &str) -> Option<u64> {
+    static WALKS: std::sync::LazyLock<Mutex<HashMap<PathBuf, Walked>>> = std::sync::LazyLock::new(Default::default);
+    if !crate::vcs::full_sha(tip) || !crate::vcs::full_sha(trunk) {
+        return None;
+    }
+    let mut walks = WALKS.lock().unwrap_or_else(|e| e.into_inner());
+    let walked = walks.entry(at.to_path_buf()).or_default();
+    if walked.trunk != trunk || !walked.covered.contains(tip) {
+        // Tips of lanes long gone are dropped with the rest; a live one is asked again on the next pass.
+        if walked.asked.len() >= 4096 {
+            walked.asked.clear();
+        }
+        let added = walked.asked.insert(tip.to_owned());
+        let tips: String = walked.asked.iter().map(|t| format!("{t}\n")).collect();
+        let how = crate::git::How { read: true, stdin: Some(tips.as_bytes()), ..Default::default() };
+        let ran = git.call(at, &["rev-list", "--parents", "--stdin", &format!("^{trunk}")], how);
+        if !ran.ok() {
+            // One unreadable commit fails the whole walk: leave it out, or, when it is not the new one, start over.
+            if added {
+                walked.asked.remove(tip);
+            } else {
+                walked.asked.clear();
+            }
+            return None;
+        }
+        walked.lacked = ran.out.lines().filter_map(|line| {
+            let mut ids = line.split(' ').map(str::to_owned);
+            Some((ids.next()?, ids.collect()))
+        }).collect();
+        walked.covered = walked.asked.clone();
+        walked.trunk = trunk.to_owned();
+    }
+    let (mut seen, mut next, mut ahead) = (HashSet::new(), vec![tip], 0);
+    while let Some(id) = next.pop() {
+        if let Some(parents) = walked.lacked.get(id) {
+            ahead += 1;
+            next.extend(parents.iter().map(String::as_str).filter(|p| seen.insert(*p)));
+        }
+    }
+    Some(ahead)
+}
+
+/// The two questions about one tip, for the one the walk did not answer: its refusal names what git could not read.
+fn ahead_asked_alone(git: &crate::git::Git, at: &Path, tip: &str, trunk: &str) -> Result<u64, String> {
+    let on_main = fleetd_infra::revlist_cache::is_ancestor(at, tip, trunk, || {
+        let ran = git.run(at, &["merge-base", "--is-ancestor", "--end-of-options", tip, trunk]);
+        match ran.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(format!("git merge-base --is-ancestor: {}", ran.err)),
+        }
+    })?;
+    let ahead = if on_main {
+        0
+    } else {
+        fleetd_infra::revlist_cache::count_one_way(at, trunk, tip, || {
+            let got = git.run(at, &["rev-list", "--count", "--end-of-options", &format!("{trunk}..{tip}")]);
+            if !got.ok() {
+                return Err(format!("git rev-list: {}", got.err));
+            }
+            got.out.trim().parse::<u64>().map_err(|_| format!("git rev-list printed no count: {}", got.out))
+        })?
+    };
+    Ok(ahead)
 }
 
 /// Whether `branch_ref`'s reflog in the repository common git dir proves `tip` was made as a commit on this branch
@@ -2688,13 +3063,7 @@ fn reflog_made_tip(text: &str, tip: &str) -> bool {
         return false;
     };
     let Some((_, said)) = line.split_once('\t') else { return false };
-    let said = said.to_ascii_lowercase();
-    let tip_lower = tip.to_ascii_lowercase();
-    !said.contains("fast-forward")
-        && (["commit:", "commit (", "cherry-pick:", "revert:"].iter().any(|w| said.starts_with(w))
-            || (said.starts_with("merge ") && said.contains("merge made by"))
-            || ["rebase (pick)", "rebase (reword)", "rebase (squash)", "rebase (fixup)", "rebase (continue)"].iter().any(|w| said.starts_with(w))
-            || (said.starts_with("rebase (finish):") && !said.ends_with(&tip_lower)))
+    reflog_action_committed(said, tip)
 }
 
 /// The helpers started since `row` was sampled: its running count holds those that ran then, and must not be spent twice.
@@ -2804,15 +3173,21 @@ impl Body for Part {
                 let woken = ctx.trigger.starts_with("event:") && now < due;
                 let next = if woken { due } else { now + k.look_s };
                 ctx.wake_in(super::safe_duration(next - now));
-                let mut seats = names(&k.families);
+                let (names_got, names_spent) = fleetd_bones::clock::Spent::of(|| names(&k.families));
+                if let Some(bytes) = names_spent.read {
+                    ctx.note_read("lane_names", bytes);
+                }
+                let mut seats = names_got;
                 seats.sort();
                 let mut s = hold(&self.held);
                 s.next_look = next;
                 if seats.is_empty() && s.state.seats.is_empty() {
                     return Outcome::Unchanged;
                 }
+                let mut look_read = 0u64;
                 for seat in seats.iter().filter(|seat| !woken || freed.contains(*seat)) {
-                    let mut doc = read(seat, now);
+                    let (mut doc, seat_spent) = fleetd_bones::clock::Spent::of(|| read(seat, now));
+                    look_read = look_read.saturating_add(seat_spent.read.unwrap_or(0));
                     if freed.contains(seat) {
                         doc["freed"] = json!(true);
                     }
@@ -2821,6 +3196,9 @@ impl Body for Part {
                     s.state.apply(now, &doc);
                     s.samples.insert(seat.clone(), doc.clone());
                     ctx.emit("seat.lanefill", &format!("{seat}@{}", (now * 1e6).round() as i64), doc);
+                }
+                if look_read > 0 {
+                    ctx.note_read("lane_look", look_read);
                 }
                 s.samples.retain(|seat, _| seats.contains(seat));
                 s.reading.retain(|seat, _| seats.contains(seat));
@@ -2834,16 +3212,39 @@ impl Body for Part {
                 }
                 let state = hold(&self.held).state.clone();
                 let _pass = PassScope::enter();
-                let filled = nudge.refill(&state, now, k.window_s, k.look_s);
-                let left = nudge.lane_left(&state, now, k.lane_left_tell_s);
-                let over = nudge.passed_over_tell(&state, now, k.passed_over_tell_s);
                 let mut bad = Vec::new();
+                let mut changed = false;
+                if let Some(owed) = owed {
+                    let samples = hold(&self.held).samples.clone();
+                    let (read, spent) = fleetd_bones::clock::Spent::of(|| nudge.reading(owed, &samples, &state, now, k.window_s));
+                    if let Some(bytes) = spent.read {
+                        ctx.note_read("nudge_reading", bytes);
+                    }
+                    bad.extend(read.failed);
+                    changed |= read.started;
+                    hold(&self.held).reading = read.said;
+                }
+                let (filled, spent) = fleetd_bones::clock::Spent::of(|| nudge.refill(&state, now, k.window_s, k.look_s));
+                if let Some(bytes) = spent.read {
+                    ctx.note_read("nudge_refill", bytes);
+                }
+                let (left, spent) = fleetd_bones::clock::Spent::of(|| nudge.lane_left(&state, now, k.lane_left_tell_s));
+                if let Some(bytes) = spent.read {
+                    ctx.note_read("nudge_lane_left", bytes);
+                }
+                let (over, spent) = fleetd_bones::clock::Spent::of(|| nudge.passed_over_tell(&state, now, k.passed_over_tell_s));
+                if let Some(bytes) = spent.read {
+                    ctx.note_read("nudge_passed_over", bytes);
+                }
                 for r in [filled, left, over] {
                     if let Err(e) = r {
                         bad.push(e);
                     }
                 }
-                let (keys, wake) = nudge.due(&state, now, k.window_s);
+                let ((keys, wake), spent) = fleetd_bones::clock::Spent::of(|| nudge.due(&state, now, k.window_s));
+                if let Some(bytes) = spent.read {
+                    ctx.note_read("nudge_due", bytes);
+                }
                 if let Some(at) = wake {
                     ctx.wake_in(super::safe_duration((at - now).max(0.0) + 0.001));
                 }
@@ -2852,17 +3253,13 @@ impl Body for Part {
                     s.fired.retain(|f| keys.contains(f));
                     keys.into_iter().filter(|key| s.fired.insert(key.clone())).collect()
                 };
-                let mut changed = !fresh.is_empty();
-                if let Err(e) = nudge.fire(&fresh, &state, now, k.window_s, k.stop_after) {
-                    bad.push(e);
+                changed |= !fresh.is_empty();
+                let fired = fleetd_bones::clock::Spent::of(|| nudge.fire(&fresh, &state, now, k.window_s, k.stop_after));
+                if let Some(bytes) = fired.1.read {
+                    ctx.note_read("nudge_fire", bytes);
                 }
-                // Last: its own rows have the places first.
-                if let Some(owed) = owed {
-                    let samples = hold(&self.held).samples.clone();
-                    let read = nudge.reading(owed, &samples, &state, now, k.window_s);
-                    bad.extend(read.failed);
-                    changed |= read.started;
-                    hold(&self.held).reading = read.said;
+                if let Err(e) = fired.0 {
+                    bad.push(e);
                 }
                 match (bad.is_empty(), changed) {
                     (false, _) => Outcome::Failed(bad.join("; ")),
@@ -2905,10 +3302,10 @@ pub struct Binds {
 
 fn headless_last_touched(global: &Path, seat: &str) -> BTreeMap<String, String> {
     let state_root = global.join("fleetd-front");
-    let Ok(found) = fleetd_seats::duty::headless_helpers(global, &state_root, Some(seat)) else {
+    let Ok(snap) = pass_headless(global, &state_root) else {
         return BTreeMap::new();
     };
-    found
+    snap.helpers(Some(seat))
         .into_iter()
         .filter_map(|h| h.age().map(|age| (h.row, age)))
         .collect()
@@ -2933,6 +3330,7 @@ pub fn mount(bones: &Bones, global: &Path, b: Binds) -> Result<(), String> {
         Arc::new(move |args: &[String]| match args.iter().position(|a| a == "--hours") {
             Some(i) => use_lines(&global, args.get(i + 1).map_or("", String::as_str), secs(std::time::SystemTime::now())),
             None if args.iter().any(|a| a == "--helpers") => {
+                let _pass = PassScope::enter();
                 let seats: Vec<String> = hold(&held).state.seats.keys().cloned().collect();
                 let mut out = Vec::new();
                 for seat in &seats {
@@ -3327,6 +3725,180 @@ mod ledger_cache_tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// danger: stuck: plan-lead-tick and lane-fill-nudge call active_helper_owners_for_seat_with_census across
+    /// every seat; without sharing HeadlessSnapshot and spawnreserve::takes inside a PassScope, each seat re-walks
+    /// headless panes twice and spawnreserve once (62 pane walks per plan-lead-tick).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pass_scope_shares_headless_snapshot_and_spawn_takes_across_seats() {
+        let root = std::env::temp_dir().join(format!("g5lf-pass-headless-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("fleetd-front");
+        let panes = state.join("panes");
+        let hooks = root.join(".state/hooks");
+        let takes_path = fleetd_infra::spawnreserve::path(&hooks);
+        std::fs::create_dir_all(&panes).unwrap();
+        std::fs::create_dir_all(takes_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            json!({"seats.headless_state_root": state.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+
+        let self_pid = i64::from(std::process::id());
+        let self_start = fleetd_infra::proc::process_starttime(std::process::id()).unwrap();
+        for i in 0..20usize {
+            let log = panes.join(format!("pane_live_{i:02}.log"));
+            std::fs::write(&log, b"").unwrap();
+            std::fs::write(
+                panes.join(format!("pane_live_{i:02}.json")),
+                json!({
+                    "handle": format!("pane_live_{i:02}"),
+                    "title": format!("seat-{i:02} helper task/{}", 50000 + i),
+                    "cwd": root.join(format!("room-{i:02}")).to_string_lossy(),
+                    "pid": self_pid,
+                    "start": self_start,
+                    "log": log.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let now = crate::clock::now();
+        let mut takes_map = Map::new();
+        for i in 0..10usize {
+            takes_map.insert(
+                format!("tok_{i:02}"),
+                json!({
+                    "at": now + 10.0,
+                    "session": Value::Null,
+                    "seat": format!("seat-{i:02}"),
+                    "root": Value::Null,
+                    "rows": [format!("task/{}", 60000 + i)],
+                    "kind": "lane-fill",
+                }),
+            );
+        }
+        std::fs::write(
+            &takes_path,
+            json!({"version": fleetd_infra::spawnreserve::VERSION, "takes": takes_map}).to_string(),
+        )
+        .unwrap();
+
+        let _settled = fleetd_infra::time::advance_test_clock(Duration::from_secs(10));
+        // Warm file caches once so only repeated /proc + spawnreserve + pane scans are measured.
+        let warm0 = active_helper_owners_for_seat_with_census(&root, &state, "seat-00", now + 10.0, None, None).unwrap();
+        assert!(warm0.contains_key("task/50000"));
+        assert!(warm0.contains_key("task/60000"));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        {
+            let _scope = PassScope::enter();
+            for i in 0..20usize {
+                let seat = format!("seat-{i:02}");
+                let got = active_helper_owners_for_seat_with_census(&root, &state, &seat, now + 10.0, None, None).unwrap();
+                assert!(got.contains_key(&format!("task/{}", 50000 + i)), "missing own helper row for {seat}: {got:?}");
+                assert!(got.contains_key(&format!("task/{}", 60000 + (i % 10))), "missing spawnreserve row for {seat}: {got:?}");
+            }
+            // Invalidation after a launch must re-read freshly added panes immediately.
+            let log_new = panes.join("pane_live_new.log");
+            std::fs::write(&log_new, b"").unwrap();
+            std::fs::write(
+                panes.join("pane_live_new.json"),
+                json!({
+                    "handle": "pane_live_new",
+                    "title": "seat-00 helper task/59999",
+                    "cwd": root.join("room-new").to_string_lossy(),
+                    "pid": self_pid,
+                    "start": self_start,
+                    "log": log_new.to_string_lossy(),
+                })
+                .to_string(),
+            )
+            .unwrap();
+            invalidate_pass_seat("seat-00");
+            let after = active_helper_owners_for_seat_with_census(&root, &state, "seat-00", now + 10.0, None, None).unwrap();
+            assert!(after.contains_key("task/59999"), "invalidate_pass_seat must refresh headless snapshot: {after:?}");
+        }
+        let pass_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        // Without pass-scope sharing: 20 seats x (2 x 20 live /proc/stat + 10 x 1.2KiB spawnreserve) > 400 KiB.
+        // With pass-scope sharing: 2 snapshots (initial + post-invalidation) < 96 KiB.
+        assert!(
+            pass_rchar < 96 * 1024,
+            "20-seat PassScope active_helper_owners read {pass_rchar} B (expected < 96 KiB)"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: `standing_lanes_with_owners` called both `active_helpers` and `helpers`, running
+    /// `living_in_app_helper_rows` / `claude_census` twice per Claude seat on every `lane-fill-nudge` tick.
+    #[test]
+    fn standing_lanes_reuses_seat_living_helper_rows_inside_pass_scope() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-lanefill-inapp-share-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let state = root.join("fleetd-front");
+        let sub_dir = root.join("proj/sess-1/subagents");
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::create_dir_all(root.join("chat")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(root.join("chat/.claims.json"), "{}").unwrap();
+        let tx = root.join("proj/sess-1.jsonl");
+        std::fs::write(&tx, b"").unwrap();
+        let now = crate::clock::now();
+        std::fs::write(
+            root.join(".state/stopguard-slots-seat-c.json"),
+            json!({
+                "v": 1,
+                "seat": "seat-c",
+                "at": now,
+                "subagents": {"session_id": "sess-1", "transcript_path": tx.to_string_lossy()}
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let census_calls = Arc::new(AtomicUsize::new(0));
+        let cc = Arc::clone(&census_calls);
+        let claude_census: Arc<fleetd_seats::helperdoor::SubagentCensus> = Arc::new(Arc::new(move |_dir: &Path| {
+            cc.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }));
+        let (r1, s1, c1) = (root.clone(), state.clone(), Arc::clone(&claude_census));
+        let helpers: Helpers = Arc::new(move |seat: &str| {
+            seat_living_helper_rows(&r1, &s1, seat, now, Some(c1.as_ref()))
+        });
+        let (r2, s2, c2) = (root.clone(), state.clone(), Arc::clone(&claude_census));
+        let active_helpers: HelperOwners = Arc::new(move |seat: &str| {
+            active_helper_owners_for_seat_with_census(&r2, &s2, seat, now, None, Some(c2.as_ref()))
+        });
+
+        let ledger = Ledger::under(&root);
+        let _pass = PassScope::enter();
+        let _ = ledger
+            .standing_lanes_with_owners("seat-c", None, Some(&helpers), Some(&active_helpers), None)
+            .unwrap();
+        assert_eq!(
+            census_calls.load(Ordering::SeqCst),
+            1,
+            "active_helpers + helpers inside one PassScope must call claude_census only once"
+        );
+        invalidate_pass_seat("seat-c");
+        let _ = ledger
+            .standing_lanes_with_owners("seat-c", None, Some(&helpers), Some(&active_helpers), None)
+            .unwrap();
+        assert_eq!(
+            census_calls.load(Ordering::SeqCst),
+            2,
+            "invalidate_pass_seat must clear cached in-app helper rows"
+        );
+        drop(_pass);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -3346,14 +3918,43 @@ mod lane_tip_git_tests {
         git(&["checkout", "-b", "lane/kept"]);
         git(&["commit", "--allow-empty", "-m", "two"]);
         let repo = format!("{}/.git", dir.display());
-        let first = super::lane_tip(&repo, "kept").unwrap().unwrap();
+        let first = super::lane_tip(&repo, "kept", None).unwrap().unwrap();
         let before = crate::git::thread_git_execs();
-        let again = super::lane_tip(&repo, "kept").unwrap().unwrap();
+        let again = super::lane_tip(&repo, "kept", None).unwrap().unwrap();
         assert_eq!(crate::git::thread_git_execs() - before, 0, "a second look at an unmoved lane started git");
         assert_eq!(format!("{first:?}"), format!("{again:?}"));
         assert!(!again.on_main && again.ahead == 1 && again.commit_ts.is_some(), "{again:?}");
         git(&["commit", "--allow-empty", "-m", "three"]);
-        assert_eq!(super::lane_tip(&repo, "kept").unwrap().unwrap().ahead, 2, "a moved ref is read again");
+        assert_eq!(super::lane_tip(&repo, "kept", None).unwrap().unwrap().ahead, 2, "a moved ref is read again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod room_kept_tests {
+    // danger: lost-data: a room with unsaved work is taken for clean
+    #[test]
+    fn a_kept_clean_answer_never_hides_work_from_a_hand_over() {
+        let dir = std::env::temp_dir().join(format!("g5lf-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir).args(["-c", "user.email=t@t", "-c", "user.name=t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "one"]);
+        assert!(super::room_is_clean(&dir).unwrap());
+        assert_eq!(fleetd_seats::duty::room_changed_at_kept(&dir).unwrap(), None);
+        // A new file moves neither the index nor HEAD.
+        std::fs::write(dir.join("new"), "unsaved").unwrap();
+        assert!(fleetd_seats::duty::room_changed_at_kept(&dir).unwrap().is_some(), "the next helper was given a room with work as a clean one");
+        assert!(!fleetd_infra::roomstatus::fresh(|| super::room_is_clean(&dir)).unwrap(), "asked at a hand-over, the kept answer was used");
+        std::fs::remove_file(dir.join("new")).unwrap();
+        assert!(fleetd_infra::roomstatus::fresh(|| super::room_is_clean(&dir)).unwrap());
+        std::fs::write(dir.join("staged"), "unsaved").unwrap();
+        git(&["add", "staged"]);
+        assert!(!super::room_is_clean(&dir).unwrap(), "the index moved and the kept answer stood");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

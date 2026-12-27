@@ -174,6 +174,8 @@ struct WebServers {
     door_state: Arc<OwnerDoor>,
     chat: Option<Arc<ChatPage>>,
     tls: Option<HttpServerHandle>,
+    /// The line his phone calls in on; dropped, it ends a call that is up, and first of all while the console still answers it.
+    calls: Mutex<Option<fleetd_console::http::CallLine>>,
 }
 
 fn slice_read(global: &Path) -> fleetd_console::SliceRead {
@@ -275,6 +277,19 @@ pub(crate) fn console_tasks(duty: Option<Arc<dyn Duty>>) -> fleetd_console::Task
     })
 }
 
+/// Duty 8's rows with these ids, open or ended, off the same resident fold as [`console_tasks`]: what landed is named by
+/// its tasks' titles, and most of those have ended.
+pub(crate) fn console_tasks_by_id(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TasksById {
+    Arc::new(move |ids: &[String]| {
+        let ids: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        duty.as_deref()
+            .and_then(Duty::as_any)
+            .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
+            .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
+            .rows_where(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| ids.contains(id)))
+    })
+}
+
 /// Duty 8's goals + non-closed task rows, native and routed, for the console's `/big-asks`, `/plan`, and `/work` backing readers, shared
 /// from the composition's ONE resident task fold so `fleetd-console` never re-streams the ~224 MiB `follow.jsonl` file.
 pub(crate) fn console_follow_rows(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TaskRows {
@@ -304,6 +319,16 @@ pub(crate) fn console_due_truth(duty: Option<Arc<dyn Duty>>) -> fleetd_console::
                 row.get("due_truth").is_some()
                     || row.get("landed").and_then(|l| l.get("due_truth")).is_some()
             })
+    })
+}
+
+pub(crate) fn console_task_health(duty: Option<Arc<dyn Duty>>) -> fleetd_console::TaskHealth {
+    Arc::new(move || {
+        duty.as_deref()
+            .and_then(Duty::as_any)
+            .and_then(|any| any.downcast_ref::<fleetd_tasks::Tasks>())
+            .ok_or_else(|| "duty 8 is not composed on this front".to_owned())?
+            .health_snapshot()
     })
 }
 
@@ -888,7 +913,7 @@ fn start_web_listeners(
     let door_handle =
         start_door_http(door_listener, Arc::clone(&door)).map_err(|e| format!("owner door start: {e}"))?;
 
-    let (console_handle, tailnet_handle, lan_handle, console_chat, console_tls) = if let Some(listener) = console_listener {
+    let (console_handle, tailnet_handle, lan_handle, console_chat, console_tls, calls) = if let Some(listener) = console_listener {
         let raw_tailnet_bind = console_settings.tailnet_bind.clone();
         let mut tailnet_refused = None;
         if let Err(e) = console_settings.validate_tailnet_overrides(&overrides) {
@@ -928,7 +953,8 @@ fn start_web_listeners(
                     .with_global_root(global.to_path_buf())
                     .with_tasks(console_tasks(tasks.clone()))
                     .with_due_truth(console_due_truth(tasks.clone()))
-                    .with_follow_rows(console_follow_rows(tasks))
+                    .with_task_health(console_task_health(tasks.clone()))
+                    .with_follow_rows(console_follow_rows(tasks.clone()))
                     .with_signing_seats(console_signing_seats(notary_duty.clone()))
                     .with_signing_entry(console_signing_entry(notary_duty))
                     .with_child_census(Arc::new(LiveChildCensus {
@@ -972,6 +998,7 @@ fn start_web_listeners(
                 let limit = console.settings().max_json_document_bytes;
                 let timeout = console.settings().request_timeout();
                 let rows = console.settings().max_memo_entries;
+                let console = console.with_device_os(Arc::new(move |peer| owner_peer::os(peer, bind, limit, timeout)));
                 console.with_owner_device_lookup(Arc::new(move |peer| {
                     let raw = read_settings_map(&global).ok()?;
                     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
@@ -1037,6 +1064,7 @@ fn start_web_listeners(
                 console_b.upgrade().map_or_else(fleetd_console::VoiceBriefing::default, |c| c.voice_briefing())
             }));
             let mut lookups = console.voice_lookups();
+            lookups.named = Some(console_tasks_by_id(tasks));
             if let Some((pid, start)) = replaced {
                 lookups.replaced_alive = Some(std::sync::Arc::new(move || {
                     fleetd_infra::proc::process_starttime(pid) == Some(start)
@@ -1246,7 +1274,7 @@ fn start_web_listeners(
             }
         }
         let lan = lan.and_then(|(ip, listener)| start_lan(&console, ip, listener));
-        (Some(handle), tailnet_slot, lan, Some(chat_page), console_tls)
+        (Some(handle), tailnet_slot, lan, Some(chat_page), console_tls, console.start_calls())
     } else {
         if let Some(slots) = web_slots {
             let phone_status = if !console_settings.enabled || console_settings.tailnet_bind.trim().is_empty() {
@@ -1261,7 +1289,7 @@ fn start_web_listeners(
                 *g = Some(phone_status);
             }
         }
-        (None, Arc::new(Mutex::new(None)), None, None, None)
+        (None, Arc::new(Mutex::new(None)), None, None, None, None)
     };
 
     if let Err(e) = door.publish_discovery() {
@@ -1287,6 +1315,7 @@ fn start_web_listeners(
         door_state: door,
         chat: console_chat,
         tls: console_tls,
+        calls: Mutex::new(calls),
     }))
 }
 
@@ -1380,8 +1409,8 @@ pub(crate) fn start_with_opening(
         max_connections: settings.max_connections,
         max_waits: settings.max_waits,
         conn_stack_bytes: settings.conn_stack_bytes,
-        stop_budget: settings.stop_budget,
-        stop_drain_fraction: settings.stop_drain_fraction,
+        stop_budget: settings.stop_active,
+        stop_drain_fraction: 1.0,
         stop_poll: settings.stop_poll,
         thread_name: "fleetd-conn".into(),
     };
@@ -1421,6 +1450,7 @@ pub(crate) fn start_with_opening(
     // A front that hands over lets the store go first and serves on: this start opens it, builds the rest and answers its
     // own calls before it asks for the socket, so a store held or busy costs the callers nothing. A front of a release
     // before that says `go` at once, and the store is opened with the socket held.
+    let mut accepted_at = None;
     let mut store_first = None;
     if let Some(gate) = &gate {
         let first = crate::handover::store_first(replaced.as_ref());
@@ -1431,13 +1461,13 @@ pub(crate) fn start_with_opening(
             store_first = Some(conn);
         } else {
             conn.expect(listen::GATE_GO).map_err(abort)?;
-            took_socket(state_root).map_err(abort)?;
+            accepted_at = took_socket(state_root).map_err(abort)?;
         }
     }
     let (identities, (store_domain_id, store_epoch)) = match early {
         Some(opened) => opened,
         None => {
-            let wait = if store_first.is_some() { settings.handover_arm } else { crate::handover::store_wait(settings.stop_budget) };
+            let wait = if store_first.is_some() { settings.handover_arm } else { crate::handover::store_wait(settings.stop_budget + settings.stop_active) };
             // A front that still serves is never ended for the store: the handover is given up instead.
             let stuck = replaced.as_ref().filter(|_| store_first.is_none());
             open_identities(state_root, global, &settings, Some(Instant::now() + wait), stuck, opening_slot.as_deref(), &mut prewarm)
@@ -1513,7 +1543,7 @@ pub(crate) fn start_with_opening(
         crate::startlog::stage("own calls answered");
         conn.say(listen::GATE_SERVES).map_err(failed)?;
         conn.expect(listen::GATE_GO).map_err(failed)?;
-        took_socket(state_root).map_err(failed)?;
+        accepted_at = took_socket(state_root).map_err(failed)?;
         front.domain.write(&domain_path).map_err(failed)?;
     }
     match start_web_listeners(
@@ -1541,7 +1571,7 @@ pub(crate) fn start_with_opening(
     crate::startlog::stage("ready");
     front
         .phase
-        .publish_ready(front.settings.ready_warm_wait)
+        .publish_ready(front.settings.ready_warm_wait, accepted_at)
         .map_err(|e| format!("serve phase: {e}"))?;
     crate::phase::sd_notify("READY=1");
     // Only now do the duties start what they held so the socket never waited on it (duty 5's first runs).
@@ -1574,7 +1604,8 @@ pub(crate) fn start_with_opening(
 /// start waits it out (go/client sock.Starting) rather than reading the replaced front's `stopping` and giving up
 /// at its restart wait.
 #[cfg_attr(debug_assertions, allow(clippy::disallowed_methods, reason = "the front's own start words, taken out of its environment at start so no child it starts inherits them"))]
-fn took_socket(state_root: &Path) -> Result<(), String> {
+fn took_socket(state_root: &Path) -> Result<Option<f64>, String> {
+    let accepted_at = crate::phase::now_unix().ok();
     crate::startlog::stage("accept gate opened");
     if let Err(e) = crate::phase::announce_start(state_root) {
         eprintln!("fleetd: start: serve phase: {e}; callers read no start until the front is built");
@@ -1592,7 +1623,7 @@ fn took_socket(state_root: &Path) -> Result<(), String> {
     if let Some(rel) = std::env::var_os(crate::handover::HOLD_AFTER_GO_RELEASE_ENV).filter(|v| !v.is_empty()) {
         wait_for_release_file(&state_root.join(rel), crate::handover::HOLD_AFTER_GO_RELEASE_MAX);
     }
-    Ok(())
+    Ok(accepted_at)
 }
 
 /// Buffer size for the debug-only handover release waiter (holds multiple directory events).
@@ -1801,10 +1832,16 @@ impl Front {
         &self.watchdog
     }
 
-    /// Stop: publish "stopping", take no new call, give admitted ones the drain share of the stop budget, then unlink the socket this front made (a passed one stays the service manager's).
+    /// Stop: publish "stopping", take no new call, give admitted ones up to `fleetd.stop_active_s`, then unlink the socket this front made (a passed one stays the service manager's).
     pub fn stop(&self) {
-        self.registry.closing(Instant::now() + self.settings.stop_budget);
-        self.stop_as(false);
+        self.seal(Instant::now(), self.settings.stop_budget);
+        self.stop_as(false, |_| {});
+    }
+
+    /// Seal the duties' background work to the stop's end: `budget`, past the wait for calls under way if any are.
+    fn seal(&self, began: Instant, budget: Duration) {
+        let wait = if self.acceptor.active() > 0 { self.settings.stop_active } else { Duration::ZERO };
+        self.registry.closing(began.checked_add(budget + wait).unwrap_or(began));
     }
 
     /// The stop, or (`handed`) its rest once a reload gave the socket to the next front (`yield_socket`): drain what was
@@ -1812,7 +1849,7 @@ impl Front {
     /// no web port it now holds, and tells the manager nothing: the next front is its main process. Nor does it wait on its
     /// duties: the next front opens the identity store only once this process lets go of it at its exit, and answers only
     /// then, so every moment spent stopping duties is a moment no dial is answered; the process exit ends them.
-    fn stop_as(&self, handed: bool) {
+    fn stop_as(&self, handed: bool, drained: impl FnOnce(Duration)) {
         self.signal_bg_stop();
         if !handed {
             let _ = self.phase.publish(Phase::Stopping);
@@ -1822,7 +1859,9 @@ impl Front {
             // `Shared::admit()` wake with `STORE_CLOSED` instead of stalling `acceptor.stop()`.
             self.store_handed_over();
         }
+        let draining = Instant::now();
         self.acceptor.stop();
+        drained(draining.elapsed());
         self.join_bg_threads();
         if let Some(recorder) = self.recorder.get() {
             recorder.close();
@@ -1865,6 +1904,7 @@ impl Front {
 
     fn stop_web(&self) {
         if let Some(web) = self.web.get() {
+            drop(web.calls.lock().unwrap_or_else(|p| p.into_inner()).take());
             web.door_state.stop();
             drop(web.lan.lock().unwrap_or_else(|p| p.into_inner()).take());
             if let Some(tailnet) = web.tailnet.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -1940,8 +1980,8 @@ impl Front {
             max_connections: OWN_CALLS.len(),
             max_waits: OWN_CALLS.len(),
             conn_stack_bytes: s.conn_stack_bytes,
-            stop_budget: s.stop_budget,
-            stop_drain_fraction: s.stop_drain_fraction,
+            stop_budget: s.stop_active,
+            stop_drain_fraction: 1.0,
             stop_poll: s.stop_poll,
             thread_name: "fleetd-own".into(),
         };
@@ -2032,6 +2072,11 @@ impl Front {
         Arc::clone(&self.attempts)
     }
 
+    /// The stop that follows was asked for by `signal`: its phase record says so and stays (phase.rs `asked`).
+    pub(crate) fn asked_to_stop(&self, signal: &'static str) {
+        self.phase.asked(signal);
+    }
+
     pub fn stop_within(self: &Arc<Front>, budget: Duration) -> bool {
         self.stop_as_within(false, budget)
     }
@@ -2041,21 +2086,33 @@ impl Front {
         self.stop_as_within(true, budget)
     }
 
+    /// `budget` bounds the stop but not its wait for calls under way, which has its own (`fleetd.stop_active_s`): the
+    /// stop says how long that wait took, and the budget moves by it.
     fn stop_as_within(self: &Arc<Front>, handed: bool, budget: Duration) -> bool {
         let began = Instant::now();
-        self.registry.closing(began.checked_add(budget).unwrap_or(began + self.settings.stop_budget));
-        let (done, finished) = mpsc::channel();
+        self.seal(began, budget);
+        // `Some`: the calls under way are done, after this long; `None`: the stop is.
+        let (tell, told) = mpsc::channel();
         let front = Arc::clone(self);
         let spawned = std::thread::Builder::new()
             .name("fleetd-stop".into())
             .spawn(move || {
-                fleetd_infra::dutyio::fold("fleetd-stop", || front.stop_as(handed));
-                let _ = done.send(());
+                fleetd_infra::dutyio::fold("fleetd-stop", || front.stop_as(handed, |took| { let _ = tell.send(Some(took)); }));
+                let _ = tell.send(None);
             });
         match spawned {
-            Ok(_) => finished.recv_timeout(budget.saturating_sub(began.elapsed())).is_ok(),
+            Ok(_) => {
+                let mut bound = budget + self.settings.stop_active;
+                loop {
+                    match told.recv_timeout(bound.saturating_sub(began.elapsed())) {
+                        Ok(Some(took)) => bound = budget + took,
+                        Ok(None) => return true,
+                        Err(_) => return false,
+                    }
+                }
+            }
             Err(_) => {
-                self.stop_as(handed);
+                self.stop_as(handed, |_| {});
                 true
             }
         }
@@ -2203,6 +2260,7 @@ impl Front {
         let auth = request.remove("auth");
         let recording = self.recorder.get().filter(|r| r.on());
         let fields = recording.map(|_| request.clone());
+        let from = recording.zip(credentials).map(|(recorder, c)| recorder.sight(c.pid()));
         let caller = peer.caller(|| {
             auth.and_then(|auth| {
                 fleetd_infra::dutyio::spent("conn:auth", || {
@@ -2293,6 +2351,7 @@ impl Front {
             recorder.offer(Offer {
                 op: op.clone(),
                 caller: caller.as_deref().map(|c| (c.principal_id.clone(), c.seat_id.clone())),
+                from,
                 body,
                 request_bytes,
                 write,
@@ -3367,7 +3426,9 @@ mod tests {
             json!({"id": "task/2", "status": "open", "owner": "b", "title": "closed since in the native record", "last_updated": 3.0}),
         ])).unwrap();
         let duty: Arc<dyn Duty> = Arc::new(fleetd_tasks::Tasks::open(&global));
-        let readers = [console_tasks(Some(Arc::clone(&duty))), console_follow_rows(Some(duty))];
+        let readers = [console_tasks(Some(Arc::clone(&duty))), console_follow_rows(Some(Arc::clone(&duty)))];
+        let open = console_task_health(Some(duty))().unwrap().all;
+        assert!(fleetd_tasks::health::line("all", &open).starts_with("all: open 2 ("), "the weather gauge counts the rows the pages count: {open:?}");
         for read in &readers {
             let rows = read().unwrap();
             assert_eq!(rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), ["task/1", "proj/71"]);
@@ -3403,6 +3464,11 @@ mod tests {
         assert_eq!(unbound().unwrap_err(), "duty 8 is not composed on this front");
         let other = console_tasks(Some(Arc::new(Stuck::default()) as Arc<dyn Duty>));
         assert_eq!(other().unwrap_err(), "duty 8 is not composed on this front");
+        let health = console_task_health(Some(Arc::clone(&tasks) as Arc<dyn Duty>));
+        let snap = health().expect("duty 8's task health reads");
+        assert_eq!(snap, tasks.health_snapshot().unwrap());
+        assert!(fleetd_tasks::health::line("all projects", &snap.all).starts_with("all projects: open 1 ("));
+        assert_eq!(console_task_health(None)().unwrap_err(), "duty 8 is not composed on this front");
         let _ = std::fs::remove_dir_all(&root);
     }
 

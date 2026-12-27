@@ -55,7 +55,7 @@ impl Body for KeepPass {
             return Outcome::Unchanged;
         };
         ctx.wake_in(next);
-        match self.keeper.keep(&self.store) {
+        match fleetd_bones::clock::note_spent("positions_keep", || self.keeper.keep(&self.store)) {
             Ok(0) => Outcome::Unchanged,
             Ok(_) => Outcome::Changed,
             Err(e) => Outcome::Failed(format!("positions not kept: {e}")),

@@ -117,6 +117,9 @@ func NodeHold(b *Binding, host string, hours int, reason, ifReasonPrefix string)
 	if ifReasonPrefix != "" {
 		fields["if_reason_prefix"] = ifReasonPrefix
 	}
+	if from := caller(); len(from) > 0 {
+		fields["from"] = from
+	}
 	return Call(b, Request{Op: "admin.node.hold", Fields: fields}, "", 0)
 }
 

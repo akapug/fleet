@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 const ROUND_S: u64 = 30;
@@ -463,6 +463,11 @@ pub struct NodeReboot {
     /// Every box's record as it is on disk. One that cannot be read stops them all: it may be of a restart under way.
     rows: Mutex<Rows>,
     turn: Mutex<()>, stopped: AtomicBool,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for NodeReboot {
+    fn drop(&mut self) { self.stop(); }
 }
 
 fn load(dir: &Path) -> Rows {
@@ -489,19 +494,27 @@ impl NodeReboot {
     pub fn new(config: &FabConfig, store: Store, engine: Arc<JobEngine>, transport: Arc<dyn RebootTransport>, own_boot: Option<String>) -> Self {
         let dir = config.data_dir.join("reboot");
         let rows = Mutex::new(load(&dir));
-        Self { config: config.clone(), store, engine, transport, dir, own_boot, rows, turn: Mutex::new(()), stopped: AtomicBool::new(false) }
+        Self { config: config.clone(), store, engine, transport, dir, own_boot, rows, turn: Mutex::new(()), stopped: AtomicBool::new(false), wake: Arc::new((Mutex::new(false), Condvar::new())) }
     }
 
-    pub fn stop(&self) { self.stopped.store(true, Ordering::SeqCst); }
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.wake.0.lock() {
+            *stopped = true;
+            self.wake.1.notify_all();
+        }
+    }
 
     pub fn spawn(this: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let weak = Arc::downgrade(this);
+        let wake = Arc::clone(&this.wake);
         std::thread::Builder::new().name("fabd-reboot".to_owned()).spawn(move || loop {
-            for _ in 0..ROUND_S {
-                std::thread::sleep(Duration::from_secs(1));
-                if weak.upgrade().is_none_or(|o| o.stopped.load(Ordering::SeqCst)) { return; }
-            }
+            let Ok(guard) = wake.0.lock() else { return };
+            let Ok((stopped, _)) = wake.1.wait_timeout_while(guard, Duration::from_secs(ROUND_S), |s| !*s) else { return };
+            if *stopped { return; }
+            drop(stopped);
             let Some(owner) = weak.upgrade() else { return };
+            if owner.stopped.load(Ordering::SeqCst) { return; }
             owner.round(now_s());
         })
     }

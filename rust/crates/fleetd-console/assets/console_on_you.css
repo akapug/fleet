@@ -1,7 +1,7 @@
 
 #file-card label{display:block;margin:6px 0}#file-card input{display:block;box-sizing:border-box;margin:4px 0 0;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
 .card button[data-decide]{padding:6px 12px;font:inherit;background:var(--elev);border:1px solid var(--accent);border-radius:8px;color:inherit;cursor:pointer}.card button[data-decide]+button[data-decide]{margin-left:8px}.card button[data-decide]:hover{background:var(--hover)}.card label textarea{display:block;width:100%;box-sizing:border-box;margin:4px 0 6px;padding:6px 8px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
-.needs,.fold,.quiet,.sent{max-width:46rem}
+.needs,.quiet,.sent{max-width:46rem}
 main .lead{max-width:none;margin:0 0 14px;font-size:var(--t-lg);font-weight:600;line-height:1.3}
 /* The one thing to press on a card is filled; everything else on it is quiet. */
 .card :is(button.go[data-decide],.tell:not([open])>summary){display:inline-block;padding:9px 22px;font-weight:600;color:var(--bg);background:var(--accent);border:1px solid var(--accent);border-radius:8px}.card button.go[data-decide]:hover{background:var(--accent);filter:brightness(1.08)}
@@ -20,7 +20,7 @@ main .lead{max-width:none;margin:0 0 14px;font-size:var(--t-lg);font-weight:600;
 .card .over{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
 .reply{margin:8px 0;padding-left:10px;border-left:3px solid var(--line2);white-space:pre-wrap;overflow-wrap:anywhere}
 .needs dl.say{margin:10px 0;font-size:var(--t-base)}.needs dl.say dd{text-align:left}
-details.fold{margin:0;padding:12px 0;border-top:1px solid var(--line)}.needs+.fold{margin-top:20px}.fold>summary small{margin-left:4px}.fold[open]>summary{margin-bottom:10px}
+details.fold{margin:0;padding:12px 0;border-top:1px solid var(--line)}.fold>ul{max-width:46rem}.needs+.fold{margin-top:20px}.fold>summary small{margin-left:4px}.fold[open]>summary{margin-bottom:10px}
 details.quiet{margin:12px 0}.quiet>summary{font-size:var(--t-sm);font-weight:400;color:var(--mut)}
 main :is(button,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 /* The date, the state and who asked are one worded line at every width: "By tomorrow 6am. Asked by ...". */

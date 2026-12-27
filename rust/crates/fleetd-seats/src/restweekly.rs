@@ -51,7 +51,7 @@ pub struct Due {
 }
 
 /// Every seat whose rest still stands at `now`, carries no end and is not an owner's pause, by seat.
-pub fn due(duty: &SeatsDuty, now: f64, rows: &dyn Fn() -> Result<Arc<Union>, String>) -> Vec<Due> {
+pub fn due(duty: &SeatsDuty, now: f64, rows: &dyn Fn() -> Result<Arc<Union>, String>, stood_down: Option<&crate::healthtick::StoodDownFn>) -> Vec<Due> {
     let global = duty.fleet_global().to_path_buf();
     let owners = rest::owner_names(&global);
     let mut out = Vec::new();
@@ -71,17 +71,21 @@ pub fn due(duty: &SeatsDuty, now: f64, rows: &dyn Fn() -> Result<Arc<Union>, Str
         out.push(Due { seat: seat.clone(), by: rec.by.clone(), because: rec.because.clone(), at: rec.at, is_standdown: false });
     }
     if let Ok(union) = rows() {
+        let held = stood_down.map(|reader| reader(&union, now));
         for (id, row) in union.iter() {
             // A row that is no longer open has nothing left to end: never listed again.
             if !crate::openrows::is_open(&serde_json::Value::Object(row.as_ref().clone())) { continue; }
             let Some(sd) = row.get("standdown").and_then(|v| v.as_object()) else { continue };
             // A stand-down that reads: has a reason.
             let Some(reason) = sd.get("reason").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) else { continue };
-            // Already answered: an end, or the words of what ends it.
+            // Already answered: the words of what ends it.
             if sd.contains_key("ends") { continue; }
-            // Has an `until` that is still in the future: already answered (will end on its own).
+            // Already answered: an `until` still in the future (will end on its own).
             if let Some(until) = sd.get("until").and_then(|v| v.as_f64()) {
                 if until > now { continue; }
+            }
+            if let Some(held) = &held {
+                if !held.contains(id) { continue; }
             }
             let by = sd.get("by").and_then(|v| v.as_str()).unwrap_or("").to_owned();
             let at = sd.get("ts").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -141,12 +145,16 @@ pub fn pass(due: &[Due], told: &mut BTreeSet<String>, now: f64, tell: &Tell, lea
         // Build one text listing all seats/rows for this recipient.
         let mut seat_list = Vec::new();
         for d in &seats {
-            let when = crate::lifecycle::epoch_ts(d.at).unwrap_or_else(|| "?".into());
+            let when = if d.at > 0.0 {
+                crate::lifecycle::epoch_ts(d.at).unwrap_or_else(|| "since when is not recorded".into())
+            } else {
+                "since when is not recorded".to_owned()
+            };
             let because = d.because.chars().take(300).collect::<String>();
             if d.is_standdown {
-                seat_list.push(format!("the task {} is stood down with no end (since {}): \"{}\"", d.seat, when, because));
+                seat_list.push(format!("the task {} is stood down with no end ({}): \"{}\"", d.seat, when, because));
             } else {
-                seat_list.push(format!("the seat {} rests with no end (since {}): \"{}\"", d.seat, when, because));
+                seat_list.push(format!("the seat {} rests with no end ({}): \"{}\"", d.seat, when, because));
             }
         }
         let list = seat_list.join("\n");
@@ -188,7 +196,7 @@ impl Pass for Watch {
                 None => Ok(Arc::new(std::collections::BTreeMap::new())),
             }
         };
-        let found = due(&self.duty, now, &rows);
+        let found = due(&self.duty, now, &rows, self.seams.stood_down.as_ref());
         let lead = |seat: &str| -> Option<String> {
             let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
             let setting = |k: &str| match (self.seams.setting)(k) { serde_json::Value::Null => None, v => Some(v) };
@@ -364,5 +372,53 @@ mod tests {
             Ok(())
         });
         (tell, said)
+    }
+
+    #[test]
+    fn a_lapsed_standdown_is_not_listed_and_an_endless_one_is() {
+        let global = std::env::temp_dir().join(format!("restweekly-standdown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        let now = SINCE + 10.0 * WEEK_S;
+        let mut open = Map::new();
+        open.insert("state".into(), json!("open"));
+        // A stand-down with no end: asked for.
+        let mut no_end = open.clone();
+        no_end.insert("standdown".into(), json!({"reason": "hold for the review", "by": "setter-a", "ts": SINCE}));
+        // A stand-down whose `until` has passed (lapsed): holds nothing, not asked for.
+        let mut lapsed = open.clone();
+        lapsed.insert("standdown".into(), json!({"reason": "hold for the review", "by": "setter-a", "ts": SINCE, "until": now - 100.0}));
+        // A stand-down with an end still in the future: already answered, not asked for.
+        let mut future = open.clone();
+        future.insert("standdown".into(), json!({"reason": "hold for the review", "by": "setter-a", "ts": SINCE, "until": now + 100.0}));
+        let rows: Union = [
+            ("task/1".to_owned(), Arc::new(no_end)),
+            ("task/2".to_owned(), Arc::new(lapsed)),
+            ("task/3".to_owned(), Arc::new(future)),
+        ].into_iter().collect();
+        let rows_fn = move || -> Result<Arc<Union>, String> { Ok(Arc::new(rows.clone())) };
+        let duty = SeatsDuty::new(&global, &global, None);
+        // The ONE reader (duty 8's standdown_hold, bound by the front): a row is held when it has no end, or an end
+        // still in the future; a lapsed stand-down (past its `until`, no lift owed) holds nothing.
+        let reader: crate::healthtick::StoodDownFn = Arc::new(|rows: &Union, now| {
+            rows.iter()
+                .filter(|(_, row)| {
+                    let Some(sd) = row.get("standdown").and_then(|v| v.as_object()) else { return false };
+                    let Some(_reason) = sd.get("reason").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) else { return false };
+                    if sd.contains_key("ends") { return false; }
+                    match sd.get("until").and_then(|v| v.as_f64()) {
+                        None => true,
+                        Some(until) => until > now,
+                    }
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        });
+        let due = due(&duty, now, &rows_fn, Some(&reader));
+        let listed: Vec<&str> = due.iter().map(|d| d.seat.as_str()).collect();
+        assert!(listed.contains(&"task/1"), "an endless stand-down is asked for: {listed:?}");
+        assert!(!listed.contains(&"task/2"), "a lapsed stand-down holds nothing and is not asked for: {listed:?}");
+        assert!(!listed.contains(&"task/3"), "a stand-down with an end still in the future is answered: {listed:?}");
+        let _ = std::fs::remove_dir_all(&global);
     }
 }

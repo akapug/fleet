@@ -1,5 +1,5 @@
 
-use super::{booking_notice, JobEngine, SubmitRequest, REFUSE_UNPLACEABLE};
+use super::{booking_notice, JobEngine, SubmitRequest, LOCAL_MAX_CORES, REFUSE_UNPLACEABLE};
 use crate::grant_release::GrantReleasePolicy;
 use crate::requirements::{self, Evidence};
 use crate::store::{JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
@@ -9,6 +9,28 @@ use std::path::Path;
 
 /// Job extra key recording the one-line slower note when an unasked minimum was clamped.
 pub(super) const SMALL_BOX_CORES_NOTE_KEY: &str = "small_box_cores_note";
+
+/// Job extra key: what a job that named no cores was told of `local_bound`.
+pub(super) const LOCAL_BOUND_NOTE_KEY: &str = "local_max_cores_note";
+
+/// What a pin to this computer may ask while other boxes take jobs (`JobEngine::local_bound`).
+pub(super) struct LocalBound { host: String, pub(super) cores: u32 }
+
+impl LocalBound {
+    fn of(cores: u32) -> String { format!("{cores} {}", if cores == 1 { "core" } else { "cores" }) }
+
+    fn way_on(&self) -> String {
+        format!("To use more, run it on a box: leave out --host {}. If it needs a service (a model server, a database), start that inside the job: --input PATH brings its files, and the job reaches it at 127.0.0.1. The setting {LOCAL_MAX_CORES} widens this (0: no bound)", self.host)
+    }
+
+    pub(super) fn note(&self) -> String {
+        format!("this job names no cores and gets at most {}: {} is the computer the agents run on, and this fab has other boxes. {}", Self::of(self.cores), self.host, self.way_on())
+    }
+
+    fn refusal(&self, asked: u32) -> String {
+        format!("a job pinned to {} gets at most {}, and this one asks {asked}: {0} is the computer the agents run on, and this fab has other boxes. {}", self.host, Self::of(self.cores), self.way_on())
+    }
+}
 
 pub(super) fn small_box_note(extra: &BTreeMap<String, Value>) -> Option<String> {
     extra
@@ -47,6 +69,48 @@ pub(crate) fn local_host_cores(local_cgroup_root: Option<&Path>) -> u32 {
 }
 
 impl JobEngine {
+    // A registered row without an executor can still be this computer: LocalProcessExecutor handles its configured host.
+    fn local_for_bound(&self, node: &NodeRecord) -> bool {
+        Self::node_is_local_cfg(&self.config, node)
+            || (node.executor.is_none() && self.config.local_executor_host.as_deref() == Some(node.host.as_str()))
+    }
+
+    /// The bound of a submit that names this computer itself (its host, or a local-process executor) while another box
+    /// can take jobs; None where nothing is bounded: no such pin, no other box, a fab whose own default is this
+    /// computer, or LOCAL_MAX_CORES 0.
+    pub(super) fn local_bound(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> Option<LocalBound> {
+        let host = req.pin_host.as_deref().filter(|h| match snap.nodes.get(*h) {
+            Some(n) => self.local_for_bound(n),
+            None => *h == "local",
+        }).or_else(|| req.extra.get("executor").and_then(Value::as_str).filter(|e| Self::is_executor_local_cfg(&self.config, e)))?;
+        if crate::daemon::default_executor_is_local(&self.config)
+            || Self::configured_default_executor(&self.config).is_some_and(|e| Self::is_executor_local_cfg(&self.config, e)) { return None; }
+        let cores = match self.live_setting(snap, LOCAL_MAX_CORES).and_then(Value::as_u64) {
+            Some(0) => return None,
+            Some(n) => u32::try_from(n).unwrap_or(u32::MAX),
+            None => crate::DEFAULT_LOCAL_MAX_CORES,
+        };
+        self.another_box(snap).then(|| LocalBound { host: host.to_owned(), cores })
+    }
+
+    /// Whether a box other than this computer can take jobs: up, placed on by itself, and neither a light node nor a
+    /// visited computer. A hold or a booking ends, so it takes no box away.
+    fn another_box(&self, snap: &StoreSnapshot) -> bool {
+        let visits = crate::visit::rows(&self.config).0;
+        snap.nodes.values().any(|n| !self.local_for_bound(n)
+            && self.config.effective_scheduler_host() != Some(n.host.as_str())
+            && n.status == NodeStatus::Online && !crate::probe::unreachable(n)
+            && Self::node_auto_place(n) && self.executor.handles_node(n)
+            && crate::light_node::profile(n).is_none() && !crate::visit::visited(&visits, n))
+    }
+
+    /// Why a submit that names more cores than its `local_bound` is refused, or None.
+    pub(super) fn over_local_bound(&self, snap: &StoreSnapshot, req: &SubmitRequest) -> Option<(String, Value)> {
+        let asked = req.min_cores.max(req.max_cores)?;
+        let bound = self.local_bound(snap, req).filter(|b| asked > b.cores)?;
+        Some((bound.refusal(asked), json!({ "reason": "local_max_cores", "host": bound.host, "max_cores": bound.cores, "asked": asked, "setting": LOCAL_MAX_CORES })))
+    }
+
     /// Largest `total_cores` among candidate boxes of this installation for `req` (ignoring live
     /// load, claims, and holds so a box that is only busy now changes nothing). Returns `None` if
     /// no candidate box exists or any candidate has unknown core count (`total_cores == 0`).
@@ -138,10 +202,15 @@ impl JobEngine {
         req: &SubmitRequest,
         unasked: Option<u32>,
     ) -> (u32, u32, Option<String>) {
-        let (mut min_cores, max_cores) = self.submit_core_bounds(policy, req, unasked);
-        let cores_named = req.min_cores.is_some() || req.max_cores.is_some();
+        let (mut min_cores, mut max_cores) = self.submit_core_bounds(policy, req, unasked);
+        // A minimum alone still inherits a maximum. An exact job takes that maximum as its minimum too.
+        // over_local_bound checks the original request, so a stated ask above the bound is still refused.
+        if let Some(local) = req.max_cores.is_none().then(|| self.local_bound(snap, req)).flatten() {
+            max_cores = max_cores.min(local.cores);
+            min_cores = min_cores.min(local.cores);
+        }
         let mut note = None;
-        if !cores_named {
+        if req.min_cores.is_none() && req.max_cores.is_none() {
             if let Some(largest) = self.installation_max_cores(snap, req).filter(|&c| c < min_cores) {
                 let wanted = min_cores;
                 min_cores = largest;

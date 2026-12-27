@@ -91,9 +91,16 @@ impl Take {
         })
     }
 
-    /// Whether this in-flight take works on `row` (`task/N`).
+    pub fn conflicting_row<'a>(&'a self, row: &str) -> Option<&'a str> {
+        self.rows
+            .iter()
+            .find(|r| crate::helperplaces::row_keys_conflict(r, row))
+            .map(String::as_str)
+    }
+
+    /// Whether this in-flight take conflicts with `row` (`task/N` or `task/N#part`).
     pub fn holds_row(&self, row: &str) -> bool {
-        self.rows.iter().any(|r| r == row)
+        self.conflicting_row(row).is_some()
     }
 
     /// Plain description of who holds this take, for refusal lines naming who has a row.

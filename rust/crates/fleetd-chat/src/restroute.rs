@@ -2,10 +2,10 @@
 //! `stack.lead_seat`; never the seat, never the sender, never a seat the census reads down). How it gets there depends on
 //! the lane:
 //!   * a ROOM row gains the target as an addressee stamped `routed_from` ([`route_caps`]): the target owes it now and
-//!   the rested seat still owes it when its rest ends;
+//!     the rested seat still owes it when its rest ends;
 //!   * a DM-LANE row cannot name a third party (the owed index binds a DM lane's rows to that lane's own seat), so it is
-//!   stamped `routed_to` and the target is handed a copy in its OWN lane ([`deliver`]), stamped `routed_from` and
-//!   `routed_row`, written by the beacons sender and keyed by the original, so a retry writes it once.
+//!     stamped `routed_to` and the target is handed a copy in its OWN lane ([`deliver`]), stamped `routed_from` and
+//!     `routed_row`, written by the beacons sender and keyed by the original, so a retry writes it once.
 //!
 //! With no target (no rest, `seats.rest_rows_to` hold, no lead named but the seat and the sender) nothing changes: the
 //! row waits for the seat's return, as before.

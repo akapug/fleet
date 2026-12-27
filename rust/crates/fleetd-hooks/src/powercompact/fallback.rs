@@ -209,7 +209,10 @@ pub fn publish(
                 let heard = super::lineage::across_sessions(global_dir, settings, seat, session, snap.words, now);
                 let mut words = super::condense::substitute_withdrawn_owner_words(&heard.words, &withdrawn);
                 super::replies::newest_only(&mut words, knobs.reply_marks());
-                let tail = super::condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
+                let mut tail = super::condense::substitute_withdrawn_tail(&raw_tail, &withdrawn);
+                if knobs.tail_profile(seat).is_some() {
+                    super::render::mark_tail(&mut tail);
+                }
                 let mut whole_manifest = manifest.clone();
                 if !tail.is_empty() {
                     whole_manifest.insert("tail_window_s".into(), json!(window));
@@ -534,6 +537,71 @@ fn record_published(session: String, now: Mark) {
     record_published_in(&mut map, session, now);
 }
 
+/// `<state root>/hook-carry/.seed-seen.json`: the last sweep's marks on disk.
+fn seen_file(state_root: &Path) -> PathBuf {
+    folder(state_root).join(".seed-seen.json")
+}
+
+/// Read bound on `.seed-seen.json`: SEEN_MAX marks of a session id and three file marks fit well under it.
+const SEEN_FILE_MAX: u64 = 1 << 20;
+
+fn file_mark_json(m: &FileMark) -> Value {
+    json!([m.0, m.1, m.2, m.3])
+}
+
+fn file_mark_of(v: Option<&Value>) -> Option<FileMark> {
+    let a = v?.as_array()?;
+    Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?, a.get(2)?.as_u64()?, a.get(3)?.as_i64()?))
+}
+
+fn mark_json(m: &Mark) -> Value {
+    json!({
+        "t": file_mark_json(&m.transcript),
+        "g": m.global_withdrawn.as_ref().map(file_mark_json),
+        "s": m.session_withdrawn.as_ref().map(file_mark_json),
+    })
+}
+
+fn mark_of(v: &Value) -> Option<Mark> {
+    Some(Mark {
+        transcript: file_mark_of(v.get("t"))?,
+        global_withdrawn: file_mark_of(v.get("g")),
+        session_withdrawn: file_mark_of(v.get("s")),
+    })
+}
+
+/// The marks the last sweep left on disk. An unreadable or shapeless file answers empty — the sweep
+/// then republishes, the cost this file exists to avoid; a wrong skip is never written.
+fn load_seen(state_root: &Path) -> HashMap<String, Mark> {
+    let Ok(bytes) = fleetd_infra::filecache::read_bounded(&seen_file(state_root), SEEN_FILE_MAX) else {
+        return HashMap::new();
+    };
+    let Ok(doc) = fleetd_infra::json::decode::<Value>(&bytes) else { return HashMap::new() };
+    doc.get("marks")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter(|(s, _)| valid_session(s))
+        .filter_map(|(s, v)| mark_of(v).map(|m| (s.clone(), m)))
+        .take(SEEN_MAX)
+        .collect()
+}
+
+/// Write the sweep's marks beside the carries; identical bytes are not rewritten.
+fn save_seen(state_root: &Path, marks: &HashMap<String, Mark>) {
+    // Nothing to remember: writing nothing. An empty doc buys no warm start, and `hook-carry/` is
+    // the folder a fold with no session must leave alone (hotfix_7f8a0dd6fa2a).
+    if marks.is_empty() {
+        return;
+    }
+    let doc = json!({
+        "v": 1,
+        "marks": marks.iter().map(|(s, m)| (s.clone(), mark_json(m))).collect::<Map<String, Value>>(),
+    });
+    let text = fleetd_infra::pyjson::dumps_value(&doc, None, true) + "\n";
+    let _ = super::write_text_checked(&seen_file(state_root), &text);
+}
+
 fn rules_written_census_of(lock: &Mutex<Option<HashMap<PathBuf, u64>>>) -> Value {
     match lock.try_lock() {
         Ok(guard) => match guard.as_ref() {
@@ -625,6 +693,16 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
     found.sort_by_key(|row| std::cmp::Reverse(row.0));
     let live: std::collections::HashSet<String> = found.iter().map(|row| row.2.clone()).collect();
     keep_sessions(&mut published().lock().unwrap_or_else(|e| e.into_inner()), &live);
+    // The last process's marks stand on disk too: without them a front's restart re-reads every
+    // opted-in transcript once to republish what did not move. This process's own marks win.
+    {
+        let mut map = published().lock().unwrap_or_else(|e| e.into_inner());
+        for (session, mark) in load_seen(state_root) {
+            if live.contains(&session) {
+                map.entry(session).or_insert(mark);
+            }
+        }
+    }
     let mut left = scan_bytes(settings);
     let global_withdrawn = super::condense::global_withdrawn_path(global_dir, settings);
     for (_, seat, session, transcript) in found {
@@ -648,6 +726,10 @@ pub fn seed(state_root: &Path, global_dir: &Path, settings: &BTreeMap<String, Va
         } else {
             out.owed += 1;
         }
+    }
+    {
+        let map = published().lock().unwrap_or_else(|e| e.into_inner());
+        save_seen(state_root, &map);
     }
     out
 }
@@ -708,6 +790,30 @@ mod tests {
         let r = census().into_iter().next().unwrap();
         assert_eq!(r.bound_kind, "powercompact opt-in seats");
         assert!(r.bound.is_some(), "{r:?}");
+    }
+
+    #[test]
+    fn seen_marks_round_trip_and_a_shapeless_file_reads_empty() {
+        let dir = std::env::temp_dir().join(format!("g5-seen-{}-{}", std::process::id(), SEEN_MAX));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("front");
+        let mut marks: HashMap<String, Mark> = HashMap::new();
+        marks.insert(
+            "sess-a".into(),
+            Mark { transcript: (1, 2, 3, 4), global_withdrawn: Some((5, 6, 7, 8)), session_withdrawn: None },
+        );
+        marks.insert(
+            "sess-b".into(),
+            Mark { transcript: (9, 10, 11, 12), global_withdrawn: None, session_withdrawn: Some((13, 14, 15, 16)) },
+        );
+        save_seen(&root, &marks);
+        assert_eq!(load_seen(&root), marks);
+
+        fs::write(seen_file(&root), b"not json\n").unwrap();
+        assert!(load_seen(&root).is_empty());
+        fs::write(seen_file(&root), br#"{"v":1,"marks":{"bad name!":{"t":[1,2,3,4],"g":null,"s":null}},"sess-c":{"t":[1,2],"g":null,"s":null}}"#).unwrap();
+        assert!(load_seen(&root).is_empty(), "invalid session ids and short marks are dropped");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

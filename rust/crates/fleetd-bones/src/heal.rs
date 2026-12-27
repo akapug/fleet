@@ -158,28 +158,33 @@ impl HealSettings {
                 .map(str::to_owned)
                 .collect()
         };
-        let num = |key: &str, default: f64| values.get(key).and_then(Value::as_f64).unwrap_or(default);
-        let count = |key: &str, default: i64| num(key, default as f64).trunc() as i64;
+        let view = fleetd_infra::settings_read::ShippedView::fleet(values);
+        let num = |key: &str| view.number(key);
+        let count = |key: &str| view.int(key);
         HealSettings {
-            window_days: num("heal.window_days", 7.0),
-            check_drift_fires: count("heal.check.drift_fires", 3),
-            check_real_max: count("heal.check.real_max", 0),
-            rule_min_fires: count("heal.rule.min_fires", 5),
-            rule_legit_share: num("heal.rule.legit_share", 1.0),
-            refusal_min_fires: count("heal.refusal.min_fires", 5),
-            refusal_legit_share: num("heal.refusal.legit_share", 0.5),
-            pinned_overflow_share: num("heal.pinned.overflow_share", 0.05),
-            drift_bar_fires: count("heal.drift_bar.fires", 2),
-            drift_bar_window_days: num("heal.drift_bar.window_days", 7.0),
-            stake_lands: count("heal.stake_lands", 20),
-            max_open: count("heal.max_open", 10).max(0) as usize,
-            answer_hours: num("heal.answer_hours", 24.0),
-            answer_text: values.get("heal.answer_hours").map_or("24".into(), Value::to_string),
+            window_days: num("heal.window_days"),
+            check_drift_fires: count("heal.check.drift_fires"),
+            check_real_max: count("heal.check.real_max"),
+            rule_min_fires: count("heal.rule.min_fires"),
+            rule_legit_share: num("heal.rule.legit_share"),
+            refusal_min_fires: count("heal.refusal.min_fires"),
+            refusal_legit_share: num("heal.refusal.legit_share"),
+            pinned_overflow_share: num("heal.pinned.overflow_share"),
+            drift_bar_fires: count("heal.drift_bar.fires"),
+            drift_bar_window_days: num("heal.drift_bar.window_days"),
+            stake_lands: count("heal.stake_lands"),
+            max_open: count("heal.max_open").max(0) as usize,
+            answer_hours: num("heal.answer_hours"),
+            answer_text: values
+                .get("heal.answer_hours")
+                .cloned()
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default("heal.answer_hours"))
+                .to_string(),
             lead_seat: fleetd_infra::settings_until::over(values, "heal.lead_seat", crate::settings::now_secs())
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            page_retry_s: num("heal.drift_bar.page_retry_s", 300.0),
+            page_retry_s: num("heal.drift_bar.page_retry_s"),
             guard_source_paths: words("heal.guard_source_paths"),
         }
     }

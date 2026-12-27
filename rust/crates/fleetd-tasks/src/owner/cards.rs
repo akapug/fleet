@@ -48,11 +48,13 @@ pub(crate) fn command(
             let asker = pop_valued(&mut rest, "--asker");
             let source = pop_valued(&mut rest, "--source");
             let why_not = pop_valued(&mut rest, "--asked-before").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-            let answers = fleetd_infra::owner_wait::CARD_ANSWERS
-                .iter()
-                .filter(|(key, _)| *key != "do")
-                .map(|(key, _)| (*key, pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(key)).unwrap_or_default()))
-                .fold(Map::new(), |mut m, (k, v)| { m.insert(k.to_owned(), serde_json::Value::from(v)); m });
+            let mut answers = Map::new();
+            for (key, _) in fleetd_infra::owner_wait::CARD_ANSWERS.iter().filter(|(key, _)| *key != "do") {
+                answers.insert((*key).to_owned(), serde_json::Value::from(
+                    pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(key)).unwrap_or_default()));
+            }
+            answers.insert(fleetd_infra::owner_wait::TRIED_KEY.to_owned(), serde_json::Value::from(
+                pop_valued(&mut rest, &fleetd_infra::owner_wait::card_flag(fleetd_infra::owner_wait::TRIED_KEY)).unwrap_or_default()));
             let mut refs = Vec::new();
             while rest.iter().any(|w| w == "--ref") {
                 if let Some(r) = pop_valued(&mut rest, "--ref").filter(|r| !r.is_empty()) {
@@ -88,7 +90,7 @@ pub(crate) fn command(
                     Found::NotChecked(why) => beside = Some(format!("fleet decide: the owner's earlier words: not checked ({why}); the card is filed")),
                 }
             }
-            let card = serde_json::json!({"do": title, "where": answers["where"], "takes": answers["takes"], "if_not": answers["if_not"]});
+            let card = serde_json::json!({"do": title, "where": answers["where"], "takes": answers["takes"], "if_not": answers["if_not"], "tried": answers["tried"]});
             let judged = fleetd_infra::owner_wait::judge_card(&card);
             if !judged.enters() {
                 return refused(say, &fleetd_infra::owner_wait::card_refusal("fleet decide", &card, &judged));
@@ -268,7 +270,13 @@ pub(crate) fn command(
         }
         "board-sync" => {
             let n = q.waiting_on_him();
-            say.out(&format!("no board on this version: the owner's queue is the ledger ({n} rows)"));
+            let (mut owes, mut says) = (0, 0);
+            for card in q.cards.book.rows.values() {
+                if s(card, "status") != "open" { continue; }
+                let (owed, said) = fleetd_infra::owner_wait::owes_tried(&serde_json::Value::Object(card.clone()));
+                if owed { owes += 1; if said { says += 1; } }
+            }
+            say.out(&format!("no board on this version: the owner's queue is the ledger ({n} rows; {owes} open cards owe what was tried without him, {says} say it)"));
             say
         }
         _ => say.fail(2, DECIDE_USAGE),

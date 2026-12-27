@@ -31,6 +31,50 @@ const HELD_SUFFIX: &str = ".held.txt";
 /// The most a session's held file is read back at.
 const HELD_MAX_BYTES: u64 = 1024 * 1024;
 
+/// The notices that only explain what fleet did to a call, by name and opening. Each is one line, said once in a
+/// context and again after a compaction. A line with a fact of its own call (a job, a number, a refusal) is not listed.
+const EXPLAINS: [(&str, &str); 2] = [
+    ("cv-frozen", "[fleet] `cv search` runs index-only on the hub "),
+    ("head-limit", "[fleet hub-cost] folded trailing `| head` into `--limit`"),
+];
+/// The mark a compaction leaves: how many a context has is part of every said mark, so each notice is said anew.
+const COMPACTED: &str = "said.compacted.";
+
+/// Leave out of `judgment`'s notes each line of [`EXPLAINS`] this context (the session, or its one helper) has heard.
+/// The memory is the `mark_scope_note` record, marked only when the answer is delivered.
+pub(crate) fn explain_once(state_root: &Path, event: Event, payload: &Object, judgment: &mut Judgment, after: &mut Vec<ValidatedEffect>) {
+    let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let (Some(session), agent) = (text("session_id"), text("agent_id")) else { return };
+    let mark = |steer: String| ValidatedEffect::from_value(&json!({"op": "mark_scope_note", "args": {"session": session, "agent": agent, "steer": steer}})).ok();
+    if event == Event::PostCompact || event == Event::SessionStart && text("source") == Some("compact") {
+        after.extend(mark(format!("{COMPACTED}{}", epoch())));
+        return;
+    }
+    let explains = |line: &str| EXPLAINS.iter().find(|(_, opening)| line.starts_with(opening)).map(|(name, _)| *name);
+    if !matches!(judgment.verdict, Verdict::Allow { .. }) || !judgment.notes.iter().any(|n| n.lines().any(|l| explains(l).is_some())) {
+        return;
+    }
+    let compactions = crate::facts::lane_stop::scope_count(state_root, session, agent, COMPACTED);
+    let mut heard = Vec::new();
+    for note in &mut judgment.notes {
+        let kept: Vec<&str> = note
+            .split('\n')
+            .filter(|line| {
+                let Some(name) = explains(line) else { return true };
+                let steer = format!("said.{compactions}.{name}");
+                if heard.contains(&steer) || crate::facts::lane_stop::scope_spent(state_root, session, agent, &steer) {
+                    return false;
+                }
+                after.extend(mark(steer.clone()));
+                heard.push(steer);
+                true
+            })
+            .collect();
+        *note = kept.join("\n");
+    }
+    judgment.notes.retain(|n| !n.is_empty());
+}
+
 /// Two answers of one session (parallel tool calls) never take or keep the same notes.
 static HOLDING: Mutex<()> = Mutex::new(());
 

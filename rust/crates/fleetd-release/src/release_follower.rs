@@ -93,7 +93,7 @@ pub struct ReleaseFollowerSettings {
     #[serde(default = "prebuild_default")]
     pub prebuild_during_watch: bool,
     /// How much older than main's tip a commit may be that the watch's pre-build takes instead, because the landing engine
-    /// asked the whole test list of it (`release.follow.listed_reach_s`, [`listed_head`]); 0 takes the tip.
+    /// listed its tests and none are red (`release.follow.listed_reach_s`, [`listed_head`]); 0 takes the tip.
     #[serde(default)]
     pub listed_reach_s: u64,
     /// So many tests that went red in what a release brings keep it from going live (`release.follow.stop_reds`,
@@ -206,12 +206,12 @@ impl ReleaseFollowerSettings {
 fn default_build_min_core_speed() -> f64 { BUILD_MIN_CORE_SPEED_DEFAULT }
 fn prebuild_default() -> bool { true }
 
-pub const LIVE_LINK: &str = "live";
+pub use fleetd_infra::release_estate::{expand, ESTATE_ROOT_KEY, LIVE_LINK};
 
 /// Whether a green flip re-renders the installed route timer fragments.
 pub const ROUTE_UNITS_KEY: &str = "release.follow.route_units";
 
-pub const ESTATE_ROOT_KEY: &str = "release.follow.estate_root";
+/// The shipped default of [`ESTATE_ROOT_KEY`] and the older name a host's settings may still use.
 pub(crate) const ESTATE_ROOT_LEGACY_KEY: &str = "release.follow.estate_root";
 pub const ESTATE_ROOT_DEFAULT: &str = "{global}/artifacts/fleet/runtime";
 
@@ -265,14 +265,6 @@ pub fn estate_root(global: &Path) -> PathBuf {
     expand(&raw, global)
 }
 
-pub fn expand(raw: &str, global: &Path) -> PathBuf {
-    let fleet = global.parent().unwrap_or(global);
-    let text = raw.replace("{global}", &global.to_string_lossy()).replace("{fleet}", &fleet.to_string_lossy());
-    match (text.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{}{rest}", home.to_string_lossy())),
-        _ => PathBuf::from(text),
-    }
-}
 
 pub fn install(s: &ReleaseFollowerSettings, host: &mut dyn Host, release: &Path) -> Result<String, String> {
     guard_estate(&s.estate_root)?;
@@ -864,6 +856,22 @@ const OWED_PAGES_KEPT: usize = 16;
 /// What the channel remembers between ticks (`<estate>/follow-state.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FollowState {
+    /// First real landing and first verified socket handover, Unix seconds. Never a pager estimate.
+    #[serde(default, deserialize_with = "optional_meter")]
+    pub landed_to_live: BTreeMap<String, (f64, f64)>,
+    #[serde(default, deserialize_with = "optional_meter")]
+    pub landed_to_live_missing: usize,
+    /// A failed range read has no reliable missing count; one head does not stand for the batch.
+    #[serde(default, deserialize_with = "optional_meter", skip_serializing_if = "Option::is_none")]
+    pub acceptance_unbounded_at: Option<u64>,
+    /// Only exact landing log timestamps. Never persist pager estimates as evidence.
+    #[serde(default, deserialize_with = "optional_meter", skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_land_ms: BTreeMap<String, u64>,
+    /// A missing timestamp still consumes the first observation, even on rollback and replay.
+    #[serde(default, deserialize_with = "optional_meter", skip_serializing_if = "BTreeMap::is_empty")]
+    pub acceptance_gaps: BTreeMap<String, u64>,
+    #[serde(default, deserialize_with = "optional_meter", skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<(String, String, u64, Option<f64>)>,
     #[serde(default)] pub tried: BTreeSet<String>,
     #[serde(default)] pub last_flip_at: Option<u64>,
     /// Since when a voice call has held a switch back ([`call_holds`]).
@@ -1189,7 +1197,7 @@ pub fn record_break_glass(s: &ReleaseFollowerSettings, req: &crate::follow::Brea
     let entry = BreakGlassLedgerEntry {
         ts: now, phase: BreakGlassPhase::Intent, sha: req.sha.clone(), actor: req.actor.clone(), reason: req.reason.clone(),
         ttl_secs: ttl, expires_at: now.saturating_add(ttl), succeeded: None, detail: Some("recorded for the release follow channel".to_owned()),
-        extra: if req.now { [("now".to_owned(), serde_json::Value::Bool(true))].into() } else { Default::default() },
+        extra: req.proof_extra(),
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &entry).map_err(|e| format!("break-glass ledger: {e}"))?;
     Ok(entry)
@@ -1228,7 +1236,7 @@ fn unanswered_intents(s: &ReleaseFollowerSettings) -> Result<Vec<crate::follow::
 fn close_intent(s: &ReleaseFollowerSettings, intent: &crate::follow::BreakGlassLedgerEntry, now: u64, said: &Result<String, String>) -> Result<(), String> {
     let row = crate::follow::BreakGlassLedgerEntry {
         ts: now, phase: crate::follow::BreakGlassPhase::Outcome, succeeded: Some(said.is_ok()),
-        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), extra: Default::default(), ..intent.clone()
+        detail: Some(match said { Ok(l) | Err(l) => l.clone() }), ..intent.clone()
     };
     crate::append_jsonl_line(&breakglass_ledger(s), &row).map_err(|e| format!("; break-glass outcome not recorded: {e}"))
 }
@@ -1583,12 +1591,17 @@ fn load_state(path: &Path) -> Result<FollowState, String> {
 }
 
 fn save_state(path: &Path, state: &FollowState) -> Result<(), String> {
-    save_json(path, state)
+    // The per-commit history rides every checkpoint. Keep its pairs compact on disk.
+    save_encoded(path, serde_json::to_vec(state))
+}
+
+pub(crate) fn save_json(path: &Path, state: &impl Serialize) -> Result<(), String> {
+    save_encoded(path, serde_json::to_vec_pretty(state))
 }
 
 // writes: fleet's own
-pub(crate) fn save_json(path: &Path, state: &impl Serialize) -> Result<(), String> {
-    let body = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+fn save_encoded(path: &Path, encoded: serde_json::Result<Vec<u8>>) -> Result<(), String> {
+    let body = encoded.map_err(|e| e.to_string())?;
     fleetd_infra::fs::replace_atomic(path, &body, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
@@ -1889,6 +1902,14 @@ fn resolve_pending(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &Inhe
         ActivationPhase::Committing { ready } => {
             let exe = release_bin(s, &a.to);
             let mut serving = sample_front(host, s, &exe, &s.repo)?;
+            if !a.reverts_breached_release && !state.landed_to_live.contains_key(&a.to) && !state.acceptance_gaps.contains_key(&a.to) {
+                // A restart is not the first handover. A recovered activation can only use the
+                // exact process proven by the original canary, never its replacement's gate.
+                let accepted = if &serving == ready {
+                    accepted_at(&s.front_state_root.join("serve-phase.json"), ready, a.at, clock.now())
+                } else { None };
+                state.acceptance = Some((a.from.clone(), a.to.clone(), a.at, accepted));
+            }
             require_drained(host, &a.before)?;
             if &serving != ready {
                 trial(s, host, state, &a.to, clock);
@@ -1980,6 +2001,8 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
     let state_path = s.estate_root.join("follow-state.json");
     let mut state = load_state(&state_path)?;
     state.no_stamp_after(now);
+    // complete_green may have checkpointed the receipt just before the tick was interrupted.
+    record_acceptance(s, host, &mut state);
     let tick_clock = match host.elapsed_clock() {
         Some(extra) => TickClock::new_with(now, Some(extra)),
         None => TickClock::new(now),
@@ -1987,6 +2010,7 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
     let ran_out = answer_run_out(s, host, now);
     if let Some(mut pending) = pending_activation(s)? {
         let line = recover_pending(s, host, &lock, &mut state, &mut pending, now, &tick_clock);
+        record_acceptance(s, host, &mut state);
         let mut next = ran_out;
         if line.is_err() { let (key, body) = activation_page(&pending); owe_standing(&mut state, key, body, now); }
         else { next.push_str(&wake_for_ask(s, host, &mut state, &tick_clock)); }
@@ -1999,7 +2023,8 @@ pub fn run_tick(s: &ReleaseFollowerSettings, host: &mut dyn Host, now: u64) -> R
     let mut fact = FollowFact::Other { name: "error".to_owned(), why: Some("could not determine the next release".to_owned()) };
     let line = tick(s, host, &lock, &mut state, &state_path, &tick_clock, &mut fact);
     tell_lapsed(s, host, &mut state, tick_clock.now());
-    let mut note = format!("{ran_out}{}", release_lag(s, host, &mut state, fact, now));
+    record_acceptance(s, host, &mut state);
+    let mut note = format!("{ran_out}{}", release_lag(s, host, &mut state, fact, tick_clock.now(), now));
     if let (Ok(None), Ok(live)) = (pending_activation(s), front_live_sha(s)) {
         note.push_str(&crate::release_follow_cost::said(s, tick_clock.now()));
         // And the live release's staging proof: one background run per promoted release, started, never waited on.
@@ -2516,11 +2541,9 @@ fn tell_red(state: &mut FollowState, live: &str, line: &Result<String, String>, 
         or a commit asked for by name: fab release follow --break-glass SHA --actor NAME --reason TEXT", short(live)), now);
 }
 
-/// The newest commit of main ahead of live, at most release.follow.listed_reach_s older than the tip, that the landing engine
-/// asked the whole test list of and that nothing failed on yet. It asks that of one head at a time, so the tip nearly always
-/// lies between two of them and no release of it is ever known to be whole (`source`). A preference and never a wait: None, or
-/// anything that does not read, leaves the tip.
-fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<String> {
+/// The newest eligible listed head ahead of live within release.follow.listed_reach_s of the tip with no red tests,
+/// and the number still without an answer there. A preference and never a wait: a missing or unreadable list leaves the tip.
+fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, live: &str, tip: &str, now: u64) -> Option<(String, usize)> {
     if s.listed_reach_s == 0 { return None; }
     let log = fleetd_land::project::Kept::read(&s.land_settings).ok()?.log;
     let said = git(host, &s.repo, &["log", "--first-parent", "--format=%H %ct", &format!("{live}..{tip}")]).ok()?;
@@ -2529,9 +2552,12 @@ fn listed_head(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     let near: Vec<String> = rows.iter().take_while(|(_, at)| *at >= oldest).map(|(c, _)| (*c).to_owned()).collect();
     let stands = fleetd_land::answered::on(&log, &near, now.saturating_mul(1000)).ok()?;
     let rows = release_follow_rows::standing(s);
-    near.into_iter().find(|c| stands.get(c).is_some_and(|t| t.red.is_empty()) && !state.tried.contains(c)
-        && matches!(reverted_since(host, &s.repo, live, c, tip), Ok(None)) && matches!(carries_live(host, &s.repo, live, c), Ok(true))
-        && release_follow_rows::refuses(&rows, host, &s.repo, c).is_none())
+    near.into_iter().find_map(|c| {
+        let stand = stands.get(&c)?;
+        (stand.red.is_empty() && !state.tried.contains(&c)
+            && matches!(reverted_since(host, &s.repo, live, &c, tip), Ok(None)) && matches!(carries_live(host, &s.repo, live, &c), Ok(true))
+            && release_follow_rows::refuses(&rows, host, &s.repo, &c).is_none()).then_some((c, stand.open.len()))
+    })
 }
 
 /// While the watch holds an ordinary follow, main's tip, or the head near it that [`listed_head`] prefers, is built (release.follow.prebuild_during_watch): its release
@@ -2551,9 +2577,9 @@ fn prebuild(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follow
     // A tip that red tests keep back is not built where an older commit can go.
     let older = if listed.is_none() { older_head(s, host, state, live, tip, tip).and_then(|(_, c)| c) } else { None };
     let (tip, taken) = match (&listed, &older) {
-        (Some(h), _) => (h.as_str(), ": the landing engine asked every test of it"),
-        (None, Some(h)) => (h.as_str(), ": the newest commit that neither red tests nor a row keep back"),
-        (None, None) => (tip, ""),
+        (Some((h, open)), _) => (h.as_str(), format!(": no red; {open} test{} without an answer at this head", if *open == 1 { "" } else { "s" })),
+        (None, Some(h)) => (h.as_str(), ": the newest commit that neither red tests nor a row keep back".to_owned()),
+        (None, None) => (tip, String::new()),
     };
     if state.tried.contains(tip) { return String::new(); }
     if let Some(row) = release_follow_rows::refuses(&release_follow_rows::standing(s), host, &s.repo, tip) { return format!("; {} is not pre-built: {row}", short(tip)); }
@@ -2681,8 +2707,90 @@ fn follow_fact(line: &Result<String, String>, step: &str, candidate: &str) -> Fo
 /// The end of the log that holds the lands still waiting: some hours of a busy day.
 const ARRIVALS_TAIL: u64 = 8 << 20;
 
-/// When each of these commits came to main, by the log of the landing. Without evidence the first sight counts.
-fn arrivals(settings: &Path, pending: &BTreeSet<&str>, now: i64) -> BTreeMap<String, i64> {
+// The optional counter is not a release precondition. Consume the whole value before attempting its schema.
+fn optional_meter<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
+fn accepted_at(path: &Path, first: &FrontIdentity, flip: u64, now: u64) -> Option<f64> {
+    // sample_front verified /proc/exe against the candidate. Recheck identity on this optional read:
+    // a new process may already have published its own record. Never substitute `since` (ready).
+    let phase: serde_json::Value = serde_json::from_slice(&fleetd_infra::fs::read_regular(path).ok()?).ok()?;
+    let at = phase["accepted_at"].as_f64()?;
+    let ready = phase["since"].as_f64()?;
+    (phase["phase"] == "ready" && phase["pid"] == first.pid && phase["start_ticks"] == first.start_ticks
+        && phase["boot_id"] == first.boot_id && at > 0.0 && at >= flip as f64 && at <= ready
+        // TickClock truncates both the tick start and elapsed time to whole seconds.
+        && ready < now.saturating_add(2) as f64).then_some(at)
+}
+
+// A week of history plus the current and rolling days. Keep even a burst well below the
+// 8 MiB follow-state census ceiling (24k pretty-printed SHA pairs plus 24k pending dates).
+const METER_ROWS: usize = 24_000;
+const METER_SECONDS: u64 = 9 * 86400;
+
+fn record_acceptance(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState) {
+    let Some((from, to, flip, accepted)) = state.acceptance.take() else { return };
+    // Recovery can checkpoint before the next lag read. Never count the prior snapshot's
+    // waiting commits again alongside the acceptance that just superseded it.
+    if let Some(serde_json::Value::Object(lag)) = &mut state.lag {
+        lag.remove("pending_lands");
+        lag.remove("pending_count");
+        lag.remove("pending_unknown");
+    }
+    let cutoff = flip.saturating_sub(METER_SECONDS);
+    state.landed_to_live.retain(|_, pair| pair.1 >= cutoff as f64);
+    state.acceptance_gaps.retain(|_, at| *at >= cutoff);
+    state.acceptance_unbounded_at = state.acceptance_unbounded_at.filter(|&at| at >= cutoff);
+    let range = if is_sha(&from) && is_sha(&to) {
+        git(host, &s.repo, &["rev-list", "--first-parent", &format!("{from}..{to}")]).ok()
+    } else { None };
+    let commits: BTreeSet<_> = range.as_deref().unwrap_or_default().lines().collect();
+    if !commits.contains(to.as_str()) || commits.iter().any(|sha| !is_sha(sha)) {
+        // No range means at least its head lacks evidence. Never guess the batch size.
+        state.acceptance_unbounded_at = Some(flip);
+        if is_sha(&to) && !state.landed_to_live.contains_key(&to) { state.acceptance_gaps.entry(to).or_insert(flip); }
+    } else {
+        let mut landed = first_lands(landing_times(&s.land_settings, &commits, ARRIVALS_TAIL));
+        for sha in &commits {
+            if let Some(ms) = state.pending_land_ms.remove(*sha) {
+                let at = landed.entry((*sha).to_owned()).or_insert(ms);
+                *at = (*at).min(ms);
+            }
+        }
+        // Only after a flip, and only on a miss, look farther back for a long build.
+        if landed.len() < commits.len() {
+            for (sha, ms) in first_lands(landing_times(&s.land_settings, &commits, 4 * ARRIVALS_TAIL)) {
+                let at = landed.entry(sha).or_insert(ms);
+                *at = (*at).min(ms);
+            }
+        }
+        for sha in commits {
+            if state.landed_to_live.contains_key(sha) || state.acceptance_gaps.contains_key(sha) { continue; }
+            let start = landed.get(sha).map(|ms| *ms as f64 / 1000.0);
+            if let Some(pair) = start.zip(accepted).filter(|&(a, b)| a > 0.0 && a <= b) {
+                state.landed_to_live.insert(sha.to_owned(), pair);
+            } else {
+                state.acceptance_gaps.insert(sha.to_owned(), flip);
+            }
+        }
+    }
+    let extra = (state.landed_to_live.len() + state.acceptance_gaps.len()).saturating_sub(METER_ROWS);
+    if extra > 0 {
+        let mut oldest: Vec<_> = state.landed_to_live.iter().map(|(sha, pair)| (pair.1 as u64, sha.clone()))
+            .chain(state.acceptance_gaps.iter().map(|(sha, at)| (*at, sha.clone()))).collect();
+        oldest.sort_unstable();
+        for (at, sha) in oldest.into_iter().take(extra) {
+            state.acceptance_unbounded_at = Some(state.acceptance_unbounded_at.unwrap_or(0).max(at));
+            state.landed_to_live.remove(&sha);
+            state.acceptance_gaps.remove(&sha);
+        }
+    }
+    state.landed_to_live_missing = state.acceptance_gaps.len() + extra;
+}
+
+/// In log order, retaining milliseconds for the meter and the pager's existing last-row semantics.
+fn landing_times(settings: &Path, pending: &BTreeSet<&str>, limit: u64) -> Vec<(String, u64)> {
     #[derive(Deserialize)]
     struct Row {
         at_ms: u64,
@@ -2701,24 +2809,40 @@ fn arrivals(settings: &Path, pending: &BTreeSet<&str>, now: i64) -> BTreeMap<Str
     struct Place {
         commit: String,
     }
-    if pending.is_empty() { return BTreeMap::new(); }
-    let Ok(kept) = fleetd_land::project::Kept::read(settings) else { return BTreeMap::new() };
-    let tail = fleetd_infra::filecache::read_tail(&kept.log, ARRIVALS_TAIL).map(|(bytes, _)| bytes).unwrap_or_default();
+    if pending.is_empty() { return Vec::new(); }
+    let Ok(kept) = fleetd_land::project::Kept::read(settings) else { return Vec::new() };
+    let tail = fleetd_infra::filecache::read_tail(&kept.log, limit).map(|(bytes, _)| bytes).unwrap_or_default();
     let rows = String::from_utf8_lossy(&tail);
     let landed = rows.lines().filter(|line| line.contains("\"landed\"")).filter_map(|line| {
         let row = serde_json::from_str::<Row>(line).ok()?;
         let l = row.event.landed?;
-        Some((l.place.commit, i64::try_from(row.at_ms / 1000).ok()?))
+        Some((l.place.commit, row.at_ms))
     });
-    landed.filter(|(sha, at)| pending.contains(sha.as_str()) && (0..=now).contains(at)).collect()
+    landed.filter(|(sha, _)| pending.contains(sha.as_str())).collect()
+}
+
+fn first_lands(rows: Vec<(String, u64)>) -> BTreeMap<String, u64> {
+    let mut first = BTreeMap::new();
+    for (sha, ms) in rows.into_iter().filter(|(_, ms)| *ms > 0) {
+        let at = first.entry(sha).or_insert(ms);
+        *at = (*at).min(ms);
+    }
+    first
+}
+
+fn arrivals(rows: &[(String, u64)], now: i64) -> BTreeMap<String, i64> {
+    rows.iter().filter_map(|(sha, ms)| {
+        let at = i64::try_from(ms / 1000).ok()?;
+        (at <= now).then(|| (sha.clone(), at))
+    }).collect()
 }
 
 /// A batch can spend longer than the page threshold in its gate before main moves. Each observation
 /// dates the whole batch newly reachable then. Only its tip needs storing: while any of that batch
 /// remains unreleased, its tip remains in live..main (including across a partial flip).
-struct LagReading { live: String, tip: String, behind: u64, oldest: Option<i64>, newest: Option<i64> }
+struct LagReading { live: String, tip: String, behind: u64, oldest: Option<i64>, newest: Option<i64>, pending_lands: BTreeMap<String, u64>, pending_unknown: usize }
 
-fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, now: i64)
+fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowState, now: i64, started: i64)
     -> Result<(LagReading, fleetd_infra::fs::LockGuard), String> {
     let live = front_live_sha(s)?;
     let tip = git(host, &s.repo, &["rev-parse", "origin/main"])?;
@@ -2727,7 +2851,18 @@ fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     if !is_sha(&tip) || pending.iter().any(|sha| !is_sha(sha)) || (!pending.is_empty() && !pending.contains(tip.as_str())) {
         return Err("invalid release lag range".into());
     }
-    let mut seen = arrivals(&s.land_settings, &pending, now);
+    let rows = landing_times(&s.land_settings, &pending, ARRIVALS_TAIL);
+    let mut seen = arrivals(&rows, now);
+    // Count unserved commits only, before mixing in first sightings for the page.
+    let unserved: BTreeSet<_> = pending.iter().copied().filter(|sha| {
+        !state.landed_to_live.contains_key(*sha) && !state.acceptance_gaps.contains_key(*sha)
+    }).collect();
+    let exact = first_lands(rows);
+    let pending_lands: BTreeMap<_, _> = unserved.iter().filter_map(|&sha| {
+        let ms = exact.get(sha).into_iter().chain(state.pending_land_ms.get(sha)).copied().min()?;
+        (ms > 0 && ms as f64 <= now as f64 * 1000.0).then(|| (sha.to_owned(), ms))
+    }).take(METER_ROWS).collect();
+    let pending_unknown = unserved.len() - pending_lands.len();
     // The timer can see another batch while the follower is blocked in Fab. Share observations
     // under the episode lock, never write the follower's in-flight checkpoint from the timer.
     let lock = page_lock(s, state)?;
@@ -2747,7 +2882,7 @@ fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     // Never import the old arrival_at (committer time), or a candidate picked behind the tip.
     let previous = state.lag.iter().filter(|l| l["behind"].as_u64().is_some_and(|n| n > 0));
     let decision = state.last_follow_decision.iter().filter(|d| {
-        d["at"].as_i64() == Some(now) || state.last.as_ref().is_some_and(|l| l["action"] == "build" && l["at"] == d["at"])
+        d["at"].as_i64().is_some_and(|at| at >= started) || state.last.as_ref().is_some_and(|l| l["action"] == "build" && l["at"] == d["at"])
     });
     for record in previous.chain(decision) {
         if let (Some(sha), Some(at)) = (record["tip"].as_str(), record["at"].as_i64()) {
@@ -2760,7 +2895,7 @@ fn lag_reading(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &FollowS
     if seen != prior { save_json(&path, &seen)?; }
     let oldest = seen.values().min().copied();
     let newest = seen.get(&tip).copied();
-    Ok((LagReading { live, tip, behind: pending.len() as u64, oldest, newest }, lock))
+    Ok((LagReading { live, tip, behind: pending.len() as u64, oldest, newest, pending_lands, pending_unknown }, lock))
 }
 
 /// Serialize only the episode decision and delivery, never the build or Git reads.
@@ -2895,7 +3030,7 @@ fn lag_clock(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follo
         }
         _ => return Ok("no build wait".to_owned()),
     };
-    let note = release_lag(s, host, state, fact, now);
+    let note = release_lag(s, host, state, fact, now, now);
     let lag = state.lag.as_ref().ok_or("no release-lag reading")?;
     if lag["state"] == "UNKNOWN" || lag["delivery"] == "undelivered" {
         return Err(format!("{line}: {}", lag["why"]));
@@ -2905,10 +3040,10 @@ fn lag_clock(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Follo
 
 /// Both clocks take the same page lock here. Only the follower persists its end-of-tick reading;
 /// the independent timer shares only arrival times and episode memory with the follower.
-fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64) -> String {
+fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut FollowState, facts: FollowFact, now: u64, started: u64) -> String {
     use crate::releaselag::{evaluate_lag, plan_page, read_page_memory, LagInput, PageMemory, PageStep, Waiting};
     let now_i = i64::try_from(now).unwrap_or(i64::MAX);
-    let (LagReading { live, tip, behind, oldest: arrival, newest }, _page) = match lag_reading(s, host, state, now_i) {
+    let (LagReading { live, tip, behind, oldest: arrival, newest, pending_lands, pending_unknown }, _page) = match lag_reading(s, host, state, now_i, i64::try_from(started).unwrap_or(i64::MAX)) {
         Ok(r) => r,
         Err(e) => {
             state.lag = Some(serde_json::json!({"state": "UNKNOWN", "why": e, "at": now}));
@@ -2930,6 +3065,10 @@ fn release_lag(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut Fol
     let mut record = serde_json::to_value(&lag).unwrap_or_default();
     record["at"] = serde_json::json!(now);
     record["tip"] = serde_json::json!(tip);
+    record["pending_count"] = serde_json::json!(pending_lands.len() + pending_unknown);
+    record["pending_lands"] = pending_lands.values().map(|ms| serde_json::Value::from(*ms as f64 / 1000.0)).collect();
+    state.pending_land_ms = pending_lands;
+    record["pending_unknown"] = serde_json::json!(pending_unknown);
     let step = plan_page(&lag, read_page_memory(&memory).as_ref(), now_i, &s.lag.seat, crate::releaselag::escalate_after(bar, s.lag.escalate_x));
     let note = match step {
         PageStep::Quiet => { record["delivery"] = "none".into(); String::new() }
@@ -3661,6 +3800,11 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
         return Err(format!("{} already exists without bin/fleetc (staged without --client)", rel.display()));
     }
     reconcile_manifest(&rel, sha, Some(s.repo.as_path()), now)?;
+    // A way back is taken as it stands: nothing new may fail there.
+    if !matches!(flip, Flip::Revert { .. }) {
+        crate::door::strip_write_bits_recursive(&rel, crate::door::DoorSettings::default().write_bits_mask)
+            .map_err(|e| format!("{} was not closed to writes, nothing flipped: {e}", rel.display()))?;
+    }
     require_route_scheduler_guard(s, host, &rel)?;
     // No <release>/fleetd -> bin/fleetd link: a --client release's fleetd/ is its catalog directory, and the front runs
     // bin/fleetd by its full path.
@@ -3745,6 +3889,10 @@ fn follow_in(s: &ReleaseFollowerSettings, host: &mut dyn Host, lock: &InheritedL
     // A new release sits out the canary before live and the units follow the front.
     let verdict = if matches!(flip, Flip::Revert { .. }) { finish_revert(s, host, lock, &activation) } else { (|| {
         let first = sample_front(host, s, &exe, wt)?;
+        // The executable and process are proven now. Even a red trial can have served traffic.
+        // Only carry the receipt here; walk history after the activation has finished.
+        let accepted = accepted_at(&s.front_state_root.join("serve-phase.json"), &first, flip_at, clock.now());
+        state.acceptance = Some((live.to_owned(), sha.to_owned(), flip_at, accepted));
         require_drained(host, &activation.before)?;
         if first.restarts != activation.before.restarts { return Err("the manager restarted the front during the swap".to_owned()); }
         judged_note.push_str(&trial(s, host, state, sha, clock));
@@ -4808,7 +4956,7 @@ mod tests {
     fn a_recorded_break_glass_intent_is_deployed_by_the_next_tick_and_closed() {
         let root = test_dir();
         let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None, now: false };
+        let req = crate::follow::BreakGlassRequest { sha: TIP.to_owned(), actor: "meta".to_owned(), reason: "crash cure".to_owned(), ttl_secs: None, now: false, proof: None };
         record_break_glass(&s, &req, NOW - 30).expect("intent");
         assert!(record_break_glass(&s, &crate::follow::BreakGlassRequest { actor: String::new(), ..req.clone() }, NOW).is_err());
         assert_eq!(open_intents(&s, NOW).expect("ledger").first().map(|i| i.sha.as_str()), Some(TIP));
@@ -4840,7 +4988,7 @@ mod tests {
             let root = test_dir();
             let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
             for (sha, ago) in &asks {
-                let req = crate::follow::BreakGlassRequest { sha: (*sha).to_owned(), actor: "meta".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false };
+                let req = crate::follow::BreakGlassRequest { sha: (*sha).to_owned(), actor: "meta".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false, proof: None };
                 record_break_glass(&s, &req, NOW - ago).expect("intent");
             }
             let (said, added, _) = tick_with(&s);
@@ -4867,7 +5015,7 @@ mod tests {
         }
         let root = test_dir();
         let s = ReleaseFollowerSettings { flip_at_behind: 100, ..make_settings(&root, LIVE) };
-        let ask = |sha: &str, at: u64| record_break_glass(&s, &crate::follow::BreakGlassRequest { sha: sha.to_owned(), actor: "meta".to_owned(), reason: "a cure".to_owned(), ttl_secs: Some(2 * TICK_S), now: false }, at).expect("intent");
+        let ask = |sha: &str, at: u64| record_break_glass(&s, &crate::follow::BreakGlassRequest { sha: sha.to_owned(), actor: "meta".to_owned(), reason: "a cure".to_owned(), ttl_secs: Some(2 * TICK_S), now: false, proof: None }, at).expect("intent");
         let rows = || -> Vec<crate::follow::BreakGlassLedgerEntry> { std::fs::read_to_string(breakglass_ledger(&s)).expect("ledger").lines().map(|l| serde_json::from_str(l).expect("row")).collect() };
         let lost = ask(P0, NOW - 700);
         for _ in 0..2 {
@@ -5855,6 +6003,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
                 reason: "cure while prebuild runs".to_owned(),
                 ttl_secs: None,
                 now: false,
+                proof: None,
             };
             record_break_glass(&s, &req, NOW + 250).expect("intent");
 
@@ -5891,6 +6040,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             reason: "cure matches prebuild".to_owned(),
             ttl_secs: None,
             now: false,
+            proof: None,
         };
         record_break_glass(&s, &req, NOW + 250).expect("intent");
 
@@ -6057,8 +6207,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         settings_path
     }
 
-    /// danger: release: what goes to the public needs a whole answer of its own, and a build of main's tip, which lies
-    /// between two of the heads the engine asks every test of, never has one.
+    /// danger: release: the watch may pre-build a listed head with open tests, but public release still needs every answer.
     #[test]
     fn the_watch_builds_the_newest_head_whose_tests_were_all_asked_and_the_tip_where_none_is_near() {
         const LISTED: &str = "7777777777777777777777777777777777777777";
@@ -6077,7 +6226,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             let root = test_dir();
             let (log, place) = (root.join("toy.jsonl"), serde_json::json!({"commit": LISTED, "tree": LISTED, "parent": LIVE}));
             let test = serde_json::json!(["part", "suite", "one"]);
-            let rows = [serde_json::json!({"listed": {"place": place, "reads": [[test, null]]}}),
+            let rows = [serde_json::json!({"listed": {"place": place, "reads": [[test, null], [["part", "suite", "two"], "*"]]}}),
                 serde_json::json!({"answered": {"check": {"test": test}, "place": place, "answer": answer, "runner": "r", "job": "j", "started_ms": 1, "ended_ms": 2, "core_ms": 1}})];
             let text: String = rows.iter().enumerate().map(|(n, e)| format!("{}\n", serde_json::json!({"seq": n + 1, "at_ms": listed_at * 1000, "event": e}))).collect();
             let s = ReleaseFollowerSettings { land_settings: toy_landing(&root, &log), ..watched(&root) };
@@ -6085,6 +6234,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             let mut host = MainHost { listed_at, inner: PrebuildHost { tip: TIP, ..PrebuildHost::new(LIVE) } };
             let said = run_tick(&s, &mut host, NOW).expect("the watch holds");
             assert_eq!(load_state(&s.estate_root.join("follow-state.json")).unwrap().prebuild.map(|p| p.sha).as_deref(), Some(takes), "{answer}: {said}");
+            assert_eq!(said.contains("no red; 1 test without an answer at this head"), takes == LISTED, "{said}");
             let _ = std::fs::remove_dir_all(&root);
         }
     }
@@ -6175,10 +6325,88 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         }
     }
 
+    // danger: release: first acceptance is neither the latest replay nor a lag sample.
+    #[test]
+    fn landed_to_live_uses_the_verified_gate_and_first_parent_landings_once() {
+        let root = test_dir();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| git(&mut RealGit, &repo, args).unwrap();
+        run(&["init", "-q", "-b", "main", "."]);
+        let commit = |name: &str| {
+            run(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", name]);
+            run(&["rev-parse", "HEAD"])
+        };
+        let base = commit("base");
+        run(&["checkout", "-q", "-b", "side"]);
+        let side = commit("side");
+        run(&["checkout", "-q", "main"]);
+        let middle = commit("middle");
+        run(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-edit", "side"]);
+        let tip = run(&["rev-parse", "HEAD"]);
+        let waiting = commit("still waiting");
+        let unknown = commit("no landing row");
+        run(&["update-ref", "refs/remotes/origin/main", &unknown]);
+        let mut s = make_settings(&root, &base);
+        let log = root.join("land/toy.jsonl");
+        s.land_settings = toy_landing(&root, &log);
+        let land = |sha: &str, at: u64| serde_json::json!({"at_ms": at, "event": {"landed": {"place": {"commit": sha}}}}).to_string();
+        write_file(&log, &land(&middle, 100123));
+        let mut state = FollowState::default();
+        let _ = release_lag(&s, &mut RealGit, &mut state, FollowFact::Wait { why: None }, 110, 110);
+        assert_eq!(state.pending_land_ms[&middle], 100123);
+        // Middle rotates out; tip lands between samples.
+        write_file(&log, &[land(&side, 90000), land(&tip, 110000), land(&tip, 111000), land(&waiting, 120500)].join("\n"));
+        let path = s.front_state_root.join("serve-phase.json");
+        let mut first = FrontIdentity { pid: 10, start_ticks: 100, boot_id: "boot".into(), restarts: 0 };
+        write_file(&path, &serde_json::json!({"phase":"ready", "pid":10, "boot_id":"boot", "start_ticks":100, "since":124, "accepted_at":121.125}).to_string());
+        let at = accepted_at(&path, &first, 120, 125);
+        assert_eq!(at, Some(121.125));
+        first.start_ticks += 1;
+        assert_eq!(accepted_at(&path, &first, 120, 125), None);
+        first.start_ticks -= 1;
+        first.boot_id.clear();
+        assert_eq!(accepted_at(&path, &first, 120, 125), None);
+        state.acceptance = Some((base.clone(), tip.clone(), 120, at));
+        let checkpoint = root.join("checkpoint");
+        save_state(&checkpoint, &state).unwrap();
+        state = load_state(&checkpoint).unwrap();
+        record_acceptance(&s, &mut RealGit, &mut state);
+        assert!(state.lag.as_ref().unwrap().get("pending_lands").is_none());
+        state.acceptance = Some((base, tip.clone(), 420, Some(421.0)));
+        record_acceptance(&s, &mut RealGit, &mut state);
+        assert_eq!(state.landed_to_live.len(), 2);
+        assert_eq!(state.landed_to_live[&middle], (100.123, 121.125));
+        assert_eq!(state.landed_to_live[&tip], (110.0, 121.125));
+        assert_eq!(state.landed_to_live_missing, 0);
+        // The drop-in is back on base: the pager sees four commits, the meter only two.
+        let (lag, _lock) = lag_reading(&s, &mut RealGit, &state, 500, 500).unwrap();
+        assert_eq!(lag.behind, 4);
+        assert_eq!(lag.pending_lands, BTreeMap::from([(waiting, 120500)]));
+        assert_eq!(lag.pending_unknown, 1);
+        state.acceptance = Some((tip, unknown, 500, None));
+        record_acceptance(&s, &mut RealGit, &mut state);
+        assert_eq!(state.landed_to_live_missing, 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: release: optional observations must never gate a flip, even after a bad write.
+    #[test]
+    fn landed_to_live_is_optional_on_read_and_explicit_on_write() {
+        for old in [serde_json::json!({}), serde_json::json!({
+            "landed_to_live": {"broken": 0}, "landed_to_live_missing": "?", "acceptance": false
+        })] {
+            let state: FollowState = serde_json::from_value(old).unwrap();
+            let disk = serde_json::to_value(state).unwrap();
+            assert_eq!(disk["landed_to_live"], serde_json::json!({}));
+            assert_eq!(disk["landed_to_live_missing"], 0);
+        }
+    }
+
     // danger: release: release_follower::arrivals drops compact catalog-indexed Landed rows when chosen holds integer indices
     #[test]
     fn arrivals_reads_mixed_legacy_and_compact_landed_rows() {
-        use fleetd_land::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId, Touched};
+        use fleetd_land::kinds::{Answer, ChangeId, Check, Landed, Oid, Place, Proof, TestId};
         use fleetd_land::log::{Entry, Event, Log, Rows};
 
         let root = test_dir();
@@ -6193,7 +6421,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         // Write legacy rows first (inline TestId in chosen).
         let legacy = [
             Entry::new(1, 1_798_000_100_000, Event::Listed { place: place('1', 'a'), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-            Entry::new(2, 1_798_000_200_000, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "a".into(), place: place('1', 'a'), touched: Touched::default(), chosen: vec![t1.clone()], asked_at_ms: 1_798_000_150_000, waited: vec![], undoes: None, unread: false, none_owed: None })),
+            Entry::new(2, 1_798_000_200_000, Event::Landed(Landed { chosen: vec![t1.clone()], ..Landed::plain(ChangeId("lane/legacy".into()), "a".into(), place('1', 'a'), 1_798_000_150_000) })),
         ];
         let mut raw = String::new();
         for e in &legacy {
@@ -6208,7 +6436,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
             log.append_all(
                 1_798_000_300_000,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "b".into(), place: place('2', '1'), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 1_798_000_250_000, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed { chosen: vec![t2.clone(), t1.clone()], ..Landed::plain(ChangeId("lane/compact".into()), "b".into(), place('2', '1'), 1_798_000_250_000) }),
                     Event::Answered(Proof { check: Check::Test(t1.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
                     Event::Answered(Proof { check: Check::Test(t2.clone()), place: place('2', '1'), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 1_798_000_300_000, ended_ms: 1_798_000_300_100, core_ms: 10 }),
                 ],
@@ -6222,7 +6450,7 @@ Land-Record: {"change":"undo {gone} of undo {landed} of lane/bad-1223","author":
         let s1 = "1".repeat(40);
         let s2 = "2".repeat(40);
         let pending: BTreeSet<&str> = [s1.as_str(), s2.as_str()].into();
-        let got = arrivals(&settings_path, &pending, 1_798_000_500);
+        let got = arrivals(&landing_times(&settings_path, &pending, ARRIVALS_TAIL), 1_798_000_500);
         assert_eq!(got.get(&s1), Some(&1_798_000_200), "legacy landed row missed: {got:?}");
         assert_eq!(got.get(&s2), Some(&1_798_000_300), "compact landed row missed: {got:?}");
 

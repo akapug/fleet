@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVITE_TAG: &str = "[MELD-INVITE e:";
-const CLASSES: [&str; 5] = ["owner", "act", "service_act", "seat", "service"];
+const CLASSES: [&str; 5] = ["owner", "act", "seat", "service_act", "service"];
 const TEXT: usize = 100;
 
 struct Item {
@@ -23,6 +23,8 @@ struct Item {
     next: String,
     row: Row,
     cls: &'static str,
+    /// In the owner's name: listed first, whole, whatever the cap.
+    his: bool,
     folded: Option<&'static str>,
 }
 
@@ -68,6 +70,8 @@ pub struct OwedRow {
     /// when neither reads (a fault the caller already carries when `require_age` stands).
     pub at: Option<i64>,
     pub text: Option<String>,
+    /// In the owner's name: `fleet chat pending` prints it first and whole.
+    pub his: bool,
 }
 
 /// A name of this seat the roster no longer holds (its DM lane from before a rename) is this seat: judged under the old name
@@ -208,7 +212,7 @@ impl Pending<'_> {
         }
     }
 
-    fn owed_items(&self, seat: &str, lane_shown: &BTreeMap<String, Line>, v: &Verifier) -> (Vec<Item>, Vec<crate::pending::Fault>, i64) {
+    fn owed_items(&self, seat: &str, lane_shown: &BTreeMap<String, Line>, v: &Verifier) -> (Vec<Item>, Vec<crate::pending::Fault>, i64, i64) {
         let (rows, failed) = roster::roster_checked_shared(self.store);
         let now = crate::readop::now_epoch();
         let mut names = vec![seat.to_string()];
@@ -258,7 +262,9 @@ impl Pending<'_> {
         let mut memo = ConsumeMemo::new(&rows);
         let seats: Option<BTreeSet<String>> = (!failed).then(|| keys.keys().cloned().collect());
         let owners = self.owner_names();
+        let dropped_before = crate::rotate_flush::dropped_before(self.store, self.settings, now);
         let mut items: Vec<Item> = Vec::new();
+        let mut unjudged = 0i64;
         let mut acks_by_room: std::collections::HashMap<String, (std::sync::Arc<crate::pending::AckMap>, Option<String>)> =
             std::collections::HashMap::new();
         let mut lazy_files = crate::owedindex::OpenFiles::default();
@@ -307,6 +313,10 @@ impl Pending<'_> {
             if st == "acted" || st == "baselined" || (st == "seen" && owe.declared_fyi_only) {
                 continue;
             }
+            if dropped_before.is_some_and(|cut| owe.ts_epoch.is_some_and(|ts| ts < cut)) && !owners.contains(&owe.frm) {
+                unjudged += 1;
+                continue;
+            }
             let loaded;
             let m = match &owe.row {
                 Some(row) => row,
@@ -327,7 +337,9 @@ impl Pending<'_> {
             }
             let id = get(m, "id").to_string();
             let shown = if is_dm { lane_shown.get(&id) } else { None };
+            let his = crate::needs_act::bears_owner_name(m, &owners);
             let body = match shown {
+                _ if his => launder(text),
                 Some(line) => {
                     let whole = launder(text);
                     if line.partial {
@@ -364,10 +376,11 @@ impl Pending<'_> {
                 room: room.clone(),
                 cls: self.class_of(m, &names, seats.as_ref(), &owners, v),
                 row: m.clone(),
+                his,
                 folded: None,
             });
         }
-        (items, faults, now)
+        (items, faults, now, unjudged)
     }
 
     /// Whether `frm` is a machine/service sender (never an owner, and either a known machine/service sender
@@ -597,6 +610,7 @@ impl Pending<'_> {
                             .unwrap_or_else(|| owe.frm.clone()),
                         at: at.map(|a| a as i64).or(owe.ts_epoch),
                         text: display_row.map(|m| get(m, "text").to_string()),
+                        his: display_row.is_some_and(|m| crate::needs_act::bears_owner_name(m, &owners)),
                     });
                 }
             }
@@ -845,7 +859,7 @@ impl Pending<'_> {
     /// The newest row the inbox lists UNREAD for `seat`, with its room (None for its DM lane) and its stamp: what the beacon pass types a pane seat's read for (beaconpass `rearm_pass`), so the pane wake and `fleet chat read --dm` name one set.
     pub(crate) fn newest_unread(&self, seat: &str, may: &dyn Fn(&Row, Option<&str>) -> bool) -> Option<(Row, Option<String>, f64)> {
         let v = Verifier::new(self.store);
-        let (items, _faults, _now) = self.owed_items(seat, &BTreeMap::new(), &v);
+        let (items, _faults, _now, _unjudged) = self.owed_items(seat, &BTreeMap::new(), &v);
         let it = items
             .into_iter()
             .filter(|it| it.state == "unread" && may(&it.row, it.r#where.strip_prefix('#')))
@@ -866,7 +880,15 @@ impl Pending<'_> {
         let mut whole = BTreeMap::<String, Vec<String>>::new();
         let mut listed: Vec<(String, String, usize)> = Vec::new();
         let v = Verifier::new(self.store);
-        let (mut items, faults, now) = self.owed_items(seat, lane_shown, &v);
+        let (mut items, faults, now, unjudged) = self.owed_items(seat, lane_shown, &v);
+        let unjudged_note = if unjudged > 0 {
+            format!(
+                "; {unjudged} older {} not judged: past chat.room_window_s an answer can have left memory.",
+                if unjudged == 1 { "row" } else { "rows" }
+            )
+        } else {
+            String::new()
+        };
         let named: Vec<String> = self.settings.words("chat.inbox_order").into_iter().filter(|c| CLASSES.contains(&c.as_str())).collect();
         let mut order: Vec<String> = Vec::new();
         for c in named.into_iter().chain(CLASSES.iter().map(|c| c.to_string())) {
@@ -875,16 +897,18 @@ impl Pending<'_> {
             }
         }
         let rank = |c: &str| order.iter().position(|o| o == c).unwrap_or(CLASSES.len());
-        items.sort_by_key(|x| (rank(x.cls), -(commit_key(&x.row).unwrap_or(0))));
+        items.sort_by_key(|x| (!x.his, rank(x.cls), -(commit_key(&x.row).unwrap_or(0))));
         let (items, folded) = if unfold { (items, Vec::new()) } else { self.fold(items, now) };
         if items.is_empty() && faults.is_empty() && folded.is_empty() {
-            return (vec![format!("fleet chat inbox (as {}): nothing waits for you: no row addressed to you in your DM lane or a room is unacked and unanswered, and no ask, decision or task of yours waits; what you sent is \u{60}fleet chat pending\u{60}", seat_label(seat))], whole);
+            return (vec![format!("fleet chat inbox (as {}): nothing waits for you: no row addressed to you in your DM lane or a room is unacked and unanswered, and no ask, decision or task of yours waits{unjudged_note}; what you sent is \u{60}fleet chat pending\u{60}", seat_label(seat))], whole);
         }
         let cap = limit.filter(|l| *l > 0).map(|l| l as usize).unwrap_or_else(|| self.settings.usize("chat.inbox_rows"));
         let total = items.len() + folded.len();
+        let his = items.iter().take_while(|x| x.his).count();
+        let cap = cap.max(his);
         let more = if items.len() > cap { format!(" — showing {cap}; {} more not listed (\u{60}{spell} --last {total}\u{60} lists them)", items.len() - cap) } else { String::new() };
         let folded_note = if folded.is_empty() { String::new() } else { format!("; {} folded below", folded.len()) };
-        let mut out = vec![format!("fleet chat inbox (as {}): {total} waiting{more}{folded_note}", seat_label(seat))];
+        let mut out = vec![format!("fleet chat inbox (as {}): {total} waiting{more}{folded_note}{unjudged_note}", seat_label(seat))];
         if !items.is_empty() {
             let mut count: BTreeMap<&str, usize> = BTreeMap::new();
             for it in &items {
@@ -892,8 +916,12 @@ impl Pending<'_> {
             }
             let words = [("unread", "UNREAD"), ("read", "READ, not answered"), ("unknown", "UNKNOWN"), ("waiting", "WAITING on someone else")];
             let counted = words.iter().filter_map(|(k, w)| count.get(k).map(|n| format!("{n} {w}"))).collect::<Vec<_>>().join(", ");
-            out.push(format!("sent to you, in your DM lane and rooms: {counted}"));
-            for it in items.iter().take(cap) {
+            let sent = format!("sent to you, in your DM lane and rooms: {counted}");
+            out.push(if his > 0 { format!("In the owner's name: {his}") } else { sent.clone() });
+            for (n, it) in items.iter().take(cap).enumerate() {
+                if his > 0 && n == his {
+                    out.push(sent.clone());
+                }
                 if !it.id.is_empty() && it.text == launder(get(&it.row, "text")) {
                     // The item's last line is its `next:` line, pushed just below.
                     listed.push((it.room.clone(), it.id.clone(), out.len() + 1));
@@ -1207,7 +1235,7 @@ mod tests {
         let oldest = pending.oldest_owed_at(&seats);
         let counts = pending.owed_counts(&seats);
         let v = Verifier::new(&store);
-        let (items, faults, _) = pending.owed_items("seat-a", &BTreeMap::new(), &v);
+        let (items, faults, _, _) = pending.owed_items("seat-a", &BTreeMap::new(), &v);
 
         let _ = std::fs::remove_dir_all(&root);
 
@@ -1215,6 +1243,51 @@ mod tests {
         assert_eq!(oldest.get("seat-a"), Some(&Ok(None)), "baselined row must not be owed in oldest_owed_at: {oldest:?}");
         assert_eq!(counts.get("seat-a"), Some(&Some(0)), "baselined row must not count in owed_counts: {counts:?}");
         assert!(items.is_empty(), "baselined row must not appear in owed_items: {}", items.len());
+    }
+
+    #[test]
+    fn owed_items_leaves_out_an_ask_whose_answer_can_have_left_memory() {
+        let root = std::env::temp_dir().join(format!("fleetd-chat-inbox-old-ask-{}", crate::cursor::now_ns()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat = root.join("chat");
+        let global = root.join("global");
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"chat.owner_names": ["boss"]}"#).unwrap();
+        let settings = Settings::new(&global);
+        std::fs::create_dir_all(store.journal_dir()).unwrap();
+        std::fs::write(store.journal_dir().join(crate::rotate_flush::FLUSH_MARKS_FILE), "{}").unwrap();
+        let mut roster = serde_json::Map::new();
+        roster.insert("lead".into(), json!({"last_seen": 1_797_100_000.0}));
+        roster.insert("peer-a".into(), json!({"last_seen": 1_797_100_000.0}));
+        std::fs::write(chat.join(".roster.json"), serde_json::to_vec(&roster).unwrap()).unwrap();
+        let now = crate::readop::now_epoch();
+        let (y, m, d) = fleetd_infra::time::civil_from_days((now - 5 * 86400).div_euclid(86400));
+        let young = format!("{y:04}-{m:02}-{d:02}T12:00:00Z");
+        std::fs::write(
+            store.room_path("meld-0-standing-lead-peer-a"),
+            format!(
+                "{}\n{}\n{}\n",
+                json!({"id": "boss1", "from": "boss", "ts": "2026-01-01T09:00:00Z", "text": "@lead [ACT] the owner's word"}),
+                json!({"id": "old1", "from": "peer-a", "ts": "2026-01-01T10:00:00Z", "text": "@lead [ACT] answered in the big room"}),
+                json!({"id": "young1", "from": "peer-a", "ts": young, "text": "@lead [ACT] still open"}),
+            ),
+        )
+        .unwrap();
+        let pending = Pending { store: &store, settings: &settings };
+        let v = Verifier::new(&store);
+        let (items, faults, _, unjudged) = pending.owed_items("lead", &BTreeMap::new(), &v);
+        let (page, _whole) = pending.inbox_shown("lead", &BTreeMap::new(), false, None, "fleet chat inbox");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(faults.is_empty(), "unexpected faults: {faults:?}");
+        let ids: Vec<&str> = items.iter().map(|it| it.id.as_str()).collect();
+        assert!(
+            ids.contains(&"boss1") && ids.contains(&"young1") && !ids.contains(&"old1"),
+            "the inbox page leaves out the ask whose answer can have left memory alone: {ids:?}"
+        );
+        assert_eq!(unjudged, 1, "exactly the one old ask is counted as not judged: {unjudged}");
+        assert!(page[0].contains("1 older row not judged"), "the page names what it left out: {}", page[0]);
+        assert!(!page.iter().any(|l| l.contains("old1")), "old1 stands nowhere on the page: {page:?}");
     }
 
     #[test]
@@ -1577,5 +1650,24 @@ mod tests {
             "comms_owed over 20 already-acted [ACT] rows x 4 seats + 1 open [ACT] must read at most 1 row span (read {span_delta})"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standing_room_self_check_with_question_counts_as_open_ask_while_plain_self_check_does_not() {
+        let (root, store, settings) = comms_fixture("standing-selfcheck", &["lead-claude-next", "seat-codex"]);
+        let room = crate::deliverable::room_for("seat-codex", "lead-claude-next");
+        let ts = crate::store::now_ts();
+        let addr = json!([{"canonical": "lead-claude-next", "raw": "lead-claude-next", "membership": "JOINED"}]);
+        crate::testkit::write_room_rows(&store, &room, &[
+            json!({"id": "65bf52d668d5", "ts": ts, "from": "seat-codex", "meld_marker": "YIELD", "addressees": addr,
+                   "text": "@lead-claude-next [STANDING] Self-check: aligned on task/25311. Can I take first response on long placement waits for 24 h? [YIELD]"}),
+            json!({"id": "5b8c3be8ce83", "ts": ts, "from": "seat-codex", "meld_marker": "YIELD", "addressees": addr,
+                   "text": "@lead-claude-next [STANDING] Self-check: aligned, no owner grant discrepancy. Existing waiter verified. [YIELD]"}),
+        ]);
+        let asks = Pending { store: &store, settings: &settings }.open_asks("lead-claude-next").unwrap();
+        let ids: Vec<&str> = asks.iter().map(|a| a.id.as_str()).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(ids.contains(&"65bf52d668d5"), "standing-room Self-check with '?' must count: {ids:?}");
+        assert!(!ids.contains(&"5b8c3be8ce83"), "plain Self-check without question must NOT count: {ids:?}");
     }
 }

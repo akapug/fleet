@@ -346,7 +346,10 @@ impl<'a> Gatherer<'a> {
         let program = self.program(seat, rec, record, &census, &mine, pane.as_ref(), pane_error.as_deref(), session.as_deref());
         put(det, "program", &mut f.program, program);
         let (turn, why) = self.reads().turn(rec, pane.as_ref(), session.as_deref(), turn_alive(self.inst.stat, rec, &f.program));
-        if let Some(text) = self.interrupted(rec, pane.as_ref(), &turn, why.as_deref().unwrap_or("")) {
+        let stopped = (is_word(&f.program, state::RUNNING) && remote_node(rec).is_none())
+            .then(|| rec.and_then(|r| crate::handstop::said(self.inst.global_dir, r, now)))
+            .flatten();
+        if let Some(text) = stopped.or_else(|| self.interrupted(rec, pane.as_ref(), &turn, why.as_deref().unwrap_or(""))) {
             det.insert("interrupted".to_owned(), text);
         }
         put(det, "turn", &mut f.turn, (turn, why));

@@ -657,7 +657,7 @@ fn send(duty: &SeatsDuty, host: &dyn PaneHost, seat: &str, record: &Map<String, 
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let register = duty.register();
     let holds = DutyHolds { duty, register: &register, now: None, asking: None };
-    let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or(2.0))
+    let gated = Gated::new(host, Some(&holds), hs.number("seats.presence_settle_s").unwrap_or_else(|_| fleetd_infra::settings_read::fleet_default_f64("seats.presence_settle_s")))
         .with_harness(text(record, "harness"));
     let typed = pane_form(k, model);
     match gated.type_into(seat, &handle, &format!("/model {typed}"), &mut sleep) {

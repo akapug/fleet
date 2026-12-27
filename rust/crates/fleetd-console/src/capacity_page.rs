@@ -181,7 +181,7 @@ pub(crate) fn verdict(p: &Value) -> (&str, &'static str) {
         3 if p["weekly"] == true => ("on pace", "ok"),
         _ if o.flag && o.left.is_some_and(|l| l > 0.0) => ("speed not read", "unknown"),
         _ => match pool_words(p) {
-            // A speed read as 0 burns nothing, however far ahead of its budget the pool is.
+            ("burning too fast", _) if o.rate.is_some_and(|r| r <= 0.0) && o.left.is_some_and(|l| l >= o.whole) => ("room to spare", "ok"),
             ("burning too fast", tone) if o.rate.is_some_and(|r| r <= 0.0) => ("ahead of its budget", tone),
             said => said,
         },
@@ -229,14 +229,14 @@ fn lead(pools: &[(&Value, Outlook)]) -> String {
 /// A sum over the agents that read, and how many those were. None when no agent read: a real 0 stays 0.
 fn seat_sum(seats: &[&Value], key: &str) -> (Option<u64>, String) {
     let read: Vec<u64> = seats.iter().filter_map(|r| r.get(key).and_then(Value::as_u64)).collect();
-    let note = format!("read on {} of {} agents", read.len(), seats.len());
+    let note = format!("read on {} of {} agents on this list", read.len(), seats.len());
     ((!read.is_empty()).then(|| read.iter().sum()), note)
 }
 
 /// Net free lanes across living seats, never overcounting a shared pool.
 fn free_lanes_sum(data: &PageData, seats: &[&Value]) -> (Option<u64>, String) {
     let read_n = seats.iter().filter(|r| r.get("room").and_then(Value::as_u64).is_some()).count();
-    let note = format!("read on {read_n} of {} agents", seats.len());
+    let note = format!("read on {read_n} of {} agents on this list", seats.len());
     if read_n == 0 { return (None, note); }
     if let Some(n) = data.facts.get("free_lanes").and_then(Value::as_u64) { return (Some(n), note); }
     let mut by_pool: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
@@ -291,8 +291,9 @@ fn now_tab(data: &PageData) -> String {
             esc(&o.refill_h.map_or_else(|| "not read".into(), hours_words)), esc(&o.unused_cell()), esc(word),
         )
     }).collect();
-    // Said once under the table: why a cell of it says "not read".
+    // Said once under the table: why a cell of it says "not read", and which agents are left out of the list.
     let mut why = String::new();
+    if !seats.is_empty() { why.push_str(" Helper counts leave out archived agents and asleep ones not on this list."); }
     if pools.iter().any(|(_, o)| o.left.is_none()) { why.push_str(" Room not read: none of the pool's accounts gave a figure for what is left, so how long it lasts is not known."); }
     if pools.iter().any(|(_, o)| o.left.is_some() && o.rate.is_none() && !o.flag) { why.push_str(" Speed not read: the usage record holds no speed for that pool."); }
     if pools.iter().any(|(_, o)| o.flag) { why.push_str(" A free limit is only open or shut, so it has no speed."); }
@@ -344,7 +345,7 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     let change = |r: &Value| { let s = sopt(r, "seat").unwrap_or(""); form_link(door.filter(|_| !s.is_empty()), "cap", s, "Change") };
     let (page, nav) = crate::pages_b2::row_window(&awake, query, "page", "/capacity", SEATS_A_PAGE);
     let rows: String = page.iter().map(|r| {
-        let state = match sopt(r, "state").filter(|s| !s.is_empty()) { Some(s) => esc(s), None => folded("not read", &format!("<p class=\"sub\">{}</p>", esc(sopt(r, "state_why").unwrap_or("no reason was given")))) };
+        let state = match sopt(r, "state").filter(|s| !s.is_empty()) { Some(s) => esc(fleetd_seats::state::shown(s)), None => folded("not read", &format!("<p class=\"sub\">{}</p>", esc(sopt(r, "state_why").unwrap_or("no reason was given")))) };
         let source = sopt(r, "cap_source").filter(|s| !s.is_empty()).map_or_else(String::new, |s| format!("<p class=\"sub\">{}</p>", esc(s)));
         let limit = match r.get("cap").and_then(Value::as_u64) {
             Some(n) => folded(&n.to_string(), &source),
@@ -362,7 +363,7 @@ fn seats_tab(data: &PageData, door: Option<&str>, query: &Map<String, Value>) ->
     };
     let sleeping = if quiet.is_empty() { String::new() } else {
         let names: Vec<String> = quiet.iter().map(|r| format!("{} {}", esc(sopt(r, "seat").unwrap_or("")), change(r))).collect();
-        folded(&format!("{} asleep: they take no lanes until they are woken", quiet.len()), &format!("<p>{}</p>", names.join(", ")))
+        folded(&format!("{} at rest or down: they take no lanes until they are woken", quiet.len()), &format!("<p>{}</p>", names.join(", ")))
     };
     let gone = if left_out == 0 { String::new() } else { format!(r#"<p class="sub">{left_out} archived or gone, not shown.</p>"#) };
     // The board leaves out an agent that has slept with no place in it; the Agents page counts that one too.

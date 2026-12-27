@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Origin {
     pub at: f64,
     pub commit: String,
@@ -788,6 +788,88 @@ fn date_catalog(
     semantic_origins(read, path, &mut candidates, arrived)
 }
 
+/// What a walk dated, kept on disk for the next process. A new release is installed many times a day, and the walk
+/// that dates its catalog rows (two blames of the catalogs and the history under them) finds again what the last one
+/// found. `code` is this file's own digest: a changed reader never takes an older one's answers.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Kept {
+    code: String,
+    trunk: String,
+    revisions: usize,
+    release: String,
+    rows: Vec<(String, String, Option<Origin>)>,
+}
+
+const KEPT_MAX: u64 = 1 << 20;
+
+fn code_digest() -> String {
+    fleetd_infra::crypto::sha256_hex(include_str!("switch_arrivals.rs").as_bytes())
+}
+
+/// Keep what `release` was dated as. A registered branch's date is read from a source line, so it is not kept. A file
+/// that cannot be written costs the next process the walk and nothing else.
+pub fn keep(file: &Path, release: &str, trunk: &str, limits: CatalogLimits, dates: &Landed) {
+    let rows = dates.iter().filter(|((product, _), _)| product != "branch").map(|((p, k), o)| (p.clone(), k.clone(), o.clone())).collect();
+    let kept = Kept { code: code_digest(), trunk: trunk.into(), revisions: limits.revisions, release: release.into(), rows };
+    let (Some(folder), Ok(bytes)) = (file.parent(), serde_json::to_vec(&kept)) else { return };
+    if fleetd_infra::fs::create_private_dirs(folder).is_ok() {
+        let _ = fleetd_infra::fs::replace_unsynced(file, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
+    }
+}
+
+/// The kept dates that still hold at `release`: same reader, trunk and window, the kept release behind this one, and
+/// the row's default the same in every catalog the first parents went through since. A default that changed and changed
+/// back is a new date, so comparing the two ends would not do. Anything unread carries nothing.
+pub fn carried(file: &Path, repo: &Path, release: &str, trunk: &str, limits: CatalogLimits, timeout: Duration) -> Landed {
+    let held = || -> Option<Landed> {
+        let (bytes, false) = fleetd_infra::fs::read_no_follow(file, KEPT_MAX, false).ok()? else { return None };
+        let kept: Kept = serde_json::from_slice(&bytes).ok()?;
+        if kept.code != code_digest() || kept.trunk != trunk || kept.revisions != limits.revisions || !git::is_oid(&kept.release) || !git::is_oid(release) {
+            return None;
+        }
+        let mut dates: Landed = kept.rows.into_iter().map(|(p, k, o)| ((p, k), o)).collect();
+        if kept.release == release {
+            return Some(dates);
+        }
+        let read = Read { repo, until: Instant::now().checked_add(timeout)?, limits };
+        read.git(&["merge-base", "--is-ancestor", &kept.release, release]).ok()?;
+        let range = format!("{}..{release}", kept.release);
+        let changes = read
+            .git(&["log", "--first-parent", "--diff-merges=first-parent", "--format=", "--raw", "--no-abbrev", "--no-renames", &range, "--", FLEET, FAB])
+            .ok()?;
+        for (product, path) in [("fleet", FLEET), ("fab", FAB)] {
+            // `:mode mode old new status<TAB>path`: every catalog on the way, both ends of each step.
+            let mut blobs = std::collections::BTreeSet::new();
+            for line in changes.lines().filter_map(|l| l.split_once('\t')).filter(|(_, p)| *p == path).map(|(meta, _)| meta) {
+                blobs.extend(line.split_whitespace().skip(2).take(2));
+            }
+            if blobs.is_empty() {
+                continue;
+            }
+            if blobs.len() > limits.revisions {
+                return None;
+            }
+            let at_release = read.git(&["rev-parse", &format!("{release}:{path}")]).ok()?;
+            blobs.insert(at_release.trim());
+            let mut defaults: Option<BTreeMap<String, Option<serde_json::Value>>> = None;
+            for oid in blobs {
+                let text = read.git(&["cat-file", "blob", oid]).ok()?;
+                let catalog: Catalog = serde_json::from_str(&text).ok()?;
+                let here = dates.keys().filter(|(p, _)| p == product).map(|(_, key)| (key.clone(), catalog.keys.get(key).and_then(|row| row.default.clone())));
+                let here: BTreeMap<_, _> = here.collect();
+                match &mut defaults {
+                    None => defaults = Some(here),
+                    Some(first) => first.retain(|key, value| here.get(key) == Some(value)),
+                }
+            }
+            let same = defaults.unwrap_or_default();
+            dates.retain(|(p, key), _| p != product || same.contains_key(key));
+        }
+        Some(dates)
+    };
+    held().unwrap_or_default()
+}
+
 /// Date each (product, key) at a full release OID, or the worktree when absent.
 /// Missing, dirty or unreachable defaults stay None. One deadline covers all Git reads.
 pub fn landings(
@@ -1030,6 +1112,22 @@ mod tests {
             dates[&keys[0]],
             "carry history across batches"
         );
+        // danger: false-green: a date kept from an earlier release must not answer for a default that changed since,
+        // also when it changed back; an unchanged row is carried.
+        let kept = repo.join("kept.json");
+        keep(&kept, &docs, MAIN, LIMITS, &after);
+        let again = |release: &str| carried(&kept, repo, release, MAIN, LIMITS, BOUND);
+        assert_eq!(again(&docs), after);
+        for (value, message) in [("\"default\": true", "on"), ("\"default\": false", "off again")] {
+            let now = fs::read_to_string(repo.join(FAB)).unwrap();
+            let other = if value.ends_with("true") { "\"default\": false" } else { "\"default\": true" };
+            fs::write(repo.join(FAB), now.replace(other, value)).unwrap();
+            at(ARRIVED, &["commit", "-qam", message]);
+        }
+        let tip = at(ARRIVED, &["rev-parse", "HEAD"]);
+        let held = again(&tip);
+        assert_eq!(held.get(&keys[0]), None, "changed and changed back is read again");
+        assert_eq!(held.len(), after.len() - 1, "the other rows are carried: {held:?}");
         at(ARRIVED, &["update-ref", "-d", MAIN]);
         let (dates, why) = read();
         assert!(dates.values().all(Option::is_none));

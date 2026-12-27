@@ -79,6 +79,26 @@ pub(super) fn rehome_line(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     }
 }
 
+/// The fleet home for a new seat whose add names no home; Err: its own folder instead, with the reason where the signed-in
+/// fleet home is not open to it. Only a native Claude seat of this host without an endpoint spends a home's login. A project
+/// with an account of its own, or one `autoswitch.account_copy_never` names, never lands there by default, and neither does
+/// anybody while the fleet home is on an account that does not pay for the seat's project.
+pub(super) fn shared_home(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Result<PathBuf, Option<String>> {
+    use crate::accountpage::{never_names, Closed, NEVER_KEY};
+    let text = |key: &str| record.get(key).and_then(Value::as_str);
+    let settings = super::settings::start_settings_map(&duty.global_dir).map_err(|why| Some(format!("the settings did not read ({why})")))?;
+    if text("harness") != Some(crate::recipe::CLAUDE_NATIVE) || record.contains_key("endpoint")
+        || text("family") != settings.get("seats.native_family").and_then(Value::as_str)
+        || crate::healthtick::remote_node_map(record).is_some() { return Err(None); }
+    let home = crate::rehome::fleet_home(settings.get("accounts.fleet_home_path"), &duty.global_dir).filter(|h| h.is_dir()).ok_or(None)?;
+    let account = crate::rehome::account_of(&home).ok_or(None)?;
+    let closed = Closed::of(|key| settings.get(key).cloned()).map_err(|why| Some(why.trim_end_matches("; nothing copied").to_owned()))?;
+    if let Some(word) = never_names(seat, text("project"), &crate::rehome::words(settings.get(NEVER_KEY))) { return Err(Some(format!("{NEVER_KEY} names {word}"))); }
+    if let Some(why) = pool_law(duty, record) { return Err(Some(why)); }
+    if closed.not_payer(text("project"), Some(&account)).is_some() { return Err(Some("the account it is on now does not pay for this project".to_owned())); }
+    Ok(home)
+}
+
 pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     const USAGE: &str = REHOME_USAGE;
     // `--config-home` TAKES A VALUE, so this verb parses its own words: `parse` collects flag NAMES only, and would

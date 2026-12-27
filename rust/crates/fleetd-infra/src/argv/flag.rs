@@ -95,12 +95,11 @@ pub fn guard_tail<S: AsRef<str>>(prog: &str, args: &[S], flags: &[&str], valued:
     want_help.then(|| (0, if usage.is_empty() { prog.to_owned() } else { usage.to_owned() }))
 }
 
-/// argv.LONG: `--name`.
-fn long_flag(name: &str) -> bool {
-    name.strip_prefix("--").is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+fn flag_shaped(name: &str) -> bool {
+    name.strip_prefix('-').map(|n| n.strip_prefix('-').unwrap_or(n)).is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
 }
 
-/// argv.unknown_flag then unknown_flag_refusal: the refusal of the first long flag before a bare `--` that `prog` does not
+/// argv.unknown_flag then unknown_flag_refusal: the refusal of the first flag before a bare `--` that `prog` does not
 /// read, or None. `text_at`: the positional the verb's text starts at, past which a flag-shaped word is text unless it
 /// nearly spells a real flag.
 pub fn unknown_flag(prog: &str, args: &[String], switches: &[&str], valued: &[&str], text_at: Option<usize>, rest: &[&str]) -> Option<String> {
@@ -120,7 +119,7 @@ pub fn unknown_flag(prog: &str, args: &[String], switches: &[&str], valued: &[&s
             continue;
         }
         let name = word.split('=').next().unwrap_or(word);
-        if !known.contains(&word) && long_flag(name) {
+        if !known.contains(&word) && flag_shaped(name) {
             let near = close_match(name, &known, cutoff);
             if known.contains(&name) {
                 found = Some((word, Some(name.to_string())));

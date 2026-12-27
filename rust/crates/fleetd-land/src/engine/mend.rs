@@ -20,12 +20,13 @@
 
 use super::{Board, Engine, Named, BUILD_WORD};
 use crate::joined::Builds;
-use crate::kinds::{Answer, Check, Fault, Landed, Oid, Place, Proof};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Entered, Fault, Landed, Oid, Place, Proof};
 use crate::log::Event;
 use crate::said::{faults, likeliest, names, names_a_file_of, without_warnings};
-use crate::seams::{Ask, For};
-use crate::take_out::Made;
+use crate::seams::{Ask, Cure, Enter, For, Since};
+use crate::take_out::{may_be_the_cure, Made, ASKS_AT_THE_PUSH};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Main that does not build and has nobody to blame is searched again after this long, or at once on a new head.
 const AGAIN_MS: u64 = 300_000;
@@ -41,14 +42,16 @@ struct Search<'a> {
     suspects: Vec<&'a Landed>,
     /// Every answer that main does not build: the first, and one of another box.
     red: Vec<Proof>,
+    /// Green answers on the actual removal tree (on one-machine estates, two distinct non-empty green jobs are required).
+    green: Vec<Proof>,
     /// This head with its first `n` suspects and without the others.
     with_first: BTreeMap<usize, Proof>,
 }
 
 /// What the trials without one change each came to.
 enum Tried {
-    /// This head builds without it, and does not with nothing that came later.
-    Guilty(usize),
+    /// This head builds without it, and does not with nothing that came later (with its removal tree, proof, and whether non-empty `not_on` was used).
+    Guilty(usize, Box<(Place, Proof)>, bool),
     /// It builds only without several of them: each of these breaks it by itself.
     Several(Vec<usize>),
     /// It builds without one of them, and it also did before a later one came.
@@ -85,6 +88,8 @@ impl Engine<'_> {
         let mut builds = Builds::default();
         let mut rests: Option<(Oid, u64)> = None;
         let mut silent = 0u32;
+        // How often in a row main moved under a take-out before its push, and the head seen broken the last time.
+        let mut moved: (u8, Option<Oid>) = (0, None);
         while !(self.over)() {
             // Others push past the door, and the round behind main, which looks too, can take half an hour.
             (self.follow)()?;
@@ -103,8 +108,12 @@ impl Engine<'_> {
             }
             let said = self.build(&builds, &head, &parts)?;
             let rest = match said.answer {
-                Answer::Passed => None,
-                Answer::Failed => match self.mend(board, &mut builds, &said, &parts) {
+                Answer::Passed => {
+                    moved = (0, None);
+                    board.hunts_nudge.store(true, std::sync::atomic::Ordering::SeqCst);
+                    None
+                }
+                Answer::Failed => match self.mend(board, &mut builds, &said, &parts, &mut moved) {
                     Ok(true) => None,
                     Ok(false) => Some(AGAIN_MS),
                     // An answer is missing, and main still stops everybody: soon again, later each time.
@@ -145,7 +154,7 @@ impl Engine<'_> {
     }
 
     /// True: what broke main went out, or main builds after all.
-    fn mend(&self, board: &Board, builds: &mut Builds, said: &Proof, parts: &BTreeSet<String>) -> Result<bool, Fault> {
+    fn mend(&self, board: &Board, builds: &mut Builds, said: &Proof, parts: &BTreeSet<String>, moved: &mut (u8, Option<Oid>)) -> Result<bool, Fault> {
         let head = &said.place;
         builds.follow(self.log)?;
         if builds.cured_since(&head.commit, parts) {
@@ -156,7 +165,7 @@ impl Engine<'_> {
         if let Some(note) = builds.note(self.time.now_ms(), Default::default()) {
             (self.say)(&note);
         }
-        let mut search = Search { engine: self, head, parts, suspects: builds.suspects(&head.commit, parts), red: vec![said.clone()], with_first: BTreeMap::new() };
+        let mut search = Search { engine: self, head, parts, suspects: builds.suspects(&head.commit, parts), red: vec![said.clone()], green: Vec::new(), with_first: BTreeMap::new() };
         let guilty = match search.guilty() {
             Ok(guilty) => guilty,
             Err(Stop::Changed) => {
@@ -176,26 +185,91 @@ impl Engine<'_> {
         let why = format!("main does not build with it: {} {}", said.runner, said.job);
         let names: Vec<&str> = guilty.iter().map(|l| l.change.0.as_str()).collect();
         let boxes: BTreeSet<&str> = search.red.iter().filter_map(|p| crate::take_out::box_of(&p.runner)).collect();
-        let only_named = if boxes.len() < 2 {
-            Some(format!("only one known box says so {boxes:?}"))
+        let one_place = self.types.one_place();
+        let distinct_jobs = |ps: &[Proof]| ps.iter().filter(|p| !p.job.is_empty()).map(|p| p.job.as_str()).collect::<BTreeSet<_>>().len();
+        let red_confirmed = if one_place { distinct_jobs(&search.red) >= 2 } else { boxes.len() >= 2 };
+        let green_confirmed = !one_place
+            || (!search.green.is_empty()
+                && search.green.iter().all(|p| p.answer == Answer::Passed && p.place.tree == search.green[0].place.tree)
+                && distinct_jobs(&search.green) >= 2);
+        let confirmed = red_confirmed && green_confirmed;
+        let only_named = if !red_confirmed {
+            Some(if one_place { "only one job says so".to_owned() } else { format!("only one known box says so {boxes:?}") })
+        } else if !green_confirmed {
+            Some("only one green job says so".to_owned())
         } else {
             let word = || guilty.iter().find_map(|l| Some(format!("{} {}, and that needs somebody's word", l.change.0, l.touched.needs_a_word()?)));
             word().or_else(|| guilty.iter().find_map(|l| Some(format!("{} {}", l.change.0, self.conf.out.by_row(l)?))))
         };
         if let Some(not) = only_named {
-            if let Some((l, kept)) = guilty.iter().find_map(|l| Some((l, self.conf.out.by_row(l)?))).filter(|_| boxes.len() >= 2) {
+            if let Some((l, kept)) = guilty.iter().find_map(|l| Some((l, self.conf.out.by_row(l)?))).filter(|_| confirmed) {
                 self.kept_by_row(&l.change, &format!("{why}. It {kept}. Next: enter its cure, or fleet land undo {} WHY", l.change.0))?;
             }
             (self.say)(&format!("!!!! {} BROKE MAIN AND STAYS, ONLY NAMED: {not}. {why}", names.join(" and ")));
             return Ok(false);
         }
+        // What main takes after the head that was last seen broken may be the cure, and nothing is pushed over it unasked.
+        let words = self.types.words(said).map(|said| without_warnings(&said)).unwrap_or_default();
+        let red_on = search.red.last().map_or(&head.commit, |p| &p.place.commit);
+        let held = SinceBroken { enter: self.enter, red_on, words, guilty: &guilty, stopped: AtomicBool::new(false) };
+        let enter: &dyn Enter = if moved.0 < ASKS_AT_THE_PUSH {
+            &held
+        } else if moved.1.as_ref() == Some(red_on) {
+            // No newer head was asked since the last stop: what stopped it is still unasked, and nothing goes over it.
+            (self.say)(&format!("main does not build at {red_on} and nobody goes out yet: {ASKS_AT_THE_PUSH} times its push stopped, and no newer head was asked"));
+            // The next try is held again: what stopped it may never reach main, and then only the door can say so.
+            *moved = (0, None);
+            return Ok(false);
+        } else {
+            (self.say)(&format!("main moved {ASKS_AT_THE_PUSH} times under this take-out, which goes now without another look"));
+            self.enter
+        };
         // The newest first: what stands on another goes before it.
         for l in guilty.iter().rev() {
             (self.say)(&format!("{} goes out: {why}", l.change.0));
             // Not named in the record: a cure on main frees it without this change going out.
-            self.named(&board.going, &l.change, &Named::own(BUILD_WORD), &why)?;
+            let went = self.named(enter, &board.going, &l.change, &Named::own(BUILD_WORD), &why, false);
+            if held.stopped.load(Ordering::SeqCst) {
+                *moved = (moved.0.saturating_add(1), Some(red_on.clone()));
+                (self.say)(&format!("what may cure it has landed since it was seen broken at {red_on}: nothing is pushed, and it is asked again"));
+                return Ok(true);
+            }
+            went?;
         }
+        *moved = (0, None);
         Ok(true)
+    }
+}
+
+/// The way out of a change that broke main, as the engine itself takes it: stopped at its push by what a take-out for a test is
+/// stopped by ([may_be_the_cure]), the red's own files being those the compiler names. Not by any landing: main moves faster
+/// than a search, and it would never be mended. A person's word does not come this way.
+struct SinceBroken<'a> {
+    enter: &'a dyn Enter,
+    red_on: &'a Oid,
+    words: String,
+    guilty: &'a [&'a Landed],
+    stopped: AtomicBool,
+}
+
+impl Enter for SinceBroken<'_> {
+    fn enter(&self, change: &Change) -> Result<Entered, Fault> {
+        self.enter.enter(change)
+    }
+    fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault> {
+        self.enter.undo(change, because)
+    }
+    fn undo_at_read_first(&self, change: &ChangeId, commit: &Oid, because: &Because, read_first: bool) -> Result<Option<Entered>, Fault> {
+        let stops = |_: &Oid, since: &[Since]| {
+            let own = |paths: &BTreeSet<String>| names_a_file_of(&self.words, paths);
+            let found = self.guilty.iter().any(|of| may_be_the_cure(since, &own, of).is_some());
+            self.stopped.fetch_or(found, Ordering::SeqCst);
+            found
+        };
+        self.enter.undo_unless(change, commit, because, read_first, &Cure { red_on: self.red_on, stops: &stops })
+    }
+    fn reenter(&self, change: &ChangeId, commit: &Oid) -> Result<Option<Entered>, Fault> {
+        self.enter.reenter(change, commit)
     }
 }
 
@@ -211,10 +285,21 @@ impl<'a> Search<'a> {
             for (group, all) in [(touch, true), (rest, false)] {
                 let few = self.likeliest(&words, group, all);
                 match self.each_out(&few)? {
-                    Tried::Guilty(n) if self.now_as_well(&[n], Basis::Single)? => return Ok(vec![self.suspects[n]]),
-                    Tried::Several(all) if self.now_as_well(&all, Basis::Several)? => return Ok(all.into_iter().map(|n| self.suspects[n]).collect()),
+                    Tried::Guilty(n, cured, used_not_on) => {
+                        let (without, first) = *cured;
+                        if self.now_as_well(&[n], Basis::Single, Some((without, first, used_not_on)))? {
+                            return Ok(vec![self.suspects[n]]);
+                        }
+                        break;
+                    }
+                    Tried::Several(all) => {
+                        if self.now_as_well(&all, Basis::Several, None)? {
+                            return Ok(all.into_iter().map(|n| self.suspects[n]).collect());
+                        }
+                        break;
+                    }
                     Tried::Nobody => {}
-                    Tried::Guilty(_) | Tried::Several(_) | Tried::WithALater => break,
+                    Tried::WithALater => break,
                 }
             }
         }
@@ -224,7 +309,7 @@ impl<'a> Search<'a> {
             let Some(n) = self.first_break(&out)? else { break };
             out.push(n);
             out.sort_unstable();
-            if self.now_as_well(&out, Basis::Prefix)? {
+            if self.now_as_well(&out, Basis::Prefix, None)? {
                 break;
             }
         }
@@ -273,11 +358,14 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        let used_not_on = self.red.len() == 1 && crate::take_out::box_of(&self.red[0].runner).is_some();
         let mut proofs = self.round(&places)?.into_iter();
-        let mut cures = Vec::new();
-        for ((n, without, _), proof) in made.into_iter().zip(proofs.by_ref()) {
+        let mut cures: Vec<(usize, Place, Proof)> = Vec::new();
+        for ((n, without, place), proof) in made.into_iter().zip(proofs.by_ref()) {
             if without {
-                cures.extend((proof.answer == Answer::Passed).then_some(n));
+                if proof.answer == Answer::Passed {
+                    cures.push((n, place, proof));
+                }
             } else {
                 self.with_first.insert(n + 1, proof);
             }
@@ -293,10 +381,11 @@ impl<'a> Search<'a> {
                 return Ok(Tried::Several(several));
             }
         }
-        let itself = |n: &usize| self.with_first.get(&(n + 1)).is_none_or(|p| p.answer == Answer::Failed);
-        Ok(match cures.iter().copied().filter(itself).max() {
-            Some(n) => Tried::Guilty(n),
-            None if cures.is_empty() => Tried::Nobody,
+        let any_cure = !cures.is_empty();
+        let itself = |(n, _, _): &(usize, Place, Proof)| self.with_first.get(&(n + 1)).is_none_or(|p| p.answer == Answer::Failed);
+        Ok(match cures.into_iter().filter(itself).max_by_key(|(n, _, _)| *n) {
+            Some((n, place, proof)) => Tried::Guilty(n, Box::new((place, proof)), used_not_on),
+            None if !any_cure => Tried::Nobody,
             None => Tried::WithALater,
         })
     }
@@ -352,7 +441,7 @@ impl<'a> Search<'a> {
     }
 
     /// Confirm the proposed removal against the newest head. Ask all the comparisons in the same round.
-    fn now_as_well(&mut self, indices: &[usize], basis: Basis) -> Result<bool, Stop> {
+    fn now_as_well(&mut self, indices: &[usize], basis: Basis, single_green: Option<(Place, Proof, bool)>) -> Result<bool, Stop> {
         let out: Vec<&Landed> = indices.iter().rev().map(|&n| self.suspects[n]).collect();
         let parts: BTreeSet<&String> = out.iter().flat_map(|l| &l.touched.parts).collect();
         let (newest, news) = self.since(&self.head.commit)?;
@@ -361,7 +450,10 @@ impl<'a> Search<'a> {
         }
         let changed = news.iter().any(|l| l.touched.parts.iter().any(|p| parts.contains(p)));
         if matches!(basis, Basis::Single) && !changed {
-            return Ok(true);
+            return match single_green {
+                Some((removal, first, used_not_on)) => self.confirm_green(&removal, first, used_not_on),
+                None => Ok(true),
+            };
         }
         let mut places = vec![newest];
         match self.engine.trees.without(&places[0], &out)? {
@@ -400,7 +492,39 @@ impl<'a> Search<'a> {
         }
         let (transitions, _) = proofs[prefixes..].as_chunks::<2>();
         let cured = retained == 1 || proofs[1].answer == Answer::Passed;
-        Ok(cured && transitions.iter().all(|[before, after]| before.answer == Answer::Passed && after.answer == Answer::Failed))
+        let ok = cured && transitions.iter().all(|[before, after]| before.answer == Answer::Passed && after.answer == Answer::Failed);
+        if !ok {
+            self.green.clear();
+            return Ok(false);
+        }
+        if retained > 1 {
+            self.confirm_green(&places[1], proofs[1].clone(), false)
+        } else {
+            self.green.clear();
+            Ok(true)
+        }
+    }
+
+    /// On a single registered machine, ask a second fresh green check on the actual removal tree (toggling `not_on` so
+    /// `ByFab` never replays the first job's idempotency key) so `mend` requires two distinct named green jobs.
+    fn confirm_green(&mut self, removal: &Place, first: Proof, used_not_on: bool) -> Result<bool, Stop> {
+        self.green.clear();
+        if !self.engine.types.one_place() {
+            self.green.push(first);
+            return Ok(true);
+        }
+        let not_on = if used_not_on {
+            BTreeSet::new()
+        } else {
+            let who = crate::take_out::box_of(&first.runner).unwrap_or("again");
+            BTreeSet::from([who.to_owned()])
+        };
+        let second = self.ask(std::slice::from_ref(removal), &not_on)?.remove(0);
+        if second.answer != Answer::Passed {
+            return Ok(false);
+        }
+        self.green = vec![first, second];
+        Ok(true)
     }
 
     /// Main as it stands, and what landed on it after this commit.

@@ -38,10 +38,16 @@ const START_SHARE: f64 = 0.5;
 /// What one home's move needs before the flip's pass would be cut short: no home is begun with less left.
 const PASS_RESERVE: Duration = Duration::from_secs(60);
 
-/// Refreshes `record`'s home at `path`. A seat on another node has its home there, and is not read here.
+/// Why fleet leaves `seat`'s home at `path` unread, or None when it is judged as any other.
+fn unread(seat: &str, record: &Map<String, Value>, path: &Path) -> Option<&'static str> {
+    if super::observations::is_remote_node(record) { return Some("its home is on another node"); }
+    let own_tree = path.file_name().is_some_and(|n| n == seat) && path.parent().and_then(Path::file_name).is_some_and(|n| n == "seats");
+    (record.contains_key(super::expertwake::MARK) && !own_tree).then_some("an expert in a folder that is not its own tree")
+}
+
+/// Refreshes `record`'s home at `path`, unless [`unread`] leaves it.
 fn ask(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path, when: When, dry: bool, until: Option<Instant>) -> Option<Said> {
-    // An expert's folder is where its conversation is kept, often a checkout others use: never moved under it.
-    if super::observations::is_remote_node(record) || record.contains_key(super::expertwake::MARK) { return None; }
+    if unread(seat, record, path).is_some() { return None; }
     let settings = match read_settings_map(&duty.global_dir) {
         Ok(settings) => settings,
         Err(why) => {
@@ -265,7 +271,8 @@ pub(super) fn seat_refresh(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
 
 /// A release went live: the clean home of every seat that runs moves to main; a seat whose home holds work is told once
 /// per stretch of staleness, and moves it itself. A seat in the middle of a turn, or whose home a process holds, is looked
-/// at again by the seat waker ([`SeatsDuty::desks_again`]) until it was judged once on this release. Called by the release
+/// at again by the seat waker ([`SeatsDuty::desks_again`]) until it was judged once on this release. A seat only a process
+/// with no name of fleet's holds is left out, and its next start looks at its home itself. Called by the release
 /// follow's seat-config pass, with the time that pass has left.
 pub fn converge_desks(global_dir: &Path, state_root: &Path, release: &str, left: Duration, tell: &fleetd_bones::bnw::Tell) -> String {
     let (duty, end) = (SeatsDuty::new(global_dir, state_root, None), Instant::now() + left);
@@ -308,12 +315,6 @@ fn settle(global_dir: &Path, release: &str, seat: &str, next: Option<f64>) {
     });
 }
 
-/// Whether the census names a process of the seat's. These passes go over every registered seat, and most do not run: a
-/// seat only a process with no name of fleet's holds is left out, and its next start looks at its home itself.
-fn runs(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, census: &crate::census::Census) -> bool {
-    crate::wake::relaunch::process_named(seat, record, census, &duty.proc_root) == Some(crate::wake::relaunch::ProcessGone::Live)
-}
-
 /// Whether the seat's turn is over, for its home alone: by its own hooks, or as its state reads it. Its helpers and
 /// background shells do not keep a turn open here: what of them works in the home is seen by crate::desk's process
 /// check. Left open: a helper between two commands on a clean home may find newer files at its next command. No
@@ -335,8 +336,24 @@ use fleetd_infra::time::now_epoch as epoch;
 pub(super) fn converge_desks_on(duty: &SeatsDuty, release: &str, end: Instant, tell: &fleetd_bones::bnw::Tell) -> String {
     let records = match duty.records_shared() { Ok(r) => r, Err(why) => return format!("not looked at ({why})") };
     let census = duty.walk_census();
-    let running: Vec<_> = records.into_iter().filter(|(_, r)| r.get("worktree").and_then(Value::as_str).is_some_and(|w| !w.is_empty()))
-        .filter(|(seat, r)| runs(duty, seat, r, &census)).collect();
+    // Every seat that runs, or may, and is not judged is named with its reason in the pass's line.
+    let (mut running, mut left) = (Vec::new(), Vec::new());
+    if !census.complete() { left.push("every seat (the process census is incomplete)".to_owned()); }
+    for (seat, record) in records.into_iter().filter(|_| census.complete()) {
+        let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty());
+        let why = match crate::wake::relaunch::process_named(&seat, &record, &census, &duty.proc_root) {
+            Some(crate::wake::relaunch::ProcessGone::Live) => match home {
+                Some(home) => unread(&seat, &record, Path::new(home)),
+                None => Some("its record names no home"),
+            },
+            Some(crate::wake::relaunch::ProcessGone::Unknown) if home.is_some() => Some("whether it runs is UNKNOWN"),
+            _ => continue,
+        };
+        match why {
+            Some(why) => left.push(format!("{seat} ({why})")),
+            None => running.push((seat, record)),
+        }
+    }
     // Written before the first look, and due when this pass is over: one that is cut short leaves the rest to the waker, and
     // the two never look at one home at the same time.
     let over = epoch() + end.saturating_duration_since(Instant::now()).as_secs_f64();
@@ -369,7 +386,8 @@ pub(super) fn converge_desks_on(duty: &SeatsDuty, release: &str, end: Instant, t
     });
     if !kept { said.push("the seats to look at again were not written down".to_owned()); }
     let said = if said.is_empty() { String::new() } else { format!(" ({})", said.join("; ")) };
-    format!("{moved} moved to main, {current} current, {busy} mid-turn, {held} held by a process, {late} out of time{said}")
+    let left = if left.is_empty() { String::new() } else { format!("; not judged: {}", left.join(", ")) };
+    format!("{moved} moved to main, {current} current, {busy} mid-turn, {held} held by a process, {late} out of time{said}{left}")
 }
 
 impl SeatsDuty {
@@ -390,7 +408,7 @@ impl SeatsDuty {
         let gone_held = gone_cache().lock().unwrap_or_else(|e| e.into_inner());
         let mut due: Vec<_> = records.iter().filter_map(|(seat, record)| {
             let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty())?;
-            if super::observations::is_remote_node(record) || record.contains_key(super::expertwake::MARK) { return None; }
+            if unread(seat, record, Path::new(home)).is_some() { return None; }
             let last = judged_at(&looked, seat).unwrap_or(0.0);
             if now - last < every as f64 { return None; }
             let pid_live = record

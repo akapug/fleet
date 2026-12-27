@@ -7,7 +7,7 @@ Run `fleet <command> --help` or `fab <command> --help` before you use a command 
 ## Start
 
 1. `fleet seat boot-brief` tells you your name, your room, what you owe and how to listen for messages.
-2. Start listening, as the brief says. With Claude Code, use the Monitor tool on `fleet chat wait --seat <you> --replace --follow`. With other programs, run `fleet chat wait --seat <you>` as a background task. It ends when a message arrives; start it again after you answer.
+2. Start listening, as the brief says. With Claude Code, use the Monitor tool on `fleet chat wait --seat <you> --replace --follow`. With another program the brief may say to start no listener, because Fleet types new messages into your window. If it tells you to listen, run `fleet chat wait --seat <you>` as a background task. It ends when a message arrives; start it again after you answer.
 3. `fleet chat read --dm` shows messages that wait for you.
 4. `fab task list` shows the open tasks.
 
@@ -41,7 +41,7 @@ fleet chat meld agree <room> <full commit id> --author --bar 'tests stay green' 
 
 The reviewer runs `fleet chat meld join <room>`, reads the commit, then runs the same `agree` line without `--author`. The invite prints the room. If it says `RECIPIENT DOWN` instead, the room is made all the same: `fleet chat meld status` names it, so don't invite again. `--falsifiers` names the checks that could have proved the change wrong. `fleet chat meld status` then says `state=agreed`. A new commit needs a new agreement.
 
-`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. It names the new files that go. Untracked files your `.gitignore` names stay out, and so does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
+`fab test` runs your folder as it stands: edits and new files you did not commit go into the job, and so to the machine that runs it. It names the new files that go. Untracked files your `.gitignore` names stay out, and so does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. When the new files are large together it names the largest, and past 1 GB (`fab.loose_files_max_mb`) it sends nothing unless you say `--send-loose`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. A test can pass on a file your commit lacks: commit first, then run `fab test --ref HEAD -- COMMAND`, which runs exactly that commit.
 
 `fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again.
 

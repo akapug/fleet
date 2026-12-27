@@ -47,13 +47,18 @@ fn until_window(raw: &Map<String, Value>, now: f64) -> (f64, f64) {
     (valid_from, valid_until)
 }
 
-/// Merge keyed words keys (`"keyed": true` in the shipped catalog) over their shipped defaults in place, as `fleet
-/// settings get` answers them: an override of one CLI's word never takes the others off the list.
 fn merge_keyed_words(map: &mut Map<String, Value>) {
     let words = |v: &Value| v.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>();
+    let defaults = shipped_defaults();
+    for (key, over) in map.iter_mut() {
+        let Some(base) = defaults.get(key).and_then(words) else { continue };
+        if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, over) {
+            *over = merged.into();
+        }
+    }
     let own_traits = map.get(role_traits::KEY).and_then(words).unwrap_or_default();
     for key in shipped_keyed() {
-        let Some((base, over)) = shipped_defaults().get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
+        let Some((base, over)) = defaults.get(key).and_then(words).zip(map.get(key).and_then(words)) else { continue };
         let merged = if key == role_traits::KEY {
             role_traits::merge_rows(&base, &over)
         } else {
@@ -207,7 +212,7 @@ pub(crate) fn own_setting<'a>(file: &'a Map<String, Value>, key: &str) -> Option
 }
 
 /// One setting as duty 2 reads it: the settings file's value, else the shipped catalog's default (fleetd-store's `shipped_fleet.json`, the one table the settings store and the front's fold default from), so a key this duty reads has the catalog's shipped default, never a second hand-kept one.
-pub(super) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &Path) -> Result<Value, String> {
+pub(crate) fn fleet_setting(file: &Map<String, Value>, key: &str, state_root: &Path) -> Result<Value, String> {
     let value = own_setting(file, key).or_else(|| shipped_defaults().get(key));
     crate::bootproof::note(key, value);
     if let Some(v) = value {

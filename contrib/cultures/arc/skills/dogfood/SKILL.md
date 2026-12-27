@@ -21,14 +21,18 @@ Where QA may run, and never on unreleased code under the fleet: `/build`, QA.
    new command, new hook, new skill, new guard, or new workflow. If no natural use
    appears, create the smallest real use that exercises the actual surface.
 2. **Watch three friction classes.**
-   - **bit**: it misbehaved on real input. Fix now and add a guard/test; a
-     live-system bite gets a scheduled probe that applies the fix itself.
+   - **bit**: it misbehaved on real input. Fix now and prove red then green by
+     Fab job number (`fab test --patch FILE`, committing a test only for money,
+     logins, secrets, lost data, refusals, reverts, releases, or a fault that
+     reached people); a live-system bite gets a scheduled probe that applies the
+     fix itself.
    - **fought**: it worked but pushed you toward a workaround. Improve the
      ergonomics or file a task with evidence, and record its friction tax
      (steps x times per day); a fix that pays back within about 2 days
      goes ahead of new features.
    - **surprised**: it revealed a premise. Capture it in the right layer.
-3. **Fold back immediately.** Bugs become fixes plus regression guards. Ergonomic
+3. **Fold back immediately.** Bugs become fixes with red/green Fab job proof
+   (and a committed test only for a danger listed in `/tdd`). Ergonomic
    issues become tasks or refinements. Durable lessons go through `/learn`.
 4. **Record the verdict.** Put a compact QA receipt where the work is being
    coordinated: task, commit note, PRD, or `fleet chat post` in the relevant room.

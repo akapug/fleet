@@ -1,12 +1,12 @@
 //! NNUTS. Nothing here invents a path list:
 //!   * the binding is the work claim and the lane binding a row already records, read through
-//!   [`fleetd_tasks::commitproof`]'s own public surface (`row_lanes`, commitproof.rs:376) and the git-config
-//!   `branch.lane/<name>.fabTask` bindings (`lane_bindings`, paused.rs) — never a title match;
+//!     [`fleetd_tasks::commitproof`]'s own public surface (`row_lanes`, commitproof.rs:376) and the git-config
+//!     `branch.lane/<name>.fabTask` bindings (`lane_bindings`, paused.rs) — never a title match;
 //!   * the release-or-export selectors are trusted main's OWN manifest rules, read through
-//!   [`fleetd_release::export::ExportManifest::parse`] and [`decide_manifest`] (export/mod.rs:384), whose
-//!   "most specific rule wins, exclude wins ties" is the same decision the export itself makes;
+//!     [`fleetd_release::export::ExportManifest::parse`] and [`decide_manifest`] (export/mod.rs:384), whose
+//!     "most specific rule wins, exclude wins ties" is the same decision the export itself makes;
 //!   * both sides of a rename/delete and every replacement source are read from the manifest's `replace`
-//!   rules (export/mod.rs:59), so a work row's edit to a replacement's SOURCE is refused as the source it edits.
+//!     rules (export/mod.rs:59), so a work row's edit to a replacement's SOURCE is refused as the source it edits.
 //!
 //! Fail closed where the codex binds it: a RECORDED work row is measured against trusted main's manifest, and
 //! a work row whose manifest cannot be read or does not parse is refused, never cleared. A tip bound to no row,

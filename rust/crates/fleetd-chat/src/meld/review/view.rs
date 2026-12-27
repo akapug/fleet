@@ -20,7 +20,7 @@ fn team_of<'a>(readings: &'a [SeatReading], seat: &str) -> Result<Option<&'a str
 
 /// A row wins over the named meld's convener or the bare tip's recent conveners. The callback returns only
 /// owned evidence, so neither a room lookup nor an availability read can run with the dispatch book locked.
-fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &ReadRows) -> Result<(Context, String), String> {
+fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &ReadRows, holds: &Holds) -> Result<(Context, String), String> {
     let meld = if asked.starts_with("meld-") {
         Some(door::review_of(bench.store, asked).map_err(|_| "the review meld is unreadable")?.ok_or_else(||
             format!("meld {asked} names no review tip: ask with the commit itself, `--for SHA` (the full 40-hex)"))?)
@@ -59,6 +59,10 @@ fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &
     if theirs != mine {
         return Err(format!("{id} is of project {theirs}, not yours ({mine})"));
     }
+    // Nothing places this commit but its asker: only the project's own repository says it is theirs.
+    if source == "asker" && !holds(mine, &id)? {
+        return Err(format!("no repository of your project ({mine}) holds {id}, and no review row or meld names it"));
+    }
     bench.asker = author;
     let family = readings.iter().find(|r| key(&r.seat).as_ref() == Some(&bench.asker)).and_then(|r| field(r, "family"));
     let loose = bench.loose();
@@ -76,7 +80,7 @@ fn snapshot(mut bench: Bench<'_>, asked: &str, readings: &[SeatReading], read: &
     Ok((context, source))
 }
 
-pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, call: &Call<'_>, asked: &str, json: bool, read: &ReadRows) -> CliAnswer {
+pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, call: &Call<'_>, asked: &str, json: bool, (read, holds): (&ReadRows, &Holds)) -> CliAnswer {
     let (Some(caller), Some(asker), Some(project_id)) = (call.caller, call.seat(), call.caller_text("project_id")) else {
         return CliAnswer::refuse(2, "fleet chat seats: review eligibility UNKNOWN: no signed seat project".into());
     };
@@ -87,7 +91,7 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
     let Ok(readings) = duty.seat_reads() else {
         return CliAnswer::refuse(1, "fleet chat seats: review eligibility UNKNOWN: the register did not read".into());
     };
-    let (context, source) = match snapshot(bench, asked, &readings, read) {
+    let (context, source) = match snapshot(bench, asked, &readings, read, holds) {
         Ok(found) => found,
         // Nothing to judge a seat by: the reason once, never a row per seat.
         Err(why) => {
@@ -126,25 +130,32 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
     let author = context.author.as_deref().unwrap_or("UNKNOWN");
     let wide = rows.iter().filter_map(|r| r["seat"].as_str()).map(str::len).max().unwrap_or(0).max(4);
     let (mut can, mut later, mut cant, mut unknown) = (0, 0, 0, 0);
-    let mut lines = vec![String::new()];
+    // Who can take it first, then once free, then unknown; those who cannot, by reason, in a line each.
+    let mut lines = vec![(0, String::new())];
+    let mut refused: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for row in &rows {
         let seat = row["seat"].as_str().unwrap_or_default();
         let review = &row["review"];
-        let prefix = match review["state"].as_str() {
-            Some("eligible") if review["code"] == "busy" => { later += 1; "" }
-            Some("eligible") => { can += 1; "" }
-            Some("unavailable") => { cant += 1; "can't: " }
-            _ => { unknown += 1; "UNKNOWN: " }
+        let reason = review["reason"].as_str().unwrap_or_default();
+        let (rank, prefix) = match review["state"].as_str() {
+            Some("eligible") if review["code"] == "busy" => { later += 1; (2, "") }
+            Some("eligible") => { can += 1; (1, "") }
+            Some("unavailable") => { cant += 1; refused.entry(reason).or_default().push(seat); continue }
+            _ => { unknown += 1; (3, "UNKNOWN: ") }
         };
-        lines.push(format!("  {seat:<wide$}  {prefix}{}", review["reason"].as_str().unwrap_or_default()));
+        lines.push((rank, format!("  {seat:<wide$}  {prefix}{reason}")));
     }
+    lines.sort_by_key(|(rank, _)| *rank);
+    let mut lines: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
+    lines.extend(refused.iter().map(|(reason, seats)| format!("  {} can't: {reason}: {}", seats.len(), seats.join(", "))));
     lines[0] = format!("review of {asked} by {author}{source}: of {} seat(s), {can} can take it now, {later} once free (an invite queues), {cant} can't, {unknown} UNKNOWN; blocking reasons ({SETTING_BLOCKING}): {blocks}", rows.len());
     if outside > 0 { lines.push(format!("  ({outside} seat(s) outside this review's project not listed)")); }
     if can == 0 {
         let why = if unknown > 0 { format!("no seat is known to take it now ({unknown} UNKNOWN)") } else { format!("nobody {CAN_TAKE} now") };
         lines.push(format!("  {why}: a fresh-context reader (a subagent briefed with the diff alone) takes the read"));
     }
-    if let Some(next) = next {
+    // The tree names a seat, or what to do with nobody free: with one free it has nothing to add.
+    if let Some(next) = next.filter(|n| can == 0 || n["seat"].is_string()) {
         let why = next["why"].as_str().unwrap_or_default();
         let line = match (next["rung"].as_str(), next["seat"].as_str()) {
             (Some(rung), Some(seat)) => format!("{rung} -> @{seat} ({why})"),

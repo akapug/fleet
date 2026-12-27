@@ -71,7 +71,16 @@ fn fact_at(global: &Path, settings: &ConsoleSettings, now: f64, rows: &[Value]) 
             .filter(|t| !t.is_empty());
         json!({"id": id, "title": title})
     }).collect();
-    json!({"state": "ok", "count": count, "tasks": tasks, "whole": whole})
+    let report = fleetd_infra::stepins::fold(&bytes, &settings.clock_zone, &zone, now);
+    let mut doc = json!({"state": "ok", "count": count, "tasks": tasks, "whole": whole});
+    if report.last7.corrects_judged > 0 {
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("week_corrects".into(), json!(report.last7.corrects));
+            obj.insert("week_judged".into(), json!(report.last7.corrects_judged));
+            obj.insert("week_messages".into(), json!(report.last7.messages));
+        }
+    }
+    doc
 }
 
 pub(crate) fn week(store: &BackingStore, settings: &ConsoleSettings, days: f64) -> Value {
@@ -101,13 +110,30 @@ pub(crate) fn line(fact: &Value, signed_in: bool) -> String {
     let draw = |words: &str| format!("<p class=\"said-twice\">{words}</p>");
     match fact["state"].as_str() {
         Some("ok") => {}
-        Some("unknown") => return draw("Times you had to repeat yourself today: <small>not read</small>"),
+        Some("unknown") => return draw("Times today you had to tell fleet something twice: <small>not read</small>"),
         _ => return String::new(),
     }
     let count = fact["count"].as_u64().unwrap_or(0);
     let whole = fact["whole"] == true;
+    let week_clause = if signed_in {
+        let judged = fact["week_judged"].as_u64().unwrap_or(0);
+        if judged > 0 {
+            let corrects = fact["week_corrects"].as_u64().unwrap_or(0);
+            let messages = fact["week_messages"].as_u64().unwrap_or(judged);
+            let noun = if judged == 1 { "message" } else { "messages" };
+            if judged < messages {
+                format!("; in the last seven days {corrects} of your {judged} judged {noun} corrected an agent.")
+            } else {
+                format!("; in the last seven days {corrects} of your {judged} {noun} corrected an agent.")
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
     // A 0 is said only when every message of his was read.
-    if count == 0 && !whole { return draw("Times you had to repeat yourself today: <small>not all of your messages are read yet</small>"); }
+    if count == 0 && !whole { return draw(&format!("Times today you had to tell fleet something twice: <small>not all of your messages are read yet</small>{week_clause}")); }
     let tasks: String = fact["tasks"].as_array().filter(|_| signed_in).into_iter().flatten().filter_map(|t| {
         let id = t["id"].as_str()?;
         // No title the record gave (or none it still holds): the id is the task's words, as before.
@@ -115,7 +141,7 @@ pub(crate) fn line(fact: &Value, signed_in: bool) -> String {
         Some(format!("<li><a href=\"/work?q={}\">{}</a></li>", esc(id), esc(words)))
     }).collect();
     let (least, times) = (if whole { "" } else { "At least " }, if count == 1 { "time" } else { "times" });
-    let words = format!("{least}<b>{count}</b> {times} today you had to repeat yourself");
+    let words = format!("{least}<b>{count}</b> {times} today you had to tell fleet something twice{week_clause}");
     if tasks.is_empty() { return draw(&words); }
     format!("<details class=\"said-twice\"><summary>{words}</summary><ul class=\"lines\">{tasks}</ul></details>")
 }

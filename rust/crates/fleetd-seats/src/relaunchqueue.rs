@@ -1,15 +1,17 @@
-//! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record: * the
-//! queued process still runs and its pane shows Claude Code's exit dialog (its "Background work is running"
-//! question, a `seats.blocking_prompts` row, whose menu draws `seats.relaunch_now_dialog`, "Exit and stop tasks";
-//! shown when background work runs, which the seat's own waiter always is; crate::relaunchstop::exit_dialog): the
-//! dialog is confirmed on that option only when no background work of its own is live ([`live_work`]); while some
-//! is, or its reading is UNKNOWN, Esc backs the dialog out and the record becomes a [`TURN_END`] one with
-//! [`WAITS`], nothing typed, so a relaunch never ends an agent or a shell mid-flight and the seat is never left
-//! deaf at the dialog. Both keys go through the one gated key door. `--force` confirms; * every queued process has
-//! ended and the seat runs nothing: the seat is started again by the relaunch verb itself (its rest, proxy and
-//! placement refusals asked again), the same start `--now` makes; a refusal keeps the record and says why; * every
-//! queued process has ended and the seat runs another one: another hand started it, so the record is dropped; * an
-//! unread census or register: nothing is decided, the record stays.
+//! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record:
+//! * the queued process still runs and its pane shows Claude Code's exit dialog (its "Background work is running"
+//!   question, a `seats.blocking_prompts` row, whose menu draws `seats.relaunch_now_dialog`, "Exit and stop tasks";
+//!   shown when background work runs, which the seat's own waiter always is; crate::relaunchstop::exit_dialog): the
+//!   dialog is confirmed on that option only when no background work of its own is live ([`live_work`]); while some
+//!   is, or its reading is UNKNOWN, Esc backs the dialog out and the record becomes a [`TURN_END`] one with
+//!   [`WAITS`], nothing typed, so a relaunch never ends an agent or a shell mid-flight and the seat is never left
+//!   deaf at the dialog. Both keys go through the one gated key door. `--force` confirms;
+//! * every queued process has ended and the seat runs nothing: the seat is started again by the relaunch verb
+//!   itself (its rest, proxy and placement refusals asked again), the same start `--now` makes; a refusal keeps the
+//!   record and says why;
+//! * every queued process has ended and the seat runs another one: another hand started it, so the record is
+//!   dropped;
+//! * an unread census or register: nothing is decided, the record stays.
 //!
 //! A PANE TOO NARROW TO READ TAKES NO EXIT. The ask has the pane made readable first
 //! ([`crate::host::PaneHost::tail_readable`]); one that stays narrow is queued with nothing typed, [`WAITS`] saying
@@ -213,8 +215,8 @@ pub fn owed_restart(records_dir: &Path, seat: &str, intent: Option<(f64, String)
     let (since, by) = typed.or(intent)?;
     let at = crate::record::epoch_ts(since).unwrap_or_else(|| "an unread time".to_owned());
     Some(match held {
-        Some(why) => (false, format!("the restart asked by {by} at {at} did not come back: {why}")),
-        None if bound_s > 0.0 && now - since > bound_s => (false, format!("the restart asked by {by} did not come back: no process {bound_s:.0} s after {at} ({PROMISE_S})")),
+        Some(why) => (false, format!("the restart asked by {by} at {at} {}: {why}", crate::state::NOT_BACK)),
+        None if bound_s > 0.0 && now - since > bound_s => (false, format!("the restart asked by {by} {}: no process {bound_s:.0} s after {at} ({PROMISE_S})", crate::state::NOT_BACK)),
         None => (true, format!("it is restarting since {at}, asked by {by}")),
     })
 }
@@ -236,6 +238,9 @@ pub const LEAD_TOLD: &str = "lead_told";
 pub const REFUSED_AT: &str = "refused_at";
 /// Latest hook edge timestamp when a refused restart was last checked, so idle ticks at the same turn end do not spin.
 pub const REFUSED_EDGE: &str = "refused_edge";
+/// Why a restart was last refused, as `hold_refused` said it into the relaunch log: the same reason is not said again at each
+/// turn end the queue is asked at.
+pub const REFUSED_WHY: &str = "refused_why";
 /// UTC day (`epoch / 86400`) when `tell_refused` last notified the seat/lead for this queued refusal.
 pub const REFUSED_TOLD_DAY: &str = "refused_told_day";
 /// The words of a reading that cannot tell whether background work runs. It is never read as none, nor as work whose time
@@ -271,7 +276,7 @@ pub fn write(records_dir: &Path, seat: &str, doc: &Map<String, Value>) -> Result
     // A re-ask writes a new record over the old one: the promise's clock and its take-back are the seat's, not the ask's.
     let mut doc = doc.clone();
     if let Some(was) = read(records_dir, seat) {
-        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD, REFUSED_TOLD_DAY] {
+        for key in [QUIET_AT, TAKEN_BACK, QUEUED_AT, DOOR_HELD, SAID_AT, FRESH_START, DRAIN_EXPIRED, LONG_TURN_TOLD, REFUSED_WHY, REFUSED_TOLD_DAY] {
             if let Some(v) = was.get(key) { doc.entry(key).or_insert_with(|| v.clone()); }
         }
     }

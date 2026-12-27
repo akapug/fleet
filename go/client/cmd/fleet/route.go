@@ -50,6 +50,7 @@ const (
 	bindHopFile = "fabd/routewrap.py"
 	// exit126 matches the installed launcher's answer for a release it cannot run.
 	exit126 = 126
+	routeDeadlineRetry = 10 * time.Second
 )
 
 type routeDomain struct {
@@ -244,6 +245,8 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab task update":        serveTaskRead("update"),
 	"fab task report":        serveTaskRead("report"),
 	"fab task reopen":        serveTaskRead("reopen"),
+	"fab task health":       serveTaskRead("health"),
+	"fab task burn":         serveTaskRead("burn"),
 	"fab task mirror":        serveCLI("task", "mirror"),
 	"fleet seat":             serveCLI("seat"),
 	"fleet seat where":       serveCLI("seat", "where"),
@@ -327,6 +330,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet stale doctor":          serveCLI("stale", "doctor"),
 	"fleet superfan":              serveCLI("superfan"),
 	"fleet upgrades":              serveCLI("upgrades"),
+	"fleet web read":              serveWebRead,
 	"fleet upstream-watch":        serveCLI("upstream-watch"),
 	"fleet jobs":                  serveCLI("jobs"),
 	"fleet notary":                serveCLI("notary"),
@@ -399,6 +403,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet store doctor":          storeVerb("doctor"),
 	"fleet store miss":            storeVerb("miss"),
 	"fleet store whispers":        storeVerb("whispers"),
+	"fleet store share":           storeVerb("share"),
 	"fab ship":                    serveHistorical("ship"),
 	"fab slice-limits":            serveCLI("slice-limits"),
 	"fab score":                   serveCLI("score"),
@@ -496,7 +501,7 @@ var fabVerbs = map[string]bool{"fab test": true, "fab build": true, "fab run": t
 	"fab ci": true, "fab ci show": true, "fab cell status": true, "fab derive": true,
 	"fab cell": true, "fab modules": true, "fab testset": true, "fab compose": true,
 	"fab trunk": true, "fleet pr": true,
-	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab wake": true, "fab want": true,
+	"fab config": true, "fab catalog": true, "fab mirror": true, "fab src": true, "fab whoami": true, "fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true, "fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab node add": true, "fab storage-matrix": true, "fab book": true, "fab gc": true, "fab wake": true, "fab want": true,
 	"fab sleep": true, "fab down": true, "fab up": true,
 	"fab scratch small": true, "fab scratch big": true, "fab scratch durable": true, "fab scratch restore": true, "fab scratch evicted": true,
 	"fab release": true, "fab release nightly run": true, "fab work peek": true,
@@ -954,8 +959,20 @@ func runRouted(product string, args []string) {
 		fmt.Println(product + " " + productVersion)
 		return
 	}
+	if product == "fleet" && len(args) == 0 { // the word alone asks what there is: the help, exit 0
+		args = []string{"--help"}
+	}
 	if doorProbe(product, args) {
 		return
+	}
+	if product == "fab" {
+		if why := stdinProgramRefusal(args, os.Stdin); why != "" { // stdinprogram.go
+			fmt.Fprintln(os.Stderr, why)
+			os.Exit(1)
+		}
+		if hint := inputDirHint(args, os.Getenv("FAB_INPUT_DIR")); hint != "" { // inputdirhint.go
+			fmt.Fprintln(os.Stderr, hint)
+		}
 	}
 	unitIdentity() // a systemd unit's enrolled key, before any call or exec reads FLEETD_KEY_FILE (unitkey.go)
 	seatIdentity() // a seat's own key in a fresh shell, from its place; or its place recorded (seatplace.go)
@@ -1250,6 +1267,8 @@ func uninstalled(release, product string, args []string) (piece, run string) {
 // serve runs a routed verb and only returns when its handler declined this spelling (runRouted answers not-yet).
 func serve(release string, table *routeTable, product, verb string, domain routeDomain, args []string) {
 	rest := args[len(strings.Fields(verb))-1:]
+	began := time.Now()
+	hookcount.Begin(began)
 	if product == "fab" && verb == "fab settings" && os.Getenv("FLEETD_SOCK") == "" {
 		// The native writer the compiled client runs dials FLEETD_SOCK or the home's default, so it asks the front.
 		if front, err := table.frontSocket(); err == nil {
@@ -1341,6 +1360,24 @@ func serve(release string, table *routeTable, product, verb string, domain route
 	if call.beforeReady != nil {
 		outcome.miss = fmt.Errorf("%v; retried once after the front read ready, and it failed again: %w", call.beforeReady, outcome.miss)
 	}
+	if outcome.miss != nil && deadlineMiss(outcome.miss) && idempotent(verb, domain) && !verbReadsStdin(verb, rest) &&
+		call.timeout < routeDeadlineRetry && call.beforeReady == nil {
+		ask := call
+		ask.timeout = routeDeadlineRetry
+		ask.beforeReady = nil
+		if retried := handler(rest, ask); retried.served {
+			fmt.Fprintf(os.Stderr, "fleet front: %s ran past its %s routed budget; answered after %s\n",
+				verb, call.timeout, time.Since(began).Round(10*time.Millisecond))
+			os.Exit(retried.exit)
+		} else if retried.miss == nil {
+			if product == "fab" {
+				execFabc(release, args[1:], args)
+			}
+			return
+		} else {
+			outcome.miss = fmt.Errorf("%v; asked once more with a %s deadline and still no answer", outcome.miss, routeDeadlineRetry)
+		}
+	}
 	why := "route_no_answer"
 	var preDial unretried
 	var refused frontRefusal
@@ -1371,6 +1408,10 @@ func idempotent(verb string, domain routeDomain) bool {
 	return read && !write
 }
 
+func deadlineMiss(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded)
+}
+
 // verbReadsStdin says the verb takes a body on stdin, which a retry cannot read
 // again: the first try spent it. It mirrors the front's own readers (seat.go
 // readsStdin) for the cli.run verbs, and is false for every other verb.
@@ -1391,7 +1432,7 @@ var bindHops = map[string]bool{"fab trunk": true, "fleet pr": true,
 	"fab sleep": true, "fab down": true, "fab up": true, "fab whoami": true,
 	"fab gc": true, "fab book": true, "fab wake": true, "fab want": true, "fab config": true,
 	"fab maint": true, "fab maint ask": true, "fab maint deny": true, "fab maint share": true, "fab maint sync": true,
-	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true}
+	"fab node": true, "fab node drain": true, "fab node maintain": true, "fab node return": true, "fab node status": true, "fab node remove": true, "fab node add": true}
 
 func bindHop(release, verb string, args []string) bool {
 	declaring := verb == "fab trunk" && len(args) > 1 && args[1] == "declare"

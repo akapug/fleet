@@ -606,7 +606,7 @@ impl LayerSettings {
             capacity_argv: words("stack.fab.capacity_argv")?,
             fab_off: fab_off(values),
             held_cores_max_pct: num("stack.fab.held_cores_max_pct")?,
-            held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or(true),
+            held_excludes_stated_bookings: value(values, "stack.fab.held_excludes_stated_bookings")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.fab.held_excludes_stated_bookings")),
             idle_claimed_max_pct: num("stack.fab.idle_claimed_max_pct")?,
             land_oldest_wait_max_min: num("stack.land.oldest_wait_max_min")?,
             land_p50_max_min: num("stack.land.p50_max_min")?,
@@ -617,7 +617,7 @@ impl LayerSettings {
             census_max_age_h: num("stack.work.census_max_age_h")?,
             lane_refs: words("stack.work.lane_refs")?,
             fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
-            fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or(true) && !fab_off(values),
+            fab_shell_probe: value(values, "stack.fab.shell_probe")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.fab.shell_probe")) && !fab_off(values),
             fab_shell_seen_s: num("stack.fab.shell_seen_s")?,
             needs: super::NeedsSettings::from_values(values),
         })
@@ -775,6 +775,45 @@ fn clock_words(at: f64, now: f64) -> String {
     if at - now < DAY_S { format!("{clock}Z") } else { format!("{date} {clock}Z") }
 }
 
+/// Validated mature-job CPU reading on one node: `(mature_claimed, mature_used, young_jobs, young_claimed)`.
+/// Fails closed (`None`) on any population mismatch or non-`young` telemetry fault (`busy_samples < mature_jobs`).
+fn node_mature_meter(m: &Value, jobs: u64, c: f64) -> Option<(f64, f64, u64, f64)> {
+    if m["jobs"].as_u64() != Some(jobs) || m["claimed"]["cores"].as_f64() != Some(c) {
+        return None;
+    }
+    let busy_samples = m["busy_samples"].as_u64()?;
+    if m["state"] == "LIVE" && busy_samples == jobs {
+        if m.get("young_jobs").and_then(Value::as_u64).is_some_and(|y| y > 0)
+            || m.get("mature_jobs").and_then(Value::as_u64).is_some_and(|mj| mj != jobs)
+        {
+            return None;
+        }
+        let used = m["used"]["cores"].as_f64().filter(|b| b.is_finite() && *b >= 0.0)?;
+        return Some((c, used, 0, 0.0));
+    }
+    let mature_jobs = m.get("mature_jobs")?.as_u64()?;
+    let young_jobs = m.get("young_jobs")?.as_u64().filter(|&y| y > 0)?;
+    if mature_jobs.checked_add(young_jobs) != Some(jobs) || busy_samples != mature_jobs {
+        return None;
+    }
+    let mature_claimed = m.get("mature_claimed_cores")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    let young_claimed = m.get("young_claimed_cores")?.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
+    if (mature_claimed + young_claimed - c).abs() > 1e-6 {
+        return None;
+    }
+    let mature_used = if mature_jobs == 0 {
+        if mature_claimed > 1e-6 { return None; }
+        match m.get("mature_used_cores") {
+            None | Some(Value::Null) => 0.0,
+            Some(v) => v.as_f64().filter(|b| b.is_finite() && *b == 0.0)?,
+        }
+    } else {
+        if mature_claimed <= 0.0 { return None; }
+        m.get("mature_used_cores")?.as_f64().filter(|b| b.is_finite() && *b >= 0.0)?
+    };
+    Some((mature_claimed, mature_used, young_jobs, young_claimed))
+}
+
 pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now: f64) -> Vec<StackItem> {
     let coverage = queue_coverage(reply);
     let every: Vec<&Value> = reply.get("queued").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
@@ -795,41 +834,56 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
             ),
             (_, None) => unread("queue wait p95", "no wait read", wait_bar),
         },
-        QueueCoverage::Partial(sq) if short_line => StackItem::new(
-            "queue wait p95", LayerState::Ok,
-            format!("at most {}, the longest of {} site-queued ({} hidden)", ago_words(sq.oldest_s.unwrap_or(0.0)), sq.count, sq.hidden),
-            wait_bar,
-        ),
-        QueueCoverage::Partial(sq) => match (queued.len(), p95(&waits)) {
-            (0, _) => unread(
-                "queue wait p95",
-                format!("0 visible fab-queued; {} hidden of {} site-queued (wait detail missing, site p95 and hold class unknown)", sq.hidden, sq.count),
+        QueueCoverage::Partial(sq) => match &sq.class {
+            Some(cls) if cls.fab_count == 0 => StackItem::new(
+                "queue wait p95", LayerState::Ok,
+                format!("0 fab-queued ({} caller-held of {} site-queued, {} hidden)", cls.caller_held_count, sq.count, sq.hidden),
                 wait_bar,
             ),
-            (n, _) if waits.len() < n => unread(
-                "queue wait p95",
-                format!("{} of {n} visible fab-queued jobs carry no waited_s; {} hidden of {} site-queued", n - waits.len(), sq.hidden, sq.count),
-                wait_bar,
-            ),
-            (n, Some(vis_p)) => match p95_lower_bound(&waits, sq.hidden) {
-                Some(lb) if lb >= wait_limit_s => StackItem::new(
-                    "queue wait p95", LayerState::Broken,
-                    format!(">= {} (visible p95 {} over {n} fab-queued; {} hidden of {} site-queued)",
-                        ago_words(lb), ago_words(vis_p), sq.hidden, sq.count),
+            Some(cls) => match cls.fab_p95_s {
+                Some(p) => StackItem::new(
+                    "queue wait p95", if p >= wait_limit_s { LayerState::Broken } else { LayerState::Ok },
+                    format!("{} over {} fab-queued ({} hidden of {} site-queued)", ago_words(p), cls.fab_count, sq.hidden, sq.count),
                     wait_bar,
                 ),
-                _ => unread(
+                None => unread("queue wait p95", format!("no wait read; {} hidden of {} site-queued", sq.hidden, sq.count), wait_bar),
+            },
+            None if short_line => StackItem::new(
+                "queue wait p95", LayerState::Ok,
+                format!("at most {}, the longest of {} site-queued ({} hidden)", ago_words(sq.oldest_s.unwrap_or(0.0)), sq.count, sq.hidden),
+                wait_bar,
+            ),
+            None => match (queued.len(), p95(&waits)) {
+                (0, _) => unread(
                     "queue wait p95",
-                    format!("visible p95 {} over {n} fab-queued; {} hidden of {} site-queued (wait detail missing, site p95 and hold class unknown)",
-                        ago_words(vis_p), sq.hidden, sq.count),
+                    format!("0 visible fab-queued; {} hidden of {} site-queued (wait detail missing, site p95 and hold class unknown)", sq.hidden, sq.count),
+                    wait_bar,
+                ),
+                (n, _) if waits.len() < n => unread(
+                    "queue wait p95",
+                    format!("{} of {n} visible fab-queued jobs carry no waited_s; {} hidden of {} site-queued", n - waits.len(), sq.hidden, sq.count),
+                    wait_bar,
+                ),
+                (n, Some(vis_p)) => match p95_lower_bound(&waits, sq.hidden) {
+                    Some(lb) if lb >= wait_limit_s => StackItem::new(
+                        "queue wait p95", LayerState::Broken,
+                        format!(">= {} (visible p95 {} over {n} fab-queued; {} hidden of {} site-queued)",
+                            ago_words(lb), ago_words(vis_p), sq.hidden, sq.count),
+                        wait_bar,
+                    ),
+                    _ => unread(
+                        "queue wait p95",
+                        format!("visible p95 {} over {n} fab-queued; {} hidden of {} site-queued (wait detail missing, site p95 and hold class unknown)",
+                            ago_words(vis_p), sq.hidden, sq.count),
+                        wait_bar,
+                    ),
+                },
+                (_, None) => unread(
+                    "queue wait p95",
+                    format!("no wait read; {} hidden of {} site-queued", sq.hidden, sq.count),
                     wait_bar,
                 ),
             },
-            (_, None) => unread(
-                "queue wait p95",
-                format!("no wait read; {} hidden of {} site-queued", sq.hidden, sq.count),
-                wait_bar,
-            ),
         },
         QueueCoverage::Invalid(why) => unread(
             "queue wait p95",
@@ -846,6 +900,13 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
         out_caller.push(StackItem::new("caller-held waits", LayerState::Ok,
             format!("{} queued job(s) held by their caller's pin, oldest {}; callers: {}", caller_held.len(), ago_words(oldest), callers.join(", ")),
             "not fab's wait: never breaks the layer"));
+    } else if let QueueCoverage::Partial(sq) = &coverage {
+        if let Some(cls) = sq.class.as_ref().filter(|c| c.caller_held_count > 0) {
+            out_caller.push(StackItem::new("caller-held waits", LayerState::Ok,
+                format!("{} queued job(s) held by their caller's pin (site-wide, {} hidden), oldest {}",
+                    cls.caller_held_count, sq.hidden, ago_words(cls.caller_held_oldest_s.unwrap_or(0.0))),
+                "not fab's wait: never breaks the layer"));
+        }
     }
     let ns = nodes(reply);
     let up: Vec<&&Value> = ns.iter().filter(|n| n.get("state").and_then(Value::as_str) == Some("UP")).collect();
@@ -891,7 +952,8 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
             meters.entry(name).and_modify(|row| *row = None).or_insert(Some(m));
         }
     }
-    let (mut claimed, mut idle, mut unread_busy) = (0.0f64, 0.0f64, Vec::new());
+    let (mut claimed, mut idle, mut unread_busy, mut young_jobs_total, mut young_cores_total) =
+        (0.0f64, 0.0f64, Vec::new(), 0u64, 0.0f64);
     for n in &up {
         let run = &n["running"];
         let c = run["claimed_cores"].as_f64().unwrap_or(0.0);
@@ -899,22 +961,30 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
         let busy = n["host"].as_str().and_then(|h| {
             let jobs = run["jobs"].as_u64().filter(|&j| j > 0)?;
             let m = meters.get(h)?.as_ref()?;
-            if m["state"] != "LIVE" || m["jobs"].as_u64() != Some(jobs) || m["busy_samples"].as_u64() != Some(jobs)
-                || m["claimed"]["cores"].as_f64() != Some(c) { return None; }
-            m["used"]["cores"].as_f64().filter(|b| b.is_finite() && *b >= 0.0)
+            node_mature_meter(m, jobs, c)
         });
         match busy {
-            Some(b) => { claimed += c; idle += (c - b).max(0.0); }
-            _ => unread_busy.push(host(n).to_string()),
+            Some((m_claimed, m_used, y_jobs, y_claimed)) => {
+                claimed += m_claimed;
+                idle += (m_claimed - m_used).max(0.0);
+                young_jobs_total += y_jobs;
+                young_cores_total += y_claimed;
+            }
+            None => unread_busy.push(host(n).to_string()),
         }
     }
     let idle_bar = format!("< {}% of claimed cores while a job queues", fmt_g(s.idle_claimed_max_pct));
     let idle_pct = pct(idle, claimed);
     let blind_part = if unread_busy.is_empty() { String::new() } else { format!("; busy unread on {}", unread_busy.join(",")) };
-    let idle_reading = if claimed == 0.0 && !unread_busy.is_empty() {
-        format!("idle share unknown{blind_part}")
+    let young_part = if young_jobs_total > 0 {
+        format!("; {young_jobs_total} warming job(s) ({} cores, younger than their meter window)", fmt_g(young_cores_total))
     } else {
-        format!("{} of {} claimed cores idle ({idle_pct:.0}%) on the nodes whose busy reads{blind_part}", fmt_g(idle.round()), fmt_g(claimed))
+        String::new()
+    };
+    let idle_reading = if claimed == 0.0 && !unread_busy.is_empty() {
+        format!("idle share unknown{blind_part}{young_part}")
+    } else {
+        format!("{} of {} claimed cores idle ({idle_pct:.0}%) on the nodes whose busy reads{blind_part}{young_part}", fmt_g(idle.round()), fmt_g(claimed))
     };
     let over_idle_bar = claimed > 0.0 && idle_pct >= s.idle_claimed_max_pct;
     let idle_item = if !queued.is_empty() {
@@ -939,21 +1009,39 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
                     StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading}; 0 fab-held queued ({} caller-held), so no fab job waits on an idle claim", caller_held.len()), idle_bar)
                 }
             }
-            QueueCoverage::Partial(sq) => {
-                if !short_line && (over_idle_bar || !unread_busy.is_empty()) {
-                    unread(
-                        "idle claimed cores",
-                        format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable, not charged to fab)", sq.hidden, sq.count),
-                        idle_bar,
-                    )
-                } else {
-                    StackItem::new(
-                        "idle claimed cores", LayerState::Ok,
-                        format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable)", sq.hidden, sq.count),
-                        idle_bar,
-                    )
+            QueueCoverage::Partial(sq) => match &sq.class {
+                Some(cls) if cls.fab_count > 0 => {
+                    let tail = format!("while {} fab-queued ({} hidden of {} site-queued)", cls.fab_count, sq.hidden, sq.count);
+                    if over_idle_bar {
+                        StackItem::new("idle claimed cores", LayerState::Broken, format!("{idle_reading} {tail}"), idle_bar)
+                    } else if !unread_busy.is_empty() {
+                        unread("idle claimed cores", format!("{idle_reading} {tail}"), idle_bar)
+                    } else {
+                        StackItem::new("idle claimed cores", LayerState::Ok, format!("{idle_reading} {tail}"), idle_bar)
+                    }
                 }
-            }
+                Some(cls) => StackItem::new(
+                    "idle claimed cores", LayerState::Ok,
+                    format!("{idle_reading}; 0 fab-held queued ({} caller-held of {} site-queued, {} hidden), so no fab job waits on an idle claim",
+                        cls.caller_held_count, sq.count, sq.hidden),
+                    idle_bar,
+                ),
+                None => {
+                    if !short_line && (over_idle_bar || !unread_busy.is_empty()) {
+                        unread(
+                            "idle claimed cores",
+                            format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable, not charged to fab)", sq.hidden, sq.count),
+                            idle_bar,
+                        )
+                    } else {
+                        StackItem::new(
+                            "idle claimed cores", LayerState::Ok,
+                            format!("{idle_reading}; 0 visible fab-queued, {} hidden of {} site-queued (unclassifiable)", sq.hidden, sq.count),
+                            idle_bar,
+                        )
+                    }
+                }
+            },
             QueueCoverage::Invalid(why) => {
                 if over_idle_bar || !unread_busy.is_empty() {
                     unread("idle claimed cores", format!("{idle_reading}; 0 visible fab-queued, site queue unreadable: {why}"), idle_bar)

@@ -8,6 +8,8 @@ use crate::project::Kept;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Below the global folder, where the logs lie (desk::DIR is the same from the fleet home).
 pub const FOLDER: &str = "land";
@@ -30,6 +32,9 @@ pub struct Land {
     /// Dangers touched by this landing (from `Landed::touched.dangers`).
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub dangers: BTreeSet<Danger>,
+    /// By danger: the path or `FILE:LINE` that raised it (from `Landed::touched.danger_where`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub danger_where: BTreeMap<Danger, String>,
     /// True when this landing entered under `dangers_mode = "flag"` unread by another family.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
@@ -151,6 +156,7 @@ impl Lands {
                     at_ms,
                     out: None,
                     dangers: l.touched.dangers,
+                    danger_where: l.touched.danger_where,
                     unread: l.unread,
                     paths,
                     author_family,
@@ -365,6 +371,76 @@ impl Every {
     }
 }
 
+/// How often a shared folder tailer writes back its [`snapshot_path`].
+const SHARED_SNAPSHOT_EVERY: Duration = Duration::from_secs(60);
+
+struct SharedState {
+    folder: Option<PathBuf>,
+    every: Every,
+    generation: u64,
+    saved: Option<Instant>,
+}
+
+pub struct SharedEvery {
+    state: Mutex<SharedState>,
+}
+
+impl SharedEvery {
+    /// Open a shared tailer pre-seeded from `folder`'s snapshot (if present).
+    pub fn open(folder: &Path) -> Arc<Self> {
+        let every = Every::load(&snapshot_path(folder)).unwrap_or_default();
+        Arc::new(Self {
+            state: Mutex::new(SharedState {
+                folder: Some(folder.to_path_buf()),
+                every,
+                generation: 0,
+                saved: None,
+            }),
+        })
+    }
+
+    /// Refresh `folder` once under the mutex, invoke `f` with the up-to-date [`Every`], monotonic
+    /// content generation, and any [`Fault`] reported by [`Every::read`], and snapshot on change.
+    pub fn read_with_fault<T>(&self, folder: &Path, f: impl FnOnce(&Every, u64, Option<Fault>) -> T) -> T {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.folder.as_deref() != Some(folder) {
+            st.every = Every::load(&snapshot_path(folder)).unwrap_or_default();
+            st.folder = Some(folder.to_path_buf());
+            st.generation = st.generation.wrapping_add(1);
+            st.saved = None;
+        }
+        match st.every.read(folder) {
+            Ok(more) => {
+                if more {
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                let out = f(&st.every, st.generation, None);
+                let due = st.saved.is_none_or(|at| at.elapsed() >= SHARED_SNAPSHOT_EVERY);
+                let should_save = more || (st.saved.is_none() && st.every.logs().next().is_some());
+                if should_save && due {
+                    let _ = st.every.save(&snapshot_path(folder));
+                    st.saved = Some(Instant::now());
+                }
+                out
+            }
+            // A faulted read has still consumed the rows of the logs that did read, and the next one
+            // may say "no more": what a reader built before is void.
+            Err(fault) => {
+                st.generation = st.generation.wrapping_add(1);
+                f(&st.every, st.generation, Some(fault))
+            }
+        }
+    }
+
+    /// Refresh `folder` once under the mutex; returns `Err(fault)` if [`Every::read`] faulted.
+    pub fn read_with<T>(&self, folder: &Path, f: impl FnOnce(&Every, u64) -> T) -> Result<T, Fault> {
+        self.read_with_fault(folder, |every, generation, fault| match fault {
+            Some(err) => Err(err),
+            None => Ok(f(every, generation)),
+        })
+    }
+}
+
 /// The settings file of the landing that pushes to `url`, among those that lie beside the logs of a folder. None: nothing
 /// lands there.
 pub fn settings_of(folder: &Path, url: &str) -> Option<PathBuf> {
@@ -539,7 +615,7 @@ mod tests {
     fn read_no_beat_counts_as_finding_on_tip_landed_commit_and_pre_landing() {
         let mut lands = Lands::default();
         let no_beat = |seq: u64, at: u64, tip: &Oid, by: &str, family: &str, why: &str| {
-            let no = crate::words::No { tip: tip.clone(), by: by.into(), family: family.into(), why: why.into() };
+            let no = crate::words::No { tip: tip.clone(), by: by.into(), family: family.into(), why: why.into(), hand: None };
             Entry::new(seq, at, Event::Beat { part: "enter".into(), round: 0, did: crate::words::say_no(&no), ended: None })
         };
 

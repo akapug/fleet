@@ -79,6 +79,8 @@ impl ExitCode {
 #[derive(Debug)]
 pub enum ReleaseError {
     Usage(String),
+    /// A help word: the usage page alone, and a success exit.
+    Help(String),
     InvalidSha(String),
     NotFound(String),
     SymlinkEscape { path: String, target: String },
@@ -102,6 +104,7 @@ pub enum ReleaseError {
 impl ReleaseError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
+            Self::Help(_) => ExitCode::Ok,
             Self::Usage(_)
             | Self::InvalidSha(_)
             | Self::InvalidCpuWeight(_)
@@ -127,6 +130,7 @@ impl ReleaseError {
 impl fmt::Display for ReleaseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Help(msg) => write!(f, "{msg}"),
             Self::Usage(msg) => write!(f, "usage error: {msg}"),
             Self::InvalidSha(sha) => write!(f, "invalid 40-hex release sha: {sha}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
@@ -336,6 +340,7 @@ pub enum DoorCommand {
         target_sha: String,
         actor: String,
         reason: String,
+        proof: String,
     },
     RollbackHold {
         channel: door::Channel,

@@ -96,7 +96,7 @@ impl DoorSettings {
     pub const DEFAULT_LEDGER_FILENAME: &'static str = "ledger.jsonl";
     pub const DEFAULT_PINS_FILENAME: &'static str = "pins.json";
     pub const DEFAULT_HOLDS_FILENAME: &'static str = "holds.json";
-    pub const DEFAULT_RELEASES_DIR: &'static str = "releases";
+    pub const DEFAULT_RELEASES_DIR: &'static str = fleetd_infra::release_estate::RELEASES_DIR;
     pub const DEFAULT_STAGING_RELEASES_DIR: &'static str = "releases-staging";
     pub const DEFAULT_TRASH_DIR: &'static str = "trash";
     pub const DEFAULT_CURRENT_LINK: &'static str = "current";
@@ -393,8 +393,10 @@ fn walk_sorted_rel_paths(
     Ok(())
 }
 
+/// Take the write bits (`DoorSettings::write_bits_mask`) off every folder and file of a release: a mint's here, the follower's
+/// once its record is written. A program that writes beside its own code then fails itself, and not the way back to it.
 // writes: fleet's own
-fn strip_write_bits_recursive(dir: &Path, write_mask: u32) -> Result<(), ReleaseError> {
+pub(crate) fn strip_write_bits_recursive(dir: &Path, write_mask: u32) -> Result<(), ReleaseError> {
     let mut dirs = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
@@ -1941,8 +1943,13 @@ pub fn rollback(
 }
 
 /// Operator hand rollback to the channel's kept rollback release.
+///
+/// What it needs: the kept target, a reason and a name. It needs no proof of the name (`proof` says what proved it, or
+/// that nothing did): it only goes back to the release that last served, and it is wanted when the front is down and may
+/// prove nobody. A name the caller's key disproves is refused before this (duty::serve_release_argv_as).
+#[allow(clippy::too_many_arguments)]
 pub fn hand_rollback(
-    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str,
+    estate_root: &Path, channel: Channel, target_sha: &str, actor: &str, reason: &str, proof: &str,
     settings: &ReleaseSettings, now_secs: u64,
 ) -> Result<FlipOutcome, ReleaseError> {
     validate_sha(target_sha, settings.sha_hex_len)?;
@@ -1967,6 +1974,7 @@ pub fn hand_rollback(
         ("action".to_owned(), serde_json::json!("rollback")),
         ("hand_rollback".to_owned(), serde_json::json!(true)),
         ("actor".to_owned(), serde_json::json!(actor)),
+        ("actor_proof".to_owned(), serde_json::json!(proof)),
         ("reason".to_owned(), serde_json::json!(reason)),
     ]);
     flip_locked(estate_root, channel, target_sha, &gates, true, true, None, extra, settings, now_secs)
@@ -2409,7 +2417,7 @@ pub fn set_hold(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum GcMode {
-    /// Dry-run: compute custody and eligible releases without mutating disk or ledgers.
+    /// Dry-run: the hub's pass with every step walked and nothing moved, deleted or logged.
     DryRun,
     /// Hub NEVER deletes releases: logs to `gc-moves.jsonl` BEFORE moving to same-fs `trash/`.
     HubTrash,
@@ -2470,6 +2478,10 @@ pub struct GcReport {
     /// A dry run's releases no custody holds: what a collecting pass would move.
     #[serde(default)]
     pub eligible: Vec<String>,
+    /// What a dry run's pass would delete for good: crashed stages and trash entries past the hold. Named by the same
+    /// walk that deletes them.
+    #[serde(default)]
+    pub would_reap: Vec<String>,
     /// Disk bytes (allocated blocks, each hard-linked file once) of the releases this pass moved or deleted, or in a dry run
     /// would have: what the pass frees, or frees once the trash shelf is reaped.
     #[serde(default)]
@@ -2477,16 +2489,34 @@ pub struct GcReport {
 }
 
 impl GcReport {
-    /// The pass's one-line count, as the door and the scheduled timer print it.
+    /// The count, then each thing the pass moved or deleted, or in a dry run would: the same names either way.
+    pub fn text(&self) -> String {
+        let mut out = self.summary();
+        for (verb, names) in [
+            ("would move to the trash", &self.eligible),
+            ("would delete for good", &self.would_reap),
+            ("moved to the trash", &self.moved_to_trash),
+            ("deleted for good", &self.deleted),
+            ("deleted for good", &self.reaped_trash),
+        ] {
+            for name in names {
+                out.push_str(&format!("\n  {verb}: {name}"));
+            }
+        }
+        out
+    }
+
+    /// The pass's one-line count.
     pub fn summary(&self) -> String {
         format!(
-            "retained={} moved={} deleted={} trash_reaped={} trash_kept={} eligible={} bytes={}",
+            "retained={} moved={} deleted={} trash_reaped={} trash_kept={} eligible={} would_reap={} bytes={}",
             self.retained.len(),
             self.moved_to_trash.len(),
             self.deleted.len(),
             self.reaped_trash.len(),
             self.kept_trash.len(),
             self.eligible.len(),
+            self.would_reap.len(),
             self.bytes
         )
     }
@@ -2633,21 +2663,20 @@ fn run_gc_locked(
         reaped_trash: Vec::new(),
         kept_trash: BTreeMap::new(),
         eligible: Vec::new(),
+        would_reap: Vec::new(),
         bytes: 0,
     };
     let mut seen_inodes = BTreeSet::new();
 
-    // A stage a crash left behind is not a release, so it falls under no custody rule: reap it on every mutating pass,
+    // A stage a crash left behind is not a release, so it falls under no custody rule: reap it on every pass,
     // BEFORE the Rule-7 fail-closed return, so litter does not survive just because `/proc` was unreadable.
-    if mode != GcMode::DryRun {
-        reap_stage_litter(&channel_root, settings, &mut report)?;
-    }
+    reap_stage_litter(&channel_root, settings, mode, &mut report)?;
 
     let trash_root = estate_root.join(&settings.trash_dir);
     // A node deletes what it collects and nothing on a node empties its trash, so its own shelf is reaped here too; that
     // is custody-independent cleanup, not live-release collection, so it too runs before the Rule-7 return.
     if mode == GcMode::NodeDelete {
-        reap_trash(&trash_root, settings, now_secs, settings.gc_node_trash_reap_secs, &|_, _| Vec::new(), &mut report)?;
+        reap_trash(&trash_root, settings, now_secs, settings.gc_node_trash_reap_secs, &|_, _| Vec::new(), mode, &mut report)?;
     }
 
     // Rule 7: unreadable /proc PID -> fail-closed, retain ALL (`custody-unknown`).
@@ -2833,7 +2862,7 @@ fn run_gc_locked(
     // The hub drains its own shelf past the hold, under the census this pass just read: a trash entry whose release a
     // custody still names (current, front, a pin, a seat, the journal, a live process, a unit, setting, hook, overlay or
     // rollback record naming its trash path) is kept. A node reaped its shelf above, before Rule 7.
-    if mode == GcMode::HubTrash {
+    if mode != GcMode::NodeDelete {
         let held = |name: &str, path: &Path| -> Vec<String> {
             let sha = name.get(..sha_len).filter(|s| is_release_name(s, sha_len)).unwrap_or("");
             let mut why = Vec::new();
@@ -2869,7 +2898,7 @@ fn run_gc_locked(
             }
             why
         };
-        reap_trash(&trash_root, settings, now_secs, settings.gc_hub_trash_hold_secs, &held, &mut report)?;
+        reap_trash(&trash_root, settings, now_secs, settings.gc_hub_trash_hold_secs, &held, mode, &mut report)?;
     }
 
     Ok(report)
@@ -2882,6 +2911,7 @@ fn reap_trash(
     now_secs: u64,
     hold_secs: u64,
     held: &dyn Fn(&str, &Path) -> Vec<String>,
+    mode: GcMode,
     report: &mut GcReport,
 ) -> Result<(), ReleaseError> {
     if !trash_root.is_dir() {
@@ -2901,6 +2931,10 @@ fn reap_trash(
         let reasons = held(&name, &path);
         if !reasons.is_empty() {
             report.kept_trash.insert(name, reasons);
+            continue;
+        }
+        if mode == GcMode::DryRun {
+            report.would_reap.push(name);
             continue;
         }
         unseal_tree_for_removal(&path)?;
@@ -2946,6 +2980,7 @@ fn trash_stamp(name: &str, settings: &DoorSettings) -> Option<u64> {
 fn reap_stage_litter(
     channel_root: &Path,
     settings: &DoorSettings,
+    mode: GcMode,
     report: &mut GcReport,
 ) -> Result<(), ReleaseError> {
     if !channel_root.is_dir() {
@@ -2961,6 +2996,10 @@ fn reap_stage_litter(
             continue;
         };
         if settings.mint_stage_prefixes.iter().any(|p| name.starts_with(p.as_str())) {
+            if mode == GcMode::DryRun {
+                report.would_reap.push(name.to_owned());
+                continue;
+            }
             unseal_tree_for_removal(&path)?;
             fs::remove_dir_all(&path)?;
             report.reaped_trash.push(name.to_owned());
@@ -3220,8 +3259,8 @@ pub fn run_door_command(
         DoorCommand::RestartResidentsPaced { units: unit_list, live_jobs, batch_size } => {
             do_restart_residents(estate_root, &unit_list, live_jobs, batch_size, settings)
         }
-        DoorCommand::HandRollback { channel, target_sha, actor, reason } => {
-            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, settings, now_secs)?;
+        DoorCommand::HandRollback { channel, target_sha, actor, reason, proof } => {
+            let outcome = hand_rollback(estate_root, channel, &target_sha, &actor, &reason, &proof, settings, now_secs)?;
             Ok(CommandOutput::ok(format!("hand-rolled back {} -> {} (actor={actor}){RESTART_OWED}", channel.as_str(), outcome.to_sha), Some(serde_json::to_value(&outcome)?)))
         }
         DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear } => {
@@ -3273,7 +3312,7 @@ pub fn run_door_command(
                 now_secs,
             )?;
             Ok(CommandOutput::ok(
-                format!("gc {}", report.summary()),
+                format!("gc {}", report.text()),
                 Some(serde_json::to_value(&report)?),
             ))
         }

@@ -120,7 +120,7 @@ impl BirthsSettings {
             top: num("stack.hub.births_top")? as usize,
             seat_bar_per_s: num("stack.hub.births_seat_bar_per_s")?,
             seat_window_s: num("stack.hub.births_seat_window_s")?,
-            seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or(true),
+            seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_seat_stop")),
             seat_stop_s: num("stack.hub.births_seat_stop_s")?,
             seat_lead_s: num("stack.hub.births_seat_lead_s")?,
             seat_spare: words("stack.hub.births_seat_spare")?,
@@ -129,7 +129,7 @@ impl BirthsSettings {
                 .unwrap_or_default()
                 .to_owned(),
             parent_bar_per_s: num("stack.hub.births_parent_bar_per_s")?,
-            parent_stop: value(values, "stack.hub.births_parent_stop")?.as_bool().unwrap_or(false),
+            parent_stop: value(values, "stack.hub.births_parent_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_parent_stop")),
             parent_short_bar_per_s: num("stack.hub.births_parent_short_bar_per_s")?,
             parent_short_window_s: num("stack.hub.births_parent_short_window_s")?,
             rise: RiseSettings {

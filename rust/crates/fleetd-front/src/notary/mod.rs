@@ -124,33 +124,59 @@ impl Limits {
     /// The limits as `setting` reads them, a key it does not answer at the catalog's default.
     pub fn read(setting: &Lookup, home: &Path) -> Limits {
         let get = |k: &str| setting(k).or_else(|| catalog().default_of(k).cloned());
-        let int = |k: &str, d: i64| get(k).and_then(|v| fleetd_store::settings::val::as_i64(&v)).unwrap_or(d);
-        let secs = |k: &str, d: f64| {
+        let default_of = |k: &str| catalog().default_of(k);
+        let int = |k: &str| {
+            get(k)
+                .and_then(|v| fleetd_store::settings::val::as_i64(&v))
+                .or_else(|| default_of(k).and_then(fleetd_store::settings::val::as_i64))
+                .unwrap_or(0)
+        };
+        let secs = |k: &str| {
             get(k)
                 .and_then(|v| fleetd_store::settings::val::as_f64(&v))
                 .filter(|v| v.is_finite())
                 .and_then(|v| Duration::try_from_secs_f64(v.max(0.0)).ok())
-                .unwrap_or_else(|| fleetd_infra::time::safe_duration_secs(d))
+                .unwrap_or_else(|| {
+                    let d = default_of(k)
+                        .and_then(fleetd_store::settings::val::as_f64)
+                        .unwrap_or(0.0);
+                    fleetd_infra::time::safe_duration_secs(d)
+                })
         };
-        let text = |k: &str, d: &str| get(k).and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| d.to_owned());
-        let budget = |k: &str, d: i64| u64::try_from(int(k, d)).ok().filter(|b| *b as i64 >= MIN_BUDGET).unwrap_or(d as u64);
+        let text = |k: &str| {
+            get(k)
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .or_else(|| default_of(k).and_then(|v| v.as_str().map(str::to_owned)))
+                .unwrap_or_default()
+        };
+        let budget = |k: &str| {
+            u64::try_from(int(k))
+                .ok()
+                .filter(|b| *b as i64 >= MIN_BUDGET)
+                .or_else(|| {
+                    default_of(k)
+                        .and_then(fleetd_store::settings::val::as_i64)
+                        .and_then(|n| u64::try_from(n).ok())
+                })
+                .unwrap_or(MIN_BUDGET as u64)
+        };
         Limits {
-            param: text("notary.param", "128s"),
-            threads: int("notary.check_threads", 4).max(1) as usize,
-            witness_root: expand(&text("notary.witness_client_root", ""), home),
-            look: int("notary.digest_look", 5).max(0) as usize,
-            pages: int("notary.witness_pages", 4).max(1) as usize,
-            witness_budget: secs("notary.witness_seconds", 4.0),
-            witness_call: secs("notary.witness_call_timeout_s", 120.0),
-            read_chunk: int("notary.read_chunk_bytes", 8 << 20).max(1) as usize,
-            scan_bytes: int("notary.entry_scan_bytes", 64 << 10).max(1) as u64,
-            text_keep: int("notary.text_keep", 2000).max(160) as usize,
-            save_every: secs("notary.window_save_every_s", 1800.0),
-            embedder_timeout: secs("notary.embedder_timeout_s", 30.0),
-            tail_bytes: int("notary.cursor_tail_bytes", 64 << 10).max(1) as u64,
-            prefix_budget: int("notary.prefix_hash_bytes", 256 << 20).max(1) as u64,
-            window_bytes: budget("notary.window_cache_max_bytes", 256 << 20),
-            checker_bytes: budget("notary.checker_cache_max_bytes", 512 << 20),
+            param: text("notary.param"),
+            threads: int("notary.check_threads").max(1) as usize,
+            witness_root: expand(&text("notary.witness_client_root"), home),
+            look: int("notary.digest_look").max(0) as usize,
+            pages: int("notary.witness_pages").max(1) as usize,
+            witness_budget: secs("notary.witness_seconds"),
+            witness_call: secs("notary.witness_call_timeout_s"),
+            read_chunk: int("notary.read_chunk_bytes").max(1) as usize,
+            scan_bytes: int("notary.entry_scan_bytes").max(1) as u64,
+            text_keep: int("notary.text_keep").max(160) as usize,
+            save_every: secs("notary.window_save_every_s"),
+            embedder_timeout: secs("notary.embedder_timeout_s"),
+            tail_bytes: int("notary.cursor_tail_bytes").max(1) as u64,
+            prefix_budget: int("notary.prefix_hash_bytes").max(1) as u64,
+            window_bytes: budget("notary.window_cache_max_bytes"),
+            checker_bytes: budget("notary.checker_cache_max_bytes"),
         }
     }
 }
@@ -564,6 +590,12 @@ impl Notary {
             None if witnessed.is_some() => "no witnessed head".into(),
             None => format!("no witnessed head ({witness_id})"),
         };
+        let held = last.map(|l| (chain::int(l.get("seq")).unwrap_or(0), chain::text(l, "fp").unwrap_or("").to_owned()));
+        let gap = held.and_then(|(kept, fp)| standing_gap(path, kept, &fp));
+        let gap_word = match &gap {
+            Some(g) => format!("; standing: {g}"),
+            None => String::new(),
+        };
         let any = witnessed.as_ref().is_some_and(|w| !w.is_empty());
         let checked = any && !unknown;
         let against = match (checked, how) {
@@ -579,7 +611,7 @@ impl Notary {
             _ => String::new(),
         };
         if as_json {
-            let doc = PyJson::Object(vec![
+            let mut pairs: Vec<(String, PyJson)> = vec![
                 ("seat".into(), PyJson::str(seat)),
                 ("entries".into(), entries.map_or(PyJson::Null, |n| PyJson::int(n as i64))),
                 ("witnessed_seq".into(), last.and_then(|l| l.get("seq").cloned()).unwrap_or(PyJson::Null)),
@@ -591,14 +623,62 @@ impl Notary {
                     (true, Some(h)) => PyJson::str(h.word()),
                     _ => PyJson::Null,
                 }),
+            ];
+            if let Some(g) = gap.as_ref() {
+                pairs.push(("standing_gap".into(), PyJson::str(g)));
+            }
+            pairs.extend([
                 ("witness_rows".into(), PyJson::int(if any { witnessed.as_ref().map_or(0, Vec::len) as i64 } else { 0 })),
                 ("cold_checks".into(), cold.map_or(PyJson::Null, |c| PyJson::int(c as i64))),
             ]);
-            return answer(vec![pyjson::dumps_spaced(&doc)], rc);
+            return answer(vec![pyjson::dumps_spaced(&PyJson::Object(pairs))], rc);
         }
         let count = entries.map_or_else(|| "entry count unknown".to_owned(), |n| format!("{n} entries recorded"));
-        answer(vec![format!("{seat} notary: {count}; {head}; check: {words}{against}{counters}")], rc)
+        answer(vec![format!("{seat} notary: {count}; {head}; check: {words}{gap_word}{against}{counters}")], rc)
     }
+}
+
+/// Why the witness cannot keep past the head it holds, read from this seat's own record alone. The witness takes
+/// the row after the one it holds only when that row chains from its fingerprint (its `extends()`, on the machine
+/// that keeps the heads); a log whose rotated segment opens with a continuation genesis breaks there, because that
+/// program takes a genesis row only for a first head, and never closes again.
+/// `None` stands for no such break: the segment's first entry chains from the fingerprint the witness holds, or
+/// none is found, or the record will not read.
+fn standing_gap(log_path: &Path, kept: i64, held_fp: &str) -> Option<String> {
+    let segs = fleetd_infra::notary_chain::closed_segments_with_ranges(log_path).ok()?;
+    let (seg_first, _, seg_path) = segs.into_iter().find(|(first, last, _)| *first == kept + 1 && *last > kept)?;
+    // fail-open-allow: the standing gap only adds a word to the seat's row; status_check has already surfaced any unreadable log
+    let Ok(file) = fleetd_infra::fs::open_no_follow(&seg_path, std::fs::OpenOptions::new().read(true), false) else {
+        return None;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut rows = Vec::new();
+    // A segment opens with its genesis and then its first entry: two lines, the last of them bounded.
+    for _ in 0..2 {
+        let mut line = String::new();
+        // fail-open-allow: a line that will not read leaves the row as it was; the resident's journal still says the witness refused.
+        if !std::io::BufRead::read_line(&mut reader, &mut line).is_ok() || line.trim().is_empty() {
+            break;
+        }
+        if let Some(row) = pyjson::loads(&line) {
+            rows.push(row);
+        }
+    }
+    let entry = rows.iter().find(|r| chain::text(r, "k") == Some("e"))?;
+    let through_genesis = rows
+        .iter()
+        .any(|r| chain::text(r, "k") == Some("g") && chain::text(r, "prev").is_some_and(|p| !p.is_empty()));
+    (chain::text(entry, "prev") != Some(held_fp)).then(|| {
+        let why = if through_genesis {
+            "; the segment opens with a continuation genesis, and the witness takes a genesis row only for a first head"
+        } else {
+            ""
+        };
+        format!(
+            "the witness cannot keep past entry {kept}: entry {seg_first} of {} does not chain from the fingerprint of entry {kept} it holds{why}",
+            seg_path.file_name().unwrap_or_default().to_string_lossy()
+        )
+    })
 }
 
 fn py_str(v: &PyJson) -> String {
@@ -1131,6 +1211,31 @@ mod hardening_tests {
             "slid notary Window must shrink Vec capacity after retain (cap={})",
             w.entries.capacity()
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // danger: lost-data: a standing witness refusal must stand on the seat's own row, not only on the resident's journal.
+    #[test]
+    fn a_rotated_segment_that_does_not_chain_from_the_held_head_stands_on_the_seat_row() {
+        let base = std::env::temp_dir().join(format!("g5notarygap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let log = base.join("notary.jsonl");
+        let genesis = |prev: &str| serde_json::json!({"k": "g", "seq": 0, "log": "feedfacecafebeef", "box": "box-test", "param": "128s", "pk": "00", "t": 1764805043.25, "prev": prev}).to_string();
+        let entry = |seq: i64, prev: &str| {
+            serde_json::json!({"k": "e", "seq": seq, "t": 1764805043.25, "prev": prev, "body": {"tool": "Read"}}).to_string()
+        };
+        // The witness holds entry 1 (its fingerprint aa), and the rotated segment reaches entry 2 through a
+        // continuation genesis (its own fingerprint bb), so entry 2's prev is not the held head's.
+        std::fs::write(&log, format!("{}\n{}\n", genesis(""), entry(1, "aa"))).unwrap();
+        std::fs::write(base.join("notary.jsonl.2-5"), format!("{}\n{}\n{}\n", genesis("aa"), entry(2, "bb"), entry(3, "cc"))).unwrap();
+
+        let standing = standing_gap(&log, 1, "aa").unwrap_or_default();
+        assert!(standing.contains("the witness cannot keep past entry 1"), "{standing}");
+        assert!(standing.contains("entry 2 of notary.jsonl.2-5"), "{standing}");
+        assert!(standing.contains("continuation genesis"), "{standing}");
+        // Positive control: the same record with the head the witness holds is the fingerprint entry 2 chains from.
+        assert_eq!(standing_gap(&log, 1, "bb"), None, "a segment that chains from the held head stands as no gap");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

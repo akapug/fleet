@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func delayedTaskFront(t *testing.T, root string, delay time.Duration) func() {
 		if err != nil {
 			return
 		}
+		ln.Close()
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		var hello, req map[string]any
@@ -105,6 +107,136 @@ func TestTaskDeadlineUsesRoutedBudgetAndNamesUncertainWrites(t *testing.T) {
 				t.Fatalf("read was called a write: %q", stderr)
 			}
 		})
+	}
+}
+
+func slowReadFront(t *testing.T, root string, delay time.Duration, answerOnward int) (func(), func() int) {
+	t.Helper()
+	path := filepath.Join(root, "_global", "fleetd-front", "run", "fleetd.sock")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(path)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	dials := 0
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 2 {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			dials++
+			mu.Unlock()
+			conn.SetDeadline(time.Now().Add(5 * time.Second))
+			var hello, req map[string]any
+			if proto.ReadFrame(conn, &hello) != nil {
+				conn.Close()
+				continue
+			}
+			if proto.WriteFrame(conn, map[string]any{"ok": true, "proto": proto.Version,
+				"min_proto": proto.Version, "max_proto": proto.Version,
+				"domain_id": "fixture", "challenge": "fixture"}) != nil {
+				conn.Close()
+				continue
+			}
+			if proto.ReadFrame(conn, &req) != nil {
+				conn.Close()
+				continue
+			}
+			if i < answerOnward {
+				select {
+				case <-time.After(delay):
+				case <-stop:
+				}
+				conn.Close()
+				continue
+			}
+			proto.WriteFrame(conn, map[string]any{"ok": true, "data": map[string]any{
+				"stdout": "fixture applied\n", "stderr": "", "exit": 0}})
+			conn.Close()
+		}
+	}()
+	return func() { close(stop); ln.Close(); <-done }, func() int { mu.Lock(); defer mu.Unlock(); return dials }
+}
+
+func TestSlowReadIsAskedOnceMoreWithALongerDeadlineAndWriteIsNeverSentTwice(t *testing.T) {
+	client := buildClient(t)
+	_, entry := plantPair(t, client, taskDeadlineTable(500))
+	home, err := os.MkdirTemp("", "td")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(home) })
+	entryPath := filepath.Join(filepath.Dir(entry), "fab")
+	keyEnv := "FLEETD_KEY_FILE=" + writeSeatKey(t)
+	ledger := filepath.Join(home, "_global", "fleetd-front", "hooks-unanswered.jsonl")
+
+	// A read that ran into its 20 ms budget: the route asks once more with a longer
+	// one, this front answers it, and the read returns its answer with exit 0.
+	stop, dials := slowReadFront(t, home, 150*time.Millisecond, 1)
+	out, stderr, code := runEntry(t, home, entryPath, []string{keyEnv}, "task", "list")
+	stop()
+	if code != 0 {
+		t.Fatalf("read ran into its deadline and was asked once more: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if out != "fixture applied\n" {
+		t.Fatalf("missing fixture result: %q %q", out, stderr)
+	}
+	if strings.Contains(stderr, "write may have applied") {
+		t.Fatalf("read was called a write: %q", stderr)
+	}
+	if n := dials(); n != 2 {
+		t.Fatalf("read took %d dials, want 2 (the first try and the one longer ask)", n)
+	}
+	if !strings.Contains(stderr, "ran past its") || !strings.Contains(stderr, "task list") {
+		t.Fatalf("a read answered on the one longer ask must say in one line what held it: %q", stderr)
+	}
+	// No ledger row: the second ask answered, so this was never a true no-answer.
+	if _, err := os.Stat(ledger); !os.IsNotExist(err) {
+		t.Fatalf("answered read wrote a ledger row: %v", err)
+	}
+
+	// A write in the same case is never sent twice: this front answers nothing, so
+	// the write runs into its deadline once and says so — one dial, no second send —
+	// and the ledger still records the true no-answer. Its budget is the lease class
+	// (500 ms), past the front's 150 ms answer, so the write is the one that stalls.
+	stop, dials = slowReadFront(t, home, 600*time.Millisecond, 1<<30)
+	out, stderr, code = runEntry(t, home, entryPath, []string{keyEnv}, "task", "comment", "task/1", "fixture")
+	stop()
+	if code != 2 || !strings.Contains(stderr, "write may have applied") || !strings.Contains(stderr, "NOT retried") {
+		t.Fatalf("expired write must say it may have applied and was not retried: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if strings.Contains(out, "fixture applied") {
+		t.Fatalf("write was sent again and answered: %q", out)
+	}
+	if n := dials(); n != 1 {
+		t.Fatalf("write took %d dials, want 1: a write is never sent twice", n)
+	}
+	raw, err := os.ReadFile(ledger)
+	if err != nil {
+		t.Fatalf("true no-answer must still reach the ledger: %v", err)
+	}
+	if !strings.Contains(string(raw), "route_no_answer") {
+		t.Fatalf("ledger row must name route_no_answer: %q", raw)
+	}
+	// The row also says how long the call waited: hookcount.Begin, wired on the routed path by this patch, is what
+	// fills waited_ms, and before it every route_no_answer row carried none.
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var row struct {
+		WaitedMs *int64 `json:"waited_ms"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &row); err != nil {
+		t.Fatalf("ledger row must parse: %v %q", err, raw)
+	}
+	if row.WaitedMs == nil || *row.WaitedMs <= 0 {
+		t.Fatalf("ledger row must say how long the call waited (waited_ms): %q", raw)
 	}
 }
 

@@ -496,6 +496,10 @@ impl<R: Readers> Watch<R> {
         let base = json!({"at": now, "pid": pid, "running": running, "installed": installed, "behind": true, "exe": exe,
                           "behind_by": reading.behind_by, "installed_at": reading.installed_at});
         let with_why = |why: String| { let mut v = base.clone(); v["why"] = json!(why); v };
+        if matches!(crate::wake::read::rest_record(self.duty.global(), seat), crate::wake::Reader::Read(r) if crate::wake::rest::ordered(&r, now)) {
+            st.asked.remove(seat);
+            return with_why(format!("{}; at rest; it starts on the new program when it is woken", reading.why));
+        }
         // The scope: `deleted` asks only a process whose own binary file is gone; any other behind reading is shown, not asked.
         if text(&self.seams.setting, SCOPE_KEY) == "deleted" && !exe.as_deref().is_some_and(|e| e.ends_with(DELETED)) {
             return with_why(format!("{}; not asked: {SCOPE_KEY} is deleted and its binary file is still there", reading.why));

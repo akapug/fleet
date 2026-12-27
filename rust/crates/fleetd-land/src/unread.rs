@@ -249,6 +249,15 @@ pub struct Count {
     pub bare: usize,
 }
 
+/// Who found a change wrong when it was on main, and why. A reader names it by a commit it brought: the merge that carried it in holds
+/// nothing to read, so nobody can name that one. own: its commits, and that merge.
+pub fn finding_of<'a>(log: &'a [Entry], own: &[&Oid]) -> Option<(&'a str, &'a str)> {
+    log.iter().rev().find_map(|e| match &e.event {
+        Event::ReadAfter { change, commits, by, fix, why, .. } if (fix.is_some() || !why.trim().is_empty()) && std::iter::once(change).chain(commits).any(|c| own.contains(&c)) => Some((by.as_str(), why.as_str())),
+        _ => None,
+    })
+}
+
 /// A merge that is no more than its two parents joined holds nothing to read.
 fn holds(c: &Commit) -> bool {
     c.parents.len() < 2 || !c.files.is_empty()
@@ -530,6 +539,7 @@ pub struct FlaggedUnread {
     pub change: ChangeId,
     pub author: String,
     pub dangers: BTreeSet<Danger>,
+    pub danger_where: BTreeMap<Danger, String>,
     pub at_ms: u64,
     pub paths: Vec<String>,
 }
@@ -646,6 +656,7 @@ pub(crate) fn flagged_in(
             change: l.change.clone(),
             author: author.to_owned(),
             dangers: l.touched.dangers.clone(),
+            danger_where: l.touched.danger_where.clone(),
             at_ms,
             paths: l.touched.paths.iter().take(6).cloned().collect(),
         });

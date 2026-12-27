@@ -252,9 +252,6 @@ pub enum DraftState {
     /// The host named the field, but not as a string.
     NonString,
     Unknown,
-    /// The rendered screen shows the agent at work and no input box ([`agy_at_work`]): a normal state, and still no
-    /// proof of an empty box. Nothing is typed; the line waits for the box.
-    Busy,
 }
 
 impl DraftState {
@@ -464,14 +461,6 @@ pub trait PaneHost {
     fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> {
         let screen = self.tail(handle, lines)?;
         Ok((screen, self.draft(handle).unwrap_or_else(|| Err(HostError::unreadable("no draft slot")))))
-    }
-
-    /// `text` and its Enter into a Claude Code input box that one [`PaneHost::look`] proves empty ([`bare_claude_box`]), the
-    /// keys straight after that look; else a refusal with not one key sent.
-    fn send_into_bare(&self, handle: &str, text: &str) -> Result<(), HostError> {
-        let (screen, draft) = self.look(handle, SUBMIT_TAIL_LINES)?;
-        bare_claude_box(&screen, &draft).map_err(HostError::refused)?;
-        self.send(handle, text, true)
     }
 
     /// Type `text` into the pane, then Enter unless `enter` is false.
@@ -933,19 +922,6 @@ impl PaneHost for Typing {
     }
     fn look(&self, handle: &str, lines: usize) -> Result<(String, Draft), HostError> { self.inner.look(handle, lines) }
     fn at_question(&self, handle: &str) -> Option<HostError> { self.unasked(handle).err() }
-    /// The question guard and the empty box rest on the same look, and the adapter's plain send follows it: a running turn
-    /// gives no receipt of a turn start to wait for, so only the box is asked afterwards whether the line left it.
-    fn send_into_bare(&self, handle: &str, text: &str) -> Result<(), HostError> {
-        let (screen, draft) = self.inner.look(handle, SUBMIT_TAIL_LINES)?;
-        if let Some(prompt) = crate::cliprompt::asking(&screen, &self.questions) {
-            return Err(HostError::coded(crate::cliprompt::unsent(prompt), crate::cliprompt::ASKING));
-        }
-        bare_claude_box(&screen, &draft).map_err(HostError::refused)?;
-        self.typed("send_into_bare", handle, text);
-        self.inner.send(handle, text, true)?;
-        self.confirm_submitted(handle, text);
-        Ok(())
-    }
     fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> {
         // Recorded once it went in: a backspace that failed leaves the key standing in the record too ([`PaneHost::key_stands`]).
         self.inner.take_back(handle, keys)?;
@@ -1083,7 +1059,7 @@ pub fn claude_box_live(screen: &str) -> bool {
 }
 
 /// What an automatic line's answer says of a Claude Code pane that shows no input box.
-pub const UNKNOWN_PAGE: &str = "a page stands there that fleet does not know";
+pub const UNKNOWN_PAGE: &str = "a page I cannot read stands there";
 /// The most words of an unknown page's heading a refusal names.
 const HEADING_WORDS: usize = 6;
 
@@ -1129,25 +1105,6 @@ fn claude_box_seen(host: &dyn PaneHost, handle: &str, settle_s: f64, sleep: &mut
     if look().is_ok() { return Ok(()); }
     sleep(settle_s);
     look().map_err(|why| host.at_question(handle).unwrap_or_else(|| HostError::refused(why)))
-}
-
-/// Whether one look at a pane proves Claude Code's input box empty, else why not. Two things must hold together.
-/// The SCREEN draws the box bare as its last thing, only the program's footer under it: a question, a shell line or
-/// later output under a box drawn earlier leaves that one no live box. And the HOST names no text: Orca takes typed
-/// text off the screen it renders and names it as the draft, so a bare box alone proves nothing.
-fn bare_claude_box(screen: &str, draft: &Draft) -> Result<(), String> {
-    match draft {
-        Ok((_, DraftState::Missing)) => {}
-        Ok((held, DraftState::String)) if held.is_empty() => {}
-        Ok((_, DraftState::String)) => return Err("its input box holds text".to_owned()),
-        _ => return Err("its input box is not proved empty".to_owned()),
-    }
-    let (held, under) = claude_box_over(screen).ok_or("its screen shows no input box")?;
-    match (held.is_empty(), only_a_footer(&under)) {
-        (true, true) => Ok(()),
-        (false, _) => Err("its input box holds text".to_owned()),
-        (_, false) => Err("its screen shows something else under its input box".to_owned()),
-    }
 }
 
 /// `(Some(true), n)`: the box no longer holds the line after `n` extra Enters. `(Some(false), n)`: it still does after
@@ -1323,11 +1280,8 @@ pub fn gate_send(draft: &Draft, agent: Option<&str>, person: Option<String>) -> 
                 }
             }
         }
-        Ok((_, DraftState::Busy)) => Gate::Refuse {
-            why: "the agent is at work and its pane draws no input box".to_owned(),
-        },
         Ok((_, state)) => Gate::Refuse {
-            why: format!("{BOX_UNKNOWN} (draft {state:?})"),
+            why: format!("a page I cannot read: {BOX_UNKNOWN} (draft {state:?})"),
         },
         Err(err) => Gate::Refuse {
             why: format!("the pane's input box could not be read ({err})"),
@@ -1435,7 +1389,7 @@ pub fn probed_send(host: &dyn PaneHost, handle: &str, text: &str, clock: &mut Bo
         Some(_) => return Err(format!("{PERSONS_LINE}; nothing was typed or set aside")),
         None => return Err("its input box could not be proved empty; nothing was typed or set aside".to_owned()),
     }
-    still_idle(host, handle, None)?;
+    if claude_turn_runs(&screen_unless_moved(host, handle, None)?) { return Err("a turn started as its input box was read".to_owned()); }
     if let Some(check) = ready { check((clock.now)())?; }
     keys(text, clock)?;
     if let Some(held) = box_read(host, handle).filter(|s| box_fold(s) != box_fold(text)) {
@@ -1486,16 +1440,14 @@ pub(crate) fn box_probe(host: &dyn PaneHost, handle: &str, clock: &mut BoxClock<
     Ok(if seen.is_some() || probe.is_some() { box_read(host, handle) } else { None })
 }
 
-/// One look after a probe that found the box empty: a person who pressed Enter just before fleet's key left an empty box and a
-/// turn of their own, which reads exactly like a suggestion taken away. A running turn stops the line, and so does text that is not what stood there
+/// The screen at one look after a probe that found the box empty, or [`PERSONS_LINE`] where text stands in it that is not what stood there
 /// before (`was`; `None` where the caller reads its own line back before Enter): the program may draw its suggestion again.
-fn still_idle(host: &dyn PaneHost, handle: &str, was: Option<&str>) -> Result<(), String> {
+fn screen_unless_moved(host: &dyn PaneHost, handle: &str, was: Option<&str>) -> Result<String, String> {
     let (screen, draft) = host.look(handle, SUBMIT_TAIL_LINES).map_err(|e| e.to_string())?;
     if matches!(&draft, Ok((held, DraftState::String)) if holds_text(held) && was.is_some_and(|was| box_fold(was) != box_fold(held))) {
         return Err(PERSONS_LINE.to_owned());
     }
-    if claude_turn_runs(&screen) { return Err("a turn started as its input box was read".to_owned()); }
-    Ok(())
+    Ok(screen)
 }
 
 /// How many rows over Claude Code's input box its working line can stand: a tip of two rows and a notice come between.
@@ -1531,41 +1483,64 @@ fn box_clip(text: &str, n: usize) -> String {
     if flat.chars().count() <= n { flat } else { flat.chars().take(n - 1).chain(std::iter::once('\u{2026}')).collect() }
 }
 
-/// Wait up to `wait_s` for pane `handle`'s box to hold no person's text, never setting it aside or clearing it:
-/// `Ok(None)` once it holds none, `Ok(Some(why))` naming the draft when it still holds one, `Err` when the host refused a
-/// key. For a typer whose line ends the session (`fleet seat relaunch --now`'s exit), which nothing asks again later.
+/// What [`wait_empty`] found in a box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxWait {
+    /// No person's text.
+    Empty,
+    /// A person's text still, and why nothing goes in.
+    Held(String),
+    /// It did not read, at two looks one after the other: not known, never taken for empty.
+    Unread,
+}
+
+/// Wait up to `wait_s` for pane `handle`'s box to hold no person's text, never setting it aside or clearing it. `Err`
+/// when the host refused a key. For a typer whose line ends the session (`fleet seat relaunch --now`'s exit), which nothing
+/// asks again later.
 ///
-/// A host with no box read waits on nothing. Proved empty, or unread: `None` at once (a box the host cannot read is never
-/// a refusal). A screen-row host ([`PaneHost::reads_composer`] false) cannot prove a draft, so it waits for the row to
-/// hold still between two reads `settle_s` apart and types nothing. A composer that holds text gets the bracketed
+/// A host with no box read waits on nothing, and a box proved empty is let in at once. One that does not read is
+/// looked at once more, `settle_s` later, whatever time is left: the caller then decides. No host has a cheap way
+/// to bring a pane a person scrolled back to its bottom first.
+///
+/// A screen-row host ([`PaneHost::reads_composer`] false) cannot prove a draft, so it waits for the row to hold still
+/// between two reads `settle_s` apart and types nothing. A composer that holds text gets the bracketed
 /// notice; the wait ends when the person sends their message (the box empties) or clears it to the notice alone (which
 /// is taken back out). Past `wait_s` the notice is taken back out, the person's text is left exactly as it was, and the
 /// answer names it.
-pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wait_key: &str, settle_s: f64, clock: &mut BoxClock<'_>) -> Result<Option<String>, HostError> {
+pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wait_key: &str, settle_s: f64, clock: &mut BoxClock<'_>) -> Result<BoxWait, HostError> {
     if host.draft(handle).is_none() {
-        return Ok(None);
+        return Ok(BoxWait::Empty);
     }
     let wait_s = wait_s.max(0.0);
     let deadline = (clock.now)() + wait_s;
     if !host.reads_composer() {
-        let mut last = box_read(host, handle);
-        while let Some(held) = last.filter(|s| !box_fold(s).is_empty()) {
+        let mut last = box_read(host, handle).map(|row| box_fold(&row));
+        loop {
             let left = deadline - (clock.now)();
-            if left <= 0.0 {
-                return Ok(Some(format!("its input row kept changing for {wait_s:.0}s ({wait_key}), so a person may be typing there; nothing was typed over it")));
-            }
-            (clock.sleep)(settle_s.min(left));
-            let cur = box_read(host, handle);
-            if cur.as_deref().is_none_or(|c| box_fold(c) == box_fold(&held)) {
-                return Ok(None);
+            (clock.sleep)(match last.as_deref() {
+                Some("") => return Ok(BoxWait::Empty),
+                Some(_) if left <= 0.0 => {
+                    return Ok(BoxWait::Held(format!("its input row kept changing for {wait_s:.0}s ({wait_key}), so a person may be typing there; nothing was typed over it")));
+                }
+                Some(_) => settle_s.min(left),
+                None => settle_s,
+            });
+            let cur = box_read(host, handle).map(|row| box_fold(&row));
+            if cur == last {
+                return Ok(if cur.is_some() { BoxWait::Empty } else { BoxWait::Unread });
             }
             last = cur;
         }
-        return Ok(None);
     }
-    let seen = match box_probe(host, handle, clock)? {
+    let mut probed = box_probe(host, handle, clock)?;
+    if probed.is_none() {
+        (clock.sleep)(settle_s);
+        probed = box_probe(host, handle, clock)?;
+    }
+    let seen = match probed {
         Some(s) if !box_fold(&s).is_empty() => s,
-        _ => return Ok(None),
+        Some(_) => return Ok(BoxWait::Empty),
+        None => return Ok(BoxWait::Unread),
     };
     let notice = format!(" {BOX_OPEN}fleet\u{b7}notice: {why} needs this box empty; it waits up to {}s and never clears or sets aside your text. Send your message or clear the box.{BOX_CLOSE}", wait_s as i64);
     box_keys(host, handle, &notice, clock)?;
@@ -1575,13 +1550,13 @@ pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wai
         let cur = box_read(host, handle);
         let emptied = cur.as_deref().is_some_and(|c| box_fold(c).is_empty());
         if emptied || (cur.is_none() && named && box_probe(host, handle, clock)?.as_deref() == Some("")) {
-            return Ok(None);
+            return Ok(BoxWait::Empty);
         }
         named = cur.is_some();
         if cur.as_deref().is_some_and(|c| box_fold(c) == box_fold(&notice)) {
             box_keys(host, handle, &BOX_BACKSPACE.repeat(notice.chars().count()), clock)?;
             let cleared = box_read(host, handle).as_deref().is_none_or(|s| box_fold(s).is_empty()) || box_probe(host, handle, clock)?.as_deref() == Some("");
-            return Ok((!cleared).then(|| "the box would not clear of fleet's own notice".to_owned()));
+            return Ok(if cleared { BoxWait::Empty } else { BoxWait::Held("the box would not clear of fleet's own notice".to_owned()) });
         }
         if left <= 0.0 {
             break;
@@ -1599,7 +1574,7 @@ pub fn wait_empty(host: &dyn PaneHost, handle: &str, wait_s: f64, why: &str, wai
             box_keys(host, handle, after, clock)?;
         }
     }
-    Ok(Some(format!("its input box holds a person's draft ({} chars: \"{}\"), which fleet never types over or clears; it waited {wait_s:.0}s ({wait_key}) for the box to empty, and the draft is left as it was", seen.chars().count(), box_clip(&seen, 40))))
+    Ok(BoxWait::Held(format!("its input box holds a person's draft ({} chars: \"{}\"), which fleet never types over or clears; it waited {wait_s:.0}s ({wait_key}) for the box to empty, and the draft is left as it was", seen.chars().count(), box_clip(&seen, 40))))
 }
 
 
@@ -1719,20 +1694,6 @@ impl<'a> Gated<'a> {
         self.type_into_bounded(seat, handle, text, &mut clock, None)
     }
 
-    /// One line into a Claude Code pane whose turn is RUNNING: the program queues it and reads it between two calls.
-    ///
-    /// Stricter than [`Gated::type_into`], whose Claude Code rule lets text in the box pass as the program's own grey
-    /// suggestion. A suggestion is drawn only once a turn has ended, so here any text is a person's. The line goes out only
-    /// when one look PROVES the box empty ([`PaneHost::send_into_bare`]). Anything else refuses with not one key sent: no
-    /// probe. What is left is the host's own time between that look and the keys.
-    pub fn type_into_turn(&self, seat: &str, handle: &str, text: &str) -> Typed {
-        if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
-        if draft_counts(self.agent_in(handle).as_deref()) {
-            return Typed::Refused("its program queues no line typed into a running turn".to_owned());
-        }
-        self.host.send_into_bare(handle, text).map_or_else(|e| Self::unsent(e.to_string()), |()| Typed::Sent)
-    }
-
     /// The agent a send judges the pane by: the host's word, else the record's harness unless the pane is a bare shell.
     fn agent_in(&self, handle: &str) -> Option<String> {
         let row = self.host.list(None).ok().and_then(|rows| rows.into_iter().find(|r| r.handle == handle));
@@ -1809,7 +1770,7 @@ impl<'a> Gated<'a> {
         if person.is_none() && asked && !counts && self.host.reads_composer() {
             match box_probe(self.host, handle, clock) {
                 Ok(Some(left)) if !holds_text(&left) => {
-                    if let Err(why) = still_idle(self.host, handle, draft.as_ref().ok().map(|(was, _)| was.as_str())) { return Typed::Present(why); }
+                    if let Err(why) = screen_unless_moved(self.host, handle, draft.as_ref().ok().map(|(was, _)| was.as_str())) { return Typed::Present(why); }
                 }
                 Ok(Some(_)) => return Typed::Present(PERSONS_LINE.to_owned()),
                 Ok(None) => return Typed::Refused("its input box could not be read".to_owned()),
@@ -1818,8 +1779,6 @@ impl<'a> Gated<'a> {
         }
         match gate_send(&draft, agent.as_deref(), person) {
             Gate::Pass => {}
-            // An agent at work is waited for, as a held seat is: the caller tries again and nobody is told.
-            Gate::Refuse { why } if matches!(draft, Ok((_, DraftState::Busy))) => return Typed::Held { episode: episode_of(&why), why },
             Gate::Refuse { why } => return Typed::Refused(why),
             Gate::Person { why } => return Typed::Present(why),
         }
@@ -3866,7 +3825,7 @@ pub mod orca {
                     if let Some(framed) = screen_draft(&tail, hints) {
                         return (framed, DraftState::String);
                     }
-                    if agy_ended(shown) {
+                    if agy_ended(shown) || agy_boxless(shown) {
                         return (String::new(), DraftState::String);
                     }
                 }
@@ -3874,9 +3833,6 @@ pub mod orca {
             }
             Some(v) => Some(v),
         };
-        if value.is_none() && source_is_screen && agy_at_work(shown) {
-            return (String::new(), DraftState::Busy);
-        }
         let state = match value {
             // No draft named and no rendered screen: the answer came from the output stream, which names none whatever the box holds.
             None if !source_is_screen => DraftState::Unknown,
@@ -3952,8 +3908,8 @@ pub mod orca {
                         return Some(found);
                     }
                 }
-                ScreenBox::Prompted { glyph, below, footer } => {
-                    if let Some((_, found)) = prompted_draft(&rows, glyph, below, footer) {
+                ScreenBox::Prompted { glyph, below, footers } => {
+                    if let Some((_, found)) = prompted_draft(&rows, glyph, below, footers) {
                         return Some(found);
                     }
                 }
@@ -3976,8 +3932,8 @@ pub mod orca {
         /// `within` non-blank rows (pi). The top rule may carry a label (pi's `── ⠋ Working ──`, `─── ↑ 3 more ──`).
         Ruled { within: usize, footer: fn(&str) -> bool },
         /// A box drawn as a bare prompt row (`glyph`) between two equal rule lines, then only rules and the CLI's own task
-        /// rows (`below`, by their openings) down to its idle `footer` (agy: [`AGY_BOX`], [`prompted_draft`]).
-        Prompted { glyph: &'static str, below: &'static [&'static str], footer: &'static str },
+        /// rows (`below`, by their openings) down to one of its `footers` (agy: [`AGY_BOX`], [`prompted_draft`]).
+        Prompted { glyph: &'static str, below: &'static [&'static str], footers: &'static [&'static str] },
         /// A box with no frame, whose line must sit among the screen's last rows (cursor-agent).
         Unframed {
             glyph: &'static str,
@@ -4027,6 +3983,9 @@ pub mod orca {
             },
             AGY_BOX,
             ScreenBox::Ruled { within: 12, footer: pi_stats_row },
+            // Without this row nothing woke an idle Codex agent: every line to it was refused on "the pane's input box is
+            // unknown (draft Missing)".
+            ScreenBox::Unframed { glyph: "\u{203a}", within: 4, right: Vec::new(), placeholders: vec!["Ask Codex to do anything"] },
         ]
     }
 
@@ -4172,17 +4131,13 @@ pub mod orca {
         }
     }
 
-    /// Whether a rendered screen whose box [`screen_draft`] did not find shows agy at work: its last row is agy's
-    /// status bar (the hint, a run of blanks, ` · ` words) and either the hint is `esc to cancel` with agy's own
-    /// work standing over it and no box rule over the bar, or it is `? for shortcuts` with helpers running (the
-    /// bar's own `subagent` word) and no box rule near the bar. Claude Code's footer under its ruled box and a
-    /// page's own `esc to cancel` are neither.
-    ///
-    /// [`DraftState::Busy`] is read as nobody being told ([`gate_send`] holds the line, `duty::observations::
-    /// unread_box` calls the box readable), so a hint alone proves nothing: a pane that stopped drawing keeps its
-    /// last frame, and the bar would read as work forever. `esc to cancel` is agy's hint DURING a run and its
-    /// text stands on every page, so that arm asks [`agy_working`] of the rows over the bar.
-    fn agy_at_work(shown: &serde_json::Value) -> bool {
+    /// Whether a rendered screen whose box [`screen_draft`] did not find is agy's own with no box drawn: its last row
+    /// is agy's status bar (the hint, a run of blanks, ` · ` words) and either the hint is `esc to cancel` with agy's
+    /// own work standing over it and no box rule over the bar, or it is `? for shortcuts` with helpers named (the bar's
+    /// own `subagent` word) and no box rule near the bar. No text of a person shows in it, so a line goes in: agy
+    /// queues it. Claude Code's footer under its ruled box and a page's own `esc to cancel` are neither, and stay
+    /// unproven.
+    fn agy_boxless(shown: &serde_json::Value) -> bool {
         let Some(tail) = shown.get("terminal").and_then(|t| t.get("tail")).and_then(|v| v.as_array()) else { return false };
         let rows: Vec<String> = tail.iter().filter_map(|l| l.as_str()).map(|l| crate::health::strip_ansi(l).trim().to_owned()).filter(|l| !l.is_empty()).collect();
         let Some((bar, above)) = rows.split_last() else { return false };
@@ -4244,15 +4199,16 @@ pub mod orca {
     }
 
     fn agy_composer_end(rows: &[String]) -> Option<usize> {
-        let ScreenBox::Prompted { glyph, below, footer } = AGY_BOX else { return None };
-        prompted_draft(rows, glyph, below, footer).filter(|(_, text)| text.is_empty()).map(|(at, _)| at + 1)
+        let ScreenBox::Prompted { glyph, below, footers } = AGY_BOX else { return None };
+        prompted_draft(rows, glyph, below, footers).filter(|(_, text)| text.is_empty()).map(|(at, _)| at + 1)
     }
 
-    /// agy's (Antigravity CLI) box, measured on its idle panes.
-    const AGY_BOX: ScreenBox = ScreenBox::Prompted { glyph: ">", below: &["\u{25cf} [", "\u{2193} "], footer: "? for shortcuts" };
+    /// agy's (Antigravity CLI) box, measured on its panes at rest and at work, where it draws the same box over its
+    /// other footer and names its helpers under it.
+    const AGY_BOX: ScreenBox = ScreenBox::Prompted { glyph: ">", below: &["\u{25cf} [", "\u{25cf} Agent(", "\u{2193} "], footers: &["? for shortcuts", "esc to cancel"] };
 
     /// The text in a prompted box ([`ScreenBox::Prompted`]) with the index of its prompt row among the screen's non-blank rows, else `None`.
-    fn prompted_draft(rows: &[String], glyph: &str, below: &[&str], footer: &str) -> Option<(usize, String)> {
+    fn prompted_draft(rows: &[String], glyph: &str, below: &[&str], footers: &[&str]) -> Option<(usize, String)> {
         let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).filter(|r| !r.trim().is_empty()).collect();
         let only_rule = |s: &str| !s.is_empty() && s.chars().all(|c| c == '\u{2500}');
         let typed = format!("{glyph} ");
@@ -4267,13 +4223,19 @@ pub mod orca {
             if !middle.iter().all(|r| only_rule(r) || below.iter().any(|b| r.starts_with(b))) {
                 return None;
             }
-            if !(last.starts_with(footer) || only_rule(last)) {
+            if !(footers.iter().any(|f| last.starts_with(f)) || only_rule(last) || model_row(rows[rows.len() - 1], rule)) {
                 return None;
             }
         }
         let first = box_text(&rows[at][glyph.len()..], &[], &[]);
         let extra: Vec<&str> = rows[at + 1..close].iter().map(|r| r.trim()).collect();
         Some((at, join_first(first, &extra)))
+    }
+
+    /// Whether `row` is the status row agy draws alone once the box holds text: right-aligned to the box's `rule`, past
+    /// a run of blanks, ending in ` · ` words. By shape, never by a model's name; a shorter line of output is none.
+    fn model_row(row: &str, rule: &str) -> bool {
+        row.chars().count() + 2 >= rule.chars().count() && row.rsplit_once("   ").is_some_and(|(_, words)| words.contains(" \u{b7} "))
     }
 
     fn is_shell_prompt(title: &str) -> bool {
@@ -5341,10 +5303,6 @@ pub mod tmux {
             self.width
         }
 
-        /// The height setting (`seats.tmux_height`).
-        pub fn height(&self) -> i64 {
-            self.height
-        }
     }
 
     pub fn slots() -> Slots {
@@ -5389,10 +5347,18 @@ pub mod headless {
 
     const PANE_CACHE_MAX: usize = 4096;
 
+    #[derive(Clone)]
+    struct CachedPaneEntry {
+        stamp: fleetd_infra::filecache::FileStamp,
+        parsed: ParsedPane,
+        proven_dead: bool,
+        tick: u64,
+    }
+
     #[derive(Default)]
     struct PaneCache {
         tick: u64,
-        entries: std::collections::HashMap<std::path::PathBuf, (fleetd_infra::filecache::FileStamp, ParsedPane, u64)>,
+        entries: std::collections::HashMap<std::path::PathBuf, CachedPaneEntry>,
     }
 
     static HEADLESS_PANE_CACHE: std::sync::OnceLock<std::sync::Mutex<PaneCache>> = std::sync::OnceLock::new();
@@ -5418,16 +5384,22 @@ pub mod headless {
     }
 
     fn read_pane_cached(path: &std::path::Path) -> Option<ParsedPane> {
+        read_pane_entry_cached(path).map(|(parsed, _, _)| parsed)
+    }
+
+    fn read_pane_entry_cached(
+        path: &std::path::Path,
+    ) -> Option<(ParsedPane, bool, Option<fleetd_infra::filecache::FileStamp>)> {
         let stamp = fleetd_infra::filecache::FileStamp::of_file(path)?;
         let settled = stamp.settled();
         if settled {
             if let Ok(mut guard) = pane_cache().lock() {
-                if guard.entries.get(path).is_some_and(|(s, _, _)| *s == stamp) {
+                if guard.entries.get(path).is_some_and(|e| e.stamp == stamp) {
                     guard.tick = guard.tick.wrapping_add(1);
                     let tick = guard.tick;
                     if let Some(entry) = guard.entries.get_mut(path) {
-                        entry.2 = tick;
-                        return Some(entry.1.clone());
+                        entry.tick = tick;
+                        return Some((entry.parsed.clone(), entry.proven_dead, Some(stamp)));
                     }
                 }
             }
@@ -5444,19 +5416,34 @@ pub mod headless {
             start: record.get("start").and_then(|v| v.as_i64()),
             log: record.get("log").and_then(|v| v.as_str()).map(str::to_owned),
         };
+        let mut cached_stamp = None;
         if settled && fleetd_infra::filecache::FileStamp::of_file(path) == Some(stamp) {
             if let Ok(mut guard) = pane_cache().lock() {
                 if !guard.entries.contains_key(path) && guard.entries.len() >= PANE_CACHE_MAX {
-                    if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
+                    if let Some(oldest) = guard.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
                         guard.entries.remove(&oldest);
                     }
                 }
                 guard.tick = guard.tick.wrapping_add(1);
                 let tick = guard.tick;
-                guard.entries.insert(path.to_path_buf(), (stamp, parsed.clone(), tick));
+                guard.entries.insert(
+                    path.to_path_buf(),
+                    CachedPaneEntry { stamp, parsed: parsed.clone(), proven_dead: false, tick },
+                );
+                cached_stamp = Some(stamp);
             }
         }
-        Some(parsed)
+        Some((parsed, false, cached_stamp))
+    }
+
+    fn mark_pane_proven_dead(path: &std::path::Path, stamp: fleetd_infra::filecache::FileStamp) {
+        if let Ok(mut guard) = pane_cache().lock() {
+            if let Some(entry) = guard.entries.get_mut(path) {
+                if entry.stamp == stamp {
+                    entry.proven_dead = true;
+                }
+            }
+        }
     }
 
     fn safe_handle_filename(handle: &str) -> bool {
@@ -5799,17 +5786,31 @@ pub mod headless {
             let now = self.clock.now();
             let mut rows = Vec::new();
             for entry in names.flatten() {
-                if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                let entry_path = entry.path();
+                if entry_path.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
                 // fail-open-allow: a row that would not read is skipped from the display list only
-                let Some(parsed) = read_pane_cached(&entry.path()) else { continue };
+                let Some((parsed, proven_dead, settled_stamp)) = read_pane_entry_cached(&entry_path) else { continue };
                 let handle = parsed.handle;
                 let pid = parsed.pid;
                 let start = parsed.start;
-                let alive = match (pid, start) {
-                    (Some(pid), Some(start)) => self.starttime(pid).map_err(|why| HostError::unreadable(format!("headless pane {handle}: {why}, so whether it is alive is UNKNOWN")))? == Some(start),
-                    _ => false,
+                let real_proc = self.proc == std::path::Path::new("/proc");
+                let alive = if real_proc && proven_dead {
+                    false
+                } else {
+                    match (pid, start) {
+                        (Some(pid), Some(start)) => {
+                            let is_alive = self.starttime(pid).map_err(|why| HostError::unreadable(format!("headless pane {handle}: {why}, so whether it is alive is UNKNOWN")))? == Some(start);
+                            if !is_alive && real_proc {
+                                if let Some(stamp) = settled_stamp {
+                                    mark_pane_proven_dead(&entry_path, stamp);
+                                }
+                            }
+                            is_alive
+                        }
+                        _ => false,
+                    }
                 };
                 let at = parsed
                     .log
@@ -6185,7 +6186,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demodc"), "agents-fleet_demodc.slice");
+        assert_eq!(headless::headless_slice("fleet-demofc"), "agents-fleet_demofc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6193,7 +6194,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demodc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demofc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6266,10 +6267,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demodc helper task/24093".into(),
+                title: "fleet-demofc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demodc".into(),
+                seat: "fleet-demofc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6277,7 +6278,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demodc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demofc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6816,13 +6817,6 @@ mod typing_tests {
         let mut noop = |_: f64| {};
         let one = crate::cliprompt::Prompt::parse("Run a command\u{2026} => 1").unwrap();
 
-        // An agent at work draws no box: the line is held for the box, and nothing is typed.
-        let busy = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Busy)))]);
-        let g = Gated::new(&busy, None, 0.0).with_harness(Some("vendor-cli"));
-        let typed = g.type_into("agy", "h1", "read your inbox", &mut noop);
-        assert!(matches!(&typed, Typed::Held { why, .. } if why.contains("at work")), "{typed:?}");
-        assert!(busy.sent.lock().unwrap().is_empty(), "nothing goes into a pane with no proven box");
-
         // 1. Orca modal dialog: no composer box (DraftState::Missing) on vendor-cli -> sends raw keys, enter=false.
         let orca_modal = DialogHost::new(true, vec![Some(Ok((String::new(), DraftState::Missing)))]);
         let g = Gated::new(&orca_modal, None, 1.0).with_harness(Some("vendor-cli"));
@@ -6883,7 +6877,7 @@ mod typing_tests {
         fn stop(&self, _: &str) -> Result<(), HostError> { Ok(()) }
         fn reads_composer(&self) -> bool { true }
         fn tail(&self, _: &str, _: usize) -> Result<String, HostError> {
-            // A turn that ended: no working row over the box, so `claude_turn_runs` is false and `still_idle` passes.
+            // A turn that ended: no working row over the box, so `claude_turn_runs` is false and the send goes on.
             let rule = "\u{2500}".repeat(40);
             Ok(format!("\u{273b} Baked for 8s\n{rule}\n\u{276f} \n{rule}\n  opus | ~/dev\n"))
         }
@@ -6959,14 +6953,10 @@ mod typing_tests {
         fn take_back(&self, handle: &str, keys: &str) -> Result<(), HostError> { self.0.take_back(handle, keys) }
     }
 
-    /// danger: stuck: Headless::list and headless_helper_alive previously scanned and JSON-decoded every
-    /// historical pane record on every call (~473 files x 40 calls/tick in lane-fill-nudge); settled pane
-    /// records must serve from a stamp-keyed cache and single-handle liveness checks must not scan the dir.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn headless_list_caches_settled_pane_records_and_helper_alive_avoids_dir_scan() {
+    fn headless_test_setup(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, i64, i64) {
         use crate::lifecycle::{RealStat, StatRead, StatSource};
-        let root = std::env::temp_dir().join(format!("headless-cache-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let state = root.join("fleetd-front");
         let panes = state.join("panes");
@@ -6976,23 +6966,41 @@ mod typing_tests {
             panic!("could not stat self pid");
         };
         let self_start = i64::try_from(birth.starttime).unwrap();
-        let write_pane = |handle: &str, pid: i64, start: i64, title: &str| {
-            let log = panes.join(format!("{handle}.log"));
-            std::fs::write(&log, b"").unwrap();
-            let rec = serde_json::json!({"handle": handle, "title": title, "cwd": "/tmp/room", "pid": pid, "start": start, "log": log.to_string_lossy()});
-            std::fs::write(panes.join(format!("{handle}.json")), rec.to_string()).unwrap();
-        };
+        (root, state, panes, self_pid, self_start)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_test_headless_pane(panes: &std::path::Path, handle: &str, pid: i64, start: i64, title: &str) {
+        let log = panes.join(format!("{handle}.log"));
+        std::fs::write(&log, b"").unwrap();
+        let rec = serde_json::json!({"handle": handle, "title": title, "cwd": "/tmp/room", "pid": pid, "start": start, "log": log.to_string_lossy()});
+        std::fs::write(panes.join(format!("{handle}.json")), rec.to_string()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_test_headless_host(state: &std::path::Path) -> headless::Headless {
+        headless::Headless::new_with_env(&Shipped(state.to_path_buf()), |k| {
+            (k == "FLEETD_STATE_ROOT").then(|| state.to_string_lossy().into_owned())
+        })
+        .unwrap()
+    }
+
+    /// danger: stuck: Headless::list and headless_helper_alive previously scanned and JSON-decoded every
+    /// historical pane record on every call (~473 files x 40 calls/tick in lane-fill-nudge); settled pane
+    /// records must serve from a stamp-keyed cache and single-handle liveness checks must not scan the dir.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_list_caches_settled_pane_records_and_helper_alive_avoids_dir_scan() {
+        let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-cache");
         let pad = "x".repeat(320);
         for i in 0..200usize {
-            write_pane(&format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demohc-qwen-2 helper task/{} {pad}", 10000 + i));
+            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demojc-qwen-2 helper task/{} {pad}", 10000 + i));
         }
-        write_pane("pane_live_0", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20000");
-        write_pane("pane_live_1", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20001");
+        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20000");
+        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20001");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
-        let host = headless::Headless::new_with_env(&Shipped(state.clone()), |k| {
-            (k == "FLEETD_STATE_ROOT").then(|| state.to_string_lossy().into_owned())
-        }).unwrap();
+        let host = open_test_headless_host(&state);
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
 
         let d0 = headless::PANE_JSON_DECODES.with(|c| c.get());
@@ -7019,9 +7027,48 @@ mod typing_tests {
         assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
 
         drop(_settled);
-        write_pane("pane_live_new", self_pid, self_start, "fleet-demohc-qwen-2 helper task/20099");
+        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demojc-qwen-2 helper task/20099");
         assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: stuck: Headless::list re-reads /proc/<pid>/stat on every call for hundreds of historical dead
+    /// panes whose PID was recycled by another process (burning rchar on width-note, plan-lead-tick, lane-fill-nudge).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn headless_list_skips_proc_stat_re_reads_for_settled_proven_dead_panes() {
+        let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-dead-pid");
+        let stale_start = self_start.saturating_sub(1000).max(1);
+        assert_ne!(stale_start, self_start);
+        // 60 settled panes whose PID is live (recycled) with a mismatched start time -> proven dead forever.
+        for i in 0..60usize {
+            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demojc-qwen-2 helper task/{}", 30000 + i));
+        }
+        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demojc-qwen-2 helper task/39999");
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+        let host = open_test_headless_host(&state);
+        // Warm pass proves all 60 recycled-PID panes dead and populates cache.
+        assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 1);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..50 {
+            let listed = host.list(None).unwrap();
+            assert_eq!(listed.len(), 61);
+            assert_eq!(listed.iter().filter(|p| p.alive).count(), 1);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        // 50 calls x 1 live pane /proc/<pid>/stat (~300 B) is ~15 KiB; re-reading all 61 panes reads > 900 KiB.
+        assert!(
+            warm_rchar < 128 * 1024,
+            "50 warm Headless::list() over 60 proven-dead recycled-PID panes read {warm_rchar} B (expected < 128 KiB)"
+        );
+
+        // Rewriting a dead pane record with live (pid, start) must invalidate proven_dead immediately.
+        drop(_settled);
+        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demojc-qwen-2 helper task/30000");
+        assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

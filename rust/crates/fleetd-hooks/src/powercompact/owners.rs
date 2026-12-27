@@ -17,7 +17,7 @@ use crate::facts::truthy;
 use crate::settle::owner_provenance::{machine_words, Ledgers, OWNER_PROMPT_SOURCES};
 
 const OWNERS_V: i64 = 1;
-const REPLY_V: i64 = 3;
+const REPLY_V: i64 = 4;
 /// The bytes at the head and before the resume point whose digest proves the transcript was only appended to since.
 const OWNERS_PROBE: u64 = 256;
 use fleetd_infra::transcript::{manifest_cut_start, MANIFEST_CUT_BYTES, MAX_ANCHOR_BYTES};
@@ -143,69 +143,91 @@ fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-type ResumeStamp = (u64, u64, u64, i64, i64, i64, i64);
 type DigestSet = Option<Arc<BTreeSet<String>>>;
-type ResumeEntry = (PathBuf, ResumeStamp, DigestSet);
-const RESUME_CACHE_CAP: usize = 16;
-const RESUME_SETTLE_S: f64 = 2.0;
 
-fn resume_stamp(meta: &fs::Metadata) -> ResumeStamp {
-    (meta.dev(), meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec(), meta.ctime(), meta.ctime_nsec())
+struct TypedInjectionEntry {
+    stamp: FileStamp,
+    self_written: bool,
+    digests: DigestSet,
+    approx_bytes: u64,
 }
 
-fn resume_settled(meta: &fs::Metadata) -> bool {
-    let Some(now_ns) = fleetd_infra::time::unix_now_ns() else {
-        return false;
-    };
-    let mtime_ns = i128::from(meta.mtime()) * 1_000_000_000 + i128::from(meta.mtime_nsec());
-    let ctime_ns = i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec());
-    now_ns - mtime_ns.max(ctime_ns) >= (RESUME_SETTLE_S * 1e9) as i128
+const RESUME_CACHE_CAP: usize = 16;
+
+static TYPED_INJECTION_CACHE: OnceLock<Mutex<Vec<(PathBuf, TypedInjectionEntry)>>> = OnceLock::new();
+
+fn typed_injection_cache() -> &'static Mutex<Vec<(PathBuf, TypedInjectionEntry)>> {
+    TYPED_INJECTION_CACHE.get_or_init(Default::default)
+}
+
+fn approx_digests_bytes(path: &Path, digests: &DigestSet) -> u64 {
+    let entries_b = digests
+        .as_ref()
+        .map_or(0u64, |set| set.iter().map(|s| s.len() as u64 + 32).sum());
+    (path.as_os_str().len() as u64).saturating_add(128).saturating_add(entries_b)
+}
+
+pub(super) fn seed_typed_injection_digests(path: &Path, stamp: FileStamp, digests: DigestSet) {
+    let approx_bytes = approx_digests_bytes(path, &digests);
+    let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
+    fleetd_infra::filecache::hold_newest(
+        &mut held,
+        RESUME_CACHE_CAP,
+        (path.to_path_buf(), TypedInjectionEntry { stamp, self_written: true, digests, approx_bytes }),
+        |a, b| a.0 == b.0,
+    );
+}
+
+pub(super) fn evict_typed_injection_digests(path: &Path) {
+    if let Some(cache) = TYPED_INJECTION_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+    }
 }
 
 /// `resumeturn.typed_injection_digests()` over `<global>/.state/resumeturn.json`: every typed injection's digest, each
 /// validated (text, generation, digest == sha256(text)). None is UNKNOWN: a store that does not read proves nothing.
 fn typed_injection_digests(global_dir: &Path) -> DigestSet {
-    static CACHE: OnceLock<Mutex<Vec<ResumeEntry>>> = OnceLock::new();
     let path = global_dir.join(".state").join("resumeturn.json");
-    let meta = match fs::metadata(&path) {
-        Ok(m) if m.is_file() => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Arc::new(BTreeSet::new())),
-        _ => return None,
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            evict_typed_injection_digests(&path);
+            return Some(Arc::new(BTreeSet::new()));
+        }
+        _ => {
+            evict_typed_injection_digests(&path);
+            return None;
+        }
     };
-    let stamp = resume_stamp(&meta);
-    let settled = resume_settled(&meta);
-    let cache = CACHE.get_or_init(Default::default);
-    if settled {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(p, s, _)| p == &path && *s == stamp) {
-            let val = held[pos].2.clone();
-            if pos + 1 < held.len() {
-                let hit = held.remove(pos);
-                held.push(hit);
-            }
+    let stamp = FileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    {
+        let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held
+            .iter()
+            .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || settled))
+        {
+            let val = held[pos].1.digests.clone();
+            fleetd_infra::filecache::touch(&mut held, pos);
             return val;
         }
     }
     let parsed = parse_typed_injection_digests(&path);
-    if settled {
-        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|(p, _, _)| p != &path);
-        while held.len() >= RESUME_CACHE_CAP {
-            held.remove(0);
-        }
-        held.push((path, stamp, parsed.clone()));
+    if settled && fs::symlink_metadata(&path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
+        let approx_bytes = approx_digests_bytes(&path, &parsed);
+        let mut held = typed_injection_cache().lock().unwrap_or_else(|e| e.into_inner());
+        fleetd_infra::filecache::hold_newest(
+            &mut held,
+            RESUME_CACHE_CAP,
+            (path, TypedInjectionEntry { stamp, self_written: false, digests: parsed.clone(), approx_bytes }),
+            |a, b| a.0 == b.0,
+        );
     }
     parsed
 }
 
-fn parse_typed_injection_digests(path: &Path) -> Option<Arc<BTreeSet<String>>> {
+pub(super) fn extract_typed_injection_digests(entries: &Map<String, Value>) -> Option<Arc<BTreeSet<String>>> {
     let mut found = BTreeSet::new();
-    let bytes = match fleetd_infra::fs::read_regular(path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Arc::new(found)),
-        Err(_) => return None,
-    };
-    let Ok(Value::Object(entries)) = fleetd_infra::json::decode::<Value>(&bytes) else { return None };
     let typed = |inj: &Value| -> Option<String> {
         let text = inj.get("text").and_then(Value::as_str).filter(|t| !t.is_empty())?;
         inj.get("generation").and_then(Value::as_str).filter(|g| !g.is_empty())?;
@@ -239,6 +261,16 @@ fn parse_typed_injection_digests(path: &Path) -> Option<Arc<BTreeSet<String>>> {
         }
     }
     Some(Arc::new(found))
+}
+
+fn parse_typed_injection_digests(path: &Path) -> Option<Arc<BTreeSet<String>>> {
+    let bytes = match fleetd_infra::fs::read_regular(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Arc::new(BTreeSet::new())),
+        Err(_) => return None,
+    };
+    let Ok(Value::Object(entries)) = fleetd_infra::json::decode::<Value>(&bytes) else { return None };
+    extract_typed_injection_digests(&entries)
 }
 
 fn extract_text(content: Option<&Value>) -> Option<String> {
@@ -352,7 +384,7 @@ impl OwnerReader {
     }
 
     /// `punt._fleet_typed`: Some(true) fleet typed it, None UNKNOWN (an unreadable resume-turn store), Some(false) neither.
-    fn fleet_typed(&self, text: &str) -> Option<bool> {
+    pub(super) fn fleet_typed(&self, text: &str) -> Option<bool> {
         // The one upkeep reader the owner-words record uses too.
         if crate::settle::owner_provenance::upkeep_prompt(text, self.settings()) {
             return Some(true);
@@ -623,6 +655,160 @@ fn owners_file_cache() -> &'static Mutex<Vec<OwnersCacheEntry>> {
     OWNERS_FILE_CACHE.get_or_init(Default::default)
 }
 
+/// Bounded LRU stat-keyed cache of parsed Devin ATIF-v1.7 user steps `(id, ts, text)`.
+const DEVIN_ATIF_CACHE_CAP: usize = 32;
+/// Head and tail bytes hashed to validate a cached Devin ATIF file inside the 2 s racy window.
+const DEVIN_ATIF_PROBE_BYTES: usize = 64;
+
+type DevinAtifSteps = Arc<Vec<(String, String, String)>>;
+
+struct CachedDevinAtif {
+    stamp: FileStamp,
+    probe: String,
+    steps: DevinAtifSteps,
+    approx_bytes: u64,
+}
+
+static DEVIN_ATIF_CACHE: OnceLock<Mutex<Vec<(PathBuf, CachedDevinAtif)>>> = OnceLock::new();
+
+fn devin_atif_cache() -> &'static Mutex<Vec<(PathBuf, CachedDevinAtif)>> {
+    DEVIN_ATIF_CACHE.get_or_init(Default::default)
+}
+
+fn atif_probe_from_bytes(raw: &[u8]) -> String {
+    let head = &raw[..raw.len().min(DEVIN_ATIF_PROBE_BYTES)];
+    let tail_start = raw.len().saturating_sub(DEVIN_ATIF_PROBE_BYTES);
+    let tail = &raw[tail_start..];
+    let mut buf = Vec::with_capacity(head.len() + 1 + tail.len());
+    buf.extend_from_slice(head);
+    buf.push(0);
+    buf.extend_from_slice(tail);
+    sha256_hex(&buf)
+}
+
+fn verify_atif_probe(path: &Path, expected_stamp: FileStamp, expected_probe: &str) -> bool {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    // fail-open-allow: racy-window probe error returns false so caller falls through to full read_bounded
+    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
+        return false;
+    };
+    let Ok(fmeta) = fh.metadata() else {
+        return false;
+    };
+    if !fmeta.is_file() || FileStamp::from_meta(&fmeta) != expected_stamp {
+        return false;
+    }
+    let len = fmeta.len();
+    let head_len = (DEVIN_ATIF_PROBE_BYTES as u64).min(len) as usize;
+    let mut head = vec![0u8; head_len];
+    if head_len > 0 && fh.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let tail_start = len.saturating_sub(DEVIN_ATIF_PROBE_BYTES as u64);
+    let tail_len = (len - tail_start) as usize;
+    let mut tail = vec![0u8; tail_len];
+    if tail_len > 0 && (fh.seek(SeekFrom::Start(tail_start)).is_err() || fh.read_exact(&mut tail).is_err()) {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(head.len() + 1 + tail.len());
+    buf.extend_from_slice(&head);
+    buf.push(0);
+    buf.extend_from_slice(&tail);
+    sha256_hex(&buf) == expected_probe
+}
+
+fn devin_atif_user_steps(path: &Path) -> Option<DevinAtifSteps> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => {
+            if let Some(c) = DEVIN_ATIF_CACHE.get() {
+                c.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+            }
+            return None;
+        }
+    };
+    let stamp = FileStamp::from_meta(&meta);
+    let settled = stamp.settled();
+    let candidate = {
+        let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
+            if settled {
+                let steps = Arc::clone(&held[pos].1.steps);
+                fleetd_infra::filecache::touch(&mut held, pos);
+                return Some(steps);
+            }
+            Some((held[pos].1.probe.clone(), Arc::clone(&held[pos].1.steps)))
+        } else {
+            None
+        }
+    };
+    if let Some((expected_probe, steps)) = candidate {
+        if verify_atif_probe(path, stamp, &expected_probe) {
+            let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = held.iter().position(|(p, e)| p == path && e.stamp == stamp) {
+                fleetd_infra::filecache::touch(&mut held, pos);
+            }
+            return Some(steps);
+        }
+    }
+    let raw = fleetd_infra::filecache::read_bounded(path, DEVIN_ATIF_MAX_BYTES).ok()?;
+    let probe = atif_probe_from_bytes(&raw);
+    let mut extracted = Vec::new();
+    if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&raw) {
+        if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                let Some(obj) = step.as_object() else { continue };
+                if obj.get("source").and_then(Value::as_str) != Some("user") {
+                    continue;
+                }
+                let tel_source = obj
+                    .get("extra")
+                    .and_then(Value::as_object)
+                    .and_then(|e| e.get("telemetry"))
+                    .and_then(Value::as_object)
+                    .and_then(|t| t.get("source"))
+                    .and_then(Value::as_str);
+                if tel_source != Some("user") {
+                    continue;
+                }
+                let Some(text) = extract_text(obj.get("message")) else { continue };
+                let id = obj
+                    .get("step_id")
+                    .filter(|v| !v.is_boolean())
+                    .and_then(|v| v.as_i64().map(|n| format!("step-{n}")).or_else(|| v.as_u64().map(|n| format!("step-{n}"))))
+                    .unwrap_or_default();
+                let ts = obj
+                    .get("timestamp")
+                    .and_then(Value::as_str)
+                    .map(normalize_utc_stamp)
+                    .unwrap_or_default();
+                extracted.push((id, ts, text));
+            }
+        }
+    }
+    let approx_bytes = (path.as_os_str().len() as u64)
+        .saturating_add(probe.capacity() as u64)
+        .saturating_add(128)
+        .saturating_add(
+            extracted
+                .iter()
+                .map(|(id, ts, text)| (id.capacity() + ts.capacity() + text.capacity() + 72) as u64)
+                .sum::<u64>(),
+        );
+    let steps = Arc::new(extracted);
+    if fs::symlink_metadata(path).is_ok_and(|post| post.file_type().is_file() && FileStamp::from_meta(&post) == stamp) {
+        let mut held = devin_atif_cache().lock().unwrap_or_else(|e| e.into_inner());
+        fleetd_infra::filecache::hold_newest(
+            &mut held,
+            DEVIN_ATIF_CACHE_CAP,
+            (path.to_path_buf(), CachedDevinAtif { stamp, probe, steps: Arc::clone(&steps), approx_bytes }),
+            |a, b| a.0 == b.0,
+        );
+    }
+    Some(steps)
+}
+
 pub(super) fn census() -> Vec<Reading> {
     let base = Reading::new(
         "hooks.powercompact.owners_files",
@@ -630,16 +816,43 @@ pub(super) fn census() -> Vec<Reading> {
         "OWNERS_FILE_CACHE_CAP (256) stat-keyed parsed owners.json caches",
     )
     .bound(OWNERS_FILE_CACHE_CAP);
-    match OWNERS_FILE_CACHE.get() {
-        Some(m) => vec![base.read(m, |r, held| {
+    let owners_reading = match OWNERS_FILE_CACHE.get() {
+        Some(m) => base.read(m, |r, held| {
             let bytes: u64 = held
                 .iter()
                 .map(|(p, _, d)| (p.as_os_str().len() as u64).saturating_add(d.approx_bytes))
                 .fold(0u64, u64::saturating_add);
             r.entries(held.len()).bytes(bytes)
-        })],
-        None => vec![base.entries(0).bytes(0)],
-    }
+        }),
+        None => base.entries(0).bytes(0),
+    };
+    let typed_base = Reading::new(
+        "hooks.powercompact.typed_injections",
+        "powercompact/owners.rs:TYPED_INJECTION_CACHE",
+        "RESUME_CACHE_CAP (16) stat-keyed resumeturn.json typed-injection digest sets",
+    )
+    .bound(RESUME_CACHE_CAP);
+    let typed_reading = match TYPED_INJECTION_CACHE.get() {
+        Some(m) => typed_base.read(m, |r, held| {
+            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
+            r.entries(held.len()).bytes(bytes)
+        }),
+        None => typed_base.entries(0).bytes(0),
+    };
+    let atif_base = Reading::new(
+        "hooks.powercompact.devin_atif",
+        "powercompact/owners.rs:DEVIN_ATIF_CACHE",
+        "DEVIN_ATIF_CACHE_CAP (32) stat+probe-validated Devin ATIF user-step caches",
+    )
+    .bound(DEVIN_ATIF_CACHE_CAP);
+    let atif_reading = match DEVIN_ATIF_CACHE.get() {
+        Some(m) => atif_base.read(m, |r, held| {
+            let bytes: u64 = held.iter().map(|(_, e)| e.approx_bytes).fold(0u64, u64::saturating_add);
+            r.entries(held.len()).bytes(bytes)
+        }),
+        None => atif_base.entries(0).bytes(0),
+    };
+    vec![owners_reading, typed_reading, atif_reading]
 }
 
 fn approx_owners_doc_bytes(rows: Option<&[Value]>, newest: &[OwnerWord], raw_len: usize) -> u64 {
@@ -905,6 +1118,9 @@ pub fn capture(global_dir: &Path, transcript: &str, position: Option<(u64, u64, 
     }
     // The saved rows with what this read added: new words, and replies to the ones still awaiting one.
     let mut rows: Vec<Value> = if used == 0 { rows } else { distinct(words).iter().map(OwnerWord::to_json).collect() };
+    // The file's own generation, else this reader's: a fresh read (no saved offset, or one from byte 0) brings every
+    // row up with this reader's generation; a resumed read keeps the file's, so its `NoReply` rows are not re-read
+    // until the file says an older generation wrote them.
     let effective_reply_v = if prior_saved_offset.is_none() || (!reused_ahead && start_off == 0) { REPLY_V } else { saved_reply_v };
     let brought_up = bring_up(&mut fh, offset, &mut rows, reader, effective_reply_v);
     let should_save = !reused_ahead
@@ -997,39 +1213,10 @@ pub(crate) fn capture_devin(
     let before_len = merged.len();
 
     if let Some(path) = transcript.filter(|p| !p.is_empty()) {
-        if let Ok(raw) = fleetd_infra::filecache::read_bounded(Path::new(path), DEVIN_ATIF_MAX_BYTES) {
-            if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&raw) {
-                if let Some(steps) = doc.get("steps").and_then(Value::as_array) {
-                    for step in steps {
-                        let Some(obj) = step.as_object() else { continue };
-                        if obj.get("source").and_then(Value::as_str) != Some("user") {
-                            continue;
-                        }
-                        let tel_source = obj
-                            .get("extra")
-                            .and_then(Value::as_object)
-                            .and_then(|e| e.get("telemetry"))
-                            .and_then(Value::as_object)
-                            .and_then(|t| t.get("source"))
-                            .and_then(Value::as_str);
-                        if tel_source != Some("user") {
-                            continue;
-                        }
-                        let Some(text) = extract_text(obj.get("message")) else { continue };
-                        let id = obj
-                            .get("step_id")
-                            .filter(|v| !v.is_boolean())
-                            .and_then(|v| v.as_i64().map(|n| format!("step-{n}")).or_else(|| v.as_u64().map(|n| format!("step-{n}"))))
-                            .unwrap_or_default();
-                        let ts = obj
-                            .get("timestamp")
-                            .and_then(Value::as_str)
-                            .map(normalize_utc_stamp)
-                            .unwrap_or_default();
-                        if let Some(word) = qualify_devin_word(reader, session, id, ts, text) {
-                            merged.push(word);
-                        }
-                    }
+        if let Some(steps) = devin_atif_user_steps(Path::new(path)) {
+            for (id, ts, text) in steps.iter() {
+                if let Some(word) = qualify_devin_word(reader, session, id.clone(), ts.clone(), text.clone()) {
+                    merged.push(word);
                 }
             }
         }
@@ -1539,6 +1726,68 @@ mod hardening_w4_tests {
         assert_eq!(s2.words[0].id, "step-7000");
         assert_eq!(s2.words[1].id, "step-6937");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: Devin PreCompact storms re-read multi-MiB ATIF JSON transcripts on every call when uncached,
+    /// stalling hook settlement; parsed user steps must cache by FileStamp and invalidate immediately on rewrite.
+    #[test]
+    fn capture_devin_caches_unchanged_atif_transcript_and_invalidates_on_rewrite() {
+        let dir = std::env::temp_dir().join(format!("g5-owners-devin-atif-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::write(dir.join(".state/resumeturn.json"), "{}").unwrap();
+        let tx_dir = dir.join("devin/cli/transcripts");
+        fs::create_dir_all(&tx_dir).unwrap();
+        let atif = tx_dir.join("devin-sess.json");
+
+        let make_atif = |msgs: &[(&str, &str)]| -> Vec<u8> {
+            let mut steps = Vec::with_capacity(msgs.len() + 260);
+            for (i, (ts, msg)) in msgs.iter().enumerate() {
+                steps.push(json!({"step_id": i + 1, "source": "user", "timestamp": ts, "message": msg, "extra": {"telemetry": {"source": "user"}}}));
+            }
+            let bulk = "a".repeat(4096);
+            for i in 0..260usize {
+                steps.push(json!({"step_id": 100 + i, "source": "agent", "timestamp": "2026-12-26T08:00:00Z", "message": bulk}));
+            }
+            serde_json::to_vec(&json!({"schema_version": "ATIF-v1.7", "steps": steps})).unwrap()
+        };
+
+        let raw1 = make_atif(&[("2026-12-26T08:00:01Z", "Keep the read rate under 2 MB/s")]);
+        assert!(raw1.len() > 1_000_000);
+        fs::write(&atif, &raw1).unwrap();
+        let atif_str = atif.to_string_lossy().into_owned();
+        let reader = OwnerReader::new(&dir);
+
+        let cold = capture_devin(&dir, Some(&atif_str), None, None, "devin-sess", 0, 1_798_272_010.0, &reader);
+        assert_eq!(cold.len(), 1);
+
+        // 8 repeat calls inside the 2 s racy window must not re-read the >1 MiB ATIF JSON.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..8 {
+            assert_eq!(capture_devin(&dir, Some(&atif_str), None, None, "devin-sess", 0, 1_798_272_012.0, &reader).len(), 1);
+        }
+        let racy_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(racy_rchar < 64 * 1024, "8 racy capture_devin calls read {racy_rchar} B (expected < 64 KiB)");
+
+        // Atomic rewrite inside the 2 s window must invalidate immediately.
+        let raw2 = make_atif(&[
+            ("2026-12-26T08:00:01Z", "Keep the read rate under 2 MB/s"),
+            ("2026-12-26T08:01:00Z", "Never skip the verification step"),
+        ]);
+        fleetd_infra::fs::replace_atomic(&atif, &raw2, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).unwrap();
+        let updated = capture_devin(&dir, Some(&atif_str), None, None, "devin-sess", 0, 1_798_272_065.0, &reader);
+        assert_eq!(updated.len(), 2);
+        assert_eq!(updated[0].text, "Never skip the verification step");
+
+        // Settled repeat calls (>2 s old) must read < 16 KiB.
+        let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..5 {
+            assert_eq!(capture_devin(&dir, Some(&atif_str), None, None, "devin-sess", 0, 1_798_272_070.0, &reader).len(), 2);
+        }
+        let settled_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert!(settled_rchar < 16 * 1024, "5 settled capture_devin calls read {settled_rchar} B (expected < 16 KiB)");
         let _ = fs::remove_dir_all(&dir);
     }
 }

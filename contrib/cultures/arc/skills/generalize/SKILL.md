@@ -6,16 +6,19 @@ license: AGPL-3.0
 
 # /generalize: from the instance to its class
 
-One instance is evidence about a class. Name the class and act on it, in one of three directions:
+One instance is evidence about a class. Name the class and act on it, in one of four directions:
 
-- **(a) Lift a failure.** The miss becomes the law one level up, so a *different* instance is caught too.
+- **(a) Lift a failure.** At a second instance of a bug class, stop fixing instances — cure the one door every instance
+  passes through, so a *different* instance is caught too; the instances become evidence, never separate fixes.
 - **(b) Lift a cost.** A process that cost more than it saved becomes a **rebalance**: relax or remove the class of rules
-  that produced it. Deleting one refusal leaves its siblings taxing the next lane. A fleet forgets this one: incidents
-  add rules, and nothing else removes them.
+  that produced it. Deleting one refusal leaves its siblings taxing the next lane. Incidents add rules; nothing else removes them.
 - **(c) Lift a local fix into the product.** Our boxes and seats are an extreme test user of fleet and fab, never a fork.
-  A hand cleanup, a node tweak or a policy in one project's files shows what the product lacks: ship the mechanism for
-  every user, with every product rule and threshold a setting with a named default (`fleet settings`). Keep only our facts (node catalog
-  rows, setting overrides). A copy that stays local drifts.
+  A hand cleanup, a node tweak or a local policy shows what the product lacks: ship the mechanism for every user, with
+  rules and thresholds as settings with named defaults (`fleet settings`). Keep only our facts (catalog rows, overrides).
+- **(d) Look across unlike problems (MBMS).** Before building a narrow cure for the trigger at hand, look across unlike
+  problems for the shape they share: name the shape, the unlike problems it covers, the one change, and what it deletes.
+  One task and nothing deleted = look wider first. Small cures of a live fault still go first and at once; the wider look
+  never holds them.
 
 ## The test every rule must pass
 
@@ -51,6 +54,7 @@ must be exactly right.
 1. **Name the instance** in one sentence with its measurement: what fired, what it cost, what it prevented.
 2. **Name the class.** (a) Which property would have caught this and its siblings? (b) Which family of rules made this
    cost? (c) Which product mechanism would have done this for any user, and which of its rules are literals today?
+   (d) Which unlike problems share this shape, what one change covers them, and what goes away?
 3. **Sweep for siblings.** `git grep` the refusal's shape, not the one string; list every member with file:line. One
    member found means you probably searched for the instance.
 4. **Measure each member**: fires in 7 days, the share that was legitimate work, the harm prevented, who it protects.
@@ -66,26 +70,21 @@ must be exactly right.
    - **REMOVE**: with its setting, docs and tests. Defaulting it off is not a removal.
    - **LIFT** (c): the mechanism in the product, our values in catalog rows or overrides, then the local copy retired, no
      side-by-side. The hand fix that found it is evidence, not the cure.
+   - **UNIFY** (d): one change covering the named unlike problems, with what it replaces deleted in the same lane.
 6. **Act now**, in the same lane. Caps and thresholds become settings with named defaults, never literals. Update tests that pinned the old refusal; never
    delete a test of a collective protection. The measured why goes in each commit message.
 7. **Capture the law**: one store entry or skill line for the class. Flag every close KEEP, so the owner can overrule it.
 
 ## Guardrails on the rebalance
 
-- **Keep every collective protection**: secrets out of transcripts, the trunk gate, another LIVE seat's lane and lease, the
-  owner's money and release gates, the shared box's capacity. Weakening one is a regression.
-- **When a door refuses wrongly, fix the door.** A flag typed only to pass says
-  the door is the bug.
-- **Curing has an end.** A lane lands when it turns main no redder; one more cure needs
-  a regression or an open door.
-- **Scale rigor to stakes:** internal tooling with a cheap rollback
-  does not earn an irreversible change's review.
+- **Curing has an end.** A lane lands when it turns main no redder; one more cure needs a regression or an open door.
+- **Scale rigor to stakes:** internal tooling with a cheap rollback does not earn an irreversible change's review.
 - **Reviewer family is information, not a gate.** Do not argue it again here.
 
 ## Output
 
 ```text
-GENERALIZE: <instance> -> <class> (direction a|b|c)
+GENERALIZE: <instance> -> <class> (direction a|b|c|d)
 members: <n> swept (<file:line>, ...)
 | gate | file:line | fires/7d | legit share | protects | verdict |
 acted: <commits>  captured: <store id or skill line>

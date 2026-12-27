@@ -536,9 +536,16 @@ struct PaneSendsEntry {
     approx_bytes: u64,
 }
 
+struct InjectionCacheEntry {
+    stamp: FileStamp,
+    self_written: bool,
+    digests: Arc<BTreeSet<String>>,
+    approx_bytes: u64,
+}
+
 #[derive(Default)]
 struct LedgerCache {
-    injections: Vec<(PathBuf, FileStamp, Arc<BTreeSet<String>>, u64)>,
+    injections: Vec<(PathBuf, InjectionCacheEntry)>,
     relays: Vec<(PathBuf, FileStamp, Arc<Relays>, u64)>,
     sends: Vec<(PathBuf, PaneSendsEntry)>,
 }
@@ -550,8 +557,8 @@ impl LedgerCache {
 
     fn approx_bytes(&self) -> u64 {
         let mut total = 0u64;
-        for (_, _, _, b) in &self.injections {
-            total = total.saturating_add(*b);
+        for (_, e) in &self.injections {
+            total = total.saturating_add(e.approx_bytes);
         }
         for (_, _, _, b) in &self.relays {
             total = total.saturating_add(*b);
@@ -604,6 +611,39 @@ fn lru_put<T>(vec: &mut Vec<(PathBuf, T)>, path: PathBuf, entry: T) {
         vec.remove(0);
     }
     vec.push((path, entry));
+}
+
+fn approx_injection_bytes(path: &Path, digests: &BTreeSet<String>) -> u64 {
+    path.as_os_str().len() as u64
+        + 128
+        + digests.iter().map(|s| s.len() as u64 + 32).sum::<u64>()
+}
+
+/// Seed or evict the stat-keyed `resumeturn.json` injection-digest cache immediately after this process atomically
+/// rewrites `path` (`replace_atomic` mints a fresh inode). Keeps concurrent provenance checks from re-reading the full
+/// file inside the 2 s settle window while external atomic replaces still invalidate immediately by inode change.
+pub(crate) fn seed_resumeturn_injections(path: &Path, stamp: FileStamp, digests: Option<Arc<BTreeSet<String>>>) {
+    let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
+    match digests {
+        Some(digests) => {
+            let approx_bytes = approx_injection_bytes(path, &digests);
+            lru_put(
+                &mut held.injections,
+                path.to_path_buf(),
+                InjectionCacheEntry { stamp, self_written: true, digests, approx_bytes },
+            );
+        }
+        None => {
+            held.injections.retain(|(p, _)| p != path);
+        }
+    }
+}
+
+/// Drop `path` from the `resumeturn.json` injection-digest cache (fail-closed on write/stat error).
+pub(crate) fn evict_resumeturn_injections(path: &Path) {
+    if let Some(cache) = LEDGER_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).injections.retain(|(p, _)| p != path);
+    }
 }
 
 fn lru_put4<A, B, C>(vec: &mut Vec<(PathBuf, A, B, C)>, path: PathBuf, a: A, b: B, c: C) {
@@ -864,21 +904,25 @@ impl<'a> Ledgers<'a> {
             Ok(m) if m.is_file() => m,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _, _, _)| p != &path);
+                held.injections.retain(|(p, _)| p != &path);
                 return Ok(empty_injections());
             }
             _ => {
                 let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _, _, _)| p != &path);
+                held.injections.retain(|(p, _)| p != &path);
                 return Err(());
             }
         };
         let stamp = FileStamp::from_meta(&meta);
         let cacheable = is_settled(&meta);
-        if cacheable {
+        {
             let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pos) = held.injections.iter().position(|(p, s, _, _)| p == &path && *s == stamp) {
-                let val = Arc::clone(&held.injections[pos].2);
+            if let Some(pos) = held
+                .injections
+                .iter()
+                .position(|(p, e)| p == &path && e.stamp == stamp && (e.self_written || cacheable))
+            {
+                let val = Arc::clone(&held.injections[pos].1.digests);
                 if pos + 1 < held.injections.len() {
                     let hit = held.injections.remove(pos);
                     held.injections.push(hit);
@@ -890,18 +934,25 @@ impl<'a> Ledgers<'a> {
             Ok(set) => Arc::new(set),
             Err(()) => {
                 let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                held.injections.retain(|(p, _, _, _)| p != &path);
+                held.injections.retain(|(p, _)| p != &path);
                 return Err(());
             }
         };
         if cacheable {
             if let Ok(post) = fs::symlink_metadata(&path) {
                 if post.is_file() && FileStamp::from_meta(&post) == stamp {
-                    let approx = path.as_os_str().len() as u64
-                        + 128
-                        + parsed.iter().map(|s| s.len() as u64 + 32).sum::<u64>();
+                    let approx_bytes = approx_injection_bytes(&path, &parsed);
                     let mut held = ledger_cache().lock().unwrap_or_else(|e| e.into_inner());
-                    lru_put4(&mut held.injections, path, stamp, Arc::clone(&parsed), approx);
+                    lru_put(
+                        &mut held.injections,
+                        path,
+                        InjectionCacheEntry {
+                            stamp,
+                            self_written: false,
+                            digests: Arc::clone(&parsed),
+                            approx_bytes,
+                        },
+                    );
                 }
             }
         }
@@ -1339,7 +1390,7 @@ impl<'a> Ledgers<'a> {
         self.provenance(Some(record)) == Provenance::Owner
     }
 
-    fn delivered_owner(&self, d: &Object) -> Option<String> {
+    pub(crate) fn delivered_owner(&self, d: &Object) -> Option<String> {
         let session = d.get("sessionId").cloned().unwrap_or(Value::Null);
         let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy));
         if d.get("type").and_then(Value::as_str) != Some("attachment") || d.get("isSidechain") != Some(&Value::Bool(false)) || stamped {

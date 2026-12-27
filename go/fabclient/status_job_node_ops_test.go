@@ -148,6 +148,8 @@ func TestNodeBookYieldSetEndStarted(t *testing.T) {
 }
 
 func TestNodeHoldSetAndGuardedClear(t *testing.T) {
+	t.Setenv("FLEET_CHAT_NAME", "seat-a")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "sess-a")
 	var got map[string]any
 	b := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
 		got = req
@@ -178,6 +180,10 @@ func TestNodeHoldSetAndGuardedClear(t *testing.T) {
 	}
 	if _, hasRelease := got["release"]; hasRelease {
 		t.Fatalf("set unexpectedly sent release: %v", got)
+	}
+	from, _ := got["from"].(map[string]any)
+	if from["seat"] != "seat-a" || from["session"] != "sess-a" {
+		t.Fatalf("set sent no from: %v", got)
 	}
 
 	if _, err := NodeHold(b, "n002", -1, "bad", ""); err == nil {

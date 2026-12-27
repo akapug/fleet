@@ -476,13 +476,107 @@ fn row_of(stage: &str, now_s: i64, outcome: &str, said: String) -> ReportRow {
 /// A release that a person installs, with what its row's reading and trial found when the row has `changes`.
 type Left<'d> = (&'d DependencySpec, String, Option<crate::changes::ReleaseNote>);
 
+/// Active store rules citing `dep_name` at a different version than `version`.
+pub(crate) fn stale_rules_for_dep(
+    fleet_global: &Path,
+    dep_name: &str,
+    version: &str,
+    now_s: i64,
+) -> Vec<fleetd_store::store_verbs::ProgramVersionRule> {
+    fleetd_store::store_verbs::rules_for_program_version_change(
+        fleet_global,
+        None,
+        dep_name,
+        version,
+        now_s as f64,
+    )
+}
+
+fn post_outcome_row(
+    day: &str,
+    stage: String,
+    key: String,
+    text: String,
+    posted: Result<Option<String>, String>,
+) -> (Option<String>, ReportRow) {
+    match posted {
+        Ok(Some(row_id)) if !row_id.is_empty() => (
+            Some(row_id.clone()),
+            ReportRow {
+                watch: Some("upgrades".into()),
+                day: Some(day.to_owned()),
+                stage,
+                outcome: "updated".into(),
+                posted: true,
+                deduped: false,
+                row: Some(row_id),
+                key: Some(key),
+                text: Some(text),
+                why: None,
+            },
+        ),
+        other => {
+            let why = other
+                .err()
+                .unwrap_or_else(|| "the machine row returned no id; no cursor advanced".into());
+            (
+                None,
+                ReportRow {
+                    watch: Some("upgrades".into()),
+                    day: Some(day.to_owned()),
+                    stage,
+                    outcome: "post_failed".into(),
+                    posted: false,
+                    deduped: false,
+                    row: None,
+                    key: Some(key),
+                    text: Some(text),
+                    why: Some(why),
+                },
+            )
+        }
+    }
+}
+
+fn rules_recheck_lines(
+    dep_name: &str,
+    version: &str,
+    rules: &[fleetd_store::store_verbs::ProgramVersionRule],
+) -> String {
+    if rules.is_empty() {
+        return String::new();
+    }
+    const LIMIT: usize = 12;
+    let shown = rules.len().min(LIMIT);
+    let rest = rules.len().saturating_sub(shown);
+    let mut out = format!(
+        "\nRules to re-check ({} seen on older {dep_name}{}):",
+        rules.len(),
+        if rest > 0 { format!(", {rest} more not shown") } else { String::new() }
+    );
+    for r in &rules[..shown] {
+        out.push_str(&format!(
+            "\n- {} (seen on {}) — re-check on {version} and run `fleet store revise {} --seen-on {dep_name}@{version}`",
+            r.id, r.seen_version, r.id
+        ));
+    }
+    out
+}
+
 /// The one row a new version files. A row with a reading names the standing and the new version, the channel, the
 /// changelog entries that touch us (at most 12, the count of the rest), the trial's result and what happens next.
-fn release_text(owner: &str, dep: &DependencySpec, version: &str, note: Option<&crate::changes::ReleaseNote>) -> String {
+fn release_text(
+    owner: &str,
+    dep: &DependencySpec,
+    version: &str,
+    note: Option<&crate::changes::ReleaseNote>,
+    stale_rules: &[fleetd_store::store_verbs::ProgramVersionRule],
+) -> String {
+    let rules_block = rules_recheck_lines(&dep.name, version, stale_rules);
     let Some(note) = note else {
         return format!(
-            "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
-            dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
+            "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.{}",
+            dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back, rules_block
         );
     };
     let channel = note.channel.as_deref().map(|c| format!("channel {c}; ")).unwrap_or_default();
@@ -524,6 +618,7 @@ fn release_text(owner: &str, dep: &DependencySpec, version: &str, note: Option<&
         " Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.",
         dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back
     ));
+    text.push_str(&rules_block);
     text
 }
 
@@ -753,9 +848,32 @@ where
     let pre_filed = pre_state
         .get("filed_releases")
         .and_then(Value::as_object);
-    let needs_post = observed.iter().any(|(dep, version, note)| !filed_as(pre_filed.and_then(|m| m.get(&dep.name)), version, note.as_ref()).0);
+    let pre_rule_rechecks = pre_state
+        .get("filed_rule_rechecks")
+        .and_then(Value::as_object);
+    let installed_rule_checks: Vec<(&DependencySpec, String, Vec<fleetd_store::store_verbs::ProgramVersionRule>)> = deps
+        .iter()
+        .filter_map(|dep| {
+            dep.command.as_ref()?;
+            let found = crate::upgrade_engine::find(dep, &settings)?;
+            let have = found.have.ok()?.version;
+            if observed.iter().any(|(d, v, _)| d.name == dep.name && v == &have) {
+                return None;
+            }
+            let stale = stale_rules_for_dep(fleet_global, &dep.name, &have, now_s);
+            (!stale.is_empty()).then_some((dep, have, stale))
+        })
+        .collect();
+    let needs_post = observed.iter().any(|(dep, version, note)| !filed_as(pre_filed.and_then(|m| m.get(&dep.name)), version, note.as_ref()).0)
+        || installed_rule_checks.iter().any(|(dep, have, _)| {
+            pre_rule_rechecks
+                .and_then(|m| m.get(&dep.name))
+                .and_then(|v| v.get("version"))
+                .and_then(Value::as_str)
+                != Some(have.as_str())
+        });
 
-    if !observed.is_empty() && (dry_run || !needs_post) {
+    if (!observed.is_empty() || !installed_rule_checks.is_empty()) && (dry_run || !needs_post) {
         let mut filed_releases = pre_filed.cloned().unwrap_or_default();
         for (dep, version, note) in &observed {
             let (stands, again) = filed_as(filed_releases.get(&dep.name), version, note.as_ref());
@@ -784,7 +902,8 @@ where
                 continue;
             }
             let owner = resolve_owner(&dep.owner, &lead_seat);
-            let text = release_text(&owner, dep, version, note.as_ref());
+            let stale_rules = stale_rules_for_dep(fleet_global, &dep.name, version, now_s);
+            let text = release_text(&owner, dep, version, note.as_ref(), &stale_rules);
             filed_releases.insert(dep.name.clone(), json!({"version": version, "trial": tried}));
             rows.push(ReportRow {
                 watch: Some("upgrades".into()),
@@ -799,7 +918,37 @@ where
                 why: Some("dry run: no row or state written".into()),
             });
         }
-    } else if !observed.is_empty() {
+        for (dep, have, stale) in &installed_rule_checks {
+            let key = format!("upgrades:rule-recheck:{}:{have}", dep.name);
+            let already = pre_rule_rechecks
+                .and_then(|m| m.get(&dep.name))
+                .and_then(|v| v.get("version"))
+                .and_then(Value::as_str)
+                == Some(have.as_str());
+            if already {
+                continue;
+            }
+            let owner = resolve_owner(&dep.owner, &lead_seat);
+            let text = format!(
+                "@{owner} RULE-RECHECK {} {have} (cause: upgrade/{}/{have}).{}",
+                dep.name,
+                dep.name,
+                rules_recheck_lines(&dep.name, have, stale)
+            );
+            rows.push(ReportRow {
+                watch: Some("upgrades".into()),
+                day: Some(day.clone()),
+                stage: format!("{}:rules", dep.name),
+                outcome: "updated".into(),
+                posted: false,
+                deduped: false,
+                row: None,
+                key: Some(key),
+                text: Some(text),
+                why: Some("dry run: no row or state written".into()),
+            });
+        }
+    } else if !observed.is_empty() || !installed_rule_checks.is_empty() {
         let lock_path = PathBuf::from(format!("{}.lock", state_path.display()));
         if let Some(parent) = lock_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -859,6 +1008,11 @@ where
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        let mut filed_rule_rechecks = state
+            .get("filed_rule_rechecks")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
         let mut changed = false;
 
         for (dep, version, note) in &observed {
@@ -888,50 +1042,53 @@ where
                 continue;
             }
             let owner = resolve_owner(&dep.owner, &lead_seat);
-            let text = release_text(&owner, dep, version, note.as_ref());
-            match poster(&text, &key) {
-                Ok(Some(row_id)) if !row_id.is_empty() => {
-                    filed_releases.insert(
-                        dep.name.clone(),
-                        json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key, "trial": tried, "again": again.is_some()}),
-                    );
-                    changed = true;
-                    rows.push(ReportRow {
-                        watch: Some("upgrades".into()),
-                        day: Some(day.clone()),
-                        stage: dep.name.clone(),
-                        outcome: "updated".into(),
-                        posted: true,
-                        deduped: false,
-                        row: Some(row_id),
-                        key: Some(key),
-                        text: Some(text),
-                        why: None,
-                    });
-                }
-                other => {
-                    let why = other
-                        .err()
-                        .unwrap_or_else(|| "the machine row returned no id; no cursor advanced".into());
-                    rows.push(ReportRow {
-                        watch: Some("upgrades".into()),
-                        day: Some(day.clone()),
-                        stage: dep.name.clone(),
-                        outcome: "post_failed".into(),
-                        posted: false,
-                        deduped: false,
-                        row: None,
-                        key: Some(key),
-                        text: Some(text),
-                        why: Some(why),
-                    });
-                }
+            let stale_rules = stale_rules_for_dep(fleet_global, &dep.name, version, now_s);
+            let text = release_text(&owner, dep, version, note.as_ref(), &stale_rules);
+            let posted = poster(&text, &key);
+            let (row_id, report) = post_outcome_row(&day, dep.name.clone(), key.clone(), text, posted);
+            if let Some(row_id) = row_id {
+                filed_releases.insert(
+                    dep.name.clone(),
+                    json!({"version": version, "row": row_id, "owner": owner, "at": now_s, "key": key, "trial": tried, "again": again.is_some()}),
+                );
+                changed = true;
             }
+            rows.push(report);
+        }
+
+        for (dep, have, stale) in &installed_rule_checks {
+            let key = format!("upgrades:rule-recheck:{}:{have}", dep.name);
+            let already = filed_rule_rechecks
+                .get(&dep.name)
+                .and_then(|v| v.get("version"))
+                .and_then(Value::as_str)
+                == Some(have.as_str());
+            if already {
+                continue;
+            }
+            let owner = resolve_owner(&dep.owner, &lead_seat);
+            let text = format!(
+                "@{owner} RULE-RECHECK {} {have} (cause: upgrade/{}/{have}).{}",
+                dep.name,
+                dep.name,
+                rules_recheck_lines(&dep.name, have, stale)
+            );
+            let posted = poster(&text, &key);
+            let (row_id, report) = post_outcome_row(&day, format!("{}:rules", dep.name), key.clone(), text, posted);
+            if let Some(row_id) = row_id {
+                filed_rule_rechecks.insert(
+                    dep.name.clone(),
+                    json!({"version": have, "row": row_id, "owner": owner, "at": now_s, "key": key}),
+                );
+                changed = true;
+            }
+            rows.push(report);
         }
 
         if changed {
             state.insert("schema".into(), json!(1));
             state.insert("filed_releases".into(), Value::Object(filed_releases));
+            state.insert("filed_rule_rechecks".into(), Value::Object(filed_rule_rechecks));
             if let Err(e) = save_state(&state_path, &state) {
                 rows.push(ReportRow {
                     watch: Some("upgrades".into()),

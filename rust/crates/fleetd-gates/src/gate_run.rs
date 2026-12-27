@@ -31,6 +31,9 @@ const FOOTER_OK: &str = "IMPORTED and READ BACK \u{2014} gate:{id} is in the bin
 pub const LAUNCH: &str = r#"m="$FAB_INPUT_DIR/fab-gate-mint"; [ -f "$m" ] || m="$FAB_INPUT_DIR/in/fab-gate-mint"; [ -f "$m" ] || { echo "fab-gate[node]: the job's input carries no fab-gate-mint" >&2; exit 97; }; exec "$m" mint "$1""#;
 /// The caller's variable a submitting gate hands to the fab client (LandDuty::caller_env asks the front for it).
 pub const EXCLUDE_HOSTS: &str = "FAB_EXCLUDE_HOSTS";
+/// The caller's booking (BOOKING), as USAGE's `--booking ID` line names it: the same for every job of the shell, and
+/// `--booking` over it. The fab client sends it on `job.submit` only when its holder names it (fabclient main.go:873-877).
+pub const BOOKING: &str = "FAB_BOOKING";
 const SUBMIT_BOUND: Duration = Duration::from_secs(900);
 const READ_BOUND: Duration = Duration::from_secs(300);
 const FOLLOW_BOUND: Duration = Duration::from_secs(3 * 24 * 3600);
@@ -46,6 +49,7 @@ The project's declared gate command (the authored registry's `gate` block, else 
 of its committed HEAD; the node's fab-gate-mint writes the receipt, and fleetd imports it into the shared ledger.
 A gate's --cores MIN:MAX is a seat's ask: fabd shrinks it toward its use between bursts. --strict WHY declares MIN a need
 (never shrunk under) and makes a --host pin and a --min-core-speed floor hard; it needs no --host.
+--booking ID   run this job on a booking's CPUs; FAB_BOOKING is the same for every job of the shell, and --booking over it. Only the booking's holder may name it.
 A gate that names no cores, here or in its declaration, is held to dispatch.unasked_max_cores like any job (p0 excepted).";
 
 const CUT: [(&str, &str); 15] = [
@@ -175,6 +179,8 @@ pub struct Ctx<'a> {
     pub tools: &'a GateTools,
     /// The caller's FAB_EXCLUDE_HOSTS (EXCLUDE_HOSTS): the nodes this gate avoids, as `fab test` reads it from its own shell.
     pub exclude_hosts: Option<&'a str>,
+    /// The caller's FAB_BOOKING (BOOKING): the booking the gate's job draws from when `--booking` names no other.
+    pub booking: Option<&'a str>,
 }
 
 #[derive(Default)]
@@ -306,6 +312,8 @@ pub struct RunOpts {
     pub min_core_speed: Option<String>,
     pub priority: Option<String>,
     pub no_supersede: bool,
+    /// `--booking ID` (USAGE): the booking this gate's job draws from; the caller's FAB_BOOKING stands in when it is None.
+    pub booking: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -327,7 +335,9 @@ pub fn submit_argv(top: &Path, head: &str, tree: &str, plan: &gate::Plan, spec: 
     }
     let cores = opts.cores.clone().or_else(|| plan.cores.clone());
     let speed = opts.min_core_speed.clone().or_else(|| plan.min_core_speed.clone());
-    for (flag, v) in [("--host", &opts.host), ("--cores", &cores), ("--min-core-speed", &speed), ("--priority", &opts.priority)] {
+    // `--booking ID` rides on the build's argv, so it names THIS job's booking and never reads the front's own env: the
+    // client's own FAB_BOOKING fallback (fabclient main.go:873-877) is fed the CALLER's, in fab().
+    for (flag, v) in [("--host", &opts.host), ("--cores", &cores), ("--min-core-speed", &speed), ("--priority", &opts.priority), ("--booking", &opts.booking)] {
         if let Some(v) = v {
             a.extend([flag.to_owned(), v.clone()]);
         }
@@ -353,6 +363,12 @@ fn fab(ctx: &Ctx<'_>, args: &[String], dir: &Path, bound: Duration) -> (i32, Str
     match ctx.exclude_hosts {
         Some(hosts) => cmd.env(EXCLUDE_HOSTS, hosts),
         None => cmd.env_remove(EXCLUDE_HOSTS),
+    };
+    // The caller's booking rides the same way: USAGE's line promises FAB_BOOKING is the booking of every job of the shell,
+    // and `--booking` (on the build's argv) is over it. An empty ask sends none, as the client sends none.
+    match ctx.booking.filter(|b| !b.is_empty()) {
+        Some(booking) => cmd.env(BOOKING, booking),
+        None => cmd.env_remove(BOOKING),
     };
     let (code, out, err) = git::bounded(cmd, "the fab client", bound, None);
     (code, String::from_utf8_lossy(&out).into_owned(), err)
@@ -386,6 +402,7 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
             cores: take(&mut args, "--cores", true)?,
             min_core_speed: take(&mut args, "--min-core-speed", true)?,
             priority: None,
+            booking: take(&mut args, "--booking", true)?,
         };
         let p0 = take(&mut args, "--p0", false)?.is_some();
         let research = take(&mut args, "--research", false)?.is_some();
@@ -407,6 +424,9 @@ fn cmd_run(ctx: &Ctx<'_>, mut args: Vec<String>) -> CliAnswer {
     }
     if opts.strict.as_deref() == Some("") {
         return CliAnswer::refuse(2, "fab gate: --strict was given an EMPTY value; say WHY the gate's placement and its least cores are a need".into());
+    }
+    if opts.booking.as_deref() == Some("") {
+        return CliAnswer::refuse(2, "fab gate: --booking was given an EMPTY value; name a booking's ID or leave it out".into());
     }
     if !args.is_empty() {
         return CliAnswer::refuse(2, format!("fab gate: unknown argument(s) {} (`fab gate --help`)", args.join(" ")));

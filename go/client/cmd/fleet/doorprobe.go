@@ -23,13 +23,15 @@ const doorProbeUnknownVerb = 3
 //
 // fleet/708: the refusal now DISCRIMINATES a verb typo from an unprojected node, because the runner snapshots a
 // dirty tree on a blanket refusal and a word that is no verb may still be a real, unprojected node. Three
-// outcomes: - served: exit 0, first line `fleet WORD`/`fab WORD` (as before); - definitive verb typo: exit
-// doorProbeUnknownVerb — no verb of either product registers the word AND the host's local-names projection is
-// present and readable but lists no such pin, so the word provably names no node. A runner that obeys this refuses
-// as an unknown VERB and never snapshots; - inventory unknown (no projection, an unreadable projection, or a
-// projection without pin facts): exit 2, fleet's ordinary refusal — the word MIGHT be a real node, so the runner
-// defers to the old release's inventory (the unprojected-node reach
-// TestNodeWordsComeFromTheHostsLocalNamesNotTheTable and route_test's node-a pin preserve).
+// outcomes:
+// - served: exit 0, first line `fleet WORD`/`fab WORD` (as before);
+// - definitive verb typo: exit doorProbeUnknownVerb — no verb of either product registers the word AND the host's
+//   local-names projection is present and readable but lists no such pin, so the word provably names no node. A
+//   runner that obeys this refuses as an unknown VERB and never snapshots;
+// - inventory unknown (no projection, an unreadable projection, or a projection without pin facts): exit 2,
+//   fleet's ordinary refusal — the word MIGHT be a real node, so the runner defers to the old release's inventory
+//   (the unprojected-node reach TestNodeWordsComeFromTheHostsLocalNamesNotTheTable and route_test's node-a pin
+//   preserve).
 func doorProbe(product string, args []string) bool {
 	if product != "fleet" || os.Getenv("FLEET_DOOR_PROBE") != "1" || len(args) != 2 || args[1] != "--help" || !plainWord(args[0]) {
 		return false

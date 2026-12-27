@@ -20,8 +20,8 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "subagents.resumes", "subagents.full", "seat.of", "seat.record", "capacity.read", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
-    "setting:capacity.provider_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
+    "subagents.resumes", "subagents.full", "seat.of", "seat.record", "capacity.read", "capacity.sendable", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
+    "setting:capacity.provider_families", "setting:seats.node_endpoint_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
     "setting:subagent_cap.waiting_ceiling_x", "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
   ],
   effects: ["friction_record", "mood_blocker_write"],
@@ -204,7 +204,7 @@ function countText(live: number, parts: Map): string {
 function shareBinds(share: string): string {
   return "The family share binds this cap, not your own word (" + share + "); raising your own cap changes nothing while it " +
     "binds. The levers are that family budget's N or its split weights (subagent_cap.family_lanes, a settings.set holder's " +
-    "write; `fleet capacity board` shows the split and which seats read idle), or a seat it is divided among going idle; " +
+    "write; `fleet capacity board --mine` shows your own width and the split and which seats read idle), or a seat it is divided among going idle; " +
     "ask your lead in your standing room.";
 }
 
@@ -239,6 +239,13 @@ function raiseText(host: Host, seat: string, cap: number, live: number, parts: M
   }
   const lanes = ownLanes(host, seat);
   if (lanes !== "unanswered" && typeof lanes["budget"] !== "number") {
+    const fam = (typeof lanes["family"] === "string" && lanes["family"] !== "" ? lanes["family"]
+      : typeof said["family"] === "string" && said["family"] !== "" ? said["family"] : "").toLowerCase();
+    if (fam !== "" && localCardFamilies(host).includes(fam)) {
+      const detail = cardCapDetail(said, source);
+      return "The cards carry " + d(cap, "cap") + (detail !== "" ? " (" + detail + ")" : "") +
+        ", your next free place takes it; no raise by hand.";
+    }
     const why = typeof lanes["why"] === "string" && lanes["why"] !== "" ? " (" + lanes["why"] + ")" : "";
     return "A seat's own raise stands under its family's budget, and this family's did not read" + why +
       ", so fleet capacity set would refuse it; ask a holder of settings.set or your lead in your standing room.";
@@ -257,57 +264,6 @@ function capacityRead(host: Host, seat: string): Json | "unanswered" {
   }
 }
 
-function paceMates(host: Host, seat: string): { names: string[]; why: string | null; answered: boolean } {
-  const read = capacityRead(host, seat);
-  if (read === "unanswered") return { names: [], why: "the seats' room did not read", answered: false };
-  const doc = dict(read);
-  const room = doc === null ? null : dict(doc["seats_room"]);
-  const seats = room !== null && Array.isArray(room["seats"]) ? room["seats"] : null;
-  if (seats === null) return { names: [], why: "the seats' room did not read", answered: true };
-  let project: string | null = null;
-  const rows: { name: string; project: string | null; room: number | null; live: boolean | null }[] = [];
-  for (const item of seats) {
-    const row = dict(item);
-    if (row === null) continue;
-    const name = typeof row["name"] === "string" ? row["name"] : "";
-    if (name === "") continue;
-    const proj = typeof row["project"] === "string" && row["project"] !== "" ? row["project"] : null;
-    rows.push({
-      name,
-      project: proj,
-      room: typeof row["room"] === "number" ? row["room"] : null,
-      live: typeof row["live"] === "boolean" ? row["live"] : null,
-    });
-    if (name === seat) project = proj;
-  }
-  if (project === null) {
-    try {
-      const rec = dict(host.fact("seat.record", seat));
-      const p = rec === null ? null : rec["project"];
-      project = typeof p === "string" && p !== "" ? p : null;
-    } catch {
-      project = null;
-    }
-  }
-  if (project === null) return { names: [], why: "your project did not read", answered: true };
-  const names = rows
-    .filter((r) => r.name !== seat && r.project === project && r.room !== null && r.room > 0 && r.live === true)
-    .slice(0, 2)
-    .map((r) => r.name);
-  return { names, why: null, answered: true };
-}
-
-function paceZeroTail(host: Host, seat: string, evidence: Map): string {
-  const until = truthy(evidence["ceiling_until_said"]) ? s(evidence["ceiling_until_said"])
-    : truthy(evidence["ceiling_until"]) ? s(evidence["ceiling_until"]) : "";
-  const ends = until !== "" ? "ends " + until : "has no end of its own";
-  const mates = paceMates(host, seat);
-  const room = mates.names.length > 0
-    ? mates.names.join(" and ") + (mates.names.length === 1 ? " has" : " have") + " a free place"
-    : mates.why !== null ? mates.why + ", so no teammate is named" : "no teammate of yours has a free place";
-  return "Pace bound " + ends + "; " + room + ".";
-}
-
 function familyWord(row: Map): string | null {
   const w = row["family_word"];
   if (typeof w === "string" && w !== "") return w.toLowerCase();
@@ -315,52 +271,102 @@ function familyWord(row: Map): string | null {
   return typeof f === "string" && f !== "" ? f.toLowerCase() : null;
 }
 
-function xMates(host: Host, seat: string): { names: string[]; why: string | null; answered: boolean } {
+function mates(host: Host, seat: string, otherFamily: boolean): { names: string[]; why: string | null; answered: boolean; cheap: boolean } {
+  const none = (why: string, answered = true) => ({ names: [], why, answered, cheap: false });
   const read = capacityRead(host, seat);
-  if (read === "unanswered") return { names: [], why: "the seats' room did not read", answered: false };
+  if (read === "unanswered") return none("the seats' room did not read", false);
   const doc = dict(read);
   const room = doc === null ? null : dict(doc["seats_room"]);
   const seats = room !== null && Array.isArray(room["seats"]) ? room["seats"] : null;
-  if (seats === null) return { names: [], why: "the seats' room did not read", answered: true };
-  const rows: { name: string; family: string | null; room: number | null; live: boolean | null }[] = [];
-  let own: string | null = null;
-  for (const item of seats) {
-    const row = dict(item);
-    if (row === null) continue;
-    const name = typeof row["name"] === "string" ? row["name"] : "";
-    if (name === "") continue;
-    const fam = familyWord(row);
-    rows.push({
-      name,
-      family: fam,
-      room: typeof row["room"] === "number" ? row["room"] : null,
-      live: typeof row["live"] === "boolean" ? row["live"] : null,
-    });
-    if (name === seat) own = fam;
-  }
-  if (own === null) {
+  if (seats === null) return none("the seats' room did not read");
+  const rows = seats.map(dict).filter((r): r is Map => r !== null && typeof r["name"] === "string" && r["name"] !== "");
+  const mine = rows.find((r) => r["name"] === seat) ?? {};
+  const own = (word: (row: Map) => string | null): string | null => {
+    const said = word(mine);
+    if (said !== null) return said;
     try {
       const rec = dict(host.fact("seat.record", seat));
-      own = rec === null ? null : familyWord(rec);
+      return rec === null ? null : word(rec);
     } catch {
-      own = null;
+      return null;
     }
-  }
-  if (own === null) return { names: [], why: "your family did not read", answered: true };
+  };
+  const projectWord = (r: Map): string | null => typeof r["project"] === "string" && r["project"] !== "" ? r["project"] : null;
+  const project = own(projectWord);
+  if (project === null) return none("your project did not read");
+  const family = otherFamily ? own(familyWord) : null;
+  if (otherFamily && family === null) return none("your family did not read");
   const names = rows
-    .filter((r) => r.name !== seat && r.family !== null && r.family !== own && r.room !== null && r.room > 0 && r.live === true)
-    .slice(0, 2)
-    .map((r) => r.name);
-  return { names, why: null, answered: true };
+    .filter((r) => r["name"] !== seat && projectWord(r) === project && typeof r["room"] === "number" && r["room"] > 0 &&
+      r["live"] === true && (!otherFamily || (familyWord(r) ?? family) !== family))
+    .map((r) => String(r["name"]));
+  let sendable: Map | null = null;
+  try {
+    sendable = dict(host.fact("capacity.sendable", { seat, names }));
+  } catch {
+    sendable = null;
+  }
+  const allowed = sendable !== null && Array.isArray(sendable["names"]) ? sendable["names"] : null;
+  return {
+    names: names.filter((n) => allowed === null || allowed.includes(n)).slice(0, 2), why: null, answered: true,
+    cheap: sendable !== null && sendable["cheap"] === true,
+  };
 }
 
-function fullCapTail(host: Host, seat: string): string {
-  const mates = xMates(host, seat);
-  if (!mates.answered) return "";
-  const room = mates.names.length > 0
-    ? mates.names.join(" and ") + " of another family " + (mates.names.length === 1 ? "has" : "have") + " a free place"
-    : mates.why !== null ? mates.why + ", so no teammate of another family is named" : "no teammate of another family has a free place";
+function paceZeroTail(host: Host, seat: string, evidence: Map): string {
+  const until = truthy(evidence["ceiling_until_said"]) ? s(evidence["ceiling_until_said"])
+    : truthy(evidence["ceiling_until"]) ? s(evidence["ceiling_until"]) : "";
+  const ends = until !== "" ? "ends " + until : "has no end of its own";
+  const free = mates(host, seat, false);
+  const room = free.names.length > 0
+    ? free.names.join(" and ") + (free.names.length === 1 ? " has" : " have") + " a free place"
+    : free.why !== null ? free.why + ", so no teammate is named" : "no teammate of yours has a free place";
+  return "Pace bound " + ends + "; " + room + ".";
+}
+
+function fullCapTail(host: Host, seat: string, cap: number): string {
+  const free = mates(host, seat, true);
+  if (!free.answered) return "";
+  if (free.cheap && cap > 0 && free.why === null && free.names.length === 0) {
+    return " all " + d(cap, "cap") + " places are taken: this waits for the next one that ends; it stays yours.";
+  }
+  const room = free.names.length > 0
+    ? free.names.join(" and ") + " of another family " + (free.names.length === 1 ? "has" : "have") + " a free place"
+    : free.why !== null ? free.why + ", so no teammate of another family is named" : "no teammate of another family has a free place";
+  if (free.cheap && free.why === null) return " " + room + ".";
   return " " + room + "; a strong seat writes the red test, they build, you read the end.";
+}
+
+function localCardFamilies(host: Host): string[] {
+  const out: string[] = [];
+  try {
+    const raw = host.fact("setting", "seats.node_endpoint_families");
+    if (!Array.isArray(raw)) return out;
+    for (const item of raw) {
+      if (typeof item !== "string") continue;
+      const colon = item.indexOf(":");
+      if (colon <= 0) continue;
+      const fam = item.slice(colon + 1).trim().toLowerCase();
+      if (fam && !out.includes(fam)) out.push(fam);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
+function cardCapDetail(said: Map, source: string): string {
+  const words = said["words"];
+  if (Array.isArray(words)) {
+    const items: string[] = [];
+    for (const w of words) {
+      if (typeof w === "string" && w.trim() !== "") items.push(s(w.trim()));
+    }
+    if (items.length > 0) return items.join("; ");
+  }
+  const until = typeof said["until"] === "string" && said["until"].trim() !== "" ? "until " + s(said["until"].trim()) : "";
+  if (source !== "" && until !== "") return source + ", " + until;
+  return until !== "" ? until : source;
 }
 
 function ownLanes(host: Host, seat: string): Map | "unanswered" {
@@ -415,12 +421,13 @@ function wakeNote(cap: number, live: number, parts: Map): Verdict {
   };
 }
 
-/** The other thing a wake is told, under the cap too: the helper it wakes is nearly full. It lost the summary it had ready
- * when its turn ended, so it would stand still while the whole of it is written again. */
 function fullNote(host: Host, seat: string): string | null {
   const full = host.fact("subagents.full", seat);
-  return full === null ? null : "[fleet argv-guard] NOTE: this helper holds " + full.held + " tokens of " + full.window +
-    ": give the next work to a new one, with its report.";
+  if (full === null) return null;
+  const end = full.end === null || full.end === undefined ? "" :
+    " It is told to end at " + full.end + " tokens: that is the share of its window (subagent_cap.full_share) less the 20,000 tokens Claude Code keeps for a reply.";
+  return "[fleet argv-guard] NOTE: this helper holds " + full.held + " tokens of " + full.window +
+    ": give the next work to a new one, with its report." + end;
 }
 
 function judgeCount(host: Host, seat: string, act: string, cap: number, source: string, q: Map | null,
@@ -444,7 +451,7 @@ function judgeCount(host: Host, seat: string, act: string, cap: number, source: 
     kind: "refuse",
     reason: "subagent cap (" + act + "): seat " + seat + " has " + countText(live, parts) + ", cap " + d(cap, "cap") + " [" +
       source + "]. Drain existing children through land; kill none. " + raiseText(host, seat, cap, live, parts, q, held) +
-      fullCapTail(host, seat),
+      fullCapTail(host, seat, cap),
     name: "subagent-cap",
   };
 }
@@ -494,7 +501,7 @@ function unmeasured(host: Host, seat: string, act: string, q: Map, evidence: Map
   if (limit === 0 && act !== WAKE) {
     const tail = evidence["ceiling_paced"] === true
       ? paceZeroTail(host, seat, evidence)
-      : raiseText(host, seat, 0, 0, {}, null, held) + fullCapTail(host, seat);
+      : raiseText(host, seat, 0, 0, {}, null, held) + fullCapTail(host, seat, 0);
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + unmeasuredSource(said, q) +
       "]. Drain existing children through land; kill none. " + tail, evidence);
@@ -543,7 +550,7 @@ function judgeCap(facts: Facts, host: Host, seat: string, wakes: boolean): Verdi
   if (cap === 0 && act !== WAKE) {
     const tail = evidence["ceiling_paced"] === true
       ? paceZeroTail(host, seat, evidence)
-      : raiseText(host, seat, 0, 0, {}, q, held) + fullCapTail(host, seat);
+      : raiseText(host, seat, 0, 0, {}, q, held) + fullCapTail(host, seat, 0);
     return capZeroRefusal(seat,
       "subagent cap (" + act + "): seat " + seat + " is main-agent-only, cap 0 [" + source + "]. Drain existing " +
       "children through land; kill none. " + tail, evidence);

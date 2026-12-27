@@ -51,6 +51,7 @@
         "--scratch-gb",
         "--secret",
         "--send",
+        "--send-loose",
         "--serves",
         "--slots",
         "--strict",
@@ -97,6 +98,7 @@
         "--cores",
         "--decision",
         "--failed",
+        "--file",
         "--generation",
         "--json",
         "--key",
@@ -108,6 +110,7 @@
         "--running",
         "--size",
         "--timeout",
+        "--to",
         "--wall-min"
       ],
       "fabclient_routed": [

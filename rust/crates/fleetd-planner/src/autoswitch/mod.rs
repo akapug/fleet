@@ -622,7 +622,7 @@ impl Kicker {
 impl Kicker {
     pub fn watch_wall(self: &Arc<Self>, root: &Path, seams: Bound) {
         let Ok(s) = Settings::load(root) else { return };
-        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or(0.0), s.number("autoswitch.wall_look_for_s").unwrap_or(0.0));
+        let (every, span) = (s.number("autoswitch.wall_look_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_every_s")), s.number("autoswitch.wall_look_for_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.wall_look_for_s")));
         if !(every > 0.0 && span > 0.0) { return; }
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.stopped { return; }
@@ -684,7 +684,7 @@ impl Kicker {
     /// THE QUESTION COMES AFTER THE MOVE: Claude Code asks a seat which account its session goes on with at the seat's next message, a minute or two after the pass a limit refusal started moved the fleet home, and the timer's next pass is up to its period (300 s) away.
     fn follow_questions(&self, root: &Path, seams: &dyn Seams, mine: u64, end: Option<Instant>) {
         let Ok(s) = Settings::load(root) else { return };
-        let (window, every) = (s.number("autoswitch.account_question_follow_s").unwrap_or(0.0), s.number("autoswitch.account_question_follow_every_s").unwrap_or(0.0));
+        let (window, every) = (s.number("autoswitch.account_question_follow_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_s")), s.number("autoswitch.account_question_follow_every_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_every_s")));
         if !(window > 0.0 && every > 0.0 && window.is_finite() && every.is_finite()) {
             return;
         }
@@ -706,7 +706,7 @@ impl Kicker {
             drop(st);
             let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
             let Ok(s) = Settings::load(root) else { return };
-            let win = s.number("autoswitch.account_question_follow_s").unwrap_or(0.0);
+            let win = s.number("autoswitch.account_question_follow_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("autoswitch.account_question_follow_s"));
             if !(win > 0.0 && win.is_finite()) {
                 return;
             }
@@ -3747,11 +3747,11 @@ fn agent_name(text: &str) -> Option<String> {
     None
 }
 
-const TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 64;
+const TRANSCRIPT_CACHE_MAX_ENTRIES: usize = 256;
 const TRANSCRIPT_CACHE_MAX_NOTIFS_PER_FILE: usize = 2048;
 const REFUSAL_CACHE_MAX_ENTRIES: usize = 256;
 const REFUSAL_CACHE_MAX_ROWS_PER_FILE: usize = 2048;
-const EMAIL_CACHE_MAX_ENTRIES: usize = 64;
+const EMAIL_CACHE_MAX_ENTRIES: usize = 256;
 const TRANSCRIPT_PROBE_BYTES: usize = 4096;
 
 type TranscriptStamp = fleetd_infra::filecache::FileStamp;
@@ -3819,12 +3819,38 @@ struct CachedWalledNotifs {
     entries: Vec<CachedNotif>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedPairStamp {
+    packed: TranscriptStamp,
+    plain: Option<TranscriptStamp>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedPackedWalledNotifs {
+    tick: u64,
+    pair: PackedPairStamp,
+    entries: Vec<CachedNotif>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedPackedRefusals {
+    tick: u64,
+    pair: PackedPairStamp,
+    dev: u64,
+    ino: u64,
+    decoded_offset: u64,
+    full_rows: Option<Vec<Value>>,
+    problem: Option<String>,
+}
+
 #[derive(Default)]
 struct TranscriptTailCache {
     tick: u64,
     last_word: BTreeMap<(PathBuf, u64), CachedLastWord>,
     walled_notifs: BTreeMap<(PathBuf, u64, String), CachedWalledNotifs>,
+    packed_walled_notifs: BTreeMap<(PathBuf, u64, String), CachedPackedWalledNotifs>,
     refusals: BTreeMap<(PathBuf, u64), CachedRefusals>,
+    packed_refusals: BTreeMap<(PathBuf, u64), CachedPackedRefusals>,
     email_of: BTreeMap<(PathBuf, u64), CachedEmail>,
 }
 
@@ -3873,6 +3899,26 @@ impl TranscriptTailCache {
                 .saturating_add(entry.email.as_ref().map_or(0, |e| e.len() as u64))
                 .saturating_add(64);
         }
+        for ((path, _, words_key), entry) in &self.packed_walled_notifs {
+            let entries_bytes: u64 = entry.entries.iter().map(|e| {
+                e.id.len() as u64 + e.name.as_ref().map_or(0, |n| n.len() as u64) + 64
+            }).sum();
+            total = total
+                .saturating_add(path.as_os_str().len() as u64)
+                .saturating_add(words_key.len() as u64)
+                .saturating_add(entries_bytes)
+                .saturating_add(96);
+        }
+        for ((path, _), entry) in &self.packed_refusals {
+            let rows_bytes: u64 = entry.full_rows.as_ref().map_or(0, |rows| {
+                rows.iter().map(|v| v.to_string().len() as u64 + 32).sum()
+            });
+            total = total
+                .saturating_add(path.as_os_str().len() as u64)
+                .saturating_add(rows_bytes)
+                .saturating_add(entry.problem.as_ref().map_or(0, |p| p.len() as u64))
+                .saturating_add(96);
+        }
         total
     }
 }
@@ -3887,17 +3933,153 @@ fn transcript_tail_cache() -> &'static Mutex<TranscriptTailCache> {
                 "autoswitch/mod.rs:TRANSCRIPT_TAIL_CACHE",
                 "stat-keyed incremental transcript tail summaries for autoswitch refusals, last_word, walled_agents, and email_of",
             )
-            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES * 2 + REFUSAL_CACHE_MAX_ENTRIES + EMAIL_CACHE_MAX_ENTRIES);
+            .bound(TRANSCRIPT_CACHE_MAX_ENTRIES * 3 + REFUSAL_CACHE_MAX_ENTRIES * 2 + EMAIL_CACHE_MAX_ENTRIES);
             let Some(cache) = TRANSCRIPT_TAIL_CACHE.get() else {
                 return Some(vec![r.entries(0).bytes(0)]);
             };
             Some(vec![r.read(cache, |r, guard| {
-                r.entries(guard.last_word.len() + guard.walled_notifs.len() + guard.refusals.len() + guard.email_of.len())
-                    .bytes(guard.approx_bytes())
+                r.entries(
+                    guard.last_word.len()
+                        + guard.walled_notifs.len()
+                        + guard.packed_walled_notifs.len()
+                        + guard.refusals.len()
+                        + guard.packed_refusals.len()
+                        + guard.email_of.len(),
+                )
+                .bytes(guard.approx_bytes())
             })])
         });
         Mutex::new(TranscriptTailCache::default())
     })
+}
+
+fn packed_pair_stamp(path: &Path) -> Result<(PackedPairStamp, u64, u64, bool), String> {
+    let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    let disk = std::fs::symlink_metadata(path).map_err(kind)?;
+    if !disk.file_type().is_file() {
+        return Err("InvalidInput".into());
+    }
+    let plain_path = fleetd_infra::transcript::plain_name(path);
+    let mut packed_os = plain_path.as_os_str().to_owned();
+    packed_os.push(".zst");
+    let packed_path = PathBuf::from(packed_os);
+    let packed_meta = std::fs::symlink_metadata(&packed_path).map_err(kind)?;
+    if !packed_meta.file_type().is_file() {
+        return Err("InvalidInput".into());
+    }
+    let (packed, packed_settled) = transcript_stamp(&packed_meta);
+    let (plain, plain_settled) = match std::fs::symlink_metadata(&plain_path) {
+        Ok(m) if m.file_type().is_file() => {
+            let (s, settled) = transcript_stamp(&m);
+            (Some(s), settled)
+        }
+        Ok(_) => return Err("InvalidInput".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, true),
+        Err(e) => return Err(kind(e)),
+    };
+    Ok((PackedPairStamp { packed, plain }, disk.dev(), disk.ino(), packed_settled && plain_settled))
+}
+
+fn parse_tail_slice_rows(data: &[u8], begin: u64, needle: &str) -> Option<(Vec<(u64, Value)>, u64)> {
+    let start = if begin > 0 { data.iter().position(|b| *b == b'\n').map_or(data.len(), |i| i + 1) } else { 0 };
+    let complete = data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1).max(start);
+    if begin > 0 && start >= complete {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut rel = 0usize;
+    for line in data[start..complete].split(|b| *b == b'\n') {
+        let line_start = begin + start as u64 + rel as u64;
+        rel += line.len() + 1;
+        if line.is_empty() {
+            continue;
+        }
+        if std::str::from_utf8(line).is_ok_and(|s| s.contains(needle)) {
+            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                if v.is_object() {
+                    rows.push((line_start, v));
+                }
+            }
+        }
+    }
+    Some((rows, begin + complete as u64))
+}
+
+fn cached_packed_refusal_rows(
+    path: &Path,
+    max: u64,
+    cursor: Option<&Value>,
+) -> Result<(Vec<Value>, Value, Option<String>), String> {
+    let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    let (pair, dev, ino, settled) = packed_pair_stamp(path)?;
+    let key = (path.to_path_buf(), max);
+    let held_offset = cursor
+        .filter(|c| c["dev"].as_u64() == Some(dev) && c["ino"].as_u64() == Some(ino))
+        .and_then(|c| c["offset"].as_u64());
+    if settled {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        if let Some(entry) = guard.packed_refusals.get_mut(&key) {
+            if entry.pair == pair && entry.dev == dev && entry.ino == ino {
+                if held_offset == Some(entry.decoded_offset) {
+                    entry.tick = tick;
+                    let off = entry.decoded_offset;
+                    return Ok((Vec::new(), json!({"dev": dev, "ino": ino, "offset": off}), None));
+                }
+                if held_offset.is_none_or(|o| o > entry.decoded_offset) {
+                    if let Some(rows) = &entry.full_rows {
+                        entry.tick = tick;
+                        let off = entry.decoded_offset;
+                        return Ok((rows.clone(), json!({"dev": dev, "ino": ino, "offset": off}), entry.problem.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    let tail_res = if held_offset.is_none() {
+        let (tail_bytes, total_len) = fleetd_infra::transcript::tail_and_length(path, max).map_err(kind)?;
+        let begin = total_len.saturating_sub(tail_bytes.len() as u64);
+        parse_tail_slice_rows(&tail_bytes, begin, "\"isApiErrorMessage\"").map(|(rows, offset)| {
+            let out_rows: Vec<Value> = rows.into_iter().map(|(_, v)| v).collect();
+            (out_rows, json!({"dev": dev, "ino": ino, "offset": offset}), None)
+        })
+    } else {
+        None
+    };
+    let (out_rows, cur_json, problem) = match tail_res {
+        Some(done) => done,
+        None => Pass::tail_rows(path, max, "\"isApiErrorMessage\"", cursor)?,
+    };
+
+    if settled {
+        if let Some(decoded_offset) = cur_json["offset"].as_u64() {
+            if packed_pair_stamp(path).ok().is_some_and(|(post, d, i, ok)| ok && post == pair && d == dev && i == ino) {
+                let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let tick = guard.next_tick();
+                let prev_full = guard
+                    .packed_refusals
+                    .get(&key)
+                    .filter(|e| e.pair == pair && e.dev == dev && e.ino == ino && e.decoded_offset == decoded_offset)
+                    .and_then(|e| e.full_rows.clone());
+                let full_rows = if held_offset.is_none() {
+                    (out_rows.len() <= REFUSAL_CACHE_MAX_ROWS_PER_FILE).then(|| out_rows.clone())
+                } else {
+                    prev_full
+                };
+                if !guard.packed_refusals.contains_key(&key) && guard.packed_refusals.len() >= REFUSAL_CACHE_MAX_ENTRIES {
+                    if let Some(oldest) = guard.packed_refusals.iter().min_by_key(|(_, v)| v.tick).map(|(k, _)| k.clone()) {
+                        guard.packed_refusals.remove(&oldest);
+                    }
+                }
+                guard.packed_refusals.insert(
+                    key,
+                    CachedPackedRefusals { tick, pair, dev, ino, decoded_offset, full_rows, problem: problem.clone() },
+                );
+            }
+        }
+    }
+    Ok((out_rows, cur_json, problem))
 }
 
 struct FusedStream {
@@ -4125,7 +4307,7 @@ fn cached_refusal_rows(
     fused: &FusedTailTargets<'_>,
 ) -> Result<(Vec<Value>, Value, Option<String>), String> {
     if fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path) {
-        return Pass::tail_rows(path, max, "\"isApiErrorMessage\"", cursor);
+        return cached_packed_refusal_rows(path, max, cursor);
     }
     let kind = |e: std::io::Error| format!("{:?}", e.kind());
     let mut file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
@@ -4475,13 +4657,28 @@ fn pick_best_message(initial: Option<(Value, f64, u64)>, rows: Vec<(u64, Value)>
 
 fn cached_last_word(path: &Path, max: u64) -> Result<Option<(Value, f64)>, String> {
     let kind = |e: std::io::Error| format!("{:?}", e.kind());
+    let lmeta = std::fs::symlink_metadata(path).map_err(kind)?;
+    if !lmeta.file_type().is_file() {
+        return Err("InvalidInput".into());
+    }
+    let key = (path.to_path_buf(), max);
+    let (lstamp, lsettled) = transcript_stamp(&lmeta);
+    if lsettled {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        if let Some(entry) = guard.last_word.get_mut(&key) {
+            if entry.stamp == lstamp {
+                entry.tick = tick;
+                return Ok(entry.best.as_ref().map(|(v, at, _)| (v.clone(), *at)));
+            }
+        }
+    }
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
     let meta = file.metadata().map_err(kind)?;
     if !meta.is_file() {
         return Err("InvalidInput".into());
     }
     let (stamp, settled) = transcript_stamp(&meta);
-    let key = (path.to_path_buf(), max);
     let existing = {
         let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
         let tick = guard.next_tick();
@@ -4593,14 +4790,65 @@ fn parse_walled_notifs(rows: Vec<(u64, Value)>, words: &[String]) -> Vec<CachedN
 fn cached_walled_notifs(path: &Path, max: u64, words: &[String]) -> Result<Vec<CachedNotif>, String> {
     let kind = |e: std::io::Error| format!("{:?}", e.kind());
     if fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path) {
-        let disk = std::fs::symlink_metadata(path).map_err(kind)?;
-        if !disk.file_type().is_file() {
-            return Err("InvalidInput".into());
+        let (pair, _, _, settled) = packed_pair_stamp(path)?;
+        let words_key = fleetd_infra::crypto::sha256_hex(words.join("\0").as_bytes());
+        let key = (path.to_path_buf(), max, words_key);
+        if settled {
+            let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let tick = guard.next_tick();
+            if let Some(entry) = guard.packed_walled_notifs.get_mut(&key) {
+                if entry.pair == pair {
+                    entry.tick = tick;
+                    return Ok(entry.entries.clone());
+                }
+            }
         }
-        let file = fleetd_infra::transcript::open_own(path).map_err(kind)?;
-        let len = file.metadata().map_err(kind)?.len();
-        let scan = full_tail_scan(file, len, max, "<task-notification>")?;
-        return Ok(parse_walled_notifs(scan.rows, words));
+        let (tail_bytes, total_len) = fleetd_infra::transcript::tail_and_length(path, max).map_err(kind)?;
+        let begin = total_len.saturating_sub(tail_bytes.len() as u64);
+        let rows = match parse_tail_slice_rows(&tail_bytes, begin, "<task-notification>") {
+            Some((rows, _)) => rows,
+            None => {
+                let file = fleetd_infra::transcript::open_own(path).map_err(kind)?;
+                let len = file.metadata().map_err(kind)?.len();
+                full_tail_scan(file, len, max, "<task-notification>")?.rows
+            }
+        };
+        let entries = parse_walled_notifs(rows, words);
+        if settled && packed_pair_stamp(path).ok().is_some_and(|(post, _, _, ok)| ok && post == pair) {
+            let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let tick = guard.next_tick();
+            if !guard.packed_walled_notifs.contains_key(&key)
+                && guard.packed_walled_notifs.len() >= TRANSCRIPT_CACHE_MAX_ENTRIES
+            {
+                if let Some(oldest) = guard
+                    .packed_walled_notifs
+                    .iter()
+                    .min_by_key(|(_, v)| v.tick)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.packed_walled_notifs.remove(&oldest);
+                }
+            }
+            guard.packed_walled_notifs.insert(key, CachedPackedWalledNotifs { tick, pair, entries: entries.clone() });
+        }
+        return Ok(entries);
+    }
+    let lmeta = std::fs::symlink_metadata(path).map_err(kind)?;
+    if !lmeta.file_type().is_file() {
+        return Err("InvalidInput".into());
+    }
+    let words_key = fleetd_infra::crypto::sha256_hex(words.join("\0").as_bytes());
+    let key = (path.to_path_buf(), max, words_key);
+    let (lstamp, lsettled) = transcript_stamp(&lmeta);
+    if lsettled {
+        let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let tick = guard.next_tick();
+        if let Some(entry) = guard.walled_notifs.get_mut(&key) {
+            if entry.stamp == lstamp {
+                entry.tick = tick;
+                return Ok(entry.entries.clone());
+            }
+        }
     }
     let file = fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true).map_err(kind)?;
     let meta = file.metadata().map_err(kind)?;
@@ -4608,8 +4856,6 @@ fn cached_walled_notifs(path: &Path, max: u64, words: &[String]) -> Result<Vec<C
         return Err("InvalidInput".into());
     }
     let (stamp, settled) = transcript_stamp(&meta);
-    let words_key = fleetd_infra::crypto::sha256_hex(words.join("\0").as_bytes());
-    let key = (path.to_path_buf(), max, words_key);
     let existing = {
         let mut guard = transcript_tail_cache().lock().unwrap_or_else(|e| e.into_inner());
         let tick = guard.next_tick();
@@ -5516,5 +5762,103 @@ mod unreadable_state_warning_tests {
         std::os::unix::fs::symlink(&target, &cj).unwrap();
         assert_eq!(email_of(&dir, 1 << 20), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: autoswitch-pass Belady-thrashes last_word and walled_notifs caches when more than 64 transcripts are active
+    #[test]
+    fn cached_last_word_and_walled_notifs_hold_over_64_transcripts_without_thrashing() {
+        let dir = std::env::temp_dir().join(format!("g5-asw-lru72-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = format!(
+            "{}\n",
+            json!({"type":"assistant","timestamp":"2026-12-20T05:00:00Z","message":{"role":"assistant","content":"p".repeat(16_000)}})
+        );
+        let paths: Vec<PathBuf> = (0..72)
+            .map(|i| {
+                let p = dir.join(format!("s{i:03}.jsonl"));
+                std::fs::write(&p, &line).unwrap();
+                p
+            })
+            .collect();
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let words = vec!["weekly limit".to_owned()];
+
+        // Pass 1: warm all 72 files in both caches.
+        for p in &paths {
+            assert!(cached_last_word(p, 1 << 20).unwrap().is_some());
+            assert!(cached_walled_notifs(p, 1 << 20, &words).unwrap().is_empty());
+        }
+
+        // Pass 2: settled unchanged files must hit cache without LRU thrashing (~2.3 MiB if evicted).
+        let mark = fleetd_infra::proc::thread_read_mark();
+        for p in &paths {
+            assert!(cached_last_word(p, 1 << 20).unwrap().is_some());
+            assert!(cached_walled_notifs(p, 1 << 20, &words).unwrap().is_empty());
+        }
+        let delta = fleetd_infra::proc::thread_read_delta(mark).expect("rchar");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(delta < 64 * 1024, "second pass over 72 settled transcripts must not Belady-thrash (< 64 KiB), read {delta} B");
+    }
+
+    /// danger: stuck: autoswitch-pass re-decompresses packed `.jsonl.zst` transcripts via `open_own` on every pass instead of caching settled packed summaries
+    #[test]
+    fn packed_transcript_refusals_and_walled_notifs_cache_without_re_decompressing() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-asw-packed-cache-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let packed = dir.join("sess-packed.jsonl.zst");
+        let pad = "p".repeat(4_000);
+        let mut plain = String::with_capacity(110_000);
+        for i in 0..24 {
+            plain.push_str(&json!({"type":"user","timestamp":"2026-12-20T05:00:00Z","message":{"role":"user","content":format!("{i}-{pad}")}}).to_string());
+            plain.push('\n');
+        }
+        plain.push_str(&json!({"type":"user","timestamp":"2026-12-20T10:00:00Z","message":{"role":"user","content":"<task-notification><task-id>h1</task-id><status>failed</status><summary>You've hit your 5-hour limit</summary></task-notification>"}}).to_string());
+        plain.push('\n');
+        plain.push_str(&json!({"type":"assistant","isApiErrorMessage":true,"timestamp":"2026-12-20T10:00:05Z","message":{"content":[{"type":"text","text":"You've hit your 5-hour limit"}]}}).to_string());
+        plain.push('\n');
+        assert!(plain.len() > 96_000 && plain.len() < 128 * 1024, "fixture size {}", plain.len());
+        std::fs::write(&packed, fleetd_infra::transcript::stored_frame(plain.as_bytes())).unwrap();
+
+        let _clock = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+        let words = vec!["5-hour limit".to_owned()];
+        let fused = FusedTailTargets {
+            resume_max: 1 << 20,
+            helper_words: &words,
+            helper_words_key: "k".to_owned(),
+            refusal_max: 1 << 20,
+        };
+
+        // Pass 1: cold read warms packed caches.
+        let (rows1, cursor1, err1) = cached_refusal_rows(&packed, 1 << 20, None, &fused).unwrap();
+        assert_eq!((rows1.len(), err1, cursor1["offset"].as_u64()), (1, None, Some(plain.len() as u64)));
+        let notifs1 = cached_walled_notifs(&packed, 1 << 20, &words).unwrap();
+        assert_eq!(notifs1.len(), 1);
+        assert!(notifs1[0].walled && notifs1[0].id == "h1");
+
+        // Pass 2: warm settled reads (cursor at EOF, dry-run None cursor, and 2x walled_notifs) must hit cache (< 16 KiB).
+        let mark = fleetd_infra::proc::thread_read_mark();
+        let (rows_eof, cursor_eof, err_eof) = cached_refusal_rows(&packed, 1 << 20, Some(&cursor1), &fused).unwrap();
+        assert!(rows_eof.is_empty() && err_eof.is_none() && cursor_eof == cursor1);
+        let (rows_dry, cursor_dry, err_dry) = cached_refusal_rows(&packed, 1 << 20, None, &fused).unwrap();
+        assert_eq!((rows_dry.len(), err_dry, cursor_dry), (1, None, cursor1.clone()));
+        assert_eq!(cached_walled_notifs(&packed, 1 << 20, &words).unwrap().len(), 1);
+        assert_eq!(cached_walled_notifs(&packed, 1 << 20, &words).unwrap().len(), 1);
+        let warm_delta = fleetd_infra::proc::thread_read_delta(mark).expect("rchar");
+
+        // Corrupting the packed file must invalidate the cache and fail closed.
+        std::fs::write(&packed, b"not-zstd").unwrap();
+        assert!(cached_refusal_rows(&packed, 1 << 20, Some(&cursor1), &fused).is_err());
+        assert!(cached_walled_notifs(&packed, 1 << 20, &words).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            warm_delta < 16 * 1024,
+            "warm settled packed transcript reads must hit cache (< 16 KiB), read {warm_delta} B"
+        );
     }
 }

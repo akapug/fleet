@@ -1,4 +1,5 @@
 
+use fleetd_infra::breakglass::{CallerContext, Proof};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_release::argv::ParsedReleaseCommand;
 use fleetd_release::follow::{BreakGlassLedgerEntry, BreakGlassPhase, BreakGlassRequest};
@@ -25,7 +26,13 @@ pub(crate) fn op(global: PathBuf, owner: String) -> fleetd_console::LocalOp {
         let word = |k: &str| request.get(k).and_then(Value::as_str).unwrap_or("").trim().to_owned();
         let (sha, reason) = (word("sha"), word("reason"));
         if op != "press" || reason.is_empty() { return Err("say in one line why".to_owned()); }
-        Ok(json!({"said": ask(&s, &mut host, BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None, now: false }, now)?.1}))
+        // The door proved the owner before this press got here: the row's actor is his name and its proof says the door's.
+        let proof = Proof { caller: CallerContext { name: owner.clone(), principal_id: Some("owner-door".to_owned()), seated: false,
+            public_key_hex: None },
+            by: fleetd_infra::breakglass::SIGNED_IN_PAGE.to_owned() };
+        let mut req = BreakGlassRequest { sha, actor: owner.clone(), reason, ttl_secs: None, now: false, proof: None };
+        fleetd_release::follow::admit_break_glass(&global, &mut req, Some(&proof)).map_err(|why| format!("refused - {why}"))?;
+        Ok(json!({"said": ask(&s, &mut host, req, now)?.1}))
     })
 }
 
@@ -76,15 +83,26 @@ pub(crate) fn take_back(global: &Path, s: &ReleaseFollowerSettings, host: &mut d
     })
 }
 
-/// `fab release follow` in the follower's own words: its status, and a commit asked for by name. A caller who names no
-/// `--actor` is the one the front proved.
-pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&str>, now: u64) -> CliAnswer {
+/// `fab release follow` in the follower's own words: its status, and a commit asked for by name. `caller` is the proof the
+/// front attested on the call; with none (the verb's own process), the key this process was given proves itself — the front's
+/// `session.whoami` answer first, the identity store when the front does not answer in time.
+pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&Proof>, now: u64) -> CliAnswer {
     let s = crate::tick::follower_settings(global, now);
     let said: Result<(bool, String), String> = match cmd {
         ParsedReleaseCommand::FollowBreakGlass(req) => {
             let mut req = req.clone();
-            if let Some(why) = fleetd_release::follow::typed_owner(global, &req.actor) { return CliAnswer::refuse(1, why); }
-            if let (true, Some(who)) = (req.actor.trim().is_empty(), caller) { req.actor = who.to_owned(); }
+            if !s.enabled {
+                if let Some(why) = fleetd_release::follow::typed_owner(global, &req.actor) { return CliAnswer::refuse(1, why); }
+                return CliAnswer::refuse(1, "automatic releases are switched off (release.follow.enabled, or release.watch is none), so nothing would pick it up".to_owned());
+            }
+            let proof = match caller { Some(p) => Ok(p.clone()), None => prove(&s, global) };
+            let proof = match proof {
+                Ok(p) => p,
+                Err(why) => return CliAnswer::refuse(1, unproved(global, &s, &req, &why)),
+            };
+            if let Err(why) = fleetd_release::follow::admit_break_glass(global, &mut req, Some(&proof)) {
+                return CliAnswer::refuse(1, format!("fab release follow --break-glass: refused - {why}; nothing was recorded"));
+            }
             let mut host = RealHost { timeout_s: 60, lag_page: &|_, _, _| Err("an ask pages nobody".to_owned()) };
             ask(&s, &mut host, req, now).map_err(|why| format!("nothing recorded: {why}"))
         }
@@ -98,6 +116,31 @@ pub(crate) fn words(global: &Path, cmd: &ParsedReleaseCommand, caller: Option<&s
         Ok((started, line)) => CliAnswer::out(i32::from(!started), line.lines().map(str::to_owned).collect()),
         Err(why) => CliAnswer::refuse(1, format!("fab release follow: {why}")),
     }
+}
+
+fn prove(s: &ReleaseFollowerSettings, global: &Path) -> Result<Proof, String> {
+    let wait = crate::tick::setting(global, "release.follow.breakglass_front_s").as_u64().unwrap_or(5);
+    let mut host = RealHost { timeout_s: wait, lag_page: &|_, _, _| Err("a proof pages nobody".to_owned()) };
+    crate::tick::proved_by_front(s, &mut host).or_else(|front| match crate::tick::proved_offline(&s.front_state_root, crate::tick::key_file().as_deref()) {
+        Ok(caller) => Ok(Proof { caller, by: format!("offline: {front}") }),
+        Err(why) => Err(format!("{front}; {why}")),
+    })
+}
+
+/// The refusal of a break glass nobody is proved for, with the command the owner runs by hand. It leaves the key for him to
+/// fill in: every seat runs as his user, so a line that named his key file would admit whoever pasted it, as him.
+fn unproved(global: &Path, s: &ReleaseFollowerSettings, req: &BreakGlassRequest, why: &str) -> String {
+    use fleetd_seats::recipe::{join, quote};
+    let owner = crate::tick::setting(global, "chat.owner_names").as_array().and_then(|a| a.first()?.as_str().map(str::to_owned)).unwrap_or_else(|| "OWNER".to_owned());
+    // No --actor: his key proves his name, and a typed owner name is refused even for him (follow::typed_owner).
+    let mut words = vec!["follow".to_owned(), "--channel".to_owned(), s.channel.clone(), "--break-glass".to_owned(), req.sha.clone()];
+    if !req.reason.is_empty() { words.extend(["--reason".to_owned(), req.reason.clone()]); }
+    if let Some(ttl) = req.ttl_secs { words.extend(["--ttl".to_owned(), ttl.to_string()]); }
+    if req.now { words.push("--now".to_owned()); }
+    let path = |p: PathBuf| quote(&p.display().to_string());
+    format!("fab release follow --break-glass: refused - no proved identity: {why}; nothing was recorded. Only a caller whose key the front or the identity store proves may; a seat that is neither asks one of them and stops here. The owner ({owner}) runs it by hand, with his own key:\n  FLEETD_KEY_FILE=OWNER_KEY_FILE FLEET_HOME={} {} tick release {}",
+        path(global.parent().unwrap_or(global).to_path_buf()),
+        path(fleetd_release::release_follower::estate_root(global).join("live/bin/fleetd")), join(&words))
 }
 
 /// The live release, and main's commits ahead of it that the follower would deploy, newest first: on main's first-parent
@@ -170,7 +213,7 @@ mod tests {
         std::fs::create_dir_all(&s.estate_root).expect("estate");
         std::fs::write(drop_in.join("30-front.conf"), format!("[Service]\nExecStart=\nExecStart=/x/releases/{LIVE}/bin/fleetd\n")).expect("drop-in");
         let asked = |code: i32, at: u64| {
-            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false };
+            let req = BreakGlassRequest { sha: CURE.to_owned(), actor: "seat".to_owned(), reason: "a cure".to_owned(), ttl_secs: None, now: false, proof: None };
             ask(&s, &mut Systemd(code), req, at).expect("recorded")
         };
         let (first, again, taken) = (asked(1, now), asked(1, now + 120), asked(0, now + 180));

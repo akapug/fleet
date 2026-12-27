@@ -13,12 +13,14 @@ use crate::git::{Git, How};
 use crate::settings::Settings;
 use crate::vcs::shlex_join;
 use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(crate) const ADMIN_PLAIN: [&str; 4] = ["COMMIT_EDITMSG", "FETCH_HEAD", "MERGE_RR", "FAB_REFUSAL_WHY"];
 pub(crate) const ADMIN_FIXED: [&str; 8] = ["HEAD", "index", "gitdir", "commondir", "logs", "ORIG_HEAD", "refs", "config.worktree"];
@@ -599,15 +601,14 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         return unknown("native HEAD/branch identity changed while observing");
     }
     let index_cap = caps.index_entry_cap.saturating_mul(8192);
-    let mut index_early = (!crate::git::has_git_bin_override() && head.len() == 40)
-        .then(|| read_small(&admin.join("index"), index_cap, false).ok())
+    let index_path = admin.join("index");
+    let cached_index = (!crate::git::has_git_bin_override() && head.len() == 40)
+        .then(|| load_parsed_index_cached(&index_path, index_cap, sparse, caps.index_entry_cap))
+        .transpose()?
         .flatten();
-    let parsed_index = match index_early.as_deref() {
-        Some(raw) => parse_dirc_index(raw, sparse, caps.index_entry_cap)?,
-        None => None,
-    };
-    let (skipped, names, need_reuc) = match parsed_index {
-        Some(parsed) => (parsed.skipped, parsed.names, parsed.has_reuc),
+    let owned_fallback;
+    let (skipped, names, need_reuc, index_digest): (&[String], &[String], bool, Option<&str>) = match &cached_index {
+        Some(cached) => (&cached.parsed.skipped, &cached.parsed.names, cached.parsed.has_reuc, Some(cached.digest.as_str())),
         None => {
             let staged = text(&["ls-files", "-v", "--stage", "-z"])?;
             let mut skipped = Vec::new();
@@ -631,11 +632,12 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
                 }
                 names.push(name.to_owned());
             }
-            (skipped, names, true)
+            owned_fallback = (skipped, names);
+            (&owned_fallback.0, &owned_fallback.1, true, None)
         }
     };
     if !skipped.is_empty() {
-        sparse_paths(path, &skipped, &read)?;
+        sparse_paths(path, skipped, &read)?;
     }
     if names.len() as u64 > caps.index_entry_cap {
         return unknown("index inventory allowance exhausted (work.proposal_index_entry_cap)");
@@ -687,7 +689,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         }
         outputs = keepsakes(cx, path)?;
     }
-    if !names.is_empty() && needs_filter_attr_check(path, &admin, &common, &names, want.phantom, has_core_attr, caps.output_bytes) {
+    if !names.is_empty() && needs_filter_attr_check(path, &admin, &common, names, want.phantom, has_core_attr, caps.output_bytes) {
         let stdin: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
         let passes: &[&[&str]] = if want.phantom {
             &[&["check-attr", "--cached", "--stdin", "-z", "filter"]]
@@ -714,10 +716,13 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         return unknown("worktree root inventory allowance exhausted");
     }
     root_types(&roots.union(&fetched).cloned().collect(), "commit", &read)?;
-    let index = match index_early.take() {
-        Some(bytes) => bytes,
-        None => read_small(&admin.join("index"), index_cap, false)
-            .map_err(|e| Keep::Unknown(format!("index: {}", crate::text::strerror(&e))))?,
+    let index_digest = match index_digest {
+        Some(digest) => digest.to_owned(),
+        None => {
+            let bytes = read_small(&index_path, index_cap, false)
+                .map_err(|e| Keep::Unknown(format!("index: {}", crate::text::strerror(&e))))?;
+            sha256_hex(&bytes)
+        }
     };
     let mut ids = Vec::new();
     for edge in [path.to_path_buf(), path.join(".git"), admin.clone(), common.clone()] {
@@ -740,7 +745,7 @@ pub fn snapshot(cx: &Cx, root: &Path, path: &Path, want: &Want) -> Result<Snap, 
         superseded_by: None,
         outputs,
         identity: ids,
-        digests: vec![sha256_hex(&config_bytes), rules_digest, sha256_hex(&index), sha256_hex(&log), sha256_hex(&original), sha256_hex(&merged)],
+        digests: vec![sha256_hex(&config_bytes), rules_digest, index_digest, sha256_hex(&log), sha256_hex(&original), sha256_hex(&merged)],
         intent_dir: extents.last().cloned().unwrap_or_default(),
         extents,
         namespace: caps.rescue_namespace.clone(),
@@ -943,6 +948,84 @@ fn owed(cx: &Cx, root: &Path, snap: &Snap) -> Result<Vec<String>, Keep> {
     };
     let off: BTreeSet<&str> = off.split_whitespace().collect();
     Ok(tips.into_iter().filter(|tip| off.contains(tip.as_str())).collect())
+}
+
+const PARSED_INDEX_CACHE_CAP: usize = 16;
+
+struct CachedParsedIndex {
+    parsed: ParsedIndex,
+    digest: String,
+    approx_bytes: usize,
+}
+
+type ParsedIndexCacheEntry = (PathBuf, FileStamp, bool, u64, Arc<CachedParsedIndex>);
+
+static PARSED_INDEX_CACHE: OnceLock<Mutex<Vec<ParsedIndexCacheEntry>>> = OnceLock::new();
+
+fn parsed_index_cache() -> &'static Mutex<Vec<ParsedIndexCacheEntry>> {
+    PARSED_INDEX_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.retire.parsed_index",
+                "retire.rs:PARSED_INDEX_CACHE",
+                "PARSED_INDEX_CACHE_CAP",
+            )
+            .bound(PARSED_INDEX_CACHE_CAP);
+            let Some(held) = PARSED_INDEX_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes: u64 = c.iter().map(|(p, _, _, _, entry)| (p.as_os_str().len() + entry.approx_bytes + 96) as u64).sum();
+                r.entries(c.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+fn load_parsed_index_cached(
+    index_path: &Path,
+    index_cap: u64,
+    sparse: bool,
+    entry_cap: u64,
+) -> Result<Option<Arc<CachedParsedIndex>>, Keep> {
+    let cache = parsed_index_cache();
+    let pre = fleetd_infra::filecache::settled_file(index_path);
+    if let Some((stamp, true)) = pre {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(p, s, sp, cap, _)| {
+            p == index_path && *s == stamp && *sp == sparse && *cap == entry_cap
+        }) {
+            let hit = Arc::clone(&held[pos].4);
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return Ok(Some(hit));
+        }
+    }
+    let Ok(raw) = read_small(index_path, index_cap, false) else {
+        return Ok(None);
+    };
+    let Some(parsed) = parse_dirc_index(&raw, sparse, entry_cap)? else {
+        return Ok(None);
+    };
+    let digest = sha256_hex(&raw);
+    let approx_bytes = parsed.names.iter().map(|s| s.capacity() + 24).sum::<usize>()
+        + parsed.skipped.iter().map(|s| s.capacity() + 24).sum::<usize>()
+        + digest.capacity()
+        + std::mem::size_of::<CachedParsedIndex>();
+    let built = Arc::new(CachedParsedIndex { parsed, digest, approx_bytes });
+    if let Some((stamp, true)) = pre {
+        if fleetd_infra::filecache::settled_file(index_path) == Some((stamp, true)) {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            fleetd_infra::filecache::hold_newest(
+                &mut held,
+                PARSED_INDEX_CACHE_CAP,
+                (index_path.to_path_buf(), stamp, sparse, entry_cap, Arc::clone(&built)),
+                |a, b| a.0 == b.0 && a.2 == b.2 && a.3 == b.3,
+            );
+        }
+    }
+    Ok(Some(built))
 }
 
 struct ParsedIndex {
@@ -1546,7 +1629,7 @@ pub(crate) fn recorded_homes(global: &Path) -> Result<Vec<(String, PathBuf)>, St
             let path = entry.map_err(|e| unread(&dir, e.to_string()))?.path();
             let Some(seat) = path.file_name().and_then(|n| n.to_str()).and_then(fleetd_infra::seat_name::record_of) else { continue };
             // fail-open-allow: only a record gone since the listing is passed over; every other failed read keeps every room.
-            let bytes = match std::fs::read(&path) {
+            let bytes = match fleetd_infra::filecache::read_bounded(&path, 1 << 20) {
                 Ok(bytes) => bytes,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(unread(&path, e.to_string())),
@@ -1827,5 +1910,89 @@ mod hardening_w2_tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(got.unwrap(), vec![unheld_oid]);
         assert!(delta < 8 * 1024, "unheld for 2 fetched OIDs must not stream all 2000 refs (< 8 KiB, got {delta} B)");
+    }
+
+    /// danger: stuck: retire::retire calls snapshot and recorded_homes twice per work.release, re-reading the multi-MiB admin/index and all seat JSON records cold every time
+    #[test]
+    fn retire_snapshot_and_recorded_homes_cache_settled_index_and_seat_records() {
+        let st = Settings::from_values(&serde_json::Map::new()).unwrap();
+        let (base, repo, room, state) = make_linked_room("settled-index-homes", None);
+        for i in 0..1600 {
+            std::fs::write(
+                room.join(format!("mod_{i:04}_padding_path_segment_for_large_index.txt")),
+                b"x\n",
+            )
+            .unwrap();
+        }
+        git_fixture(&room, &["add", "."]);
+        git_fixture(&room, &["commit", "-q", "-m", "large index"]);
+
+        // Seed 40 seat records (~160 KiB total) under state/fleetd-front/seats.
+        let seats_dir = state.join("fleetd-front").join("seats");
+        std::fs::create_dir_all(&seats_dir).unwrap();
+        let pad = "p".repeat(3800);
+        for i in 0..40 {
+            let rec = serde_json::json!({
+                "seat": format!("seat-{i:02}"),
+                "worktree": format!("/tmp/no-such-wt-{i:02}"),
+                "pad": pad,
+            });
+            std::fs::write(seats_dir.join(format!("seat-{i:02}.json")), rec.to_string()).unwrap();
+        }
+
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let cx = Cx::new(&st, &state);
+        let want = Want { kind: kind(&repo, &room).unwrap(), phantom: false, lease_lock: None };
+
+        // 1. Warm snapshot reuses settled parsed index + sha256 digest without re-reading admin/index.
+        let snap1 = snapshot(&cx, &repo, &room, &want).expect("1st snapshot");
+        let index_len = std::fs::metadata(snap1.admin.join("index")).unwrap().len();
+        assert!(index_len >= 120 * 1024, "index fixture must exceed 120 KiB, got {index_len}");
+        let m_snap = fleetd_infra::proc::thread_read_mark();
+        let snap2 = snapshot(&cx, &repo, &room, &want).expect("2nd snapshot");
+        let snap_delta = fleetd_infra::proc::thread_read_delta(m_snap).unwrap_or(0);
+        assert_eq!(snap1, snap2, "cached snapshot must match cold snapshot exactly");
+        assert!(
+            snap_delta < index_len / 2,
+            "2nd settled snapshot must not re-read {index_len}-byte admin/index (read {snap_delta} B)"
+        );
+
+        // 2. Warm recorded_homes hits filecache across repeated not_a_home passes.
+        let homes1 = recorded_homes(&state).expect("1st recorded_homes");
+        assert_eq!(homes1.len(), 40);
+        let m_homes = fleetd_infra::proc::thread_read_mark();
+        for _ in 0..5 {
+            let homes = recorded_homes(&state).expect("warm recorded_homes");
+            assert_eq!(homes.len(), 40);
+        }
+        let homes_delta = fleetd_infra::proc::thread_read_delta(m_homes).unwrap_or(0);
+        assert!(
+            homes_delta < 64 * 1024,
+            "5 warm recorded_homes calls over 160 KiB of seat records read {homes_delta} B (expected < 64 KiB)"
+        );
+
+        // 3. Heap census registration for parsed index cache.
+        let registered = fleetd_infra::heap::registered();
+        assert!(
+            registered.iter().any(|r| r.owner == "tasks.retire.parsed_index"),
+            "tasks.retire.parsed_index must be registered in heap census"
+        );
+
+        // 4. Invalidation: mutating index changes digest; editing seat record updates homes.
+        std::fs::write(room.join("extra_new_file.txt"), b"changed\n").unwrap();
+        git_fixture(&room, &["add", "extra_new_file.txt"]);
+        git_fixture(&room, &["commit", "-q", "-m", "mutate index"]);
+        let snap3 = snapshot(&cx, &repo, &room, &want).expect("3rd snapshot after commit");
+        assert_ne!(snap3.digests[2], snap1.digests[2], "index digest must update after index mutation");
+
+        let updated = serde_json::json!({"seat": "seat-00", "worktree": room.to_string_lossy()});
+        std::fs::write(seats_dir.join("seat-00.json"), updated.to_string()).unwrap();
+        let homes_after = recorded_homes(&state).expect("recorded_homes after edit");
+        assert!(
+            home_of_a_seat(&homes_after, &room).is_some(),
+            "edited seat record must immediately protect room"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

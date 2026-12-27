@@ -423,7 +423,8 @@ fn handoff_nag(sid: &str, captured: bool, stale: Option<&str>, now: f64) -> Stri
 
 /// compaction.py `typed_promises`, reduced to its durable contract: producer-authored rows fold by id and positive
 /// integer revision; malformed rows make recovery UNKNOWN, and a torn source row means no obligation is trusted open.
-fn typed_open_promises(lines: &[Vec<u8>]) -> (Vec<Value>, String, bool) {
+/// `pub(crate)`: the fresh-eyes fold recipe (crate::foldfresh) reads the same ledger for its obligations record.
+pub(crate) fn typed_open_promises(lines: &[Vec<u8>]) -> (Vec<Value>, String, bool) {
     let mut latest: std::collections::BTreeMap<String, Value> = std::collections::BTreeMap::new();
     let mut uncertain: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for raw in lines {
@@ -453,9 +454,23 @@ fn typed_open_promises(lines: &[Vec<u8>]) -> (Vec<Value>, String, bool) {
     (opened, revision, !uncertain.is_empty())
 }
 
-fn clip_chars(text: &str, cap: usize) -> String {
+/// `pub(crate)`: the fresh-eyes fold recipe (crate::foldfresh) clips obligation text the same way.
+pub(crate) fn clip_chars(text: &str, cap: usize) -> String {
     if text.chars().count() <= cap { return text.to_owned(); }
     text.chars().take(cap).collect()
+}
+
+/// `handoff.tail_bytes` from `settings`, else the shipped fleet catalog's default (never a second hardcoded literal).
+fn tail_bytes_setting(settings: &Map<String, Value>) -> u64 {
+    settings
+        .get("handoff.tail_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| {
+            super::shipped_defaults()
+                .get("handoff.tail_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+        })
 }
 
 /// compactend.py `hint`'s typed-obligation arm.
@@ -464,7 +479,7 @@ fn compaction_hint(settings: &Map<String, Value>, transcript: &str) -> String {
     let actuator_on = settings.get("actuators.compaction.enabled").and_then(Value::as_bool).unwrap_or(true)
         && settings.get("actuators.enabled").and_then(Value::as_bool).unwrap_or(true);
     if !actuator_on { return String::new(); }
-    let tail = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+    let tail = tail_bytes_setting(settings);
     let lines = tail_lines_bytes(transcript, tail);
     let (opened, revision, unknown) = typed_open_promises(&lines);
     if unknown && opened.is_empty() { return String::new(); }
@@ -583,7 +598,7 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
                         let attempt = carry_attempt.as_deref().unwrap_or("");
                         let size = transcript_position(transcript).map(|(len, _, _)| len).unwrap_or(0);
                         let witness = fleetd_infra::crypto::sha256_hex(format!("{sid}|{}|{attempt}|{size}", fleetd_infra::pyjson::float_repr(epoch)).as_bytes());
-                        let tail = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+                        let tail = tail_bytes_setting(&settings);
                         let (opened, _, _) = typed_open_promises(&tail_lines_bytes(transcript, tail));
                         let keep = opened.iter().take(6).map(|row| format!("  - OPEN {} rev={}: {}", row.get("id").and_then(Value::as_str).unwrap_or("?"), row.get("revision").map(py_value_text).unwrap_or_else(|| "?".into()), clip_chars(row.get("text").and_then(Value::as_str).unwrap_or(""), 160))).collect::<Vec<_>>();
                         out = format!("[fleet power-compact steering]\n{instructions}{}\nWITNESS: epoch={} sha={}", if keep.is_empty() { String::new() } else { format!("\nKEEP:\n{}", keep.join("\n")) }, fleetd_infra::pyjson::float_repr(epoch), &witness[..12]);
@@ -608,7 +623,7 @@ fn compactend_body(duty: &SeatsDuty, call: &Call<'_>) -> Vec<String> {
     let now = fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let start = transcript_session_start(transcript);
     let event_fresh_h = settings.get("handoff.event_fresh_h").and_then(Value::as_f64).filter(|h| h.is_finite() && *h >= 0.0).unwrap_or(2.0);
-    let tail_bytes = settings.get("handoff.tail_bytes").and_then(Value::as_u64).unwrap_or(262_144);
+    let tail_bytes = tail_bytes_setting(&settings);
     let read_cap = settings.get("handoff.read_cap").and_then(Value::as_u64).map(|n| usize::try_from(n).unwrap_or(usize::MAX)).unwrap_or(4_194_304);
     let floor = if compacting { compaction_floor(start, transcript, now, event_fresh_h, tail_bytes) } else { start.unwrap_or(f64::NEG_INFINITY) };
     let fleet_home = duty.global_dir.parent().unwrap_or(&duty.global_dir).to_path_buf();
@@ -996,5 +1011,32 @@ mod hardening_tests {
         assert_eq!(spawns, 0, "standard git worktree toplevel must resolve without spawning git");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compaction_hint_uses_shipped_handoff_tail_bytes_default_524288() {
+        let root = scratch("tail-bytes-524288");
+        let transcript = root.join("session.jsonl");
+        let obligation = json!({
+            "type": "promise",
+            "id": "ob-tail-524k",
+            "revision": 1,
+            "state": "open",
+            "text": "keep shipped 524288 tail window"
+        });
+        // Place the open obligation ~300 KiB before EOF: past the old 262,144 fallback, inside shipped 524,288.
+        let mut body = format!("{obligation}\n");
+        let pad_line = format!("{}\n", json!({"type": "note", "text": "x".repeat(900)}));
+        while body.len() < 320_000 {
+            body.push_str(&pad_line);
+        }
+        std::fs::write(&transcript, body).unwrap();
+
+        let hint = compaction_hint(&Map::new(), &transcript.to_string_lossy());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            hint.contains("ob-tail-524k"),
+            "compaction_hint must use shipped handoff.tail_bytes (524288), not hardcoded 262144; got: {hint:?}"
+        );
     }
 }

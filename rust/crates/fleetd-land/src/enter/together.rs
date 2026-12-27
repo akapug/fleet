@@ -89,6 +89,8 @@ struct Member {
     merged: Merged,
     chosen: (Vec<TestId>, Option<NoneOwed>),
     from_ms: u64,
+    /// The change, where its push may have to wait for its reader ([Door::reader_until]).
+    reader: Option<Change>,
 }
 
 /// Those that wait, the first first.
@@ -110,6 +112,8 @@ enum Told {
     Red(Proof),
     /// Merge again on main, not on the head it saw before waiting.
     Again,
+    /// It passed as this merge on the others, which are in, and goes on main by itself: its reader has not answered.
+    Passed(Box<(Merged, Made)>),
     /// It finds out by itself.
     Alone,
     /// The same, and the compiler's words name it.
@@ -254,11 +258,30 @@ impl Before for Passed<'_> {
         Pass::Again
     }
 
-    /// A no that came since: then each goes alone, and this one is refused there.
+    /// A no or sticky read-first that came since: then each goes alone, and this one is refused there.
     fn expired(&self, _: &Merged) -> Result<bool, String> {
         self.door.read_log().map_err(|e| e.0)?;
-        let Some((tip, author, family)) = self.door.book().handed.get(self.change).cloned() else { return Ok(false) };
-        Ok(self.door.noes(&tip, &author, &family).map_err(|e| e.0)?.iter().any(|held| held.counts))
+        let (handed, asked) = {
+            let book = self.door.book();
+            (book.handed.get(self.change).cloned(), book.asked_change.get(self.change).cloned())
+        };
+        let Some((tip, author, family)) = handed else { return Ok(false) };
+        let (read_first, sticky) = match asked {
+            Some(c) => {
+                let sticky = self.door.sticky_read_first(&c).map_err(|e| e.0)?;
+                let rf = c.read_first
+                    || !sticky.is_empty()
+                    || self.made.touched.dangers.iter().any(|d| d.always_read_first())
+                    || (self.door.project.dangers_mode == DangersMode::ReadFirst && !self.made.touched.dangers.is_empty());
+                (rf, sticky)
+            }
+            None => (
+                self.made.touched.dangers.iter().any(|d| d.always_read_first())
+                    || (self.door.project.dangers_mode == DangersMode::ReadFirst && !self.made.touched.dangers.is_empty()),
+                Vec::new(),
+            ),
+        };
+        Ok(!sticky.is_empty() || self.door.noes(&tip, &author, &family, read_first, &sticky).map_err(|e| e.0)?.iter().any(|held| held.counts))
     }
 
     fn apart(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
@@ -425,6 +448,12 @@ impl Line {
 
     pub(super) fn waiting(&self) -> usize {
         self.lock().waits.values().flatten().count()
+    }
+
+    /// Whether somebody already waits in the line, or no check place is free.
+    fn busy(&self, at_once: usize) -> bool {
+        let now = self.lock();
+        !now.waits.is_empty() || now.stands || now.checking >= at_once.max(1)
     }
 }
 
@@ -618,6 +647,9 @@ impl Door<'_> {
     /// Each merged onto the one before it, and those that have to wait: they do not fit, or are not plain there.
     fn stack(&self, main: &Oid, waits: Waits) -> Result<(Vec<One>, Waits), Fault> {
         let (mut all, mut later) = (Vec::<One>::new(), Vec::new());
+        // Who may wait for its reader stands on top: the others go in without it.
+        let mut waits = waits;
+        waits.sort_by_key(|(_, who)| who.reader.is_some());
         for (seat, who) in waits {
             // What it does not fit has to be on main before that is an answer.
             match self.on(all.last().map_or(main, |below| &below.merged.place.commit), &who)? {
@@ -765,7 +797,8 @@ impl Door<'_> {
                     Answer::Passed if !clean => group.tell(one.seat, Told::Alone),
                     Answer::Passed if sent => builds.push(one.back()),
                     Answer::Passed => {
-                        sent = true;
+                        // One that waits for its reader is not on main, so the next that passes goes in without it.
+                        sent = one.who.reader.as_ref().and_then(|c| self.reader_until(c)).is_none();
                         if self.halves(group, main, std::slice::from_ref(&one), None)?.is_none() {
                             group.tell(one.seat, Told::Alone);
                         }
@@ -871,7 +904,7 @@ impl Door<'_> {
         let mut waited = Vec::new();
         wait(&mut waited, WaitedOn::Types, self.now().saturating_sub(one.who.from_ms));
         let (chosen, none_owed) = one.who.chosen.clone();
-        Made { touched: one.touched.clone(), chosen, none_owed, waited, unread: false, could_not_tell: vec![], tip: None }
+        Made { touched: one.touched.clone(), chosen, none_owed, waited, reader_ms: 0, unread: false, could_not_tell: vec![], tip: None }
     }
 
     /// Those of a group that have passed, onto main as it is now. Who stood on one that is not in hears nothing yet. None:
@@ -880,6 +913,20 @@ impl Door<'_> {
         let Some(top) = some.last().map(|one| &one.merged.place.commit) else {
             return Ok(Some(true));
         };
+        let due = |one: &One| one.who.reader.as_ref().and_then(|c| self.reader_until(c)).is_some();
+        let (some, waiting) = some.split_at(some.iter().position(due).unwrap_or(some.len()));
+        // They go on by themselves once all under them are in: till then they wait for the next check with the others.
+        let go_on = || {
+            for one in waiting {
+                group.tell(one.seat, Told::Passed(Box::new((one.merged.clone(), self.made_of(one)))));
+            }
+        };
+        if some.is_empty() {
+            if gone.is_empty() {
+                go_on();
+            }
+            return Ok(Some(true));
+        }
         let _ = self.parts_at(&some[0].merged.place.parent);
         let passed: Vec<Passed> = some.iter().map(|one| Passed::new(self, &one.who.change, self.made_of(one), top.clone())).collect();
         let all: Vec<(&Take, &Merged, &dyn Before)> = some.iter().zip(&passed).map(|(one, p)| (&one.who.take, &one.merged, p as &dyn Before)).collect();
@@ -892,6 +939,7 @@ impl Door<'_> {
             }
         }
         let known = !stood.iter().any(|s| matches!(s, Stood::Unknown(_)));
+        let under_in = stood.iter().all(|s| matches!(s, Stood::In(_)));
         for (one, stood) in some.iter().zip(stood) {
             if let Stood::In(merged) = &stood {
                 *moved |= merged.place.commit != one.merged.place.commit;
@@ -903,6 +951,9 @@ impl Door<'_> {
                 Stood::Unknown(why) => Told::Unknown(why),
             };
             group.tell(one.seat, told);
+        }
+        if under_in && gone.is_empty() {
+            go_on();
         }
         Ok(Some(known))
     }
@@ -939,26 +990,48 @@ impl Way<'_> {
     pub(super) fn pass_together(&self, merged: &Merged) -> Result<Pass, Fault> {
         let door = self.door;
         self.back(&merged.place, Some(&merged.paths));
-        // One with a judge of its own is asked beside its own checks.
-        if !door.project.judge.is_empty() || held(&self.place).is_some() || std::mem::take(&mut held(&self.at).alone) || self.owes_proof() {
+        // One with a judge of its own, or a put-back (guarded under the line lock against a newer ask), is checked alone.
+        if !door.project.judge.is_empty() || held(&self.place).is_some() || std::mem::take(&mut held(&self.at).alone) || self.owes_proof() || self.reenter.is_some() {
             return Ok(self.pass_alone(merged));
         }
         let (touched, _) = self.touched(merged)?;
-        let plain = touched.dangers.is_empty() && !self.change.is_some_and(|c| c.read_first) && merged.stale.is_empty() && super::parts::built(&touched.parts) && !door.project.types.is_empty() && door.project.publish_after != PublishAfter::ChosenTests;
+        let sticky = match self.change {
+            Some(c) => door.sticky_read_first(c)?,
+            None => Vec::new(),
+        };
+        let read_first = self.is_read_first(&touched, &sticky);
+        let plain = touched.dangers.is_empty() && !read_first && merged.stale.is_empty() && super::parts::built(&touched.parts) && !door.project.types.is_empty() && door.project.publish_after != PublishAfter::ChosenTests;
+        let reader = self.change.filter(|c| door.reader_until(c).is_some()).cloned();
         // One that a no was said of is checked alone, where it is heard.
         let no = match self.change {
-            Some(c) => !door.noes(&c.tip, &c.author, &c.author_family)?.is_empty(),
+            Some(c) => !door.noes(&c.tip, &c.author, &c.author_family, read_first, &sticky)?.is_empty(),
             None => false,
         };
-        let Some(change) = self.change.filter(|_| door.at_once().is_some() && door.limits.together > 1 && plain && !no && !door.book().builds.red_in(&touched.parts)) else {
+        let Some((change, at_once)) = self
+            .change
+            .zip(door.at_once())
+            .filter(|_| door.limits.together > 1 && plain && !no && (reader.is_none() || door.joins_behind()) && !door.book().builds.red_in(&touched.parts))
+        else {
             return Ok(self.pass_alone(merged));
         };
         if let Some((old, _)) = held(&self.at).passed.take() {
             held(&door.made).remove(&old.place.commit);
         }
         held(&door.ready).remove(&change.id);
+        if !door.project.secrets.is_empty() && (door.line.busy(at_once) || door.others.run.full()) {
+            let ask = door.asks(&change.id, Check::Secrets, &merged.place);
+            let said = door.answers(&[ask], true, None)?.remove(0);
+            match said.answer {
+                Answer::Passed => {}
+                Answer::Failed => {
+                    held(&self.at).refused = Some(Refusal::Red(Box::new(said)));
+                    return Ok(Pass::Red(String::new()));
+                }
+                Answer::NotAnswered(why) => return Err(Fault(format!("no answer for [Secrets]: {why}"))),
+            }
+        }
         let from_ms = door.now();
-        let mine = Member { change: change.id.clone(), take: self.take.clone(), merged: merged.clone(), chosen: door.choose(&merged.place, &touched), from_ms };
+        let mine = Member { change: change.id.clone(), take: self.take.clone(), merged: merged.clone(), chosen: door.choose(&merged.place, &touched), from_ms, reader };
         door.stands(&change.id, Step::Turn);
         let me = door.line.comes(Rank::Plain, change.asked_at_ms, Some(mine));
         let told = loop {
@@ -1003,6 +1076,16 @@ impl Way<'_> {
                 Pass::Red(String::new())
             }
             Told::Again => Pass::Again,
+            Told::Passed(passed) => {
+                let (merged, made) = *passed;
+                door.stands(&change.id, Step::Passed);
+                held(&door.ready).insert(change.id.clone(), door.now());
+                held(&door.made).insert(merged.place.commit.clone(), made.clone());
+                let mut at = held(&self.at);
+                (at.waited, at.at_ms, at.on_good) = (made.waited.clone(), door.now(), false);
+                at.passed = Some((merged.clone(), made));
+                Pass::On(Box::new(merged))
+            }
             Told::Alone | Told::Leads(_) => alone(),
             // It is merged anew, and keeps its place at the checks.
             Told::Named => {

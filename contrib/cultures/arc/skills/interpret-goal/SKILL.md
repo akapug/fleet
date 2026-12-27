@@ -39,9 +39,10 @@ decompose and proceed.
      assertion.
    - CLI or API: run the real command or endpoint with non-empty input.
    - Data flow: trace entry to owner to effect on real input.
-   - Coordination: prove the send, the row you can read back (`fleet chat read`)
-     or ack (`fleet chat ack`), the
-     pending state, and the recipient's reply, as appropriate.
+   - Coordination: prove the send and its receipt — with Fleet, the row you can
+     read back (`fleet chat read`) or ack (`fleet chat ack`); without it, the
+     sent message and the reply in whatever channel carried it — plus the
+     pending state and the recipient's reply, as appropriate.
 5. **Drive one authoritative plan.** Do not stack independent loops. Update the
    sub-goal graph as evidence changes.
 6. **Report per sub-goal.** State shipped, evidence, blocked, and remaining work.
@@ -72,6 +73,6 @@ Human-only gates:
 ## Cross-Refs
 
 - `/refine` when the objective shape is unclear.
-- `fab dispatch` for handing a sub-goal to another seat.
+- Handing a sub-goal to another seat: `fab dispatch` with Fleet; without it, your own task list or agent dispatch.
 - `ground-truth-cross-reference-loop` for claim verification before declaring done.
-- `/dogfood` for QA: proving new user-facing or coordination behavior.
+- `/dogfood` (Fleet) for QA: proving new user-facing or coordination behavior.

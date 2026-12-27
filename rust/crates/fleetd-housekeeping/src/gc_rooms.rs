@@ -239,6 +239,22 @@ fn room_cursors(ctx: &Ctx, key: &str) -> Vec<PathBuf> {
         .filter_map(|n| parse_cursor_path(&dir.join(&n))).filter(|c| c.room == key).map(|c| c.path).collect()
 }
 
+/// What lies beside a room's log and goes with it: its sidecar files, its meld records and its ack log.
+fn beside(ctx: &Ctx, key: &str, base: &str) -> (Vec<String>, Vec<String>, Option<PathBuf>) {
+    let root = &ctx.chat_dir;
+    let mut siblings: Vec<String> = listing(root).into_iter()
+        .filter(|n| n.starts_with(&format!("{key}.")) && *n != base && !n.ends_with(".lock")
+            && parse_cursor_path(&root.join(n)).is_none() && root.join(n).is_file())
+        .collect();
+    siblings.sort();
+    let mut melds: Vec<String> = listing(&ctx.chat_state("meld")).into_iter()
+        .filter(|n| n.contains(MELD_MARK) && n.ends_with(".json") && n.split(MELD_MARK).next() == Some(key))
+        .collect();
+    melds.sort();
+    let acks = ctx.chat_state("ack").join(format!("{key}.jsonl"));
+    (siblings, melds, acks.is_file().then_some(acks))
+}
+
 /// What one retired room left.
 pub struct Retired {
     pub archive: PathBuf,
@@ -294,18 +310,8 @@ pub fn retire_room(ctx: &Ctx, room: &str, trash: &mut Trash, idle_days: f64, clo
             return Err("the meld is no longer finished".into());
         }
         let base = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut siblings: Vec<String> = listing(&root).into_iter()
-            .filter(|n| n.starts_with(&format!("{key}.")) && *n != base && !n.ends_with(".lock")
-                && parse_cursor_path(&root.join(n)).is_none() && root.join(n).is_file())
-            .collect();
-        siblings.sort();
         let mdir = ctx.chat_state("meld");
-        let mut melds: Vec<String> = listing(&mdir).into_iter()
-            .filter(|n| n.contains(MELD_MARK) && n.ends_with(".json") && n.split(MELD_MARK).next() == Some(key.as_str()))
-            .collect();
-        melds.sort();
-        let acks = ctx.chat_state("ack").join(format!("{key}.jsonl"));
-        let acks = acks.is_file().then_some(acks);
+        let (siblings, melds, acks) = beside(ctx, &key, &base);
         let mut archived: Vec<(PathBuf, String)> = vec![(root.clone(), base.clone())];
         archived.extend(siblings.iter().map(|n| (root.clone(), n.clone())));
         archived.extend(melds.iter().map(|n| (mdir.clone(), n.clone())));
@@ -384,6 +390,11 @@ pub fn run(ctx: &Ctx, trash: &mut Trash, apply: bool, locks: &Locks, idle_days: 
         for (room, idle, _bound, done) in &rooms {
             out.would.push(("retire".into(), room.clone()));
             out.lines.push(format!("  would retire  {room}  (idle {}d{})", (idle / DAY).floor() as i64, if *done { ", meld finished" } else { "" }));
+            let key = slug(room);
+            let base = room_key_path(&ctx.chat_dir, &key).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let (siblings, melds, acks) = beside(ctx, &key, &base);
+            let with = siblings.into_iter().chain(melds).map(PathBuf::from).chain(acks).chain(room_cursors(ctx, &key));
+            out.lines.extend(with.filter_map(|p| Some(format!("    with it: {}", p.file_name()?.to_string_lossy()))));
         }
         out.lines.push(format!("fleet chat retire-rooms: {} meld room{} would be archived to {} — nothing touched",
                                rooms.len(), s(rooms.len()), ctx.journal_dir().join(ARCHIVE_DIR).display()));

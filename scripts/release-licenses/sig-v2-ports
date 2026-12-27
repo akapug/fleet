@@ -2,13 +2,16 @@ sig-v2 / sig-cv source ports (MIT OR Apache-2.0; MIT selected for this distribut
 
 Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors
 
-Portions of fleet are adapted from the sig-v2 project's sig-cv and sig-state
-crates (obs_mask.rs, session_seed.rs, assumptions.rs, obs_trim.rs, turns.rs,
-narrow.rs), dual-licensed under MIT OR Apache-2.0. The adapted sections carry
-this attribution in their module headers:
+Portions of fleet are adapted from the sig-v2 project's sig-cv, sig-state and
+sig-vcs crates (obs_mask.rs, session_seed.rs, assumptions.rs, obs_trim.rs,
+turns.rs, narrow.rs, anchor.rs, anchor/trigrams.rs and the
+normalize_anchor_text helper in discussion.rs), dual-licensed under MIT OR
+Apache-2.0. The adapted sections carry this attribution in their module
+headers:
 
   rust/crates/fleetd-hooks/src/powercompact/condense.rs
   rust/crates/fleetd-chat/src/lineremap.rs
+  rust/crates/fleetd-chat/src/citeanchor.rs
   rust/crates/fleetd-infra/src/toolhint.rs
 
 MIT License

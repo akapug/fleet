@@ -48,7 +48,13 @@ fn message(con: &Connection, session: &Sql, node: i64) -> rusqlite::Result<Optio
 }
 
 fn ended_agent(content: &str) -> Option<String> {
+    completion(content).map(|(agent, _)| agent)
+}
+
+/// Pair the id with the text after the CLI's completion header, not the enclosing notification.
+fn completion(content: &str) -> Option<(String, &str)> {
     let s = content.trim_start();
+    fn report(header: &str) -> &str { header.split_once('\n').map_or("", |(_, body)| body) }
     let word = |t: &str| t.chars().take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect::<String>();
     if let Some(rest) = s.strip_prefix("<subagent_completion_notification>") {
         let id = rest.trim_start().strip_prefix("[Background subagent with agent_id=")?;
@@ -59,17 +65,17 @@ fn ended_agent(content: &str) -> Option<String> {
             || tail.starts_with(" cancelled]")
             || tail.starts_with(" stopped]")
             || tail.starts_with(" errored]");
-        return (!w.is_empty() && done).then_some(w);
+        return (!w.is_empty() && done).then_some((w, report(id)));
     }
     if let Some(id) = s.strip_prefix("Subagent agent_id=") {
         let w = word(id);
         let rest = &id[w.len()..];
-        return (!w.is_empty() && (rest.starts_with(" completed") || rest.starts_with(" failed"))).then_some(w);
+        return (!w.is_empty() && (rest.starts_with(" completed") || rest.starts_with(" failed"))).then_some((w, report(id)));
     }
     let id = s.strip_prefix("Subagent ")?;
     let w = word(id);
     let rest = &id[w.len()..];
-    (!w.is_empty() && (rest.starts_with(" completed.") || rest.starts_with(" exited with an error."))).then_some(w)
+    (!w.is_empty() && (rest.starts_with(" completed.") || rest.starts_with(" exited with an error."))).then_some((w, report(id)))
 }
 
 struct Scan {
@@ -450,6 +456,42 @@ fn read_running(
     Ok((Some(live(con, &session, since, identity, state_dir)?), name, None))
 }
 
+/// The nodes' clock may lead the wall's record by this much: a limit's end written just before the door wrote its entry counts.
+const WALL_SLACK_S: f64 = 120.0;
+
+/// The `(agent_id, chain_node_id)` of each subagent whose newest end since `wall` is an error `limit` reads as a usage
+/// limit: the CLI calls such a one completed and puts the refusal under an `[Error]` line, written when the limit lifts.
+fn limit_ended(con: &Connection, session: &str, wall: f64, limit: &dyn Fn(&str) -> bool) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut st = con.prepare_cached("select created_at, chat_message from message_nodes where session_id = ? order by node_id desc")?;
+    let mut rows = st.query([session])?;
+    let (mut seen, mut cut) = (BTreeSet::new(), Vec::new());
+    while let Some(row) = rows.next()? {
+        if number(&row.get::<_, Sql>(0)?).is_some_and(|at| at < wall - WALL_SLACK_S) {
+            break;
+        }
+        let Some(raw) = row.get::<_, Option<String>>(1)?.filter(|m| m.contains("ubagent")) else { continue };
+        let msg = serde_json::from_str::<Value>(&raw).unwrap_or_default();
+        if !matches!(msg["role"].as_str(), Some("system" | "tool")) {
+            continue;
+        }
+        let Some(content) = msg["content"].as_str() else { continue };
+        let Some((agent, body)) = completion(content) else { continue };
+        // Only the first nonblank line after the completion header is the CLI's error slot.
+        // A successful report may quote the same refusal later. Still retire older ends for this id.
+        let first = body.lines().find(|line| !line.trim().is_empty());
+        if seen.insert(agent.clone()) && first.is_some_and(|line| line.starts_with("[Error] ") && limit(line)) {
+            cut.push(agent);
+        }
+    }
+    let mut st = con.prepare_cached("select chain_node_id from subagent_heads where session_id = ? and agent_id = ?")?;
+    cut.into_iter()
+        .map(|agent| {
+            let head = st.query([session, &agent])?.next()?.map(|r| r.get::<_, i64>(0)).transpose()?;
+            Ok((agent, head.unwrap_or(0)))
+        })
+        .collect()
+}
+
 /// How many subagents of `session` run now, for a door that ends its process (duty 2's crate::seatmem `processes_work`):
 /// [`live`] over the one session, sharing `CONNS` and the end scan's memo with the memo writer. A store that does not
 /// read is Err.
@@ -702,12 +744,16 @@ fn start_calls_with_budget(
     Ok((calls, direct_tasks, unread))
 }
 
+/// A wall's start and what reads a usage limit's line ([`cut_of`]).
+type Cut<'a> = (f64, &'a dyn Fn(&str) -> bool);
+
 fn briefs_of_inner(
     path: &Path,
     session: &str,
     since: Option<f64>,
     state_dir: Option<&Path>,
     budget: Duration,
+    cut: Option<Cut<'_>>,
 ) -> Result<Briefs, String> {
     let unread_err = |_| format!("{} did not read (DatabaseError)", path.display());
     let norm = PathBuf::from(abspath(&path.to_string_lossy()));
@@ -722,11 +768,18 @@ fn briefs_of_inner(
     let ino = (meta.dev(), meta.ino());
     let bkey: BriefKey = (session.to_owned(), since_bits(since));
     with_cached_db(path, &norm, ino, |db, _| {
-        if let Some(hit) = db.briefs.get(&bkey) {
+        if let Some(hit) = db.briefs.get(&bkey).filter(|_| cut.is_none()) {
             return Ok(Briefs { briefs: hit.clone(), unread: Vec::new() });
         }
-        let active = live_heads(&db.conn, &Sql::Text(session.to_owned()), since, Some((&db.real, db.ino)), state_dir)?;
-        if active.is_empty() {
+        let mut active = live_heads(&db.conn, &Sql::Text(session.to_owned()), since, Some((&db.real, db.ino)), state_dir)?;
+        if let Some((wall, limit)) = cut {
+            for one in limit_ended(&db.conn, session, wall, limit)? {
+                if !active.iter().any(|(a, _)| *a == one.0) {
+                    active.push(one);
+                }
+            }
+        }
+        if active.is_empty() && cut.is_none() {
             if db.briefs.len() >= RESULTS_CAP {
                 db.briefs.clear();
             }
@@ -759,7 +812,7 @@ fn briefs_of_inner(
                 out.push(Brief { agent: agent.clone(), title: String::new(), task: task.clone() });
             }
         }
-        if unread.is_empty() {
+        if unread.is_empty() && cut.is_none() {
             if db.briefs.len() >= RESULTS_CAP {
                 db.briefs.clear();
             }
@@ -774,7 +827,13 @@ fn briefs_of_inner(
 /// and jumping to each live helper's `parent_node_id` root so deep helpers read on the first call. Any running helper
 /// whose brief could not be reached is named in [`Briefs::unread`] so a half answer is never mistaken for complete.
 pub fn briefs_of(path: &Path, session: &str, since: Option<f64>, state_dir: Option<&Path>) -> Result<Briefs, String> {
-    briefs_of_inner(path, session, since, state_dir, BRIEF_BUDGET)
+    briefs_of_inner(path, session, since, state_dir, BRIEF_BUDGET, None)
+}
+
+/// The subagents a usage limit's wall that began at `wall` cut and that have not ended since: those that still run
+/// ([`briefs_of`]) and those whose newest end is a limit's ([`limit_ended`]).
+pub fn cut_of(path: &Path, session: &str, since: Option<f64>, wall: f64, limit: &dyn Fn(&str) -> bool) -> Result<Briefs, String> {
+    briefs_of_inner(path, session, since, None, BRIEF_BUDGET, Some((wall, limit)))
 }
 
 /// Heap census readings for `devinlive`'s bounded process-wide connection, end-scan, and start-notice caches.
@@ -855,6 +914,22 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // danger: false-green: resuming a helper that reported success can repeat finished work.
+    #[test]
+    fn a_report_quoting_the_limit_is_not_a_limit_end() {
+        let con = Connection::open_in_memory().unwrap();
+        con.execute_batch("create table message_nodes(session_id text, node_id integer, created_at real, chat_message text);
+            create table subagent_heads(session_id text, agent_id text, chain_node_id integer);").unwrap();
+        let error = "[Error] Reached free model rate limit. Upgrade to Max for higher limits.";
+        for (id, agent, lead) in [(1, "cut", ""), (2, "done", "Fixed the reported error:\n")] {
+            let content = format!("<subagent_completion_notification>\n[Background subagent with agent_id={agent} completed]\n\n{lead}{error}\n</subagent_completion_notification>");
+            let msg = serde_json::json!({"role": "system", "content": content});
+            con.execute("insert into message_nodes values ('s', ?, 101, ?)", rusqlite::params![id, msg.to_string()]).unwrap();
+        }
+        let cut = limit_ended(&con, "s", 100.0, &|line| line.contains("Reached free model rate limit")).unwrap();
+        assert_eq!(cut, vec![("cut".to_owned(), 0)]);
+    }
+
     /// A store in the CLI's own shape (its unique (session, node) index) with historical sessions, one active session
     /// holding `nodes` message nodes of about 4 KiB, one subagent head at node 1, and no end yet.
     fn synthetic_store(path: &Path, nodes: i64) {
@@ -898,9 +973,12 @@ mod tests {
         STARTS.lock().unwrap_or_else(|p| p.into_inner()).retain(|(p, _), _| p != &norm && p != &real);
     }
 
-    /// Proves: 1. Repeated unchanged recounts use the cached connection + `PRAGMA data_version` fast-path (tiny
-    /// `rchar`, 0 writes). 2. Simulated cold restart reloads the persisted `0600` watermark (`10x-100x` less `rchar`
-    /// than cold scan, 0 writes). 3. External commits (end message, new session) invalidate `data_version` immediately.
+    /// Proves:
+    /// 1. Repeated unchanged recounts use the cached connection + `PRAGMA data_version` fast-path (tiny `rchar`, 0
+    ///    writes).
+    /// 2. Simulated cold restart reloads the persisted `0600` watermark (`10x-100x` less `rchar` than cold scan, 0
+    ///    writes).
+    /// 3. External commits (end message, new session) invalidate `data_version` immediately.
     /// 4. DB replacement (new inode), DB corruption/symlink, and watermark corruption/symlink fail closed safely.
     #[test]
     fn a_second_read_of_an_unchanged_store_scans_no_message_again() {
@@ -1111,7 +1189,7 @@ mod tests {
             con.execute("insert into message_nodes values ('m', 500, ?)", [json!({"role": "tool", "content": "run"}).to_string()]).unwrap();
             con.execute("insert into subagent_heads values ('m', 'a1', 500, 2000.0)", []).unwrap();
         }
-        let half = briefs_of_inner(&half_db, "m", None, None, Duration::ZERO).unwrap();
+        let half = briefs_of_inner(&half_db, "m", None, None, Duration::ZERO, None).unwrap();
         assert!(!half.is_complete() && half.unread == vec!["a1".to_owned()], "half answer must name unread: {half:?}");
         {
             let con = Connection::open(&store).unwrap();

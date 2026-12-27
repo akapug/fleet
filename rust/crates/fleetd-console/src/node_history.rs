@@ -260,7 +260,9 @@ pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
             if !RENEWING.swap(true, Ordering::SeqCst) {
                 let cap = settings.node_history_max_bytes as u64;
                 let spawned = std::thread::Builder::new().name("fleetd-console-fill".into()).spawn(move || {
-                    let doc = std::panic::catch_unwind(|| read_doc(&path, cap));
+                    let doc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        fleetd_infra::dutyio::fold("fleetd-console-fill", || read_doc(&path, cap))
+                    }));
                     if let Ok(doc) = doc { *HELD.lock().unwrap_or_else(PoisonError::into_inner) = Some((path, at, len, doc)); }
                     RENEWING.store(false, Ordering::SeqCst);
                 });

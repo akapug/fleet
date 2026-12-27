@@ -246,8 +246,12 @@ pub struct PushesProjection { pub state: PushesState, pub row_acted: RowActed, p
 
 /// The review window and the act-attribution window in hours (`notify.review_window_h` 168, `notify.acted_within_h` 24).
 pub fn review_windows(s: &crate::settings::Settings) -> (f64, f64) {
-    let num = |key: &str, default: f64| s.raw(key).and_then(Value::as_f64).unwrap_or(default);
-    (num("notify.review_window_h", 168.0), num("notify.acted_within_h", 24.0))
+    let num = |key: &str| {
+        s.raw(key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
+    };
+    (num("notify.review_window_h"), num("notify.acted_within_h"))
 }
 
 impl Body for PushesProjection {

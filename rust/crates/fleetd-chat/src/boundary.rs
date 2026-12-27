@@ -450,19 +450,24 @@ fn rooms(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>
 /// one of its names, as `room_for` cuts it.
 pub(crate) fn standing_rooms(listed: &[String], names: &[String]) -> Vec<String> {
     const PREFIX: &str = "meld-0-standing-";
-    let marks: Vec<String> = names
-        .iter()
-        .filter_map(|n| {
-            let cut: String = n
-                .to_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
-                .collect();
-            let part: String = cut.trim_matches('-').chars().take(14).collect();
-            let part = part.trim_matches('-');
-            (!part.is_empty()).then(|| format!("-{part}-"))
-        })
-        .collect();
+    let mut marks: Vec<String> = Vec::new();
+    for n in names {
+        let cut: String = n
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
+            .collect();
+        let full = cut.trim_matches('-');
+        if full.is_empty() {
+            continue;
+        }
+        marks.push(format!("-{full}-"));
+        let part: String = full.chars().take(14).collect();
+        let part = part.trim_matches('-');
+        if !part.is_empty() && part != full {
+            marks.push(format!("-{part}-"));
+        }
+    }
     listed
         .iter()
         .filter(|n| n.strip_prefix(PREFIX).is_some_and(|rest| {
@@ -690,6 +695,9 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
     let (kept, _, kept_ids) = broadcast_budget(settings, &rows, rendered, names, budget, room.starts_with(DM_PREFIX));
     lines.extend(kept);
     if fresh.len() > shown.len() {
+        let behind = fresh[shown.len()..].iter().map(|(r, _, _)| r);
+        let said = his_first(settings, behind, &where_, seat, names, lines.join("\n"));
+        lines = vec![said];
         lines.push(format!("(+{} waiting \u{2014} fleet chat read --room {room})", fresh.len() - shown.len()));
     }
     Recover::Said(lines.join("\n"), Box::new(Move {
@@ -836,6 +844,18 @@ fn render_group(rows: &[Row], where_: &str, seat: &str, names: &[String], settin
         line
     }).collect();
     (lines, complete)
+}
+
+/// Rows in the owner's name that wait behind this event, said before it: a repeat, so no cursor moves and no row is
+/// marked shown; each still arrives in its own turn.
+fn his_first<'a>(settings: &Settings, behind: impl Iterator<Item = &'a Row>, where_: &str, seat: &str, names: &[String], line: String) -> String {
+    let owners = crate::needs_act::owner_names(settings);
+    let mut out: Vec<String> = behind
+        .filter(|row| crate::needs_act::bears_owner_name(row, &owners))
+        .map(|row| crate::wake::render_delivery(row, where_, seat, names, settings).0)
+        .collect();
+    out.push(line);
+    out.join("\n")
 }
 
 fn kept_whole(ids: &[String], complete: &BTreeSet<String>) -> Vec<String> {
@@ -1098,6 +1118,8 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     } else {
         let budget = crate::wake::seat_word(settings, "chat.broadcast_budget_bytes_by_seat", seat)
             .unwrap_or_else(|| settings.int("chat.broadcast_budget_bytes").max(0) as usize);
+        let owners = crate::needs_act::owner_names(settings);
+        grouped.sort_by_key(|row| !crate::needs_act::bears_owner_name(row, &owners));
         let (rendered, complete) = render_group(&grouped, &where_, seat, names, settings);
         let (kept, held_back, kept_ids) = broadcast_budget(settings, &grouped, rendered, names, budget, dm);
         whole = kept_whole(&kept_ids, &complete);
@@ -1110,6 +1132,11 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         }
         (line, kept_ids)
     };
+    let behind = entries[last_i + 1..]
+        .iter()
+        .filter(|(r, s, e)| reach.reaches(r.as_ref(), *s, *e) && (!hold || r.as_ref().is_some_and(&rest_admits)))
+        .filter_map(|(r, _, _)| r.as_ref());
+    line = his_first(settings, behind, &where_, seat, names, line);
     if waiting > 0 {
         let read = if dm { " --dm".to_string() } else if room == "main" { String::new() } else { format!(" --room {room}") };
         line.push_str(&format!(" (+{waiting} waiting \u{2014} fleet chat read{read})"));
@@ -1941,5 +1968,31 @@ mod tests {
         assert!(len <= CAP, "OUT grew to {len} live entries past cap {CAP}");
         assert!(!has_earliest, "soonest-expiring live entry must be evicted when OUT hits cap {CAP}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn standing_room_discovery_matches_long_seat_names_above_14_chars() {
+        let room = deliverable::room_for("seat-codex", "lead-claude-next");
+        assert_eq!(room, "meld-0-standing-lead-claude-next-seat-codex");
+        let (root, store) = scratch("long-standing");
+        fs::create_dir_all(&store.global_dir).unwrap();
+        fs::write(store.global_dir.join("settings.json"), r#"{"chat.wake_coalesce_s":0,"chat.boundary_rotate_rooms":0}"#).unwrap();
+        fs::write(store.chat_dir.join(".roster.json"), r#"{"lead-claude-next":{},"seat-codex":{}}"#).unwrap();
+        let path = store.room_path(&room);
+        let row = json!({
+            "id": "65bf52d668d5", "ts": crate::store::now_ts(), "from": "seat-codex", "meld_marker": "YIELD",
+            "text": "@lead-claude-next [STANDING] Self-check: aligned on task/25311. Can I take first response on waits? [YIELD]",
+            "addressees": [{"canonical": "lead-claude-next", "raw": "lead-claude-next", "membership": "JOINED"}],
+        });
+        fs::write(&path, format!("{row}\n")).unwrap();
+        let st = fs::metadata(&path).unwrap();
+        let at = cursor::state(st.dev(), st.ino(), 0, None, None, true, 0, Anchor::Unknown);
+        {
+            let _held = cursor::moving(&store, &room, "lead-claude-next", Some("sess-15327")).unwrap();
+            cursor::commit(&store, &room, "lead-claude-next", Some("sess-15327"), Some(at.clone()), Some(at)).unwrap();
+        }
+        let got = pass(&store, &Ask { seat: "lead-claude-next", session: Some("sess-15327"), primary: "team-room", sidechain: false }, false);
+        let _ = fs::remove_dir_all(&root);
+        assert!(matches!(&got.outcome, Outcome::Said(s) if s.contains("Can I take first response")), "got: {:?}", got.outcome);
     }
 }

@@ -311,7 +311,7 @@ pub const POINTER_GROUP_KEY: &str = "fleetFoldPointerGroup";
 /// Structured envelope key for a range pointer record.
 pub const FOLD_RANGE_KEY: &str = "fleetFoldRange";
 /// The recipes a selection may name.
-pub const RECIPES: [&str; 2] = ["lean", "expert"];
+pub const RECIPES: [&str; 3] = ["lean", "expert", "fresh"];
 
 // ---------------------------------------------------------------- errors and three-way answers
 
@@ -1111,6 +1111,7 @@ pub struct FoldKnobs {
     /// `compaction.fold_source_tail_bytes`: when set and positive, a source longer than this folds from its last this
     /// many bytes, cut at a line boundary, instead of the whole file (an over-bound fold's window; `None` folds whole).
     pub source_tail_bytes: Option<u64>,
+    pub recipe: Option<String>,
 }
 
 impl FoldKnobs {
@@ -1149,6 +1150,11 @@ impl FoldKnobs {
             Some(Value::String(s)) => Some(s.clone()),
             Some(v) => return Err(format!("the job's knobs.journal_dir is not text: {v}")),
         };
+        let recipe = match job.pointer("/knobs/recipe") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if RECIPES.contains(&s.as_str()) => Some(s.clone()),
+            Some(v) => return Err(format!("the job's knobs.recipe is not a known fold recipe: {v}")),
+        };
         Ok(FoldKnobs {
             bound,
             keep_recent_s: whole("keep_recent_s")?,
@@ -1157,6 +1163,7 @@ impl FoldKnobs {
             beacon_patterns,
             journal_dir,
             source_tail_bytes,
+            recipe,
         })
     }
 
@@ -3091,6 +3098,13 @@ impl PendingOneshot {
 
 /// `_pending_oneshots` — the one-shot session crons still owed on this chain.
 pub fn pending_oneshots(hist: &[(i64, Value)]) -> Vec<PendingOneshot> {
+    let refs: Vec<(i64, &Value)> = hist.iter().map(|(line, d)| (*line, d)).collect();
+    pending_oneshots_refs(&refs)
+}
+
+/// [`pending_oneshots`] over borrowed records: the fresh-eyes recipe (crate::foldfresh) scans the whole source —
+/// its kept set holds no tool pairs, so the cron ledger must read the records it drops, without cloning them.
+pub(crate) fn pending_oneshots_refs(hist: &[(i64, &Value)]) -> Vec<PendingOneshot> {
     let mut creates: HashMap<String, (usize, Value)> = HashMap::new();
     let mut jobs: Vec<(String, PendingOneshot, Option<i64>)> = Vec::new();
     let mut jobs_seen: HashSet<String> = HashSet::new();
@@ -4597,7 +4611,7 @@ impl Fold {
     }
 
     /// `_carry_oneshots` — carry each pending one-shot cron into the folded session as a `session_cron_carry` attachment.
-    fn carry_oneshots(&mut self, mut records: Vec<Value>) -> Vec<Value> {
+    pub(crate) fn carry_oneshots(&mut self, mut records: Vec<Value>) -> Vec<Value> {
         if self.cron_carry.is_empty() {
             return records;
         }

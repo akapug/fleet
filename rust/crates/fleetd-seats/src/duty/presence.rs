@@ -18,13 +18,20 @@ pub(super) fn seat_mood(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(map) => map,
         Err(e) => return CliAnswer::refuse(1, format!("fleet seat mood: {e}")),
     };
+    let now = UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64);
+    let left = || -> Result<std::collections::BTreeSet<String>, String> {
+        let views = duty.seat_views()?;
+        let rests = crate::lifecycle::rest_dir(&duty.global_dir);
+        Ok(views.into_iter().filter(|v| crate::home::left(&rests, &v.seat, &v.record, v.state, now)).map(|v| v.seat).collect())
+    };
     let ctx = crate::mood::Ctx {
         state_dir: duty.global_dir.join(".state"),
         knobs: crate::mood::Knobs::read(&settings),
         caller: call.caller_text("name"),
         seats: &seats,
+        left: &left,
         roster: call.roster,
-        now: UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64),
+        now,
     };
     crate::mood::verb(&ctx, rest)
 }

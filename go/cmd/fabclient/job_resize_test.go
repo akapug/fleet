@@ -61,7 +61,7 @@ func TestJobResizeReachesFabd(t *testing.T) {
 	for _, extra := range [][]string{nil, {"--reason", "why"}} {
 		argv := append([]string{"job", "resize", "job_other", "--project", "project-p", "--cores", "24", "--client-root", rootDir}, extra...)
 		code, _, errOut = captureRun(argv)
-		if code != fabclient.ExitRefused || !strings.Contains(errOut, "REFUSED FORBIDDEN") || strings.Contains(errOut, "unknown flag") {
+		if code != fabclient.ExitRefused || !strings.Contains(errOut, "REFUSED FORBIDDEN: job_other is not in project project-p") || strings.Contains(errOut, "unknown flag") {
 			t.Fatalf("resize another seat's job %v: code=%d err=%q", extra, code, errOut)
 		}
 		if r := last(); r["op"] != "job.resize" || r["job"] != "job_other" {

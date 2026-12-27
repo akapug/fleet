@@ -7,7 +7,7 @@ use crate::unread::{self, Change, Commit, Count, Row, Said, Settings, Verdict};
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::fs::LockGuard;
 use fleetd_infra::time::UtcTimestamp;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -293,6 +293,57 @@ impl<'a> Book<'a> {
         &self.count
     }
 
+    /// Findings and weekly double-cure collisions in the project's landing log over the last 7 days.
+    pub fn finding_doubles(&self, now_ms: u64) -> crate::words::FindingDoubles {
+        crate::words::finding_doubles_in_week(&self.log, now_ms)
+    }
+
+    /// Read with something found whose cure is not a commit yet, in log order: (the change as it was named, who read it,
+    /// why). It is the `ReadAfter` rows that hold a why and no fix, which a later `fix CHANGE COMMIT WHY` on the same
+    /// change ends. A clean read (no why and no fix, as a `clean` word writes) is not among them.
+    pub fn found(&self) -> Vec<(Change, String, String)> {
+        let mut ended: HashSet<String> = HashSet::new();
+        let mut open: Vec<(Change, String, String)> = Vec::new();
+        let one = |id: &Oid| self.count.unread.iter().find(|c| &c.id == id || c.commits.iter().any(|o| o == id)).cloned();
+        let change_of = |id: &Oid, commits: &[Oid]| one(id).unwrap_or_else(|| Change {
+            id: id.clone(),
+            came_ms: 0,
+            seat: String::new(),
+            subject: String::new(),
+            commits: commits.to_vec(),
+            lines: 0,
+            dangers: BTreeSet::new(),
+            rank: 0,
+            engine: false,
+            held: None,
+        });
+        for e in &self.log {
+            let Event::ReadAfter { change, commits, by, fix, why, .. } = &e.event else { continue };
+            let named: Vec<String> = std::iter::once(change).chain(commits).map(|o| o.as_str().to_owned()).collect();
+            let over = |open: &mut Vec<(Change, String, String)>| open.retain(|(c, _, _)| !named.iter().any(|o| o == c.id.as_str()));
+            if fix.is_some() {
+                ended.extend(named.iter().cloned());
+                over(&mut open);
+            } else if !why.trim().is_empty() && !named.iter().any(|o| ended.contains(o)) {
+                over(&mut open);
+                open.push((change_of(change, commits), by.clone(), why.clone()));
+            }
+        }
+        open
+    }
+
+    /// The change that an open found row names, so that `fix CHANGE COMMIT WHY` can end it: a found read has left the
+    /// unread already, and [`Book::named`] cannot name it then.
+    pub fn found_named(&self, name: &str) -> Result<Change, Fault> {
+        let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
+        let mut fits: Vec<Change> = self.found().into_iter().filter(|(c, ..)| fits(&c.id) || c.commits.iter().any(fits)).map(|(c, ..)| c).collect();
+        match fits.len() {
+            1 => Ok(fits.remove(0)),
+            0 => Err(Fault(format!("{name} names no unread change, and none whose cure is under way"))),
+            n => Err(Fault(format!("{name} fits {n} changes whose cure is under way: {}. Next: name the one that is meant", fits.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
+        }
+    }
+
     /// The one unread change whose id, or that of one of its commits, starts so.
     pub fn named(&self, name: &str) -> Result<Change, Fault> {
         let fits = |id: &Oid| name.len() >= 7 && id.as_str().starts_with(name);
@@ -304,9 +355,14 @@ impl<'a> Book<'a> {
         }
     }
 
-    /// The full id of a commit this clone has.
+    /// The full id of a commit this clone has. A name it does not hold says WHICH of the two commits that is: `--quiet`
+    /// gives Git no words of its own, so an empty Fault ends at the colon, and the words are said here.
     pub fn commit(&self, name: &str) -> Result<Oid, Fault> {
-        let id = self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{name}^{{commit}}")], None)?;
+        let id = self.git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{name}^{{commit}}")], None)
+            .map_err(|why| {
+                let said = why.0.trim_end().trim_end_matches(':');
+                Fault(format!("{name} is the commit you named, not the change's: this store does not hold it ({said}). The cure has to be on main first: land it (fleet land enter), then run this again"))
+            })?;
         Oid::try_from(id.trim().to_owned()).map_err(Fault)
     }
 
@@ -636,7 +692,7 @@ fn spoken(line: &str, words: &[String]) -> Vec<Verdict> {
 }
 
 /// The door's own sentences in its row of a `fleet land read` (fleetd-gates land/next.rs): the reader's words follow them.
-const DOOR: [&str; 4] = ["from another family. ", "by itself now. ", "nothing to enter. ", "enters it again. "];
+const DOOR: [&str; 5] = ["from another family. ", "by itself now. ", "nothing to enter. ", "enters it again. ", "lifts it. "];
 
 /// One line of a day log, for Said. A message of many lines has its room on the first and itself whole, as JSON, on the
 /// last; `room` carries the one to the other.
@@ -732,7 +788,7 @@ mod tests {
             let mut f = File::create(&path).unwrap();
             let seed = [
                 Entry::new(1, 100, Event::Listed { place: at_head(1), reads: vec![(test_a.clone(), Some("d1".into())), (test_b.clone(), Some("d2".into()))], guards: vec![], gone: vec![] }),
-                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None })),
+                Entry::new(2, 110, Event::Landed(Landed { change: ChangeId("lane/legacy".into()), author: "ann".into(), place: at_head(1), touched: Touched::default(), chosen: vec![test_a.clone()], asked_at_ms: 105, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })),
                 Entry::new(3, 120, Event::Read { tip: make_oid(11), by: "bob".into(), family: "f".into() }),
             ];
             for e in &seed {
@@ -748,7 +804,7 @@ mod tests {
             log.append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed { change: ChangeId("lane/compact".into()), author: "cy".into(), place: at_head(2), touched: Touched::default(), chosen: vec![test_b.clone(), test_a.clone()], asked_at_ms: 190, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None }),
                     Event::Answered(Proof { check: Check::Test(test_a.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d1".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
                     Event::Answered(Proof { check: Check::Test(test_b.clone()), place: at_head(2), answer: Answer::Passed, inputs: Some("d2".into()), runner: "box".into(), job: "j2".into(), started_ms: 200, ended_ms: 205, core_ms: 5 }),
                     Event::Read { tip: make_oid(12), by: "dee".into(), family: "g".into() },

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// A newest sample older than this is not "now".
 const NOW_S: f64 = 300.0;
 
-/// Project colours: the twelve hues of assets/console_look.css, then each of them paler for a name whose hue another
+/// Project colours: the twelve hues of assets/console_charts.css, then each of them paler for a name whose hue another
 /// name of the same page has.
 const PROJECT_COLORS: [&str; 24] = [
     "var(--p1)", "var(--p2)", "var(--p3)", "var(--p4)", "var(--p5)", "var(--p6)", "var(--p7)", "var(--p8)", "var(--p9)", "var(--p10)",
@@ -62,7 +62,7 @@ pub(crate) fn color_of(key: &str) -> Option<&'static str> {
 /// which a reader who has not signed in gets with their prose removed.
 pub(crate) fn about(key: &str, label: &str) -> Option<String> {
     if key == "quiet" {
-        return Some("agents that are up but posted nothing: idle, out of credit, or working without saying so".into());
+        return Some("agents that are up but posted nothing: idle, out of credit, or burning without saying so".into());
     }
     if key.contains(':') {
         return Some(format!("agents of the {label} project that posted"));

@@ -315,6 +315,9 @@ fn plan_room(store: &ChatStore, room: &str, seat: &str, session: &str, unread: &
 /// or ack would accept it from this seat: it asks someone and none of them is another seat (`pending::foreign`, ack's test).
 fn holds(law: &needs_act::Law<'_>, row: &Row, names: &[String], done: &BTreeMap<String, String>,
          keys: &BTreeMap<String, String>) -> bool {
+    if row.get("from").and_then(Value::as_str) == Some(pending::ASK_CLOSE) {
+        return false;
+    }
     let rid = row.get("id").map(crate::render::py_str).unwrap_or_default();
     if done.get(&rid).is_some_and(|s| READ_STATES.contains(&s.as_str())) {
         return false;
@@ -828,6 +831,10 @@ mod incremental_parity_tests {
         let room_path = store.room_path("acks");
         append_noise(&room_path, "acks", 1, 16, 0x5000);
         write_eof_cursor(&store, "acks", "alice", "sess-ack");
+        append_line(
+            &room_path,
+            &json!({"id": "dd0000000005", "ts": "2026-12-18T10:00:00Z", "from": pending::ASK_CLOSE, "text": "@alice [ACT] ask-close state-change notice"}),
+        );
         for (id, body) in [
             ("dd0000000001", "@alice [ACT] row cleared by ledger done"),
             ("dd0000000002", "@alice [ACT] row cleared by ledger blocked"),

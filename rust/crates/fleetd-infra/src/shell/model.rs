@@ -557,9 +557,14 @@ pub(super) fn after(text: &str, chars: usize) -> String {
 pub(super) fn any_expansion_at(s: &[char], i: usize) -> bool {
     match s.get(i) {
         Some('`') => true,
-        Some('$') => s
-            .get(i + 1)
-            .is_some_and(|&c| c.is_ascii_alphanumeric() || "_{(@*#?!$-".contains(c)),
+        Some('$') => {
+            let mut k = i + 1;
+            while starts(s, k, "\\\n") {
+                k += 2;
+            }
+            s.get(k)
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || "_{(@*#?!$-".contains(c))
+        }
         _ => false,
     }
 }

@@ -162,13 +162,7 @@ pub(crate) fn acts(seat: &str, state: &str, held: bool, hand: Hand<'_>) -> Strin
     if hand.door.is_none() || is(&[STARTING, fleetd_seats::state::RESTARTING]) { return out; }
     // The words the seat rule gives a program that runs (fleetd_seats::state); a rest that stands over one reads Paused.
     let up = is(&["Working", "Listening", "Not listening", "Stuck", "Frozen", "Cut off", "Unattended"]);
-    let mut act = |key: &str, word: &str| {
-        let _ = if in_place(hand) {
-            write!(out, r#"<button type="button" data-act="{key}" data-seat="{}">{word}</button>"#, esc(seat))
-        } else {
-            write!(out, r#"<a href="{}">{word}</a>"#, esc(&format!("/seats?seat={}&action={key}#act", qenc(seat))))
-        };
-    };
+    let mut act = |key: &str, word: &str| out.push_str(&self::act(seat, key, word, hand));
     // A seat on another computer: a press here can neither wake nor restart it. A rest is a record here and holds.
     let away = state == fleetd_seats::state::ELSEWHERE;
     match (up, held) {
@@ -182,6 +176,15 @@ pub(crate) fn acts(seat: &str, state: &str, held: bool, hand: Hand<'_>) -> Strin
         (true, false) => { act("rest", "Rest"); act("relaunch", "Relaunch"); }
     }
     out
+}
+
+/// One act's button where the page presses it, else a link to the agent's own page.
+pub(crate) fn act(seat: &str, key: &str, word: &str, hand: Hand<'_>) -> String {
+    if in_place(hand) {
+        format!(r#"<button type="button" data-act="{key}" data-seat="{}">{word}</button>"#, esc(seat))
+    } else {
+        format!(r#"<a href="{}">{word}</a>"#, esc(&format!("/seats?seat={}&action={key}#act", qenc(seat))))
+    }
 }
 
 /// The press that changes the model an agent runs, on its own page: `fleet seat model`, which asks here for the name.
@@ -231,8 +234,9 @@ pub(crate) fn more(seat: &str, state: &str, held: bool, hand: Hand<'_>, query: &
 /// The state word, with the computer a seat on another computer runs on and when it was last heard from.
 fn state_words(l: &Line<'_>) -> String {
     if !l.rest.is_empty() { return l.rest.clone(); }
-    if l.heard.is_empty() { return esc(l.state); }
-    format!("{} <small>{}</small>", esc(l.state), esc(&l.heard))
+    let word = fleetd_seats::state::shown(l.state);
+    if l.heard.is_empty() { return esc(word); }
+    format!("{} <small>{}</small>", esc(word), esc(&l.heard))
 }
 
 fn lane_row(row: &str) -> (&str, &str) {
@@ -243,18 +247,27 @@ fn lane_row(row: &str) -> (&str, &str) {
 /// One agent's page: `about`, which its opened row shows too, its last words whole, its work, his lane with it and the box to
 /// answer in; "setup" stays folded.
 pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &str, now: f64, hand: Hand<'_>) -> String {
+    // Its room posts stand in for words no page can read (crate::sensors own_posts).
+    let posts = l.said["posts"].as_array().filter(|_| hand.signed_in).map_or(&[][..], Vec::as_slice);
     let (said, age, own) = if hand.signed_in { words(l.said, l.face, now, usize::MAX) } else { ("Hidden until you sign in.".into(), String::new(), false) };
     let face = if l.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(l.face)) };
     let state = match &l.stuck {
-        Some(why) => format!(r#"<b class="bad">Stuck: {}</b>"#, esc(why)),
+        Some(why) => format!(r#"<b class="bad">{}</b>"#, esc(&crate::pages_people_trace::stuck_said(why))),
         None => state_words(l),
     };
     let mut out = format!(
-        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div><h3>Last words{}</h3>"#,
+        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div><h3>{}{}</h3>"#,
         esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
-        if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
+        if posts.is_empty() { "Last words" } else { "What it last posted" }, if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
     );
-    let _ = write!(out, r#"<div class="words{}">{}</div>"#, if own { "" } else { " none" }, esc(&said));
+    if posts.is_empty() {
+        let _ = write!(out, r#"<div class="words{}">{}</div>"#, if own { "" } else { " none" }, esc(&said));
+    }
+    for post in posts {
+        let (text, age, _) = words(post, l.face, now, usize::MAX);
+        let cut = if post["cut"] == true { " Cut here; the rest is in the room." } else { "" };
+        let _ = write!(out, r#"<p class="sub">{}, {} ago{cut}</p><div class="words">{}</div>"#, esc(post["room"].as_str().unwrap_or("")), esc(&age), esc(&text));
+    }
     if l.said.get("cut").and_then(Value::as_bool) == Some(true) {
         out.push_str(r#"<p class="sub">Cut here; the rest is in its transcript.</p>"#);
     }
@@ -271,7 +284,7 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
         let not_read = lane.get("not_read").and_then(Value::as_bool) == Some(true);
         // A lane nobody has written in has no page yet, so it gets no link.
         let whole = if rows.is_empty() && !not_read { String::new() } else { format!(r#" <small><a href="/chat/{}">open it</a></small>"#, qenc(&fleetd_chat::store::dm_room(l.seat))) };
-        let _ = write!(out, "<h3>Your lane{whole}</h3>");
+        let _ = write!(out, "<h3>Your chat with it{whole}</h3>");
         for (i, row) in rows.iter().filter_map(Value::as_str).enumerate() {
             let at = lane.get("ts").and_then(|t| t.get(i)).and_then(crate::roster::epoch_secs);
             let age = at.map_or_else(String::new, |at| format!(" <small>{} ago</small>", ago_words((now - at).max(0.0) as u64)));
@@ -279,7 +292,7 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
             let _ = write!(out, r#"<p class="lane"><b>{}</b> {}{age}</p>"#, esc(who), esc(text));
         }
         if rows.is_empty() {
-            let empty = if lane.get("not_read").and_then(Value::as_bool) == Some(true) { "The lane could not be read." } else { "Nothing written in it yet." };
+            let empty = if lane.get("not_read").and_then(Value::as_bool) == Some(true) { "The chat could not be read." } else { "Nothing written in it yet." };
             let why = lane.get("why").and_then(Value::as_str).unwrap_or(empty);
             let _ = write!(out, r#"<p class="sub">{}</p>"#, esc(why));
         }
@@ -347,7 +360,7 @@ mod tests {
         };
         let unread = serde_json::json!({"name": "dm-seat-a", "not_read": true, "lines": []});
         let html = pane(&line, "", "", &unread, "", 100.0, Hand { door: None, can_dm: true, can_picture: false, signed_in: true, missing: None });
-        assert!(html.contains("The lane could not be read."), "{html}");
+        assert!(html.contains("The chat could not be read."), "{html}");
         assert!(!html.contains("Nothing written in it yet."), "{html}");
     }
 }

@@ -173,6 +173,15 @@ mod tests {
     }
 
     #[test]
+    fn a_force_takes_the_same_names_for_the_owner() {
+        let settings = crate::settings::Settings::from_values(json!({"chat.owner_names": ["Robin"]}).as_object().unwrap()).unwrap();
+        let (allowed, owners) = (vec!["owner".to_string()], crate::owner::owner_names(&settings));
+        let may = |by: &str| authorize(&force(by), None, &allowed, None, &owners, false).is_ok();
+        for name in ["Robin", "robin", "ROBIN"] { assert!(may(name), "{name}"); }
+        for name in ["owner", "admin", "", "seat-a", "robin-2", "not-robin", "@robin", " robin "] { assert!(!may(name), "{name:?}"); }
+    }
+
+    #[test]
     fn notice_names_both_sides() {
         let rec = json!({"row_id":"task/7","old_holder":"seat-b","new_holder":"seat-c","by":"seat-c",
                          "door":"cli","reason":"b is asleep","undo":"fab task handoff task/7 seat-b"});

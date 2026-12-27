@@ -17,6 +17,8 @@ const LABEL_CHARS: usize = 120;
 pub(crate) struct LiveNode {
     samples: usize,
     busy: f64,
+    young_jobs: usize,
+    young_claimed: u64,
 }
 
 impl LiveNode {
@@ -26,6 +28,11 @@ impl LiveNode {
             self.busy += cores;
         }
     }
+
+    pub(crate) fn observe_young(&mut self, claimed_cores: u64) {
+        self.young_jobs += 1;
+        self.young_claimed = self.young_claimed.saturating_add(claimed_cores);
+    }
 }
 
 pub(crate) struct LiveMeter {
@@ -33,6 +40,11 @@ pub(crate) struct LiveMeter {
     max_wait: Option<u64>,
     oldest: u64,
     queued: usize,
+    fab_waits: Vec<u64>,
+    caller_held_count: usize,
+    caller_held_oldest: u64,
+    /// The oldest wait the queue alarm judges: every one but those for a box kept until a known hour.
+    judged_oldest: u64,
     alarm: bool,
     nodes: Vec<Value>,
     lines: Vec<String>,
@@ -44,12 +56,36 @@ impl LiveMeter {
         let factor = setting("placement.meter_factor").map_or(Some(2.0), Value::as_f64)
             .filter(|f| f.is_finite() && *f >= 1.0);
         let max_wait = setting("placement.meter_queue_max_s").map_or(Some(600), Value::as_u64).filter(|s| *s > 0);
-        Self { factor, max_wait, oldest: 0, queued: 0, alarm: false, nodes: Vec::new(), lines: Vec::new() }
+        Self {
+            factor, max_wait, oldest: 0, queued: 0, fab_waits: Vec::new(),
+            caller_held_count: 0, caller_held_oldest: 0, judged_oldest: 0, alarm: false, nodes: Vec::new(), lines: Vec::new(),
+        }
     }
 
+    #[cfg(test)]
     pub(crate) fn wait(&mut self, seconds: u64) {
+        self.wait_fab(seconds);
+    }
+
+    pub(crate) fn wait_fab(&mut self, seconds: u64) {
+        self.queued += 1;
+        self.judged_oldest = self.judged_oldest.max(seconds);
+        self.oldest = self.oldest.max(seconds);
+        self.fab_waits.push(seconds);
+    }
+
+    pub(crate) fn wait_caller_held(&mut self, seconds: u64) {
+        self.judged_oldest = self.judged_oldest.max(seconds);
+        self.wait_box_kept(seconds);
+    }
+
+    /// Its only box is held or booked for others until a known hour (JobEngine::its_box_is_kept): a wait its caller holds,
+    /// counted with those, that no alarm is for.
+    pub(crate) fn wait_box_kept(&mut self, seconds: u64) {
         self.queued += 1;
         self.oldest = self.oldest.max(seconds);
+        self.caller_held_count += 1;
+        self.caller_held_oldest = self.caller_held_oldest.max(seconds);
     }
 
     pub(crate) fn node(&mut self, host: &str, executor: &str, jobs: usize, held: u64, live: &LiveNode) {
@@ -62,9 +98,20 @@ impl LiveMeter {
         });
         self.alarm |= red;
         let state = if used.is_some() { "LIVE" } else { "UNKNOWN" };
+        let (young_jobs, young_claimed, mature_jobs, mature_claimed, mature_used) =
+            if live.young_jobs <= jobs && live.young_claimed <= held {
+                let m_jobs = jobs - live.young_jobs;
+                let m_claimed = held - live.young_claimed;
+                let m_used = (m_jobs > 0 && live.samples == m_jobs && live.busy.is_finite()).then_some(live.busy);
+                (live.young_jobs, live.young_claimed, m_jobs, m_claimed, m_used)
+            } else {
+                (0, 0, jobs, held, None)
+            };
         self.nodes.push(json!({
             "node": host, "executor": executor, "jobs": jobs, "state": state,
             "claimed": {"cores": held}, "used": {"cores": used}, "busy_samples": live.samples,
+            "mature_jobs": mature_jobs, "mature_claimed_cores": mature_claimed, "mature_used_cores": mature_used,
+            "young_jobs": young_jobs, "young_claimed_cores": young_claimed,
         }));
         self.lines.push(match used {
             Some(busy) => {
@@ -76,12 +123,21 @@ impl LiveMeter {
         });
     }
 
-    pub(crate) fn finish(self, scope: &str, visible: usize) -> Value {
+    pub(crate) fn finish(mut self, scope: &str, visible: usize) -> Value {
         let queue_state = match self.max_wait {
-            Some(limit) if self.oldest >= limit => "RED",
+            Some(limit) if self.judged_oldest >= limit => "RED",
             Some(_) => "OK",
             None => "UNKNOWN",
         };
+        let fab_count = self.fab_waits.len();
+        let (fab_oldest_s, fab_p95_s) = if fab_count == 0 {
+            (None, None)
+        } else {
+            self.fab_waits.sort_unstable();
+            let idx = ((fab_count as f64 * 0.95).ceil() as usize).clamp(1, fab_count) - 1;
+            (self.fab_waits.last().copied(), self.fab_waits.get(idx).copied())
+        };
+        let caller_held_oldest_s = (self.caller_held_count > 0).then_some(self.caller_held_oldest);
         // Without completed-kind coverage, a live alarm is evidence but quiet is not a pass.
         let state = if self.alarm || queue_state == "RED" { "RED" } else { "UNKNOWN" };
         let mut lines = vec![
@@ -95,8 +151,12 @@ impl LiveMeter {
         lines.extend(self.lines);
         json!({
             "scope": scope, "state": state, "factor": self.factor, "live_core_alarm": self.alarm,
-            "queue": {"count": self.queued, "visible": visible, "oldest_s": self.oldest,
-                      "max_s": self.max_wait, "state": queue_state},
+            "queue": {
+                "count": self.queued, "visible": visible, "oldest_s": self.oldest,
+                "max_s": self.max_wait, "state": queue_state,
+                "fab_count": fab_count, "fab_oldest_s": fab_oldest_s, "fab_p95_s": fab_p95_s,
+                "caller_held_count": self.caller_held_count, "caller_held_oldest_s": caller_held_oldest_s,
+            },
             "nodes": self.nodes, "kinds": [], "live_kinds": [], "lines": lines,
         })
     }
@@ -355,6 +415,51 @@ mod tests {
             assert_eq!(doc["queue"]["oldest_s"], age);
             assert_eq!(doc["state"], state);
         }
+    }
+
+    #[test]
+    fn live_meter_emits_mature_node_usage_only_without_non_young_faults_and_classifies_queue() {
+        // Mixed mature (2 metered) + young (1 warming) => mature_used_cores populated, state stays UNKNOWN.
+        let mut live_ok = LiveNode::default();
+        live_ok.observe(6.0);
+        live_ok.observe(4.0);
+        live_ok.observe_young(8);
+        // Mixed mature (2 expected, only 1 metered => 1 non-young fault) + young (1) => mature_used_cores MUST be null.
+        let mut live_fault = LiveNode::default();
+        live_fault.observe(6.0);
+        live_fault.observe_young(8);
+
+        let mut meter = LiveMeter::new(|_| None);
+        meter.node("n-ok", NODE_EXECUTOR, 3, 24, &live_ok);
+        meter.node("n-fault", NODE_EXECUTOR, 3, 24, &live_fault);
+        for w in [10u64, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200] {
+            meter.wait_fab(w);
+        }
+        meter.wait_box_kept(900);
+        let doc = meter.finish("granted", 0);
+
+        let n_ok = &doc["nodes"][0];
+        assert_eq!(n_ok["state"], "UNKNOWN");
+        assert_eq!(n_ok["used"]["cores"], Value::Null);
+        assert_eq!(n_ok["mature_jobs"], 2);
+        assert_eq!(n_ok["mature_claimed_cores"], 16);
+        assert_eq!(n_ok["mature_used_cores"], 10.0);
+        assert_eq!(n_ok["young_jobs"], 1);
+        assert_eq!(n_ok["young_claimed_cores"], 8);
+
+        let n_fault = &doc["nodes"][1];
+        assert_eq!(n_fault["mature_jobs"], 2);
+        assert_eq!(n_fault["busy_samples"], 1);
+        assert_eq!(n_fault["mature_used_cores"], Value::Null);
+
+        let q = &doc["queue"];
+        assert_eq!(q["count"], 21);
+        assert_eq!(q["fab_count"], 20);
+        assert_eq!(q["fab_oldest_s"], 200);
+        assert_eq!(q["fab_p95_s"], 190);
+        assert_eq!(q["caller_held_count"], 1);
+        assert_eq!(q["caller_held_oldest_s"], 900);
+        assert_eq!(q["state"], "OK", "past the bar of 600 s only a job waits whose box is kept until a known hour");
     }
 
     fn run(job: &str, node: &str, at: f64) -> MeterRun {

@@ -563,7 +563,6 @@ impl Composition {
             };
             if let Some(command) = pa {
                 self.command = Some(command);
-                self.notes.push(crate::pa_hint::GREP_REWRITE_NOTE.to_owned());
                 rewrote = Some(crate::pa_hint::GREP_REWRITE_RUNG);
             }
             Verdict::Allow {

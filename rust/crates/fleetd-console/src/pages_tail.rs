@@ -95,6 +95,11 @@ fn stamp_epoch(v: &Value) -> Option<f64> {
         _ => None,
     }
 }
+
+/// Nothing adds to the rule records any more; once the newest entry is a month old the list is not drawn.
+fn rules_dead(chain: Option<&Value>, now: f64) -> bool {
+    chain.and_then(|c| c.get("newest")).and_then(stamp_epoch).is_some_and(|at| now - at > 30.0 * 86_400.0)
+}
 fn page_age_s(data: &PageData, extra: Option<&Value>) -> Option<i64> {
     let read = |v: &Value| -> Option<Option<i64>> {
         if let Some(a) = v.get("age_s") { return Some(a.as_f64().map(|n| n.max(0.0) as i64)); }
@@ -183,6 +188,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     h_list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let now = now_f64();
+    let visitor = crate::signed::withheld(data);
     let (shown, nav) = row_window(&matching, query, "page", "/sessions", HTML_ROWS_SHOWN);
     let (mut rows_html, mut unsized_rows) = (String::new(), false);
     for r in shown {
@@ -194,8 +200,8 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             || match sv(r, "size") { "" => bytes.map_or_else(|| "not read".into(), size_words), s => s.to_owned() },
             |m| format!("{m} messages, {}", bytes.map_or_else(|| "?".into(), size_words)),
         );
-        unsized_rows |= size == "not read";
-        let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">picked</span>"#.into() } else {
+        unsized_rows |= !visitor && size == "not read";
+        let add = if sid.is_empty() { String::new() } else if held.iter().any(|x| x == sid) { r#"<span class="pill ok">picked</span>"#.into() } else if visitor { String::new() } else {
             let mut next = held.clone(); next.push(sid.to_owned());
             let mut btn = format!(r#"<a class="pill" href="{}">get resume line</a>"#, esc(&tray_href(&next, q, all, synthetic)));
             if door.is_some() && matches!(harness, "claude" | "codex") {
@@ -204,9 +210,10 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             btn
         };
         let short_id: String = sid.chars().take(8).collect();
+        let (picked, under) = if visitor { (add, String::new()) } else { (String::new(), format!("<td><details>{} <code>{}</code></details> {add}</td>", esc(&size), esc(&short_id))) };
         rows_html.push_str(&format!(
-            r#"<tr><td>{}</td><td>{}<p class="sub">{}</p></td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code> {add}</td></tr>"#,
-            esc(&ago), esc(title), esc(cwd), esc(if proj.is_empty() { "-" } else { proj }), esc(if harness.is_empty() { "not known" } else { harness }), esc(&size), esc(&short_id)
+            r#"<tr><td>{}</td><td>{}{picked}<p class="sub">{}</p></td><td>{}</td><td>{}</td>{under}</tr>"#,
+            esc(&ago), esc(title), esc(cwd), esc(if proj.is_empty() { "-" } else { proj }), esc(if harness.is_empty() { "not known" } else { harness })
         ));
     }
 
@@ -221,7 +228,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         if held.is_empty() { String::new() } else { format!(r#"<input type="hidden" name="tray" value="{}">"#, esc(&held.join(","))) },
         if synthetic { r#"<input type="hidden" name="synthetic" value="1">"# } else { "" }, esc(q)
     );
-    let table = if rows_html.is_empty() { r#"<p class="sub">No sessions match.</p>"#.to_owned() } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Program</th><th>Size</th><th>Id</th></tr>{rows_html}</table></div>{}{nav}"#, if unsized_rows { r#"<p class="sub">Size not read: no transcript file of that session can be read on this computer.</p>"# } else { "" }) };
+    let table = if rows_html.is_empty() { r#"<p class="sub">No sessions match.</p>"#.to_owned() } else { format!(r#"<div class="scroll"><table class="cols"><tr><th>Updated</th><th>Title</th><th>Project</th><th>Program</th>{}</tr>{rows_html}</table></div>{}{nav}"#, if visitor { "" } else { "<th>Session</th>" }, if unsized_rows { r#"<p class="sub">Size not read: no transcript file of that session can be read on this computer.</p>"# } else { "" }) };
 
     let panel = if held.is_empty() { String::new() } else {
         let cards: String = held.iter().enumerate().map(|(i, sid)| {
@@ -247,7 +254,7 @@ fn draw_sessions(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let scope = if all { "every session the catalog holds:" } else { "the newest" };
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
     format!(
-        r#"<h1>Sessions <small>{scope} {}, read {age} ago</small></h1>{panel}{form}<div class="chips">{chips}</div>{table}<p class="sub">One row per session. A session resumed in another folder keeps a transcript in each; the old console listed each transcript, so its count can read higher. A summarizer&#39;s session is hidden unless you show it.</p><p class="notice">Inside-transcript search, reading a transcript and moving a session are not here yet.</p>{}"#,
+        r#"<h1>Sessions <small>{scope} {}, read {age} ago</small></h1>{panel}{form}<div class="chips">{chips}</div>{table}<p class="sub">One row per session. A session resumed in another folder keeps a transcript in each. A summarizer&#39;s session is hidden unless you show it.</p>{}"#,
         listed.len(), same_cli(&["fleet sessions", "fleet sessions resume ID"])
     )
 }
@@ -411,7 +418,7 @@ pub(crate) fn window_life(ttl: u64, may: bool) -> String {
     } else {
         format!(r#"<p class="sub">Now: <b>{now}</b>. To change it, open Settings on your phone or laptop, signed in.</p>"#)
     };
-    format!(r#"<section id="window-life"><h2>How long an approved Orca window can write</h2>{body}</section>"#)
+    format!(r#"<section id="window-life"><h2>How long an approved window on this computer can write</h2>{body}</section>"#)
 }
 
 /// The grant a key asks of its writer: one that steers who may do what is not set from a page.
@@ -579,7 +586,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         SettingsView { product, keys_n, changed_n, q, matched_n, shown: matched, prefixes, show_pauses }
     };
     let other = if view.product == "fleet" { "fab" } else { "fleet" };
-    let (whole, eff_door) = (view.shown.len() <= 5, (view.product == "fleet").then_some(door).flatten());
+    let eff_door = (view.product == "fleet").then_some(door).flatten();
     // The list stops at the first SETTINGS_ROWS_SHOWN of them, so its pager says the first, beside the whole count.
     let (page_rows, nav) = row_window_first(&view.shown, query, "page", "/settings", SETTINGS_PAGE_SIZE);
     let (asked, page) = (qv(query, "setting"), qv(query, "page"));
@@ -587,7 +594,6 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let apart = view.shown.iter().find(|r| r.key == asked).filter(|_| !page_rows.iter().any(|r| r.key == asked));
     let rows_html: String = apart.into_iter().chain(page_rows).map(|row| {
         let open = !asked.is_empty() && row.key == asked;
-        let doc_t = if whole || open || row.doc.chars().count() <= 100 { row.doc.clone() } else { format!("{} ...", row.doc.chars().take(100).collect::<String>()) };
         let act = if view.product == "fleet" && DUTY_KEYS.contains(&row.key.as_str()) { "Settings grant required".into() }
             else if open { String::new() }
             else { setting_change(eff_door, &row.key, view.q, page) };
@@ -597,13 +603,23 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             render_outward_allowed_cell(&row.value, &row.source)
                 .unwrap_or_else(|| format!("<code>{}</code>", esc(&short_json(&row.value, 160))))
         } else {
-            format!("<code>{}</code>", esc(&short_json(&row.value, 160)))
+            match &row.value {
+                Value::Array(a) => format!(
+                    r#"<details class="quiet"><summary>{} item{}</summary><code>{}</code></details>"#,
+                    a.len(), if a.len() == 1 { "" } else { "s" }, esc(&short_json(&row.value, 160))
+                ),
+                Value::Object(m) => format!(
+                    r#"<details class="quiet"><summary>{} field{}</summary><code>{}</code></details>"#,
+                    m.len(), if m.len() == 1 { "" } else { "s" }, esc(&short_json(&row.value, 160))
+                ),
+                _ => format!("<code>{}</code>", esc(&short_json(&row.value, 160))),
+            }
         };
         let form = if open && eff_door.is_some() && setting_grant(&row.key).is_none() && !DUTY_KEYS.contains(&row.key.as_str()) {
             setting_form(row, &format!("/settings?q={}&page={}", qenc(view.q), qenc(page)))
         } else { String::new() };
-        // A description that lost a command to hiding says so once, whole.
-        let doc_t = if doc_t.contains("`\u{2026}`") { signed::SIGN_IN.to_owned() } else { doc_t };
+        // A description that lost a command to hiding says so once, whole; otherwise keep the full text.
+        let doc_t = if row.doc.contains("`\u{2026}`") { signed::SIGN_IN.to_owned() } else { row.doc.clone() };
         format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td>{val_cell}</td><td>{}</td><td>{act}</td></tr>{form}"#, esc(&row.key), esc(&doc_t), esc(&row.source))
     }).collect();
     let lost = if asked.is_empty() || view.shown.iter().any(|r| r.key == asked) { String::new() }
@@ -617,17 +633,24 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     }).collect();
     let age = ago_words(page_age_s(data, None).unwrap_or(0));
     // The switch says what it switches to: a bare product word beside a count reads as a second list.
-    let other_words = if other == "fab" { "settings of fab, the build runner".to_owned() } else { format!("settings of {other}") };
+    let product_label = if view.product == "fab" { "build runner" } else { view.product };
+    let other_words = if other == "fab" { "build runner settings" } else { "fleet settings" };
+    let setting_word = if view.keys_n == 1 { "setting" } else { "settings" };
     let head = format!(
-        r#"<h1>Settings <small>{}: {} keys, {} not at their default, read {age} ago</small>&#8202;<a class="pill" href="?product={other}">{other_words}</a></h1><form class="find"><input type="hidden" name="product" value="{}"><input name="q" value="{}" placeholder="Find a setting" aria-label="Find a setting"></form>"#,
-        view.product, view.keys_n, view.changed_n, view.product, esc(view.q)
+        r#"<h1>Settings <small>{product_label}: {} {setting_word}, {} not at their default, read {age} ago</small> <a class="pill" href="?product={other}">{other_words}</a></h1><form class="find"><input type="hidden" name="product" value="{}"><input name="q" value="{}" placeholder="Find a setting" aria-label="Find a setting"></form>"#,
+        view.keys_n, view.changed_n, view.product, esc(view.q)
     );
-    let title = if view.q.is_empty() { "Not at their default".into() } else { format!("{} match {}", view.matched_n, esc(view.q)) };
-    let table = if rows_html.is_empty() { r#"<p class="sub">None.</p>"#.into() } else { format!(r#"{nav}<div class="scroll"><table class="cols keys"><tr><th>Key</th><th>Value</th><th>Source</th><th></th></tr>{rows_html}</table></div>"#) };
+    let table = if rows_html.is_empty() { r#"<p class="sub">None.</p>"#.into() } else { format!(r#"{nav}<div class="scroll"><table class="cols keys"><tr><th>Setting</th><th>Value</th><th>Source</th><th></th></tr>{rows_html}</table></div>"#) };
     let more = if view.matched_n > view.shown.len() as u64 { format!(r#"<p class="sub">{} more: narrow the search.</p>"#, view.matched_n - view.shown.len() as u64) } else { String::new() };
-    let how = if eff_door.is_some() { esc("A change is saved as yours, with your reason. A key that steers who may do what is not changed from this list.") }
+    let list = if view.q.is_empty() {
+        let open = if !asked.is_empty() || !page.is_empty() { " open" } else { "" };
+        format!(r#"{lost}<details class="quiet"{open}><summary>Not at their default</summary>{table}{more}</details>"#)
+    } else {
+        format!(r#"<h2>{} match {}</h2>{lost}{table}{more}"#, view.matched_n, esc(view.q))
+    };
+    let how = if eff_door.is_some() { esc("A change is saved as yours, with your reason. A setting that steers who may do what is not changed from this list.") }
         else if view.product == "fleet" { crate::pages_b2::READS_ONLY.into() }
-        else { esc("Fab's keys are read here; your door does not change them yet.") };
+        else { esc("The build runner's settings are read here; your door does not change them yet.") };
     let pauses = if view.show_pauses {
         format!(
             r#"<p class="sub">Context-bounded compaction (power-compaction via <code>seatconfig.auto_compact_enabled</code>) holds a declared duty (Settings grant required). To pause it, use a seat with the settings grant and name the deadline, reason and duty holder or accepted loss.</p>{}"#,
@@ -636,7 +659,7 @@ fn draw_settings(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     } else { String::new() };
     let (gcmd, scmd) = (format!("{} settings get KEY", view.product), format!("{} settings set KEY VALUE --because WHY", view.product));
     let boot = if view.product == "fleet" { boot_return_section(data, eff_door) } else { String::new() };
-    format!(r#"{head}<h2>{title}</h2>{lost}{table}{more}{boot}<details><summary>By area</summary><div class="chips">{chips}</div></details><p class="sub">{}</p>{}{pauses}"#, how, same_cli(&[&gcmd, &scmd]))
+    format!(r#"{head}{list}{boot}<details><summary>By area</summary><div class="chips">{chips}</div></details><p class="sub">{}</p>{}{pauses}"#, how, same_cli(&[&gcmd, &scmd]))
 }
 
 fn boot_action_rank(action: &str) -> u8 {
@@ -750,7 +773,12 @@ fn boot_return_section(data: &PageData, door: Option<&str>) -> String {
             };
             format!(r#"<tr><td><code>{}</code></td><td>{}</td><td class="sub">{}</td></tr>"#, esc(seat), esc(action), esc(&why))
         }).collect();
-        let done = if done_at.is_null() { String::new() } else { format!(" read {}", esc(&val_text(&done_at))) };
+        // The boot return is read in the reader's own zone, by the same clock the other pages use, never an ISO string.
+        let done = (!done_at.is_null()).then(|| stamp_epoch(&done_at)).flatten().filter(|at| at.is_finite() && *at > 0.0).map_or_else(String::new, |at| {
+            let zone = Zone::local();
+            let secs = at.floor() as i64;
+            format!(" read {} {}", look_feed::stamp(at, now_f64(), &zone), esc(&zone.abbr_at(secs)))
+        });
         let summary = if summary_parts.is_empty() { String::new() } else { format!(": {}", summary_parts.join(", ")) };
         let shown_acted = shown.iter().filter(|r| sv(r, "action") != "skip").count();
         let omitted = if rows.len() > shown.len() {
@@ -1043,7 +1071,9 @@ fn draw_signing_kinds(lands: Option<&Value>, seats: Option<&Value>, transport: O
     let ver = chain.and_then(|c| c.get("verified").and_then(Value::as_bool));
     let prefix = chain.is_some_and(|c| bopt(c, "prefix_verified"));
     let cw = match ver { Some(false) => "ALTERED", Some(true) => "no signature: the links are unbroken, and anyone who can write this file could rebuild them", None if prefix => "links unbroken through the last complete record", None => "not checked" };
-    rows.push(("Rule records".into(), link_n(&chain_count.map_or_else(|| NOT_READ.into(), |n| n.to_string()), "/signing?tab=rules"), esc(cw), "a hash chain with no key in it".into(), chain.and_then(|c| c.get("oldest")).filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| clock.say(Some(v))), "none: no other box holds it".into(), match ver { Some(false) => "1".into(), None if !prefix => "not checked".into(), _ => "0".into() }));
+    if !rules_dead(chain, clock.now) {
+        rows.push(("Rule records".into(), link_n(&chain_count.map_or_else(|| NOT_READ.into(), |n| n.to_string()), "/signing?tab=rules"), esc(cw), "a hash chain with no key in it".into(), chain.and_then(|c| c.get("oldest")).filter(|v| !v.is_null()).map_or_else(|| NO_RECORD.into(), |v| clock.say(Some(v))), "none: no other box holds it".into(), match ver { Some(false) => "1".into(), None if !prefix => "not checked".into(), _ => "0".into() }));
+    }
     let body: String = rows.into_iter().map(|(n, c, st, sub, since, hd, ch)| format!(r#"<tr><td class="prose"><b>{n}</b></td><td class="id" data-l="How many">{c}</td><td class="prose"><b>{st}</b><p class="sub">{sub}</p></td><td data-l="Kept since">{since}</td><td data-l="Last held by another box">{hd}</td><td data-l="Changed since">{ch}</td></tr>"#)).collect();
     format!(r#"<h2 id="records">What can be checked <small>each kind of record fleet keeps, and how far its check goes</small></h2><div class="scroll"><table class="cols"><tr><th class="prose">Record</th><th class="id">How many</th><th class="prose">What its check shows</th><th>Kept since</th><th>Last held by another box</th><th>Changed since</th></tr>{body}</table></div>"#)
 }
@@ -1219,7 +1249,7 @@ impl Signing<'_> {
             land_at(r).map(|at| look_feed::Event { at, who: String::new(), said: format!("Landed: {}", land_name(r)), what: String::new(), note, detail: String::new(), href: format!("/signing?land={}#record", sv(r, "sha")) })
         }).collect());
         let silent = if silent.is_empty() { String::new() } else { look_feed::folded(&silent.iter().map(|s| format!("{s}&#39;s newest requests were not read.")).collect::<Vec<_>>().join(" ")) };
-        let list = if sources.iter().all(Vec::is_empty) { "<p>Nothing to show here yet.</p>".into() } else { look_feed::feed(sources, FEED_SHOWN, self.clock.now, self.clock.zone) };
+        let list = if sources.iter().all(Vec::is_empty) { "<p>Nothing to show here yet.</p>".into() } else { look_feed::feed(sources, FEED_SHOWN, self.clock.now, self.clock.zone, !self.withheld) };
         format!("<h2>The newest things written down <small>from each agent, and what landed</small></h2>{list}{silent}")
     }
 
@@ -1281,9 +1311,11 @@ impl Signing<'_> {
     fn rules(&self, query: &Map<String, Value>) -> String {
         let chain = self.chain;
         let state = chain.map_or("ok", |c| sv(c, "state"));
+        // A chain that did not read says so first: "no rule changes" is a claim only a read chain can make.
         if state != "ok" {
             return format!(r#"<h2 id="chain">Rule records</h2><p class="notice warn">{}: {}</p>"#, esc(state), esc(chain.map_or("", |c| sv_any(c, &["why", "path"]))));
         }
+        if rules_dead(chain, self.clock.now) { return r#"<p class="sub">No rule changes to show for the past 30 days.</p>"#.into(); }
         let det = chain.map_or("", |c| sv(c, "detail"));
         let sub = match chain.and_then(|c| c.get("verified").and_then(Value::as_bool)) { Some(true) => "Each record carries a mark made from the one before it; all of them still match, so none was changed or taken out since.", _ if !det.is_empty() => det, _ => "its links were not checked" };
         // Only the fleet before this one wrote these records; nothing here adds to them.
@@ -1398,6 +1430,14 @@ pub(crate) fn receipts_part(data: &PageData) -> String {
 
 // -- 4. slice ---------------------------------------------------------------------------------
 
+/// A line's newest turns: their number, the ids behind it.
+fn turns_fold(row: &Value, ids: &str) -> String {
+    match row.get("fired_on").and_then(Value::as_array).map_or(0, |a| a.len().min(5)) {
+        0 => esc(ids),
+        n => format!("<details><summary>{n} turn{}</summary>{}</details>", if n == 1 { "" } else { "s" }, esc(ids)),
+    }
+}
+
 fn draw_slice(data: &PageData) -> String {
     let raw = rows_slice(data);
     let facts_val = if data.facts.contains_key("lines") || data.facts.contains_key("record") {
@@ -1425,7 +1465,7 @@ fn draw_slice(data: &PageData) -> String {
             let s: Vec<String> = arr.iter().take(5).map(val_text).filter(|x| !x.is_empty()).collect();
             if s.is_empty() { "-".into() } else { s.join(", ") }
         } else { match sv_any(r, &["newest_turns", "ts"]) { "" => "-".into(), s => s.to_owned() } };
-        format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td data-l="Fired">{fc}</td><td data-l="Overridden">{}</td><td data-l="Right turns">{}</td><td data-l="Turns">{}</td></tr>"#, esc(sv(r, "line")), esc(&text), u64_val(r, &["overridden"]).unwrap_or(0), esc(&rc), esc(&tc))
+        format!(r#"<tr><td><code>{}</code><p class="sub">{}</p></td><td data-l="Fired">{fc}</td><td data-l="Overridden">{}</td><td data-l="Right turns">{}</td><td data-l="Turns">{}</td></tr>"#, esc(sv(r, "line")), esc(&text), u64_val(r, &["overridden"]).unwrap_or(0), esc(&rc), turns_fold(r, &tc))
     }).collect();
     let head = match env {
         Some(e) if env_state(e) == "observed" => format!("{} observed turns, {} unmeasured", u64_val(e, &["observed_turns"]).unwrap_or(0), u64_val(e, &["unmeasured_turns"]).unwrap_or(0)),
@@ -1448,6 +1488,13 @@ fn ids_html(names: &[String], more: u64) -> String {
     let j = names.iter().map(|n| format!("<code>{}</code>", esc(n))).collect::<Vec<_>>().join(", ");
     if more > 0 { format!("{j} and {more} more") } else { j }
 }
+/// A note's key read as its title: "prior:ask-first" is "Ask first".
+fn note_title(key: &str) -> String {
+    let words = key.split_once(':').map_or(key, |k| k.1).replace('-', " ");
+    let mut rest = words.chars();
+    rest.next().map_or_else(String::new, |first| first.to_uppercase().chain(rest).collect())
+}
+
 /// A turn's notes: their number, and their names behind it when there are more than two.
 fn notes_html(names: &[String], more: u64) -> String {
     if names.len() < 3 { return ids_html(names, more); }
@@ -1658,8 +1705,8 @@ fn draw_whispers(data: &PageData, door: Option<&str>, query: &Map<String, Value>
             );
             let top = |rows: &[(&str, &NoteAgg<'_>)], held: bool| -> String {
                 rows.iter().take(10).map(|(n, a)| {
-                    if held { format!("<li><code>{}</code> — {} held back (budget {}, cap {}, cooled {})</li>", esc(n), a.budget + a.cap + a.cooled, a.budget, a.cap, a.cooled) }
-                    else { format!("<li><code>{}</code> — {} sent to {} seats</li>", esc(n), a.fired, a.seats.len()) }
+                    if held { format!("<li>{} — {} held back (budget {}, cap {}, cooled {})</li>", esc(&note_title(n)), a.budget + a.cap + a.cooled, a.budget, a.cap, a.cooled) }
+                    else { format!("<li>{} — {} sent to {} seats</li>", esc(&note_title(n)), a.fired, a.seats.len()) }
                 }).collect()
             };
             let mut sent: Vec<(&str, &NoteAgg<'_>)> = note_agg.iter().map(|(n, a)| (n.as_ref(), a)).collect();

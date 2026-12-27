@@ -58,7 +58,7 @@ function unshift(t){if(t&&t.trim()){if(silent){E.reply.textContent="";return sho
 let speakKey="",speakReply="";
 const cutReplies=new Set();
 const heardKey=()=>"fleet.voice.heard."+seatName();
-function wasHeard(k){try{return localStorage.getItem(heardKey())===k}catch{return false}}
+function wasHeard(k){try{const h=localStorage.getItem(heardKey())||"";return h===k||h.split(" ").includes(k)}catch{return false}} // or a list: the program of a phone call names all that stood there when it began
 const callPost=(body,how)=>fetch("/api/owner/voice/call",{method:"POST",headers:{"Content-Type":"application/json","X-Fleet-Page":D.body.dataset.key||"",...win?.headers()},body:JSON.stringify({seat:seatName(),...body}),...how});
 function voiceCall(body){if(!isFront)return;try{callPost(body,{keepalive:true}).catch(()=>{})}catch{}}
 // How many answers of other agents are still on their way to this call; none known within 3 s counts as none.
@@ -90,15 +90,22 @@ let ttsCtx=null,ttsSrc=null,ttsAbort=null,ttsAhead=null;
 // text when they are sent, and speakOne takes the sound when that sentence stands in the room. He goes on: dropTry.
 const AHEAD_MS=isFront?cfg.ahead_ms||0:0,AHEAD_MAX=4;
 let ahead=null,tryNo=0;
-const HANGING=/\b(?:(?:the|an?|and|or|but|if|then|my|your|whether|because)\W*|(?:that|is|are|on|in|at|to|for|of|with|so)[^\w?]*)$/i;
+const SWITCH=/^\s*(?:(?:(?:turn|switch) )?(?:the )?grinch (?:on|off)|(?:turn|switch) (?:on|off) (?:the )?grinch|be (?:gentle|challenging|plain))(?:,? please)?[\s.!?]*$/i,HANGING=/\b(?:the|an?|and|or|but|if|then|my|your|whether|because|(?:\w+[^\w.!?]+){2}how (?:many|much|long))\W*$/i,OPEN=/\b(?:that|is|are|on|in|at|to|for|of|with|so)[^\w?]*$/i;
 const askFront=text=>callPost({event:"try",no:tryNo=Math.max(tryNo+1,Date.now()),text}).then(good("json"));
 function tryAhead(turn,blob,meta){
  const a=ahead={turn,ac:null,asked:false,sound:null};
- a.heard=sttPost(blob,meta,a).then(t=>{if(ahead!==a)return t;
-  const[cmd,words]=t&&!sttPhantom(t,meta.speech_ms)?grammar(st.draft,t):["none",""],text=words.trim();
-  a.hanging=HANGING.test(text);
+ a.heard=sttPost(blob,meta,a).then(async t=>{if(ahead!==a)return t;
+  let[cmd,words]=t&&!sttPhantom(t,meta.speech_ms)?grammar(st.draft,t):["none",""],text=words.trim();
+  const sw=SWITCH.test(text),hangs=HANGING.test(text),open=!sw&&OPEN.test(text),bare=!/[.!?]$/.test(text)&&!cmd,ended=turn.eotYes&&!cmd;
+  let word=null;a.asks=ended;
+  if(text&&!hangs&&(turn.eotExtended||ended)){
+   word=sw?Promise.resolve(true):Promise.race([callPost({event:"whole",text:text.replace(/[.!?\s]+$/,"")}).then(good("json")).then(r=>r.whole),new Promise(go=>setTimeout(go,STT_EOT_WAIT_MS))]).catch(()=>{});
+   word.then(w=>{a.whole=w===true});
+   if(bare&&await word){t=t.trim()+".";text+=".";if(ahead!==a)return t}}
+  if(!ended)a.hanging=hangs||open;
   if(text&&(cmd==="send"||!cmd&&autoSend&&(/[.!?]$/.test(text)||text.length>50))){a.asked=true;
    askFront(text).then(r=>{if(ahead!==a||!r.say||!useTts||st.muted)return;const s=pieces(r.say)[0].trim();if(s)a.sound=askTts(s)},()=>{})}
+  if(ended){const w=await word;a.hanging=hangs||w===false||open&&w!==true;a.asks=false}
   return t});
  a.heard.catch(()=>{})}
 function dropTry(){const a=ahead;if(!a)return;ahead=null;a.ac?.abort();a.sound?.ac.abort();if(a.asked)askFront("").catch(()=>{})}
@@ -247,6 +254,7 @@ let sttChain=Promise.resolve(),sttPending=0,sttPtt=false,sttGen=0;
 const STT_MIN_BLOB=64;
 const STT_REDEEM_MS=cfg.stt_redemption_ms??1000,STT_MIN_SPEECH_MS=cfg.stt_min_speech_ms??250;
 const STT_MAX_REDEEM_MS=Math.max(STT_REDEEM_MS,cfg.stt_max_redemption_ms??2500);
+const STT_WHOLE_MS=Math.min(STT_MAX_REDEEM_MS,Math.max(STT_REDEEM_MS,1200));
 // Pre-roll: milliseconds of audio kept before detected onset at the head of every turn
 // WAV (console.voice_stt_preroll_ms, default 500). The ring is sized preroll + slack so a
 // confirmed onset always finds its head inside it.
@@ -304,7 +312,7 @@ function sttRecog(){
  const ringN=prerollS+24576; // preroll + ~1.5 s slack for onset depth and chunk tails
  const ring=new Int16Array(ringN);let ringW=0,ringN2=0;
  const rs={acc:0,fill:0,rate:0,pos:0,last:0}; // resampler state carried across chunks
- let totalIn=0,prevEndS=0,turn=null,cand=null,hopBuf=new Int16Array(STT_HOP),hopLen=0,hopStart=0,floor=0.015,pttHeld=false,eotAbort=null,turnSeq=0;
+ let totalIn=0,prevEndS=0,lastTurnEnd=0,turn=null,cand=null,hopBuf=new Int16Array(STT_HOP),hopLen=0,hopStart=0,floor=0.015,pttHeld=false,eotAbort=null,turnSeq=0;
  const abortEot=()=>{eotAbort?.abort();eotAbort=null};
  const barge=()=>{dropTry();if(!turn)warm();clearTimeout(autoT);autoT=0;eotDone=false;if(speakingNow||st.state==="speaking")interrupt();api.onspeechstart?.()};
  function ringWrite(pcm){const n=pcm.length;
@@ -378,6 +386,8 @@ function sttRecog(){
   const actualEnd=Math.min(keepEnd??totalIn,totalIn);
   prevEndS=Math.max(prevEndS,actualEnd);
   voicedAt=Date.now()-(totalIn-t.lastActiveEnd)/16;
+  // How long this turn waited and what ended it, and how soon after the one before he spoke again: whether a wait cut him.
+  voiceCall({event:"turn",end:reason,wait_ms:Math.round(t.silence/16),speech_ms:Math.round(t.speech/16),gap_ms:lastTurnEnd?Math.max(0,Math.round((t.firstS-lastTurnEnd)/16)):null});lastTurnEnd=totalIn;
   const pcm=turnPcm(t,actualEnd);
   onTurn(new Blob([wavBlob(pcm)],{type:"audio/wav"}),turnMeta(t,reason),t.tried&&ahead?.turn===t?ahead.heard:null)}
  // The transcriber hears a sentence end only with quiet behind it, as much as a cut leaves there.
@@ -441,10 +451,10 @@ function sttRecog(){
     if(!pttHeld){
      const own=ahead?.turn===turn?ahead:null;
      if(own?.hanging&&turn.eotYes){turn.eotYes=false;turn.eotExtended=true}
-     const lim=(turn.eotExtended?STT_MAX_REDEEM_MS:STT_REDEEM_MS)*16;
+     const whole=turn.eotExtended&&own?.whole,lim=(whole?STT_WHOLE_MS:turn.eotExtended?STT_MAX_REDEEM_MS:STT_REDEEM_MS)*16;
      if(turn.silence>=AHEAD_MS*16&&!(useEot&&turn.speech>=STT_EOT_MIN_SPEECH_S))startTry(turn);
      if(turn.eotYes&&turn.silence>=STT_EOT_ACT_S&&(!own||own.hanging===false)){finalize("eot",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16))}
-     else if(turn.silence>lim+(turn.eotInFlight?STT_EOT_WAIT_MS*16:0)){finalize("hangover",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16))}
+     else if(turn.silence>lim+(turn.eotInFlight||own?.asks?STT_EOT_WAIT_MS*16:0)){finalize(whole?"whole":"hangover",Math.min(totalIn,turn.lastActiveEnd+STT_TAIL_MS*16))}
      else if(useEot&&!turn.eotFailed&&!turn.eotInFlight&&turn.speech>=STT_EOT_MIN_SPEECH_S){
       if(turn.eotProbes===0&&turn.silence>=STT_EOT_ASK_S)eotProbe(turn);
       else if(turn.eotProbes===1&&turn.eotExtended&&turn.silence>=STT_EOT_PROBE2_S&&turn.silence<STT_MAX_REDEEM_MS*16)eotProbe(turn);
@@ -489,7 +499,7 @@ function sttSend(blob,api,gen,ms,meta,heard){
   if(line.down&&kept())return line.back.then(()=>kept()?post():Promise.reject(e));
   if(e>=500&&e!==503&&tries++<2&&kept())return new Promise(go=>setTimeout(go,1000)).then(post);throw e});
  const work=()=>post().then(t=>{
-  try{if(!t||sttPhantom(t,ms))return;if(api.hear)api.hear(t);else if(api.live&&gen===sttGen){api.markEot?.(meta?.end_reason==="eot");api.onresult?.(t,true)}}finally{sttPending--;sttMaybeFlush();api.settle()}},
+  try{if(!t||sttPhantom(t,ms))return;if(api.hear)api.hear(t);else if(api.live&&gen===sttGen){api.markEot?.(meta?.end_reason==="eot"||meta?.end_reason==="whole");api.onresult?.(t,true)}}finally{sttPending--;sttMaybeFlush();api.settle()}},
   ()=>{sttPending--;sttMaybeFlush();sttFail(api,gen,"transcription offline")});
  sttChain=sttChain.then(work,work)}
 function sttPost(blob,meta,api){
@@ -782,5 +792,5 @@ function boot(){if(!D.querySelector("link[href='/console_voice.css']")){const l=
  on("fleet:renew",e=>{if(st.open||sttPending||Object.keys(owed).length)e.preventDefault()});
  window.addEventListener("offline",()=>{if(st.open)lineLost()});
  window.addEventListener("pagehide",()=>{netNote();micRelease()})}
-if(rm()?.dataset.room?.startsWith("dm-")&&seatName())boot();
+if(rm()?.dataset.room?.startsWith("dm-")&&seatName()){boot();if(isFront){const calls=()=>import("/console_call.js").then(m=>m.draw()).catch(()=>{});calls();on("swapped",calls)}}
 })();

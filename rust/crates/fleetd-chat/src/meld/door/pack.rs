@@ -147,7 +147,7 @@ fn marker_of(row: &Row) -> Option<String> {
 
 #[derive(Clone)]
 struct Take { i: i64, row_id: Option<String>, seat: String, text: String, hold: bool, ts: Option<String>, kind: &'static str }
-struct Owner { i: i64, row_id: Option<String>, seat: String, text: String, ts: Option<String>, daemon_origin: bool }
+struct Owner { i: i64, row_id: Option<String>, seat: String, text: String, ts: Option<String>, daemon_origin: bool, mark: String }
 struct Bound { i: i64, tip: Option<String> }
 struct Gathered {
     seed: String, seed_i: i64, parties: Vec<String>, blind: bool, revealed: bool,
@@ -249,12 +249,12 @@ impl Door<'_> {
 
     /// `_is_owner_row`: a row the owner wrote, or one a seat marked as his words.
     /// Only genuine owner origins (`web`, `tui`, `telegram`, `approved-window`) count — never
-    /// daemon rows like `origin: "fleetd"` (`ask-close`, `auto-meld`, `meetings`).
+    /// daemon rows like `origin: "fleetd"` (`ask-close`, `auto-meld`, `meetings`), nor by itself what came by phone.
     fn owner_row(&self, row: &Row, body: &str, markers: &[Regex]) -> bool {
         let from = rows_text(row, "from").trim().to_lowercase();
         row.get("origin")
             .and_then(Value::as_str)
-            .is_some_and(crate::needs_act::owner_message_origin)
+            .is_some_and(|o| o != crate::needs_act::PHONE_ORIGIN && crate::needs_act::owner_message_origin(o))
             || (!from.is_empty() && (from == OWNER || self.poster.owner_names().contains(&from)))
             || markers.iter().any(|m| m.is_match(body))
     }
@@ -322,11 +322,13 @@ impl Door<'_> {
             let ts = rstr(row, "ts").map(str::to_string);
             let row_id = rstr(row, "id").map(str::to_string);
             if self.owner_row(row, strip_prefix(&text), &markers) {
+                // Shown among his words, but no agreement he typed: a daemon's row, and what he said by phone.
                 let daemon_origin = row
                     .get("origin")
                     .and_then(Value::as_str)
-                    .is_some_and(|o| !crate::needs_act::owner_message_origin(o));
-                owner.push(Owner { i, row_id, seat: from, text: strip_door(&text), ts, daemon_origin });
+                    .is_some_and(|o| o == crate::needs_act::PHONE_ORIGIN || !crate::needs_act::owner_message_origin(o));
+                let mark = if crate::needs_act::by_phone(row, self.poster.settings) { format!(" {}", crate::names::PHONE_MARK) } else { String::new() };
+                owner.push(Owner { i, row_id, seat: from, text: strip_door(&text), ts, daemon_origin, mark });
                 continue;
             }
             let hold = rstr(row, "meld_marker") == Some("HOLD") || text.trim_end().ends_with("[HOLD]");
@@ -419,7 +421,7 @@ impl Door<'_> {
         let receipts = collect_receipts(&takes);
         let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(crate::readop::now_epoch(), 0).map(|t| t.format_utc_seconds()).unwrap_or_default();
         let render = |kept: &[Span], dropped: &[String]| -> String {
-            let owners: Vec<String> = owner.iter().map(|o| format!("### {} ({})\n{}", o.seat, o.ts.as_deref().unwrap_or("None"), o.text)).collect();
+            let owners: Vec<String> = owner.iter().map(|o| format!("### {}{} ({})\n{}", o.seat, o.mark, o.ts.as_deref().unwrap_or("None"), o.text)).collect();
             let (w, r): (Vec<String>, Vec<String>) = (win.iter().map(fmt_take).collect(), rest.iter().map(fmt_take).collect());
             let shown: Vec<String> = kept.iter().map(|s| format!("#### {}:{}-{} at {} (cited by {})\n{}", s.path, s.a, s.b, short_ref(&s.reference), s.seat, s.text)).collect();
             let mut tip_part = format!("## Tip\n{}", head.join("\n"));

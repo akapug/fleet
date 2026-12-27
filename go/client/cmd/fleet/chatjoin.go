@@ -37,6 +37,7 @@ func runChatJoin(args []string) {
 	sockPath, timeoutMs, keyFile := domainFlags(fs)
 	seat := fs.String("seat", "", "explicit named admission (may clear a disown veto)")
 	room := fs.String("room", "", "explicit home room")
+	chatRefuseUnknownFlag("fleet chat join", transportFlags().with(chatFlags{"seat": true, "room": true}), args)
 	fs.Parse(args)
 	noPositional(fs, "usage: fleet chat join [--seat S] [--room R]")
 	fields := chatJoinFields(*seat, *room, "explicit")

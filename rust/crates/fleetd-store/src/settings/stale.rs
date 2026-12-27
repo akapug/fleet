@@ -88,7 +88,9 @@ impl Product {
                     let Ok(row) = val::loads_strict(line.trim()) else { continue };
                     let field = |k: &str| row.get(k).and_then(Value::as_str);
                     let key = field("key").unwrap_or("");
-                    if key.is_empty() || field("phase") == Some("refused") || field("op") == Some("readback") {
+                    if key.is_empty() || field("phase") == Some("refused") || field("op") == Some("readback")
+                        || field("op") == Some("lapse")
+                    {
                         continue;
                     }
                     let ts = field("ts").unwrap_or("");
@@ -155,7 +157,12 @@ impl Product {
                 continue;
             }
             if let Some(default) = cat.default_of(k) {
-                if val::py_eq(v, default) {
+                let effective = cat
+                    .entry(k)
+                    .and_then(|e| super::catalog::resolve_words_override(e, default, v))
+                    .map(|(resolved, _)| resolved);
+                let cmp = effective.as_ref().unwrap_or(v);
+                if val::py_eq(cmp, default) {
                     equal.push(format!("{k} = {shown} | equals its shipped default: the override changes nothing; `settings revert {k}` ends it"));
                     continue;
                 }

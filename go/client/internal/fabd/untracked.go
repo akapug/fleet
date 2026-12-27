@@ -1,6 +1,7 @@
 package fabd
 
 import (
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -52,6 +53,10 @@ type Sending struct {
 	Named []string     // --send: each goes whatever its name, spelled as fab prints it
 	Quiet bool         // no line about the files that go; one about a file left out is always said
 	Say   func(string) // nil: stderr
+	Loose bool         // --send-loose: untracked files past the second bound go all the same
+	// Limits answers fab.loose_files_warn_mb and fab.loose_files_max_mb, asked only when an untracked file goes; nil, or a
+	// bound of 0, judges nothing.
+	Limits func() (warnMB, maxMB int64, err error)
 }
 
 func (s Sending) say(line string) {
@@ -79,6 +84,14 @@ func RefuseFleetHome(top string) error {
 	}
 	return fmt.Errorf("fab: REFUSED: %s is the fleet home, which holds keys and private records, so it is never sent. Nothing"+
 		" was submitted. Run this from your project's folder, or name it: --repo DIR", top)
+}
+
+func namedOutside(top, name string) bool {
+	if filepath.IsAbs(name) {
+		return true
+	}
+	rel, err := filepath.Rel(top, name)
+	return err == nil && (rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // neverTracked is the machine's own never-track list, the file the commit guard reads: paths from the repository's top.
@@ -113,6 +126,11 @@ func leaveOut(repo, top string, env map[string]string, how Sending) ([]string, e
 	}
 	files := strings.FieldsFunc(string(raw), func(r rune) bool { return r == 0 })
 	for _, name := range how.Named {
+		if namedOutside(top, name) {
+			return nil, fmt.Errorf("fab: --send %s: that path lies outside the repository %s, so git lists no untracked"+
+				" file of that name here. Nothing was submitted. The way on: `fab test --input DIR` sends files from"+
+				" elsewhere, or copy the file into the repository and name it from its top", name, top)
+		}
 		if !slices.Contains(files, name) {
 			return nil, fmt.Errorf("fab: --send %s: git lists no untracked file of that name (write it from the repository's top;"+
 				" an ignored file never goes, a tracked one always does). Nothing was submitted", name)
@@ -143,8 +161,15 @@ func leaveOut(repo, top string, env map[string]string, how Sending) ([]string, e
 		stays = append(stays, name)
 		specs = append(specs, ":(top,exclude,literal)"+bare)
 	}
+	size, err := how.weigh(top, goes)
+	if err != nil {
+		return nil, err
+	}
 	if len(goes) > 0 && !how.Quiet {
 		how.say(fmt.Sprintf("not tracked by git, goes along: %s", firstNames(goes)))
+		if size != "" {
+			how.say(size)
+		}
 	}
 	if len(stays) > 0 {
 		how.say(fmt.Sprintf("not tracked by git, STAYS HERE (a secret by its name, or on the never-track list): %s (to send one: --send FILE)", firstNames(stays)))
@@ -152,15 +177,72 @@ func leaveOut(repo, top string, env map[string]string, how Sending) ([]string, e
 	return specs, nil
 }
 
+func (s Sending) weigh(top string, goes []string) (string, error) {
+	if s.Limits == nil || len(goes) == 0 {
+		return "", nil
+	}
+	warn, most, err := s.Limits()
+	if err != nil {
+		return fmt.Sprintf("the bounds on untracked files do not read (%v); their size is not judged, the job goes on", err), nil
+	}
+	type file struct {
+		name string
+		size int64
+	}
+	var files []file
+	var sum int64
+	for _, name := range goes {
+		at, err := os.Lstat(filepath.Join(top, name))
+		if err != nil || at.IsDir() || slices.Contains(s.Named, name) {
+			continue // gone: the add says so; a repository inside this one goes as its commit's name, never its files
+		}
+		files = append(files, file{name, at.Size()})
+		sum += at.Size()
+	}
+	over := func(mb int64) bool { return mb > 0 && sum > mb<<20 }
+	refused := over(most) && !s.Loose
+	if !refused && !over(warn) {
+		return "", nil
+	}
+	slices.SortStableFunc(files, func(a, b file) int { return cmp.Compare(b.size, a.size) })
+	const shown = 5
+	var largest []string
+	for _, f := range files[:min(len(files), shown)] {
+		largest = append(largest, fmt.Sprintf("%s (%s)", printable(f.name), SizeWords(f.size)))
+	}
+	if refused {
+		return "", fmt.Errorf("fab: REFUSED: the files git does not track here are %s, over fab.loose_files_max_mb %d, and all"+
+			" of them would go with this job. The largest: %s. Nothing was submitted. Move them out of %s or name them in its"+
+			" .gitignore; or send a commit alone: --ref HEAD; or send them all the same: --send-loose",
+			SizeWords(sum), most, strings.Join(largest, ", "), top)
+	}
+	return fmt.Sprintf("those untracked files are %s, packed and sent with the job. The largest: %s. If the job does not"+
+		" need them, move them out of the folder or name them in .gitignore (fab.loose_files_warn_mb %d)",
+		SizeWords(sum), strings.Join(largest, ", "), warn), nil
+}
+
+// SizeWords is client.py's _size.
+func SizeWords(n int64) string {
+	if n >= 1<<30 || n <= -(1<<30) {
+		return fmt.Sprintf("%.2f GiB", float64(n)/float64(1<<30))
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/float64(1<<20))
+}
+
+// printable is name as it stands, or quoted when it holds a character that would not print.
+func printable(name string) string {
+	if strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) {
+		return strconv.Quote(name)
+	}
+	return name
+}
+
 // firstNames is a count and the first few names, never a file's content.
 func firstNames(files []string) string {
 	const most = 5
 	shown := make([]string, 0, most)
 	for _, name := range files[:min(len(files), most)] {
-		if strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }) {
-			name = strconv.Quote(name)
-		}
-		shown = append(shown, name)
+		shown = append(shown, printable(name))
 	}
 	noun := "files"
 	if len(files) == 1 {

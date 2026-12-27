@@ -13,6 +13,61 @@ const HANGUL_TCOUNT: u32 = 28;
 const HANGUL_NCOUNT: u32 = HANGUL_VCOUNT * HANGUL_TCOUNT;
 const HANGUL_SCOUNT: u32 = HANGUL_LCOUNT * HANGUL_NCOUNT;
 
+/// The byte ranges of `s` that are web addresses, as a page makes links of them: an `http://` or `https://` run up to the first
+/// whitespace, `<`, `>`, `"` or `'`, less the sentence's own punctuation after it (`. , ; : ! ? ) ] }`; a closer paired inside
+/// the address stays). Whoever judges an address and whoever links it both ask here, so they agree on what it is.
+pub fn web_links(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut i = 0usize;
+    while let Some(rel) = s[i..].find("http") {
+        let start = i + rel;
+        let rest = &s[start..];
+        let scheme = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { i = start + 4; continue };
+        // Keep paired closers in paths and IPv6 hosts, not the surrounding sentence's punctuation.
+        let mut depth = [0usize; 3];
+        let mut end = start + scheme;
+        let mut url_end = end;
+        for ch in rest[scheme..].chars() {
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'') { break; }
+            end += ch.len_utf8();
+            if let Some(index) = "([{".find(ch) {
+                depth[index] += 1;
+            } else if let Some(index) = ")]}".find(ch) {
+                if depth[index] == 0 { continue; }
+                depth[index] -= 1;
+            } else if ".,;:!?".contains(ch) {
+                continue;
+            }
+            url_end = end;
+        }
+        // A bare "https://" with nothing after it is words, not an address.
+        if url_end > start + scheme { found.push(start..url_end); }
+        i = end;
+    }
+    found
+}
+
+/// The test that a runner's line names as failed: cargo, go, unittest, pytest, TAP, node, jest and vitest.
+pub fn failed_test(line: &str) -> Option<&str> {
+    if let Some(name) = line.strip_prefix("test ").and_then(|l| l.strip_suffix(" ... FAILED")) {
+        return Some(name);
+    }
+    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
+        return rest.split_whitespace().next();
+    }
+    if let Some(rest) = line.strip_prefix("not ok ") {
+        return rest.split_once(" - ").map(|(_, name)| name);
+    }
+    let by_mark = |mark: &str| line.strip_prefix(mark).map(str::trim).filter(|name| !name.is_empty() && !name.ends_with(':'));
+    if let Some(name) = ["\u{2715} ", "\u{2716} ", "\u{d7} "].into_iter().find_map(by_mark) {
+        return Some(name);
+    }
+    let rest = ["FAIL: ", "ERROR: ", "FAILED ", "ERROR "].into_iter().find_map(|mark| line.strip_prefix(mark))?;
+    let pytest = || rest.split(" - ").next().filter(|name| name.contains("::"));
+    let unittest = || (line.contains(": ") && rest.contains(" (") && rest.ends_with(')')).then_some(rest);
+    unittest().or_else(pytest)
+}
+
 /// Python's `repr(s)` of a str, byte for byte as CPython 3.14 writes it (`unicode_repr`): single quotes unless the text holds a single quote and no double quote; a backslash, the delimiter, `\t`, `\n` and `\r` escaped; any other character CPython holds non-printable as `\xNN`, `\uNNNN` or `\UNNNNNNNN`.
 pub fn repr(s: &str) -> String { quote(s, false) }
 

@@ -158,6 +158,64 @@ pub struct Event {
     pub source: String,
 }
 
+thread_local! {
+    static PASS_READS: std::cell::RefCell<Option<Vec<(String, u64)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a body run installed [`PASS_READS`] on this thread: `note_spent` measures only then, so a reader
+/// called off a pass pays nothing for the attribution it could not keep.
+fn pass_reads_armed() -> bool {
+    PASS_READS.with(|slot| slot.borrow().is_some())
+}
+
+pub fn note_read(name: &str, bytes: u64) {
+    PASS_READS.with(|slot| {
+        if let Some(notes) = slot.borrow_mut().as_mut() {
+            notes.push((name.to_owned(), bytes));
+        }
+    });
+}
+
+/// Run `work` and [`note_read`] the bytes it read on this thread under `name`, when it read any and a pass
+/// is running — the `Spent::of` + `note_read` pair every instrumented reader spells out, in one call. With
+/// no pass armed it runs `work` unmeasured, exactly as before.
+pub fn note_spent<T>(name: &str, work: impl FnOnce() -> T) -> T {
+    if !pass_reads_armed() {
+        return work();
+    }
+    let (out, spent) = Spent::of(work);
+    if let Some(bytes) = spent.read {
+        note_read(name, bytes);
+    }
+    out
+}
+
+/// Arms [`PASS_READS`] for one body run and drains it through [`PassReadArm::take`]; on drop the previous
+/// arm (a nested run on this thread) is restored, so a note always lands on the pass running when it was made.
+struct PassReadArm {
+    prev: Option<Vec<(String, u64)>>,
+}
+
+impl PassReadArm {
+    fn enter() -> Self {
+        let prev = PASS_READS.with(|slot| slot.borrow_mut().replace(Vec::new()));
+        Self { prev }
+    }
+
+    /// The notes the run made, leaving the slot disarmed for the restore.
+    fn take(&mut self) -> Vec<(String, u64)> {
+        PASS_READS.with(|slot| slot.borrow_mut().take().unwrap_or_default())
+    }
+}
+
+impl Drop for PassReadArm {
+    fn drop(&mut self) {
+        if self.prev.is_some() {
+            PASS_READS.with(|slot| *slot.borrow_mut() = self.prev.take());
+        }
+    }
+}
+
 /// What one run is handed and may answer besides its outcome.
 pub struct Ctx {
     /// The input id, `deadline`, `start`, `asked` or `more` that caused this run.
@@ -177,6 +235,9 @@ pub struct Ctx {
     /// The body's own named sub-steps' CPU, wall and read cost this run (`time_part` / `note_part`), kept on
     /// `PassRecord::parts` for `fleet q clock --passes` and `framecard`'s `bones clock job` PARTS line.
     parts: Vec<PartSpent>,
+    cases_seen: u64,
+    cases_acted: u64,
+    case_window: Option<CaseWindow>,
     pub job_budget_until: Option<Instant>,
     live: crate::settings::Live,
 }
@@ -256,6 +317,15 @@ impl Ctx {
         self.more.is_some()
     }
 
+    pub fn cases(&mut self, seen: u64, acted: u64) {
+        self.cases_seen = self.cases_seen.saturating_add(seen);
+        self.cases_acted = self.cases_acted.saturating_add(acted);
+    }
+
+    pub fn cases_window(&mut self, window: CaseWindow) {
+        self.case_window = Some(window);
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(now: SystemTime) -> Ctx {
         Ctx {
@@ -271,6 +341,9 @@ impl Ctx {
             worker: None,
             reads: Vec::new(),
             parts: Vec::new(),
+            cases_seen: 0,
+            cases_acted: 0,
+            case_window: None,
             job_budget_until: None,
             live: crate::settings::Live::new(Path::new("/nonexistent"), &Settings::defaults()),
         }
@@ -420,6 +493,18 @@ pub struct Run {
     pub outcome: Outcome,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CaseWindow {
+    pub seen: u64,
+    pub acted: u64,
+    /// Cases currently in breach (0 when healthy, below bar, or off).
+    pub unacted: u64,
+    /// Instant of the latest recorded act in the durable ledger, if known.
+    pub last_act: Option<SystemTime>,
+    /// Optional fault detail appended to the job's RED beat line (e.g. blind seat and first error).
+    pub detail: Option<String>,
+}
+
 /// A job as the readers see it.
 #[derive(Clone, Debug)]
 pub struct JobBook {
@@ -431,6 +516,11 @@ pub struct JobBook {
     pub inputs: Vec<String>,
     pub runs: u64,
     pub last: Option<Run>,
+    pub last_act: Option<SystemTime>,
+    pub cases_seen: u64,
+    pub cases_acted: u64,
+    pub unacted_cases: u64,
+    pub unacted_detail: Option<String>,
     pub cost: Cost,
     /// What its passes on a thread of their own spent, off the clock (`Ctx::worker_spent`): no part of `cost`, which is
     /// what the clock's own bars judge.
@@ -452,6 +542,38 @@ pub struct JobBook {
 }
 
 impl JobBook {
+    pub(crate) fn record_cases(
+        &mut self,
+        seen: u64,
+        acted: u64,
+        window: Option<CaseWindow>,
+        outcome: &Outcome,
+        finished_at: SystemTime,
+    ) {
+        if let Some(w) = window {
+            self.cases_seen = w.seen;
+            self.cases_acted = w.acted;
+            self.unacted_cases = w.unacted;
+            self.unacted_detail = if w.unacted > 0 { w.detail } else { None };
+            if w.last_act.is_some() {
+                self.last_act = w.last_act;
+            }
+            return;
+        }
+        self.cases_seen = self.cases_seen.saturating_add(seen);
+        self.cases_acted = self.cases_acted.saturating_add(acted);
+        if acted > 0 {
+            self.unacted_cases = 0;
+            self.unacted_detail = None;
+            self.last_act = Some(finished_at);
+        } else {
+            self.unacted_cases = self.unacted_cases.saturating_add(seen);
+            if seen == 0 && *outcome == Outcome::Changed {
+                self.last_act = Some(finished_at);
+            }
+        }
+    }
+
     /// What an unmounted job answers when asked: the ledger's disposition or the body its duty owes.
     pub fn unbuilt(&self) -> Outcome {
         self.no_body.clone().unwrap_or(Outcome::NotImplemented(self.duty))
@@ -551,6 +673,9 @@ pub(crate) struct WorkerFinished {
     events: Vec<(String, String, Value, Option<SystemTime>)>,
     reads: Vec<(String, u64)>,
     parts: Vec<PartSpent>,
+    cases_seen: u64,
+    cases_acted: u64,
+    case_window: Option<CaseWindow>,
     finished_at: SystemTime,
 }
 
@@ -1523,6 +1648,7 @@ impl Clock {
                     trigger: done.trigger,
                     outcome: done.outcome.clone(),
                 });
+                j.record_cases(done.cases_seen, done.cases_acted, done.case_window, &done.outcome, done.finished_at);
                 j.more = done.more.clone();
                 j.cost.book(&clock_spent);
                 j.worker.book(&done.worker_spent);
@@ -1764,22 +1890,31 @@ fn run_on_worker(
         worker: None,
         reads: Vec::new(),
         parts: Vec::new(),
+        cases_seen: 0,
+        cases_acted: 0,
+        case_window: None,
         job_budget_until: before.budget_until,
         live: shared.live.clone(),
     };
     if let Some(why) = before.left {
         ctx.more(why);
     }
-    let (outcome, mut spent) = Spent::of(|| match before.failed {
-        Some(why) => Outcome::Failed(why),
-        None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
-            .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
+    let mut arm = PassReadArm::enter();
+    let (outcome, mut spent) = Spent::of(|| {
+        fleetd_infra::dutyio::fold(&job, || match before.failed {
+            Some(why) => Outcome::Failed(why),
+            None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
+                .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
+        })
     });
+    let deep_reads = arm.take();
     spent.read = match (before.tail_read, spent.read) {
         (Some(t), Some(b)) => Some(t.saturating_add(b)),
         (Some(t), None) => Some(t),
         (None, b) => b,
     };
+    let mut reads = deep_reads;
+    reads.append(&mut ctx.reads);
     let finished = WorkerFinished {
         job,
         trigger,
@@ -1791,8 +1926,11 @@ fn run_on_worker(
         more: ctx.more,
         revalidate: ctx.revalidate,
         events: ctx.events,
-        reads: ctx.reads,
+        reads,
         parts: ctx.parts,
+        cases_seen: ctx.cases_seen,
+        cases_acted: ctx.cases_acted,
+        case_window: ctx.case_window,
         finished_at: now_system_time(),
     };
     let _ = shared.command(Command::WorkerDone(Box::new(finished)));
@@ -1850,22 +1988,29 @@ fn run_body(
         worker: None,
         reads: Vec::new(),
         parts: Vec::new(),
+        cases_seen: 0,
+        cases_acted: 0,
+        case_window: None,
         job_budget_until: before.budget_until,
         live: shared.live.clone(),
     };
     if let Some(why) = before.left {
         ctx.more(why);
     }
+    let mut arm = PassReadArm::enter();
     let (outcome, mut spent) = Spent::of(|| match before.failed {
         Some(why) => Outcome::Failed(why),
         None => catch_unwind(AssertUnwindSafe(|| hold(&cell).run(&mut ctx)))
             .unwrap_or_else(|_| Outcome::Failed("the body panicked".into())),
     });
+    let deep_reads = arm.take();
     spent.read = match (before.tail_read, spent.read) {
         (Some(t), Some(b)) => Some(t.saturating_add(b)),
         (Some(t), None) => Some(t),
         (None, b) => b,
     };
+    let mut reads = deep_reads;
+    reads.append(&mut ctx.reads);
     // The per-pass counter (batch 70): one record per pass of a timer or duty — its name, the bytes its thread read
     // during the pass, and the pass's milliseconds. Bounded: the oldest fall off the front.
     {
@@ -1874,7 +2019,7 @@ fn run_body(
             name: job.to_string(),
             read_bytes: spent.read,
             millis: spent.wall.as_secs_f64() * 1000.0,
-            reads: std::mem::take(&mut ctx.reads),
+            reads,
             parts: std::mem::take(&mut ctx.parts),
         });
         while records.len() > PASS_RECORDS_MAX {
@@ -1886,12 +2031,14 @@ fn run_body(
     book.runs += 1;
     book.running.remove(job);
     if let Some(j) = book.jobs.get_mut(job) {
+        let finished_at = now_system_time();
         j.runs += 1;
         j.last = Some(Run {
-            at: now_system_time(),
+            at: finished_at,
             trigger,
             outcome: outcome.clone(),
         });
+        j.record_cases(ctx.cases_seen, ctx.cases_acted, ctx.case_window, &outcome, finished_at);
         j.more = ctx.more.clone();
         j.cost.book(&spent);
         if let Some(worker) = &ctx.worker {
@@ -2358,6 +2505,11 @@ mod tests {
                     inputs: Vec::new(),
                     runs: 0,
                     last: None,
+                    last_act: None,
+                    cases_seen: 0,
+                    cases_acted: 0,
+                    unacted_cases: 0,
+                    unacted_detail: None,
                     cost: Cost::default(),
                     worker: Cost::default(),
                     due: None,

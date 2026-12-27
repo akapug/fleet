@@ -6,7 +6,7 @@ use crate::git::{Git, How, Ran};
 use crate::kept::{self, Bounds, Kept};
 use crate::settings::Settings;
 use crate::text::{ascii, clip, repr, scrub};
-use crate::vcs::{self, shlex_join, Caps, NoLandRows, Repo, Verdict, LANE_LANDED};
+use crate::vcs::{self, shlex_join, Caps, Repo, Verdict, LANE_LANDED};
 use crate::verbs::Say;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{Map, Value};
@@ -826,8 +826,12 @@ fn rows(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> Vec<R
         .map(|w| base(&w.path).to_owned())
         .collect();
     let mut landed = HashMap::new();
+    let doc = crate::workgc::land_doc_for(ctx.env.root());
+    let project = project_of(ctx, &root_text).ok();
+    let first = ctx.st.land_record_first == "on";
+    let shadow = (!first).then(|| ctx.env.root().join(".state/land-record-shadow.jsonl"));
     // The refs are one read for every lane, not one a lane: any ref that moves ends that answer.
-    let mut at = (!asked.is_empty()).then(|| ctx.with_repo(root, common, |repo| repo.landing(&asked, &NoLandRows)));
+    let mut at = (!asked.is_empty()).then(|| ctx.with_repo(root, common, |repo| repo.landing(&asked, &doc, project.as_deref(), first, shadow.as_deref())));
     for lane in &asked {
         if let Some(at) = at.as_mut() {
             landed.insert(lane.clone(), ctx.with_repo(root, common, |repo| repo.lane_landed(at, lane)));
@@ -1713,11 +1717,19 @@ fn occupants_in(paths: &[&str], proc_root: &Path, limit: usize, files: bool) -> 
     }
     out.read = true;
     for pids in out.cwd.values_mut().chain(out.files.values_mut()) {
+        pids.retain(|p| pid_still_there(p, proc_root));
         pids.retain(|p| !git_housekeeping(p));
         pids.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
         pids.dedup();
     }
     out
+}
+
+fn pid_still_there(pid: &str, proc_root: &Path) -> bool {
+    match std::fs::metadata(proc_root.join(pid)) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// The systemd units `pids` run in, each once, from the kernel's own record (`<proc>/<pid>/cgroup`): a unit made with
@@ -1916,6 +1928,44 @@ mod tests {
         }
         // The room stays and the answer names pid AND unit: every keeper reads this one answer.
         assert_eq!(held, Some("occupied: pid 8 holds a file in it open (unit c1-night.service)".into()));
+    }
+
+    // danger: stuck: without it a room stays OCCUPIED by a pid that already died and blocks a merge it should not.
+    #[test]
+    fn a_room_of_a_pid_that_died_is_not_occupied() {
+        let dir = std::env::temp_dir().join(format!("board-census-dead-{}", std::process::id()));
+        let room = dir.join("room");
+        std::fs::create_dir_all(&room).unwrap();
+        for pid in ["1", "999999999"] {
+            let at = dir.join(pid);
+            std::fs::create_dir(&at).unwrap();
+            std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
+        }
+        // The dead pid's folder is gone before the census reads, so the second look sees only the live pid's folder.
+        std::fs::remove_dir_all(dir.join("999999999")).unwrap();
+        let paths = [room.to_str().unwrap()];
+        let census = whole_box(&paths, &dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // pid 1's folder is still there at the second look, so the room stays; the dead pid is not named.
+        assert_eq!(census.why(paths[0]), Some("occupied: cwd of pid 1".into()));
+    }
+
+    /// The second look (item 59) asks the proc root it was given, not the real box: a folder plainly gone is dead and
+    /// dropped, while a read that fails for any other reason keeps the pid, so a toy root of pids that do not live on the
+    /// box still reads as held (danger: lost-data: a room with uncommitted work must not be cleared away).
+    #[test]
+    fn the_second_look_asks_the_root_it_was_given_not_the_real_box() {
+        let dir = std::env::temp_dir().join(format!("board-census-second-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pid whose folder is there: kept.
+        let there = dir.join("4242");
+        std::fs::create_dir(&there).unwrap();
+        assert!(pid_still_there("4242", &dir), "a pid whose folder is there is kept");
+        // A pid with no folder: plainly gone, dropped.
+        assert!(!pid_still_there("999999999", &dir), "a pid with no folder is dropped");
+        // A pid out of range still names a folder that is not there, so it is dropped too.
+        assert!(!pid_still_there("0", &dir), "pid 0 has no folder and is dropped");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

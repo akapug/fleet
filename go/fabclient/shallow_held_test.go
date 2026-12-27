@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"strconv"
+
 	"github.com/akapug/fleet/go/fabclient"
 )
 
@@ -115,6 +117,98 @@ func TestAShallowCheckoutsTipFabdHoldsShipsAsItself(t *testing.T) {
 		if msg := gitT(t, shallow, "log", "-1", "--format=%s", got); !strings.HasPrefix(msg, "fab snapshot of ") || !strings.Contains(msg, "from a shallow checkout") {
 			t.Fatalf("%s: snapshot message %q", name, msg)
 		}
+	}
+
+	scratch := t.TempDir()
+	for i := 1; i <= 60; i++ {
+		commitFile(t, shallow, "fill"+strconv.Itoa(i)+".txt", strings.Repeat("x", 4096)+"\n")
+	}
+	box := filepath.Join(scratch, "box.git")
+	gitT(t, filepath.Dir(box), "init", "-q", "--bare", box)
+	// held answers for the tips the box pins, the way fabd's held_tips answers ShipSource.
+	pinned := map[string]bool{}
+	ship := func(parent ...string) int64 {
+		t.Helper()
+		tip, tree, err := fabclient.Snapshot(shallow)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := func(got string) (bool, error) { return pinned[got], nil }
+		safe, err := fabclient.ShallowSafe(shallow, tip, tree, held, parent...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gitT(t, shallow, "update-ref", "--", "refs/fabc/"+safe, safe)
+		bundle := filepath.Join(scratch, safe+".bundle")
+		args := []string{"bundle", "create", "--quiet", bundle, "refs/fabc/" + safe}
+		for _, p := range parent {
+			args = append(args, "^"+p)
+		}
+		gitT(t, shallow, args...)
+		gitT(t, box, "bundle", "unbundle", bundle)
+		pinned[safe] = true
+		info, err := os.Stat(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Size() >= 1<<20 {
+			t.Fatalf("a job from a shallow checkout sent %d bytes, want under 1 MB", info.Size())
+		}
+		return info.Size()
+	}
+	whole := ship()
+	if err := os.WriteFile(filepath.Join(shallow, "fill1.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	first := gitT(t, shallow, "for-each-ref", "--format=%(objectname)", "--sort=-committerdate", "refs/fabc/")
+	delta := ship(strings.TrimSpace(first))
+	if delta >= whole {
+		t.Fatalf("the second job sent %d bytes, the first sent %d: nothing was left out", delta, whole)
+	}
+
+	gitT(t, shallow, "commit", "-qam", "the checkout's own tip, clean")
+	heldBox := func(got string) (bool, error) { return pinned[got], nil }
+	once, _, err := fabclient.SnapshotSafe(shallow, heldBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gitT(t, shallow, "update-ref", "--", "refs/fabc/"+once, once) // the box holds and pins what the first send shipped
+	pinned[once] = true
+	again, _, err := fabclient.SnapshotSafe(shallow, heldBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if once != again {
+		t.Fatalf("a retry of an unchanged shallow checkout shipped %q then %q: one key, two tips", once, again)
+	}
+	if !pinned[again] {
+		t.Fatalf("the retry shipped %q, which the box does not hold: a new commit was made for one key", again)
+	}
+
+	for _, ref := range strings.Fields(gitT(t, shallow, "for-each-ref", "--format=%(refname)", "refs/fabc/")) {
+		gitT(t, shallow, "update-ref", "-d", "--", ref)
+	}
+	unheld := map[string]bool{}
+	for i := 0; i < 10; i++ {
+		gitT(t, shallow, "commit", "-q", "--allow-empty", "-m", "filler "+strconv.Itoa(i))
+		// gitT reads stdout, and `commit -q` writes none: HEAD is where the commit is.
+		sha := gitT(t, shallow, "rev-parse", "HEAD")
+		unheld[sha] = true
+		gitT(t, shallow, "update-ref", "--", "refs/fabc/unheld"+strconv.Itoa(i), sha)
+	}
+	// HEAD goes past the ten, so heldOrSnapshot's own question about the tip is not one of the ten either.
+	gitT(t, shallow, "commit", "-q", "--allow-empty", "-m", "HEAD, past the ten")
+	questions := 0
+	if _, _, err := fabclient.SnapshotSafe(shallow, func(got string) (bool, error) {
+		if unheld[got] {
+			questions++
+		}
+		return false, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if questions != 8 {
+		t.Fatalf("the walk asked fabd %d questions over 10 refs/fabc entries, want the newest 8", questions)
 	}
 
 	// A dirty checkout of one the caller may not write names the way on instead of git's own error.

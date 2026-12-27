@@ -29,6 +29,8 @@ export const descriptor: RungDescriptor = {
     "git.calls",
     "payload:tool_input",
     "env:HOME",
+    "env:TMPDIR",
+    "env:CLAUDE_CODE_TMPDIR",
     "path.realpath",
     "path.stat",
     "path.read",
@@ -848,21 +850,240 @@ function couldBeProtected(host: Host, absolute: string, home: string): boolean {
   return false;
 }
 
-const SCRATCH_NEXT = " In a test, let the test program make the file in its own temporary repository.";
+const SCRATCH_NEXT = ' In a test, let the test program make the file in its own temporary repository, or take a new empty folder: d=$(mktemp -d), and remove "$d", not "$d/.git".';
 /** The parts of a git folder that, as a link, make the repository another one's (`git-new-workdir`, a linked hooks folder). */
 const GIT_PARTS: readonly string[] = ["HEAD", "config", "objects", "refs", "hooks"];
 /** Config words that send git to another tree, hooks folder or config file. */
 const LEADS_AWAY = /hookspath|worktree|\[\s*include/i;
-/** Words of a command that name another repository to git, or that can put a link in place after this rule looked. */
-const REPOINTS = /\bGIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)\b|--git-dir|--work-tree|\b(?:ln|link|mount)\b/;
+/** A single safe path segment for a caller's own session id (never a traversal or separator). */
+const SAFE_SESSION = /^[A-Za-z0-9._-]+$/;
+const SCRATCH_PROGRAMS: readonly string[] = ["mkdir", "cd", "git", "rm", ":", "true", "echo", "printf", "touch", "tee"];
+/** Programs allowed in a command that removes a scratch `.git` created in the same command. */
+const SCRATCH_RM_PROGRAMS: readonly string[] = ["mkdir", "cd", "git", "rm", ":", "true", "echo", "printf"];
+/** Git subcommands allowed in a scratch `.git` command: never `config`, `clone`, `worktree`, `submodule`, or aliases. */
+const SAFE_SCRATCH_GIT_VERBS: readonly string[] = [
+  "init", "add", "commit", "status", "branch", "checkout", "switch", "tag", "log", "diff", "rev-parse",
+];
+/** `mkdir` flags that consume the next argv word as their value. */
+const MKDIR_VALUED_OPTS: readonly string[] = ["-m", "--mode", "-Z", "--context"];
+/** `git init` flags that consume the next argv word as their value. */
+const GIT_INIT_VALUED_OPTS: readonly string[] = ["-b", "--initial-branch", "--object-format", "--ref-format"];
 
-function scratchGitPath(host: Host, target: string, spelled: string, absolute: string, root: string): boolean {
+function isPlainWord(w: ShellReadWord): boolean {
+  return !w.dynamic && !w.glob && (w.literal_prefix === null || w.literal_prefix === undefined);
+}
+
+/** `w` as an absolute, normalized, symlink-free path on disk, or null if relative, dynamic, glob, traversal, or symlinked. */
+function wholeRealPath(host: Host, w: ShellReadWord): string | null {
+  if (!isPlainWord(w)) return null;
+  const text = w.text;
+  if (!text.startsWith("/") || text.split("/").includes("..") || /[$`*?[\]{}~\\]/.test(text)) return null;
+  const trimmed = rstripSlash(text);
+  if (!trimmed.startsWith("/") || trimmed === "/") return null;
+  if (normpath(trimmed) !== trimmed) return null;
+  return realpath(host, trimmed) === trimmed ? trimmed : null;
+}
+
+/** Collect positional plain words from `args[start..]`, allowing only `valuedOpts` (taking the next word) and flags
+ *  matching `allowedFlag`; returns null on any dynamic/glob word or unrecognized flag. Pure (no host facts). */
+function plainPositionals(
+  args: readonly ShellReadWord[],
+  start: number,
+  valuedOpts: readonly string[],
+  allowedFlag: (text: string) => boolean,
+): readonly ShellReadWord[] | null {
+  let afterDash = false;
+  const out: ShellReadWord[] = [];
+  for (let i = start; i < args.length; i++) {
+    const w = args[i];
+    if (!isPlainWord(w)) return null;
+    if (!afterDash && w.text === "--") {
+      afterDash = true;
+      continue;
+    }
+    if (!afterDash && w.text.startsWith("-")) {
+      if (valuedOpts.includes(w.text)) {
+        if (i + 1 >= args.length || !isPlainWord(args[i + 1])) return null;
+        i += 1;
+        continue;
+      }
+      if (allowedFlag(w.text)) continue;
+      return null;
+    }
+    out.push(w);
+  }
+  return out;
+}
+
+/** Inspect a `git` command in a scratch `.git` call: allowlist of safe flags and subcommands only. Pure (no host facts). */
+function inspectScratchGit(cmd: ShellCommand): { readonly safe: boolean; readonly initDir: ShellReadWord | null } {
+  const no = { safe: false, initDir: null };
+  let i = 0;
+  let cDir: ShellReadWord | null = null;
+  while (i < cmd.args.length) {
+    const w = cmd.args[i];
+    if (!isPlainWord(w)) return no;
+    if (w.text === "-C") {
+      if (i + 1 >= cmd.args.length || !isPlainWord(cmd.args[i + 1])) return no;
+      cDir = cmd.args[i + 1];
+      i += 2;
+      continue;
+    }
+    if (w.text === "--no-pager" || w.text === "--no-optional-locks") {
+      i += 1;
+      continue;
+    }
+    if (w.text.startsWith("-")) return no;
+    break;
+  }
+  if (i >= cmd.args.length) return no;
+  const verb = cmd.args[i].text;
+  if (!SAFE_SCRATCH_GIT_VERBS.includes(verb)) return no;
+  i += 1;
+  if (verb !== "init") {
+    for (; i < cmd.args.length; i++) {
+      const w = cmd.args[i];
+      if (!isPlainWord(w)) return no;
+      if (/^--(?:git-dir|work-tree|separate-git-dir|template|exec-path|config-env)(?:=|$)/.test(w.text)) return no;
+    }
+    return { safe: true, initDir: null };
+  }
+  const positional = plainPositionals(
+    cmd.args,
+    i,
+    GIT_INIT_VALUED_OPTS,
+    (t) => t === "-q" || t === "--quiet" || /^--(?:initial-branch|object-format|ref-format)=/.test(t) || /^-b.+/.test(t),
+  );
+  if (positional === null || positional.length > 1) return no;
+  const target = positional.length === 1 && positional[0].text !== "." ? positional[0] : cDir;
+  return { safe: true, initDir: target };
+}
+
+/** Positional folder arguments of a plain `mkdir` command, or null if any option or word is unrecognized/dynamic. */
+function mkdirArgWords(cmd: ShellCommand): readonly ShellReadWord[] | null {
+  return plainPositionals(
+    cmd.args,
+    0,
+    MKDIR_VALUED_OPTS,
+    (t) => /^-[pvZ]+$/.test(t) || /^-(?:m.+|-parents|-verbose|-mode=.*|-context=.*)$/.test(t),
+  );
+}
+
+/** Target folder word of a plain `cd` command, or null if none, relative flag, multiple operands, or dynamic. */
+function cdArgWord(cmd: ShellCommand): ShellReadWord | null {
+  const dirs = plainPositionals(cmd.args, 0, [], (t) => t === "-L" || t === "-P");
+  return dirs !== null && dirs.length === 1 ? dirs[0] : null;
+}
+
+function createdByThisCommand(host: Host, read: ShellRead, command: ShellCommand, target: string, root: string): boolean {
+  if (command.program !== "rm") return false;
+  const plainDotGit =
+    target.startsWith("/") || target === ".git" || target === ".git/" || target === "./.git" || target === "./.git/";
+  if (!plainDotGit) return false;
+  const rmIdx = read.commands.indexOf(command);
+  if (rmIdx <= 0) return false;
+  let created = false;
+  for (let i = 0; i < read.commands.length; i++) {
+    const cmd = read.commands[i];
+    if (!SCRATCH_RM_PROGRAMS.includes(cmd.program)) return false;
+    if (cmd.program === "cd") {
+      const dir = cdArgWord(cmd);
+      if (dir === null || wholeRealPath(host, dir) === null) return false;
+    }
+    if (i < rmIdx && cmd.program === "mkdir") {
+      const dirs = mkdirArgWords(cmd);
+      if (dirs === null) return false;
+      if (dirs.some((w) => wholeRealPath(host, w) === root)) created = true;
+    } else if (i < rmIdx && cmd.program === "git") {
+      const git = inspectScratchGit(cmd);
+      if (!git.safe) return false;
+      if (git.initDir !== null && wholeRealPath(host, git.initDir) === root) created = true;
+    }
+  }
+  return created && stat(host, root, false).error === "ENOENT" && repositoryRoot(host, root) === null;
+}
+
+/**
+ * Whether `root` (an already realpath-resolved directory) lies strictly under a throwaway scratch folder of this caller:
+ * - a configured temporary root (`chat.join_temporary_roots`, e.g. `/tmp`, `/var/tmp`, `/dev/shm`);
+ * - the caller's `TMPDIR` or `CLAUDE_CODE_TMPDIR` (e.g. `/work/<uid>/scratch/fab/small/tmpdir`, under which Claude's
+ *   session scratchpad `<tmpdir>/claude-<uid>/<slug>/<session>/scratchpad` also lives), rejected if it is `/`, a system
+ *   root, HOME, an ancestor or descendant of HOME, or inside any git repository;
+ * - the caller's own session scratch folder under HOME (`<home>/.gemini/antigravity-cli/brain/<session_id>/scratch`),
+ *   pinned to this call's own `session_id`.
+ * Any folder inside a registered fleet project (`registry.project`) is refused regardless.
+ */
+function inScratchRoot(host: Host, root: string, home: string): boolean {
+  const realHome = rstripSlash(realpath(host, home));
+  const underDir = (base: string): boolean => {
+    const clean = rstripSlash(base);
+    return clean.startsWith("/") && root.startsWith(clean + "/");
+  };
+  const underHome = realHome.startsWith("/") && (root === realHome || root.startsWith(realHome + "/"));
+  let matched = false;
+  if (!underHome) {
+    const tempRoots = words(setting(host, "chat.join_temporary_roots"), "chat.join_temporary_roots");
+    for (const raw of tempRoots) {
+      const trimmed = rstripSlash(raw);
+      if (!trimmed.startsWith("/")) continue;
+      const real = rstripSlash(realpath(host, trimmed));
+      if (!real.startsWith("/") || SYSTEM_ROOTS.includes(real)) continue;
+      if (underDir(trimmed) || underDir(real)) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      for (const envName of ["TMPDIR", "CLAUDE_CODE_TMPDIR"] as const) {
+        const val = host.fact("env", envName);
+        if (typeof val !== "string" || !val.startsWith("/")) continue;
+        const trimmed = rstripSlash(val);
+        if (!trimmed.startsWith("/")) continue;
+        const real = rstripSlash(realpath(host, trimmed));
+        if (!real.startsWith("/") || SYSTEM_ROOTS.includes(real)) continue;
+        if (realHome.startsWith("/") && (real === realHome || realHome.startsWith(real + "/") || real.startsWith(realHome + "/"))) continue;
+        if (repositoryRoot(host, real) !== null) continue;
+        if (underDir(real)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+  } else {
+    const sid = host.fact("payload", "session_id");
+    if (typeof sid === "string" && SAFE_SESSION.test(sid) && sid !== "." && sid !== "..") {
+      const agyScratch = join(realHome, ".gemini/antigravity-cli/brain/" + sid + "/scratch");
+      const realAgy = rstripSlash(realpath(host, agyScratch));
+      if (realAgy === agyScratch && underDir(realAgy)) {
+        matched = true;
+      }
+    }
+  }
+  if (!matched) return false;
+  return host.fact("registry.project", root) === null;
+}
+
+function scratchGitPath(
+  host: Host,
+  target: string,
+  spelled: string,
+  absolute: string,
+  root: string,
+  home: string,
+  removal = false,
+  shellCtx: { readonly read: ShellRead; readonly command: ShellCommand } | null = null,
+): boolean {
   const git = join(root, ".git");
-  if (!absolute.startsWith(git + "/") || normpath(spelled) !== absolute) return false;
+  const isGitRoot = removal && absolute === git;
+  if (!isGitRoot && !absolute.startsWith(git + "/")) return false;
+  if (normpath(spelled) !== absolute) return false;
   if (target.split("/").includes("..") || /[$`*?[\]{}~\\]/.test(target)) return false;
-  const roots = words(setting(host, "chat.join_temporary_roots"), "chat.join_temporary_roots").map((r) => rstripSlash(r));
-  if (!roots.some((r) => r.startsWith("/") && root.startsWith(r + "/"))) return false;
-  if (stat(host, git, false).kind !== "dir") return false; // a `gitdir:` file, a link, or no repository yet
+  if (!inScratchRoot(host, root, home)) return false;
+  if (isGitRoot) {
+    return shellCtx !== null && createdByThisCommand(host, shellCtx.read, shellCtx.command, target, root);
+  }
+  const gitStat = stat(host, git, false);
+  if (gitStat.kind !== "dir") return false; // a `gitdir:` file, a link, or no repository yet
   const parts = GIT_PARTS.map((name) => stat(host, join(git, name), false).kind);
   if (parts.includes("symlink") || parts[0] !== "file" || parts[1] !== "file" || parts[2] !== "dir") return false;
   const gitdir = host.fact("git.head", root).gitdir;
@@ -876,22 +1097,33 @@ function scratchGitPath(host: Host, target: string, spelled: string, absolute: s
   return held.exists ? held.kind === "dir" || (held.kind === "file" && held.nlink === 1) : held.error === "ENOENT";
 }
 
-/** Whether this shell command says plainly which paths it writes: read whole, its folder known, no word left for the shell
- *  to expand, no wrapper, and nothing in the call that repoints git or makes a link. A mode or owner set on a folder
- *  reaches files another repository shares by hard link, so chmod and chown say too little. A lock's removal keeps its
- *  own rule (`staleGitLock`): a live git may hold it in a throwaway repository too. */
 function saysItsPaths(facts: Facts, read: ShellRead, command: ShellCommand): boolean {
-  if (read.unread !== null || read.moved_unseen === true || command.wrapped.length > 0) return false;
-  if (command.program === "chmod" || command.program === "chown") return false;
-  if (!command.cwds || command.cwds.length === 0 || REPOINTS.test(facts.command ?? "")) return false;
-  const named = command.redirects.map(([, to]) => to).concat(WRITERS.includes(command.program) || command.program === "sed" ? command.args : []);
-  return !named.some((w) => w.dynamic || w.glob || w.literal_prefix !== null);
+  if (read.unread !== null || read.moved_unseen === true || (read.scripts && read.scripts.length > 0)) return false;
+  if ((read.loops ?? 0) > 0 || (read.loop_bodies && read.loop_bodies.length > 0) || (read.assigned && read.assigned.length > 0)) return false;
+  if (REDEFINES.test(facts.command ?? "")) return false;
+  if (!command.cwds || command.cwds.length !== 1) return false;
+  for (const cmd of read.commands) {
+    if (cmd.origin !== "top" || (cmd.wrapped && cmd.wrapped.length > 0) || Object.keys(cmd.assigns ?? {}).length > 0) return false;
+    if (!SCRATCH_PROGRAMS.includes(cmd.program) || cmd.words?.[0]?.text !== cmd.program) return false;
+    if (cmd.program === "git" && !inspectScratchGit(cmd).safe) return false;
+    if ((cmd.words ?? []).some((w) => !isPlainWord(w)) || (cmd.redirects ?? []).some(([, to]) => !isPlainWord(to))) return false;
+  }
+  return true;
 }
 
 /** `file_write.protected(path, cwd, environ, hub)`: a host path is never granted; a repository path only for its own repo;
  *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow; `HUB_KEPT` never opens. `plain`: the call says
  *  outright which path it writes on this host, so a throwaway repository's own `.git` may pass (`scratchGitPath`). */
-function isProtected(host: Host, target: string, cwd: string | null, hub: boolean, followFinal = true, plain = false): Verdict | null {
+function isProtected(
+  host: Host,
+  target: string,
+  cwd: string | null,
+  hub: boolean,
+  followFinal = true,
+  plain = false,
+  removal = false,
+  shellCtx: { readonly read: ShellRead; readonly command: ShellCommand } | null = null,
+): Verdict | null {
   if (!target) return null;
   let said: string | null;
   if (CALL_MEMO !== null && CALL_MEMO.envHome !== undefined) {
@@ -958,8 +1190,8 @@ function isProtected(host: Host, target: string, cwd: string | null, hub: boolea
     }
     const grant = authorized(host, relative, root, scope);
     if (grant.covers) continue;
-    const inGit = relFold.startsWith(".git/");
-    if (inGit && hub && plain && scratchGitPath(host, target, joined, absolute, root)) continue;
+    const inGit = relFold === ".git" || relFold.startsWith(".git/");
+    if (inGit && hub && plain && scratchGitPath(host, target, joined, absolute, root, home, removal, shellCtx)) continue;
     return {
       kind: "refuse",
       reason: "Protected write: " + path + ". " + grant.next + (inGit ? SCRATCH_NEXT : ""),
@@ -1332,9 +1564,10 @@ function destructiveGit(host: Host, facts: Facts, read: ShellRead, notes: string
       // A seat standing on a commit that is not the trunk's tip needs no reset at all: the claim cuts the room on the
       // commit it names.
       const reason = call.verb !== "reset" ? DESTRUCTIVE_GIT + own :
-        "Refused. Set work aside: in your lane `cd LANE && fab work stash push MSG`; in any other checkout `git stash push MSG`. Fresh main: `fab work claim NEWLANE`. A room that must " +
+        "Refused. Set work aside: in your lane `cd LANE && fab work stash push MSG`; in any other checkout `git stash push -m MSG`. Fresh main: `fab work claim NEWLANE`. A room that must " +
         "stand on a commit that is not the trunk's tip is one claim, not a reset: `fab work claim NEWLANE --at SHA` (SHA must be a " +
-        "commit this repository holds, and the lane must be new). Undo commits: `git switch -c NEW <commit>` or `git revert <commit>`.\n" +
+        "commit this repository holds, and the lane must be new). Undo commits: `git switch -c NEW <commit>` or `git revert <commit>`. " +
+        "To take back your last commit and keep its files: `git reset --soft HEAD~1`; to change it: `git commit --amend`.\n" +
         (kept || "In a lane you hold, `git status` empty, `cd LANE && git reset ...` passes; before it only reads, joined by `&&`, none piped.");
       return { kind: "refuse", reason: leaseOver(host, call) + reason, name: "destructive-git" };
     }
@@ -2900,7 +3133,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
           return refused;
         }
         if (program === "rm" && basename(normpath(path)) === ".git") {
-          return { kind: "refuse", reason: "Destructive removal of host or repository root: " + path, name: "destructive-path" };
+          return { kind: "refuse", reason: "Destructive removal of host or repository root: " + path + "." + SCRATCH_NEXT, name: "destructive-path" };
         }
         return unknownCdRefusal(unknownCd, path, mayStay);
       }
@@ -2914,6 +3147,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
     }
     prefetchRealpaths(host, ahead);
     const plain = depth === 0 && writes.length > 0 && saysItsPaths(facts, read, command);
+    const shellCtx = plain ? { read, command } : null;
     for (const [path, source, removal, noFollow, fromScript] of writes) {
       if (removal) {
         const why = staleGitLock(host, path, evalCwd);
@@ -2927,7 +3161,8 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
           };
         }
       }
-      const refused = isProtected(host, path, evalCwd, here, !noFollow, plain && !fromScript && !(removal && path.endsWith(".lock")));
+      const isPlain = plain && !fromScript && !(removal && path.endsWith(".lock"));
+      const refused = isProtected(host, path, evalCwd, here, !noFollow, isPlain, removal, shellCtx);
       if (refused === HUB_SYSTEM) {
         hub.push(program || "a redirect");
       } else if (refused) {
@@ -2982,8 +3217,19 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
         if (here) written.push({ path: resolved, command, cwd: evalCwd });
         const home = host.fact("env", "HOME");
         const roots = ["/", realpath(host, home ? home : "/"), realpath(host, facts.cwd ? facts.cwd : "/")];
-        if (roots.includes(resolved) || basename(resolved) === ".git" || systemRoot(host, path, evalCwd)) {
-          return { kind: "refuse", reason: "Destructive removal of host or repository root: " + path, name: "destructive-path" };
+        const scratchDotGit =
+          here &&
+          isPlain &&
+          basename(resolved) === ".git" &&
+          home !== null &&
+          home !== "" &&
+          scratchGitPath(host, path, join(cwdOf(host, evalCwd), path), resolved, dirname(resolved), home, true, shellCtx);
+        if (roots.includes(resolved) || (basename(resolved) === ".git" && !scratchDotGit) || systemRoot(host, path, evalCwd)) {
+          return {
+            kind: "refuse",
+            reason: "Destructive removal of host or repository root: " + path + (basename(resolved) === ".git" ? "." + SCRATCH_NEXT : ""),
+            name: "destructive-path",
+          };
         }
       }
     }

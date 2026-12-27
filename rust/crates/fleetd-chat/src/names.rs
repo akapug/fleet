@@ -14,6 +14,9 @@ pub const TYPED_MARK: &str = "(typed in the signed-in console; record ";
 /// (`wake::speaker_header`, [`owner_header`]).
 pub const OWNER_HEADER: &str = "(the owner, typed in the signed-in console; record ";
 
+/// What stands beside his name on what he said by phone: it is his word, never one he typed ([`crate::needs_act::PHONE_ORIGIN`]).
+pub const PHONE_MARK: &str = "(by phone)";
+
 /// The owner's header at the start of `body`, its record id with it; "" when none stands there.
 pub fn owner_header(body: &str) -> &str {
     let id = body.strip_prefix(OWNER_HEADER).and_then(|rest| rest.split_once(") ")).map_or("", |(id, _)| id);
@@ -129,10 +132,10 @@ mod tests {
 
     #[test]
     fn suggest_is_difflibs_nearest() {
-        let names = vec!["fleet-demorb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
+        let names = vec!["fleet-demosb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
         assert_eq!(fleetd_infra::argv::suggest("seat-c", &names), " — did you mean 'seat-b'?");
         assert_eq!(fleetd_infra::argv::suggest("zzzz", &names), "");
-        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demorb-claude'?");
+        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demosb-claude'?");
     }
 
     #[test]

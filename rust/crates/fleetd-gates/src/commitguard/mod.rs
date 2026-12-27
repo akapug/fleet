@@ -16,6 +16,7 @@
 //!     fleetd commit-guard retired-word --staged [--ledger PATH] [--binding-enabled 0|1]   ratchet participation (rail_scope.rs)
 //!     fleetd commit-guard hardcode --staged                    hardcode-rung participation (rail_scope.rs)
 //!     fleetd commit-guard hostpath --pre-push [remote [url]]   host paths in a push to a remote not proven private (hostpath.rs)
+//!     fleetd commit-guard upstream-tips REMOTE [URL]           what an approved upstream has published (upstream.rs)
 //!     fleetd commit-guard shared-history [--catch-up-timeout=S] [remote [url]]   a push's history against the destination (history.rs)
 //!     fleetd commit-guard push-land [remote [url]]     a trunk push that drops trunk work or carries held history (rail_push.rs)
 //!     fleetd commit-guard lease-fence [remote [url]]   a lane push by a seat whose lease moved; lane-base and authorship ride it
@@ -27,6 +28,7 @@
 //!     fleetd commit-guard record-provenance                    an opted-out commit's identity beside its sha (post-commit)
 //!     fleetd commit-guard install [--repo DIR]... [--registered] [--repos-from FILE] [--apply] [--profile leak|rail]
 //!     fleetd commit-guard regressions [--repo DIR]... [--repos-from FILE] [--registered]   the guard census
+//!     fleetd commit-guard remove-clone PATH [--dry-run] [--apply [--losing CODE]]   remove a clean standalone clone with its frozen hooks
 //! ```
 //!
 //! Rail conversion requires review of both existing hook bodies. The repo operator records their exact lowercase SHA-256
@@ -56,13 +58,15 @@ mod rail_staged;
 mod rail_transaction;
 pub mod rail_venue;
 pub mod regressions;
+pub mod remove_clone;
 pub mod secret;
 pub mod trailer;
+pub mod upstream;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|private-name-range|retired-word|hardcode|hostpath|shared-history|push-land|lease-fence|push-tests|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...|regressions ARGS...";
+pub const USAGE: &str = "usage: fleetd commit-guard identity|verify-carry|conflict-marker|secret|never-track|runner-manifest|seam-declare|change-note|help-companion|lane-discipline|in-flight-gate|private-name|private-name-range|retired-word|hardcode|hostpath|upstream-tips|shared-history|push-land|lease-fence|push-tests|authorship|trailer|commit-message|commit-note|record-provenance|install ARGS...|regressions ARGS...|remove-clone PATH [--dry-run] [--apply [--losing CODE]]";
 
 struct Roots<'a> {
     estate: &'a Path,
@@ -121,7 +125,8 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
         }
         Some("retired-word") => rail_scope::retired_word(rest, &repo, err),
         Some("hardcode") => rail_scope::hardcode(rest, &repo, err),
-        Some("hostpath") => hostpath::main(rest, &repo, stdin, err),
+        Some("hostpath") => hostpath::main(rest, &repo, global, stdin, err),
+        Some("upstream-tips") => upstream::main(rest, &repo, global, err),
         Some("shared-history") => history::main(rest, &repo, stdin, err, &history::push_argv),
         Some("push-land") => rail_push::push_land(rest, &repo, global, stdin, err),
         Some("lease-fence") => rail_push::lease_fence(rest, &repo, global, custody_root, stdin, err),
@@ -132,6 +137,7 @@ fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'
         Some(w @ ("commit-message" | "record-provenance")) => provenance::main(w, rest, &repo, global, err),
         Some("install") => install::main(rest, estate, global, out, err),
         Some("regressions") => regressions::main(rest, estate, global, out, err),
+        Some("remove-clone") => remove_clone::main(rest, estate, global, out, err),
         Some("-h" | "--help") => {
             let _ = writeln!(out, "{USAGE}");
             0

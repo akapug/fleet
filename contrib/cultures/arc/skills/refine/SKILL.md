@@ -10,9 +10,9 @@ metadata:
 # /refine - converge on the right shape
 
 Plan mode produces a plan. Refine checks whether it is the right shape. Writing
-a working v1 is cheap; the last 20% and the cruft of a wrong shape are not (`/build`). So refine to avoid
+a working v1 is cheap; the last 20% and the cruft of a wrong shape are not (`/build` with Fleet). So refine to avoid
 duplication and a shape that is hard to reverse, never to avoid building. It is
-part of the `/build` loop: Specify -> Plan -> Refine -> Implement -> Test ->
+part of the build loop (`/build` with Fleet): Specify -> Plan -> Refine -> Implement -> Test ->
 Review -> QA, and Refine and Implement may interleave.
 
 ## Run These Frameworks Explicitly
@@ -51,18 +51,21 @@ build on a question to a peer, a maintainer or the owner.
 
 ## Coordination Form
 
-When refinement involves another seat, ask in chat rather than through terminal
-state:
+When refinement involves another seat, ask in the shared channel rather than
+through task state. With Fleet:
 
 ```bash
 fleet chat post "@<peer> REFINE request: <subject, invariant, options, recommendation, open fork>"
 ```
 
-The reply should cite the request's row id. Capture the resolved fork in the
-artifact and, when useful, post a compact receipt in the same room.
+Without it, post the same line in whatever chat, issue or doc your seats
+already share. The reply should cite the request's row or message id. Capture
+the resolved fork in the artifact and, when useful, post a compact receipt in
+the same room or thread.
 
-Read `fab work list` and `fleet chat claims` before convening if ownership or
-claims matter.
+With Fleet, read `fab work list` and `fleet chat claims` before convening if
+ownership or claims matter; without it, check your task list and open
+issues or PRs the same way.
 
 ## Success Criteria
 

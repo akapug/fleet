@@ -9,17 +9,28 @@
 //! into. `stop_in_place` leaves the pane: an idle shell stays, a proven foreground program is
 //! signalled, and an unproven foreground is refused.
 //!
+//! The input line (`draft`) is read off the screen `terminal session observe` streams, cursor and all (0.7.3 and 0.9.5).
+//!
 //! RESTART RECOVERY: herdr restores the layout and not the program. `start` re-finds the seat's
 //! label and, once the foreground is a proven shell, sends the launch line into that pane.
 
 use super::{
-    dedupe_panes, failed, run_capped, shlex_quote, sleep_short, stderr_or, which,
-    HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
+    claude_box, claude_box_live, dedupe_panes, failed, orca, run_capped, shlex_quote, sleep_short, stderr_or, which,
+    Draft, DraftState, HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
 };
+use fleetd_infra::crypto::base64_decode;
 use serde_json::Value;
 
 /// More rows than any pane has on screen.
 const BLANK_ROWS_MAX: usize = 1000;
+
+/// The columns and rows a look at the screen asks for, more than a pane has: herdr cuts the screen to them, and names no
+/// cursor that stands past the cut. The look resizes no pane.
+const LOOK: [&str; 2] = ["500", "300"];
+
+/// `observe` runs until it is ended, so the first line it says ends it. [`run_capped`] starts the shell as the leader of a
+/// group of its own, and that group is all the signal reaches.
+const FIRST_LINE: &str = r#""$@" | { head -n 1; kill -s KILL 0; }"#;
 
 /// The `herdr` pane-host adapter. Executable and call timeout come from settings.
 pub struct Herdr {
@@ -152,6 +163,25 @@ impl Herdr {
         self.run_raw(args, timeout).map(|(stdout, _)| stdout)
     }
 
+    /// What stands in the pane's input line, from one look at its screen. A look that brings no screen is `Err`, and a screen
+    /// that shows no input line [`DraftState::Unknown`]: neither is ever an empty line.
+    fn draft_read(&self, handle: &str) -> Draft {
+        let label = "herdr terminal session observe";
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", FIRST_LINE, "sh", &self.exe, "terminal", "session", "observe", handle, "--cols", LOOK[0], "--rows", LOOK[1]]);
+        let out = run_capped(&mut cmd, self.host_timeout_s).map_err(|why| HostError::unreadable(format!("{label}: {why}")))?;
+        let (said, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        let frame = serde_json::from_str::<Value>(said.trim()).unwrap_or(Value::Null);
+        match Screen::of(&frame) {
+            Some(screen) => Ok(screen.input_line()),
+            None => {
+                // A pane that is gone is one line too: `terminal.closed` with its reason.
+                let why = frame.get("reason").and_then(Value::as_str).unwrap_or(stderr.trim());
+                Err(HostError::unreadable(format!("{label}: no screen came{}{}", if why.is_empty() { "" } else { ": " }, why)))
+            }
+        }
+    }
+
     fn pane_named(&self, name: &str) -> Result<Option<Pane>, HostError> {
         let panes = self.list(None)?;
         let matches: Vec<Pane> = panes
@@ -244,6 +274,126 @@ impl Herdr {
         let cmd = Self::launch_line(start, pane.cwd.as_deref());
         self.send(&pane.handle, &cmd, true)?;
         Ok(pane.handle.clone())
+    }
+}
+
+/// Stands behind each letter that is drawn faint in a [`Screen`]'s rows; no frame brings one of its own (`Screen::of`).
+const FAINT: char = '\u{2}';
+
+/// Whether the SGR `words` leave the text faint, from `faint` before them. The numbers of a colour (`38;2;R;G;B`, `48;5;N`)
+/// are none of them a 2 or a 0 of its own.
+fn faint_after(words: &str, faint: bool) -> bool {
+    let (mut words, mut faint) = (words.split(';'), faint);
+    while let Some(word) = words.next() {
+        match word {
+            "" | "0" | "22" => faint = false,
+            "2" => faint = true,
+            "38" | "48" | "58" => {
+                let colour = match words.next() { Some("2") => 3, Some("5") => 1, _ => 0 };
+                words.by_ref().take(colour).for_each(drop);
+            }
+            _ => {}
+        }
+    }
+    faint
+}
+
+/// One `terminal.frame` of `observe`: the rows as drawn, and the cursor.
+struct Screen {
+    /// With a [`FAINT`] behind each faint letter; a frame's own lines and blanks carry none.
+    rows: Vec<String>,
+    /// Row and column from 0.
+    cursor: (usize, usize),
+    shown: bool,
+    width: usize,
+}
+
+impl Screen {
+    /// `None` for any line that is not a whole frame, or whose cursor stands outside it.
+    fn of(frame: &Value) -> Option<Self> {
+        if frame.get("type")?.as_str()? != "terminal.frame" || !frame.get("full")?.as_bool()? {
+            return None;
+        }
+        let size = |key: &str| frame.get(key).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+        let (width, height) = (size("width")?, size("height")?);
+        let drawn = String::from_utf8(base64_decode(frame.get("bytes")?.as_str()?)?).ok()?;
+        let mut rows = vec![String::new(); height];
+        let (mut at, mut shown, mut faint) = ((0, 0), None, false);
+        let mut chars = drawn.chars();
+        while let Some(c) = chars.next() {
+            if c != '\u{1b}' {
+                // herdr writes every cell of a row in turn, the blank ones too, so a row is what is written on it.
+                if !c.is_control() {
+                    let row = rows.get_mut(at.0)?;
+                    row.push(c);
+                    if faint && !c.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(&c) { row.push(FAINT); }
+                }
+                continue;
+            }
+            match chars.next()? {
+                '[' => {
+                    let mut words = String::new();
+                    let verb = loop {
+                        let c = chars.next()?;
+                        if ('@'..='~').contains(&c) { break c; }
+                        words.push(c);
+                    };
+                    match (verb, words.as_str()) {
+                        ('H', _) => {
+                            let (row, col) = words.split_once(';')?;
+                            at = (row.parse::<usize>().ok()?.checked_sub(1)?, col.parse::<usize>().ok()?.checked_sub(1)?);
+                        }
+                        ('m', _) => faint = faint_after(&words, faint),
+                        ('h' | 'l', "?25") => shown = Some(verb == 'h'),
+                        _ => {}
+                    }
+                }
+                ']' => while !matches!(chars.next()?, '\u{7}' | '\\') {},
+                _ => {}
+            }
+        }
+        rows.iter_mut().for_each(|row| row.truncate(row.trim_end().len()));
+        (at.0 < height && at.1 < width).then_some(Self { rows, cursor: at, shown: shown?, width })
+    }
+
+    /// The text typed in the box `reader` finds on `rows`. What stands faint in it is the program's hint, not a person's
+    /// words, so a box that holds a hint alone is empty. Only the faint letters of that same box are left out: a reader that
+    /// does not find the box with the letters marked leaves its text whole.
+    fn typed(rows: &[String], reader: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let marked = rows.join("\n");
+        let whole = reader(&marked.replace(FAINT, ""))?;
+        let Some(held) = reader(&marked).filter(|held| held.replace(FAINT, "") == whole) else { return Some(whole) };
+        let mut typed = String::new();
+        for c in held.chars() {
+            if c == FAINT { typed.pop(); } else { typed.push(c); }
+        }
+        Some(typed.trim().to_owned())
+    }
+
+    /// The text of the input box the screen draws, else of the row under the cursor, as tmux's read answers it. A box is a
+    /// shell's leftover when the cursor shows below the whole of it: pi ends and leaves its empty box on the screen, and what
+    /// a person then types at the shell stands under it.
+    fn input_line(&self) -> (String, DraftState) {
+        let unknown = (String::new(), DraftState::Unknown);
+        // A pane scrolled back, or cut by the frame, has no cursor: herdr hides it in the last cell.
+        if !self.shown && self.cursor == (self.rows.len() - 1, self.width - 1) {
+            return unknown;
+        }
+        let above = &self.rows[..self.cursor.0];
+        let claude = |screen: &str| claude_box_live(screen).then(|| claude_box(screen).unwrap_or_default().trim().to_owned());
+        for (held, ended) in [
+            (Self::typed(&self.rows, claude), Self::typed(above, claude_box).is_some()),
+            (Self::typed(&self.rows, orca::screen_box), Self::typed(above, orca::screen_box).is_some()),
+        ] {
+            match held {
+                Some(held) if !(self.shown && ended) => return (held, DraftState::String),
+                _ => {}
+            }
+        }
+        match self.rows[self.cursor.0].replace(FAINT, "") {
+            row if self.shown && !row.is_empty() => (row, DraftState::String),
+            _ => unknown,
+        }
     }
 }
 
@@ -527,8 +677,12 @@ impl PaneHost for Herdr {
         })
     }
 
+    fn draft(&self, handle: &str) -> Option<Draft> {
+        Some(self.draft_read(handle))
+    }
+
     fn reads_composer(&self) -> bool {
-        // herdr has no composer field. A screen read is the pane text, as tmux's is.
+        // herdr has no composer field: `draft` reads the screen, as tmux's does.
         false
     }
 
@@ -572,11 +726,39 @@ pub fn slots() -> Slots {
             vec!["pane", "send-text"],
             vec!["pane", "send-keys"],
             vec!["pane", "run"],
+            vec!["agent", "prompt"],
+            vec!["agent", "send-keys"],
+            // Up to 0.7.3; `agent prompt` took its place.
             vec!["agent", "send"],
         ],
     );
+    // No flag names the pane or the text: both are plain words ([`pane_and_text`]).
     slots.targets.insert("herdr", vec![]);
     slots.texts.insert("herdr", vec![]);
-    slots.submits.insert("herdr", vec!["Enter"]);
+    // `pane run` and `agent prompt` press Enter themselves.
+    slots.submits.insert("herdr", vec!["Enter", "enter", "run", "prompt"]);
     slots
+}
+
+/// Where a send names its pane and its text, as places in `words` (the send's verb first, as [`slots`] spells it):
+/// `PANE TEXT`, past the flags that stand before them. `agent prompt` reads its own flags after the pane too; every
+/// other send types what follows the pane as it stands. Keys are no text.
+pub fn pane_and_text(words: &[&str]) -> (Option<usize>, Vec<usize>) {
+    const VALUED: [&str; 5] = ["--session", "--machine", "--remote", "--until", "--timeout"];
+    let verb = words.get(1).copied().unwrap_or("");
+    let (mut pane, mut text, mut i) = (None, Vec::new(), 2);
+    while i < words.len() {
+        let word = words[i];
+        if word.starts_with("--") && (pane.is_none() || verb == "prompt") {
+            i += if VALUED.contains(&word) { 2 } else { 1 };
+            continue;
+        }
+        if pane.is_none() {
+            pane = Some(i);
+        } else if verb != "send-keys" {
+            text.push(i);
+        }
+        i += 1;
+    }
+    (pane, text)
 }

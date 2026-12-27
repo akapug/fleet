@@ -148,12 +148,17 @@ fn push_words(text: &str, buf: &mut String, out: &mut FastSet<String>) {
     }
 }
 
-fn stem(path: &str) -> &str {
+pub(crate) fn stem(path: &str) -> &str {
     let file = path.rsplit_once('/').map_or(path, |x| x.1);
     file.split_once('.').map_or(file, |x| x.0)
 }
 
-fn stands_in(path: &str, part: &str) -> bool {
+/// The words of a test's name: one of them may be the stem of the file it stands in.
+pub(crate) fn name_words(name: &str) -> impl Iterator<Item = &str> {
+    name.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+}
+
+pub(crate) fn stands_in(path: &str, part: &str) -> bool {
     path.match_indices(part).any(|(at, _)| (at == 0 || path[..at].ends_with('/')) && path[at + part.len()..].starts_with('/'))
 }
 
@@ -403,7 +408,7 @@ impl Chooser {
         }
         for (&part_id, stems) in &stems_by_part {
             for &n in &self.parts[part_id] {
-                if !seen_own[n] && self.tests[n].name.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| stems.contains(w)) {
+                if !seen_own[n] && name_words(&self.tests[n].name).any(|w| stems.contains(w)) {
                     seen_own[n] = true;
                     add(n, rules.own_file, "its own file is touched");
                 }

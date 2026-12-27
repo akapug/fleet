@@ -228,7 +228,9 @@ fn validate_input_manifest(raw: &[u8], max_bytes: u64) -> Result<BTreeMap<String
     if total > max_bytes {
         return Err(FabError::new(
             ErrorCode::TooLarge,
-            format!("manifest total bytes {total} exceeds cap {max_bytes}"),
+            format!(
+                "manifest total bytes {total} exceeds cap {max_bytes} (setting input.max_bytes). Send smaller --input folders in jobs of their own, or name data the node holds already"
+            ),
         ));
     }
     validate_input_links(link_entries)?;

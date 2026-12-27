@@ -6,6 +6,11 @@ license.workspace = true
 autotests = false
 description = "Leaf Class A source- and docs-reading checks with zero workspace crate dependencies."
 
+# The library is empty (src/lib.rs says why); built as a test it is a second test program that runs nothing.
+[lib]
+test = false
+doctest = false
+
 [dev-dependencies]
 # Unified with fleetd-infra / --workspace features so `-p fleetd-source-checks` shares the warm target slot.
 regex-lite = { version = "=0.1.9" }

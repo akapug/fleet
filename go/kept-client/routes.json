@@ -128,6 +128,15 @@
   },
   "scripts": {},
   "domains": {
+    "web_read": {
+      "prefix": "fleet web read",
+      "writer": "new",
+      "doc": "Read web pages in a browser of its own and answer a question, one JSON object back: this release's plugins/computer-use/computer-task in mode read, where computer.use is ours.",
+      "reads": [
+        "fleet web read"
+      ],
+      "written_by": []
+    },
     "fab-scoreboard": {
       "prefix": "fab score",
       "writer": "new",
@@ -825,6 +834,7 @@
         "fleet store retract",
         "fleet store retire",
         "fleet store revise",
+        "fleet store share",
         "fleet store supersede",
         "fleet store warrant",
         "fleet store xrev-clear"
@@ -1045,12 +1055,13 @@
       ],
       "written_by": [
         "fab node",
+        "fab node add",
         "fab node drain",
         "fab node maintain",
         "fab node remove",
         "fab node return"
       ],
-      "doc": "fabc's node verb asks fabd's node.drain op (rust/crates/fleetd-fab/src/node_drain.rs): drain and maintain hold a node for maintenance under a drain generation that fences every placement and launch, its holder's own pins included; return runs the health probe and one canary, then clears the hold for that generation only. remove asks node.remove: the record of a node the inventory no longer names, with no job and no booking there, goes."
+      "doc": "fabc's node verb asks fabd's node.drain op (rust/crates/fleetd-fab/src/node_drain.rs): drain and maintain hold a node for maintenance under a drain generation that fences every placement and launch, its holder's own pins included; return runs the health probe and one canary, then clears the hold for that generation only. remove asks node.remove: the record of a node the inventory no longer names, with no job and no booking there, goes. add asks node.join (rust/crates/fleetd-fab/src/lent.rs) and carries fabd's scripts over the caller's own ssh: a machine lent for a time; remove on such a one takes everything of fab's off it first."
     },
     "fab-goal": {
       "prefix": "fab goal",
@@ -1777,7 +1788,9 @@
         "fab task list",
         "fab task show",
         "fab task priorities",
-        "fab task history"
+        "fab task history",
+        "fab task health",
+        "fab task burn"
       ],
       "written_by": [
         "fab task add",
@@ -2166,6 +2179,12 @@
       "argv": "vitals.timer_argv",
       "every": "vitals.timer_every",
       "timeout_s": "vitals.timer_timeout_s"
+    },
+    "testsize": {
+      "unit": "fleet-testsize",
+      "argv": "testsize.argv",
+      "at": "testsize.at",
+      "timeout_s": "testsize.timeout_s"
     }
   },
   "old_timers_off": {
@@ -2445,6 +2464,7 @@
     "fab mirror": "new",
     "fab modules": "new",
     "fab node": "new",
+    "fab node add": "new",
     "fab node drain": "new",
     "fab node maintain": "new",
     "fab node remove": "new",
@@ -2486,6 +2506,8 @@
     "fab task mirror": "new",
     "fab task history": "new",
     "fab task show": "new",
+    "fab task health": "new",
+    "fab task burn": "new",
     "fab test": "new",
     "fab test split": "new",
     "fab testset": "new",
@@ -2661,6 +2683,7 @@
     "fleet store retract": "new",
     "fleet store retire": "new",
     "fleet store revise": "new",
+    "fleet store share": "new",
     "fleet store supersede": "new",
     "fleet store warrant": "new",
     "fleet store whispers": "new",
@@ -2675,6 +2698,7 @@
     "fleet upstream-watch": "new",
     "fleet vitals": "new",
     "fleet watch": "new",
+    "fleet web read": "new",
     "fleet w0 validate": "new",
     "fleet w0 dry-round": "new",
     "fleet who": "new",

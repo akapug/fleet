@@ -1,6 +1,6 @@
 use super::*;
 
-const REVOKE_NOTE: &str = "  Ending a grant ends the key: `fleetc identity-revoke --name <seat> --dry-run` (then --confirm), and\n  `fleetd tick seat_keys --enrol-missing --apply` enrols a new key with its declared role.";
+const REVOKE_NOTE: &str = "  `fleet seat set <seat> --drop-right <capability> --why TEXT` takes one right back and leaves the others.\n  Ending every grant ends the key: `fleetc identity-revoke --name <seat> --dry-run` (then --confirm), and\n  `fleetd tick seat_keys --enrol-missing --apply` enrols a new key with its declared role.";
 
 fn role_usage() -> String {
     format!(
@@ -84,25 +84,20 @@ pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], w
             .filter(|gives| !gives.is_empty());
         if let Some(gives) = gives {
             return CliAnswer::refuse(2, format!(
-                "fleet seat role: {what} is a {} role, not an identity role (integrator, seat): `fleet seat set {seat} --role {what}` records it and grants {seat}'s key {}",
-                crate::identity::ROLE_GRANTS, gives.join(", ")));
+                "fleet seat role: {what} is a {} role, not an identity role (integrator, seat): {} records it and grants {seat}'s key {}",
+                crate::identity::ROLE_GRANTS, crate::keycheck::with_rights_command(seat, what), gives.join(", ")));
         }
     }
     let mut request = Map::new();
     request.insert("name".to_owned(), Value::String(seat.to_owned()));
     request.insert("by".to_owned(), Value::String(by.to_owned()));
-    if !context.capabilities.iter().any(|cap| cap == by) {
-        let wanted: Vec<&str> = if role_verb {
-            crate::identity::role_capabilities(what).unwrap_or_default()
-        } else {
-            what.split(',').filter(|cap| !cap.is_empty()).collect()
-        };
-        if let Ok((_, true)) = may_promote(&duty.global_dir, call.caller, &wanted) {
-            let words = start_settings_map(&duty.global_dir).ok().and_then(|map| map.get(crate::identity::ROLE_GRANTS).cloned());
-            if let Ok(grantable) = crate::identity::role_grantable(words.as_ref()) {
-                request.insert("delegate".to_owned(), Value::Array(grantable.into_iter().map(|cap| Value::String(cap.to_owned())).collect()));
-            }
-        }
+    let wanted: Vec<&str> = if role_verb {
+        crate::identity::role_capabilities(what).unwrap_or_default()
+    } else {
+        what.split(',').filter(|cap| !cap.is_empty()).collect()
+    };
+    if let Some(delegate) = delegate_words(duty, call, &context, by, &wanted) {
+        request.insert("delegate".to_owned(), delegate);
     }
     request.insert("key".to_owned(), Value::String(key));
     request.insert("dry_run".to_owned(), Value::Bool(dry_run));
@@ -156,6 +151,44 @@ pub(super) fn seat_promote(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], w
             };
             CliAnswer::out(0, vec![line])
         }
+    }
+}
+
+fn delegate_words(duty: &SeatsDuty, call: &Call<'_>, context: &crate::identity::store::Context, by: &str, wanted: &[&str]) -> Option<Value> {
+    if context.capabilities.iter().any(|cap| cap == by) { return None; }
+    let Ok((_, true)) = may_promote(&duty.global_dir, call.caller, wanted) else { return None };
+    let words = start_settings_map(&duty.global_dir).ok().and_then(|map| map.get(crate::identity::ROLE_GRANTS).cloned());
+    let grantable = crate::identity::role_grantable(words.as_ref()).ok()?;
+    Some(Value::Array(grantable.into_iter().map(|cap| Value::String(cap.to_owned())).collect()))
+}
+
+/// Take the one right `cap` from `seat`'s key (`fleet seat set --drop-right`), by whoever could give it
+/// (store/promote.rs `take`), or with `dry_run` only judge the caller and read the plan. -> the plan or the receipt's
+/// result (`Value::Null` when the key holds no such right), or why not.
+pub(super) fn take_right(duty: &SeatsDuty, call: &Call<'_>, seat: &str, cap: &str, why: &str, dry_run: bool) -> Result<Value, String> {
+    use crate::identity::store::{promote, promote::Promoted, shared, Context};
+    let context = call.caller.and_then(|caller| Context::from_caller(caller).ok()).ok_or("this caller has no proved identity")?;
+    let by = promotion_policy(duty).map_err(|err| match err { crate::Error::Refused(text) => text, other => other.to_string() })?;
+    let id = crate::identity::store::model::fresh_id().map_err(|err| err.to_string())?;
+    let mut request = Map::from_iter([
+        ("name".to_owned(), json!(seat)), ("by".to_owned(), json!(by)), ("capabilities".to_owned(), json!([cap])),
+        ("take".to_owned(), json!(why)), ("dry_run".to_owned(), json!(dry_run)), ("key".to_owned(), json!(format!("take:{id}"))),
+    ]);
+    if let Some(delegate) = delegate_words(duty, call, &context, by, &[cap]) {
+        request.insert("delegate".to_owned(), delegate);
+    }
+    let store = shared::at(&duty.state_root).map_err(|_| "the identity store would not open".to_owned())?;
+    let limits = *store.limits();
+    let answer = if dry_run {
+        store.read(|opened| promote::promote(opened, &context, &request, &limits))
+    } else {
+        store.write(|opened| promote::promote(opened, &context, &request, &limits))
+    };
+    match answer {
+        Ok(Promoted::Preview(plan)) => Ok(plan),
+        Ok(Promoted::Committed(receipt)) => Ok(receipt.result),
+        Ok(Promoted::Unchanged(_)) => Ok(Value::Null),
+        Err(err) => Err(err.detail.unwrap_or_else(|| err.code.to_owned())),
     }
 }
 
@@ -560,6 +593,11 @@ impl SeatsDuty {
             None => Refusal::new(err.code),
         };
         let context = crate::identity::store::Context::from_caller(caller).map_err(refused)?;
+        // The owner's own key stands in the front's file and is never enrolled here, so a name of his is refused for either kind.
+        let named = if matches!(call.op, "identity.add" | scope::ISSUE) { &["name", "revoker_name"][..] } else { &[] };
+        if let Some(why) = named.iter().filter_map(|key| call.request.get(*key).and_then(Value::as_str)).find_map(|name| crate::record::owner_name_refusal(&self.global_dir, name)) {
+            return Err(Refusal::with(crate::identity::store::code::INVALID_NAME, why));
+        }
         let store = shared::at(&self.state_root).map_err(refused)?;
         let limits = *store.limits();
         let name = call.request.get("name").and_then(Value::as_str).unwrap_or("").to_owned();

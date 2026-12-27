@@ -3,8 +3,10 @@
 //!
 //! What counts is what the seat said there within [`ONE_TEXT_S`], this row included, as ONE text.
 //!
-//! Asked only of the seats [`SETTING`] names, and asked once: the next send to that place goes whatever it says, so no seat
-//! loops on it. What was said is kept whole in a file before the refusal; where that file cannot be written the row goes.
+//! Only seats named by [`SETTING`] are asked. An unchanged retry answers an open ask immediately; different words
+//! answer it after [`SAME_BREATH_S`], except a rewritten answer still over `<characters>` is asked a second time
+//! (at most [`MAX_LONG_ASKS`] asks). What was said is kept whole in a file before the refusal; where that file cannot
+//! be written the row goes.
 
 use crate::postop::Poster;
 use crate::store::{is_service_name, seat_key};
@@ -17,7 +19,7 @@ use std::time::{Duration, SystemTime};
 
 /// `<seat, family, tier or *>=<characters>/<seconds>` words; 0 turns that half off.
 const SETTING: &str = "chat.row_ask";
-/// Bare on a post: the word the refusal names. The next send goes with or without it.
+/// Bare on a post: the word the refusal names. An unchanged retry answers the ask with or without it.
 pub(crate) const FLAG: &str = "--again";
 /// Two rows are near-equal when this share of the words of both is in each.
 const ALIKE: f64 = 0.8;
@@ -30,6 +32,8 @@ const ONE_TEXT_S: f64 = 60.0;
 const SAME_BREATH_S: u64 = 3;
 /// The newest kept texts of one seat.
 const KEPT_MAX: usize = 32;
+/// How many times an overlong text (including a rewritten answer still over the limit) is asked before it goes.
+const MAX_LONG_ASKS: u8 = 2;
 /// How far back from a room file's end the seat's earlier rows are read.
 const TAIL_BYTES: u64 = 512 * 1024;
 
@@ -46,6 +50,16 @@ fn alike(a: &HashSet<String>, b: &HashSet<String>) -> bool {
     let both = a.intersection(b).count();
     let all = a.len() + b.len() - both;
     all > 0 && both as f64 >= ALIKE * all as f64
+}
+
+/// Reads `(digest, asks)` from an open mark file; a legacy single-line mark counts as 1 ask.
+fn read_mark(mark: &Path) -> Option<(String, u8)> {
+    // fail-open-allow: an unreadable mark names no words or ask count, so only its age says whether this row answers it.
+    let raw = fs::read_to_string(mark).ok()?;
+    let mut lines = raw.lines();
+    let hash = lines.next()?.trim().to_string();
+    let asks = lines.next().and_then(|s| s.trim().parse::<u8>().ok()).unwrap_or(1).max(1);
+    Some((hash, asks))
 }
 
 /// The mark of one text, whitespace aside.
@@ -97,11 +111,12 @@ pub(crate) fn ask(p: &Poster<'_>, row: &Map<String, Value>, target: &str) -> Opt
     // The send that answers an ask goes, uses the ask up, and starts the seat's next text: what follows it is not added to it.
     let went = mark.with_extension("went");
     let age = fs::metadata(&mark).and_then(|m| m.modified()).ok().and_then(|at| SystemTime::now().duration_since(at).ok()).filter(|age| *age < open);
-    // fail-open-allow: a mark that does not read names no words, so only its age says whether this row answers it.
-    let answers = age.is_some_and(|age| age >= Duration::from_secs(SAME_BREATH_S) || fs::read_to_string(&mark).is_ok_and(|of| of == digest(text)));
-    if answers && fs::remove_file(&mark).is_ok() {
+    let text_digest = digest(text);
+    // fail-open-allow: a mark that does not read names no words or ask count, so only its age says whether this row answers it.
+    let marked = age.map(|age| (age, read_mark(&mark)));
+    if marked.as_ref().is_some_and(|(_, info)| info.as_ref().is_some_and(|(of, _)| of == &text_digest)) && fs::remove_file(&mark).is_ok() {
         // fail-open-allow: without this note the next row is counted with this one and may be asked once more.
-        let _ = write(&went, digest(text).as_bytes());
+        let _ = write(&went, text_digest.as_bytes());
         return None;
     }
     let parent = |r: &Value| r.as_str().filter(|s| !s.is_empty()).map(str::to_string);
@@ -129,24 +144,55 @@ pub(crate) fn ask(p: &Poster<'_>, row: &Map<String, Value>, target: &str) -> Opt
         })
         .flatten();
     let long = pieces.iter().map(|(_, before, _)| before.chars().count()).sum::<usize>() + text.chars().count();
+    let still_long = chars > 0 && long > chars;
+    let mut second_long_ask = false;
+    let mut next_asks: u8 = 1;
+    if let Some((age, info)) = marked {
+        if age >= Duration::from_secs(SAME_BREATH_S) {
+            let prior_asks = info.map_or(MAX_LONG_ASKS, |(_, n)| n);
+            if !still_long || prior_asks >= MAX_LONG_ASKS {
+                if fs::remove_file(&mark).is_ok() {
+                    // fail-open-allow: without this note the next row is counted with this one and may be asked once more.
+                    let _ = write(&went, text_digest.as_bytes());
+                    return None;
+                }
+            } else {
+                second_long_ask = true;
+                next_asks = prior_asks.saturating_add(1);
+            }
+        } else {
+            // Same-breath piece of a script (< SAME_BREATH_S): does not answer the ask and does not spend Ask #2.
+            next_asks = info.map_or(1, |(_, n)| n);
+        }
+    }
     let this = match pieces {
         [] => String::new(),
-        [(id, ..)] => format!("this and your row {id} are one text of "),
-        [..] => format!("this and your rows {} are one text of ", pieces.iter().rev().map(|(id, ..)| *id).collect::<Vec<_>>().join(", ")),
+        [(id, ..)] => format!("This and your row {id} are one text of "),
+        [..] => format!("This and your rows {} are one text of ", pieces.iter().rev().map(|(id, ..)| *id).collect::<Vec<_>>().join(", ")),
     };
-    let why = match near {
-        Some((id, at)) => format!(
-            "your row {id} {}s ago in {place} says nearly the same: say only what is new, or repeat with {FLAG}.",
-            (now - at).max(0.0) as i64
-        ),
-        None if chars > 0 && long > chars => format!(
-            "shorten it, do not split it: {this}{long} characters, and {SETTING} holds this seat to {chars} a minute. Say what changed, the proof, what it needs, under {chars} characters; long evidence goes into a file or the task row. The next send to {place} goes, short or not."
-        ),
-        None => return None,
+    let why = if second_long_ask {
+        let over = long - chars;
+        let combined = if this.is_empty() { String::new() } else { format!("{this}{long} characters. ") };
+        format!(
+            "STILL TOO LONG: {long} chars, max {chars}, cut {over} more. Send 3 lines: what; sha; ask of whom. {combined}Do not split it ({SETTING}); detail goes on the task row. To send to {place}, retry unchanged or wait {SAME_BREATH_S} seconds before sending different words."
+        )
+    } else {
+        match near {
+            Some((id, at)) => format!(
+                "fleet chat: not sent: your row {id} {}s ago in {place} says nearly the same: say only what is new, or repeat with {FLAG}.",
+                (now - at).max(0.0) as i64
+            ),
+            // What to do stands first, with nothing before it: the seat's post script keeps 60 characters of the last line, 12
+            // of them "NOT STORED: ".
+            None if still_long => format!(
+                "TOO LONG, send 3 lines: what; sha; ask of whom. {this}{long} characters, max {chars} a minute ({SETTING}). Do not split it; detail goes on the task row. To send to {place}, retry unchanged or wait {SAME_BREATH_S} seconds before sending different words."
+            ),
+            None => return None,
+        }
     };
     // fail-open-allow: with nothing kept or no mark left a refusal would lose the words or repeat for ever, so the row goes.
-    let kept = keep(&folder, &mark, text).ok()?;
-    Some(format!("fleet chat: not sent: {why}\n  Your words are kept whole in {kept}"))
+    let kept = keep(&folder, &mark, text, next_asks).ok()?;
+    Some(format!("{why}\n  Your words are kept whole in {kept}"))
 }
 
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -154,11 +200,11 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Writes `text` and then the mark, drops the oldest kept texts, and answers the text's path.
-fn keep(folder: &Path, mark: &Path, text: &str) -> Result<String, String> {
+fn keep(folder: &Path, mark: &Path, text: &str, asks: u8) -> Result<String, String> {
     fleetd_infra::fs::create_private_dirs(folder).map_err(|e| e.to_string())?;
     let file = folder.join(format!("{}.txt", crate::store::commit_stamp()));
     write(&file, text.as_bytes())?;
-    write(mark, digest(text).as_bytes())?;
+    write(mark, format!("{}\n{asks}", digest(text)).as_bytes())?;
     let mut kept: Vec<_> = fs::read_dir(folder)
         .map_err(|e| e.to_string())?
         .flatten()

@@ -169,7 +169,8 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
     }
     if flags.contains_key("--model") { return Ok(()); }
     if claude {
-        let word = settings.get("seat.start_model").and_then(Value::as_str).unwrap_or("Claude Code's own");
+        let shipped = fleetd_infra::settings_read::ShippedView::fleet(settings).text("seat.start_model");
+        let word = shipped.as_str();
         // A bare tier word (`opus`) names the exact id `seat.model_tier_models` gives it, as the start resolves it.
         let tier_models: Vec<String> = settings.get(super::model::TIER_MODELS_KEY).and_then(Value::as_array).into_iter().flatten()
             .filter_map(Value::as_str).map(str::to_owned).collect();

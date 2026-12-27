@@ -22,10 +22,10 @@ Read this when a step of the loop is unclear, or you want the incident behind it
    the *actual reported behavior* goes broken→working on the real, non-empty input. Quote the evidence.
    "compiles / green / launched / sent / it should now" is NOT verified. If your test passed suspiciously
    fast, suspect the TEST (a unit "PASS" that was really a 0-matched filter).
-5. **Make it unable to recur, with what exists first.** Find the test, census or check that should have caught
-   this and make it catch it. Add a new one only when nothing existing can be made to, and say why in one line.
-   Every guard is read and paid for on every later change, so one that duplicates another is a cost with no
-   benefit.
+5. **Prove the cure; keep a test only for what would hurt.** Show red before green by Fab job number
+   (`fab test --patch FILE` runs a test that stays out of the tree). Commit a test (extending an existing
+   one first) only for money, logins, secrets, lost data, refusals, reverts, releases, or a fault that
+   reached people — every committed test is read and paid for on every later change.
    If you shipped a new canonical mechanism, RETIRE the old one in the SAME change (#18 supersede-cleanly)
    — no confusable dual-path left for someone to reach. A LIVE failure (dead seat, stalled daemon) gets a
    self-healing loop instead of a test: a scheduled probe applies the remedy you just ran by hand,

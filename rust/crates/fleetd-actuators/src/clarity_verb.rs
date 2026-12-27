@@ -51,23 +51,31 @@ impl ClarityKnobs {
             out.advise_max = v.clamp(1, 50) as usize;
         }
         if let Some(val) = doc.get("clarity.advise_off") {
-            match val {
-                Value::Array(items) => {
-                    out.advise_off = items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .filter(|s| !s.is_empty())
-                        .collect();
+            if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&out.advise_off, val) {
+                out.advise_off = merged
+                    .into_iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            } else {
+                match val {
+                    Value::Array(items) => {
+                        out.advise_off = items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                    }
+                    Value::String(s) => {
+                        out.advise_off = s
+                            .split(',')
+                            .map(|p| p.trim().to_ascii_lowercase())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                    }
+                    _ => {}
                 }
-                Value::String(s) => {
-                    out.advise_off = s
-                        .split(',')
-                        .map(|p| p.trim().to_ascii_lowercase())
-                        .filter(|p| !p.is_empty())
-                        .collect();
-                }
-                _ => {}
             }
         }
         out

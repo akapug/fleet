@@ -11,12 +11,14 @@
 //! only when the key set changes (each new one, and "cleared: <key>" for each gone): cpu (the node's
 //! /proc/pressure/cpu some avg60 past node_cpu_pressure_pct) and io (its /proc/pressure/io full avg60 past
 //! node_io_pressure_pct), each with load5 over threads as context; load (load5 over threads past node_load_pct)
-//! only on a node whose kernel gives no cpu pressure, and the line says so; overrun (a running job past wall_factor
-//! times its kind's median wall over the newest wall_history finished attempts, with at least wall_min_n of them,
-//! once it has run wall_min_s), duplicate (two or more queued or running jobs with the same repo, ref, argv and
-//! env; each job named with the seat and lane its spec serves, "seat unknown" when it names none, its node and its
-//! age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's fab bookings hold;
-//! runaway_ignore is a regex of cgroups never judged).
+//! only on a node whose kernel gives no cpu pressure, and the line says so; idle; overrun (a running job past
+//! wall_factor times its kind's median wall over the newest wall_history finished attempts, with at least
+//! wall_min_n of them, once it has run wall_min_s), duplicate (two or more queued or running jobs with the same
+//! repo, ref, argv and env; each job named with the seat and lane its spec serves, "seat unknown" when it names
+//! none, its node and its age) and runaway (one cgroup outside fab_cgroup using runaway_cores more than the node's
+//! fab bookings hold; runaway_ignore is a regex of cgroups never judged). A container labelled with a running job
+//! is that job's work, and a runaway only when the job's containers together use runaway_cores or more over the
+//! most cores the job may be granted.
 //!
 //! DAY: once a day the last whole day's jobs beside the day before's, by the five numbers the recorded hour is
 //! judged by (fleetd-fab tests/placement_day.rs): a line in every report, and a watched flag when one is a quarter
@@ -54,7 +56,7 @@ pub const USAGE: &str = "usage: fleetd fab-share-check [--json] [--state PATH] [
   exit 0, or 2 when a post or the state write failed";
 
 /// Every setting the check reads, with the name the Python's state file gave it (its SETTINGS dict).
-const KEYS: [(&str, &str); 36] = [
+const KEYS: [(&str, &str); 37] = [
     ("fab_share.boot_pct", "BOOT_PCT"),
     ("fab_share.storage_pct", "STORAGE_PCT"),
     ("fab_share.share_pct", "SHARE_PCT"),
@@ -75,6 +77,7 @@ const KEYS: [(&str, &str); 36] = [
     ("fab_share.node_load_pct", "NODE_LOAD_PCT"),
     ("fab_share.node_cpu_pressure_pct", "NODE_CPU_PRESSURE_PCT"),
     ("fab_share.node_io_pressure_pct", "NODE_IO_PRESSURE_PCT"),
+    ("fab_share.node_idle_pct", "NODE_IDLE_PCT"),
     ("fab_share.wall_factor", "WALL_FACTOR"),
     ("fab_share.wall_min_s", "WALL_MIN_S"),
     ("fab_share.wall_min_n", "WALL_MIN_N"),
@@ -100,7 +103,7 @@ const SETTINGS_READ_MAX: u64 = 4 * 1024 * 1024;
 const STATE_READ_MAX: u64 = 64 * 1024 * 1024;
 
 /// The watched flags' kinds, and the flags --post sends every run they stand.
-const WATCHED: [&str; 7] = ["cpu ", "io ", "load ", "overrun ", "duplicate ", "runaway ", "day "];
+const WATCHED: [&str; 8] = ["cpu ", "idle ", "io ", "load ", "overrun ", "duplicate ", "runaway ", "day "];
 const QUEUE_FLAG: [&str; 2] = ["queue: ", "fab nodes: UNKNOWN"];
 
 /// The post's heading: a reader that greps "FAB SHARE CHECK" keeps reading it.
@@ -232,6 +235,12 @@ fn argv_text(v: &Value) -> String {
 /// <avail_gb>, then RUN, LOAD, PSI and PROC below.
 const NODE_SH: &str = r#"
 df -P -BG -x tmpfs -x devtmpfs -x squashfs -x overlay -x efivarfs 2>/dev/null | awk 'NR>1 && $6 !~ /^\/(boot|snap)/ && $1 !~ /^(gdrive|orca)/ {gsub("%","",$5); gsub("G","",$4); print "DF", $6, $5, $4}'
+# The CPUs idle over this whole probe, host CPU waiting over that same window, and what shuts them to a cgroup that waits
+# for one half of that time or more: its own cpu.max where it throttled meanwhile, its cpuset where that is not the whole
+# node. Lines: PSI_NOW cpu <pct>, IDLE <cpus>, SHUT cap <cpus> <cgroup>, SHUT cpuset <list> <cgroup>; a kernel without PSI names none.
+waits() { find /sys/fs/cgroup -mindepth 1 -maxdepth 7 \( -name cpu.pressure -o -name cpu.stat \) -exec grep -HE '^(some|nr_throttled) ' {} + 2>/dev/null; }
+psi_tot() { awk '$1 == "some" { for (i = 2; i <= NF; i++) if (sub(/^total=/, "", $i)) print $i }' /proc/pressure/cpu 2>/dev/null; }
+st0=$(head -n1 /proc/stat) pt0=$(psi_tot) wa0=$(waits) wt0=$(date +%s%N)
 # Running fab 0.1 jobs: log silence and CPU over a ~2 s sample of the job's cgroup (all jobs sampled together,
 # divided by the measured elapsed time).
 # Lines: RUN <unit> <log_silent_s> <cpu_ms_per_s>. A phase file whose cgroup is gone is no running job.
@@ -263,9 +272,10 @@ echo "LOAD $(cut -d' ' -f1,2 /proc/loadavg) $(nproc --all)"
 for r in cpu:some io:full; do
   awk -v r="${r%:*}" -v k="${r#*:}" '$1 == k { for (i = 2; i <= NF; i++) if (sub(/^avg60=/, "", $i)) print "PSI", r, $i }' "/proc/pressure/${r%:*}" 2>/dev/null
 done
-# CPU per cgroup over a 2 s sample of every process (utime+stime of /proc/<pid>/stat, before and after); fab's own jobs
-# sit under fab.slice (job services and docker scopes) and the check side tells them apart. Lines, for a cgroup at 1 core
-# or more: PROC <cores> <cgroup> <pid of its busiest process> <that process's comm>
+# CPU per cgroup over a 2 s sample of every process (utime+stime of /proc/<pid>/stat, before and after); fab's own job
+# services sit under fab.slice, a job's docker containers do not: their fab.job label says whose they are. Lines, for a
+# cgroup at 1 core or more: PROC <cores> <cgroup> <pid of its busiest process> <that process's comm>; then, for each such
+# container, BOX <id> <its fab.job label, or -> (no line: the label could not be read). One docker call a node.
 snap() { cat /proc/[0-9]*/stat 2>/dev/null | awk '{
   o = index($0, "("); c = 0; s = $0
   while ((k = index(s, ")")) > 0) { c += k; s = substr(s, k + 1) }
@@ -277,7 +287,7 @@ snap() { cat /proc/[0-9]*/stat 2>/dev/null | awk '{
 hz=$(getconf CLK_TCK 2>/dev/null); [ -n "$hz" ] || hz=100
 pa=$(snap); p0=$(date +%s%N); [ "$W" = 0 ] || sleep "$W"; pb=$(snap); p1=$(date +%s%N)
 pel=$(( (p1 - p0) / 1000 )); [ "$pel" -gt 0 ] || pel=1
-{ printf '%s\n' "$pa" | sed 's/^/A /'; printf '%s\n' "$pb" | sed 's/^/B /'; } |
+procs=$({ printf '%s\n' "$pa" | sed 's/^/A /'; printf '%s\n' "$pb" | sed 's/^/B /'; } |
 awk -v hz="$hz" -v el="$pel" '
   $1 == "A" { a[$2] = $3; next }
   $1 == "B" && ($2 in a) && $3 + 0 > a[$2] + 0 { printf "%s %.6f %s\n", $2, ($3 - a[$2]) / hz / (el / 1000000), $4 }' |
@@ -290,7 +300,30 @@ done |
 awk '{ by[$2] += $1; if ($1 + 0 > top[$2] + 0) { top[$2] = $1; pid[$2] = $3; comm[$2] = $4 } }
   END { for (g in by) print by[g], g, pid[g], comm[g] }' |
 sort -k1,1nr | head -20 |
-awk '$1 >= 1 { printf "PROC %.2f %s %s %s\n", $1, $2, $3, $4 }'
+awk '$1 >= 1 { printf "PROC %.2f %s %s %s\n", $1, $2, $3, $4 }')
+[ -z "$procs" ] || printf '%s\n' "$procs"
+ids=$(printf '%s\n' "$procs" | sed -n 's|^PROC [^ ]* [^ ]*/docker-\([0-9a-f]\{64\}\)\.scope .*|\1|p')
+[ -z "$ids" ] || timeout 10 docker ps --no-trunc --format '{{.ID}} {{.Label "fab.job"}}' </dev/null 2>/dev/null |
+  awk -v ids="$ids" 'BEGIN { n = split(ids, a, "\n"); for (i = 1; i <= n; i++) want[a[i]] } $1 in want { print "BOX", $1, ($2 == "" ? "-" : $2) }'
+pt1=$(psi_tot) wa1=$(waits) wel=$(( ($(date +%s%N) - wt0) / 1000 )); [ "$wel" -gt 0 ] || wel=1
+case "$pt0:$pt1" in :*|*:|*[!0-9:]*) ;; *) [ "$pt1" -ge "$pt0" ] && awk -v a="$pt0" -v b="$pt1" -v el="$wel" 'BEGIN { p = (b - a) * 100 / el; if (p > 100) p = 100; printf "PSI_NOW cpu %.2f\n", p }' ;; esac
+printf '%s\n%s\n' "$st0" "$(head -n1 /proc/stat)" | awk -v n="$(nproc --all)" '
+  { t = 0; for (i = 2; i <= 9; i++) t += $i; id = $5 + $6; if (NR == 1) { t0 = t; i0 = id } }
+  END { if (t > t0) printf "IDLE %.1f\n", n * (id - i0) / (t - t0) }'
+all=$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null)
+{ printf '%s\n' "$wa0" | sed 's/^/A /'; printf '%s\n' "$wa1" | sed 's/^/B /'; } | awk -v el="$wel" '
+  { i = match($0, /\/cpu\.(pressure|stat):/); if (!i) next
+    g = substr($0, 3, i - 3); k = ($0 ~ /:nr_throttled /) ? "t" : "p"; v = $NF; sub(/^total=/, "", v)
+    if ($1 == "A") { a[k, g] = v; next }
+    if (!((k, g) in a)) next
+    if (k == "t") thr[g] = v - a[k, g]; else if ((v - a[k, g]) / el >= 0.5) wait[g] = (v - a[k, g]) / el }
+  END { for (g in wait) printf "%.2f %d %s\n", wait[g], thr[g], g }' | sort -rn |
+while read -r _ thr g; do
+  q=max; per=; { read -r q per < "$g/cpu.max"; } 2>/dev/null
+  [ "$thr" = 0 ] || [ "$q" = max ] || [ -z "$per" ] || [ "$per" = 0 ] || echo "SHUT cap $(awk -v q="$q" -v p="$per" 'BEGIN { printf "%g", q / p }') ${g#/sys/fs/cgroup}"
+  cpus=$(cat "$g/cpuset.cpus.effective" 2>/dev/null)
+  [ -z "$cpus" ] || [ "$cpus" = "$all" ] || echo "SHUT cpuset $cpus ${g#/sys/fs/cgroup}"
+done
 "#;
 
 /// The store scan, its own ssh beside the short probe: where each fab store lives and how big it is. Args: <du_s>
@@ -356,11 +389,20 @@ struct Load {
     threads: i64,
 }
 
-/// /proc/pressure's avg60 percentages: cpu's "some" line, io's "full" line (None: the kernel gave none).
+/// /proc/pressure's avg60 percentages: cpu's "some" line, same-window `cpu_now` delta over `[wt0, wa1]`, and io's "full" line (None: the kernel gave none).
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Psi {
     cpu_some: Option<f64>,
+    cpu_now: Option<f64>,
     io_full: Option<f64>,
+}
+
+/// A limit that keeps a waiting cgroup off CPUs: `cap` (its cpu.max, in CPUs) or `cpuset` (the list it may run on).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Shut {
+    kind: String,
+    limit: String,
+    cgroup: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -381,7 +423,11 @@ struct Node {
     run: Vec<RunJob>,
     load: Option<Load>,
     psi: Psi,
+    idle: Option<f64>,
+    shut: Vec<Shut>,
     procs: Vec<Proc>,
+    /// Each busy container's (id, fab.job label or "-"); a busy container with no row here had no readable label.
+    boxes: Vec<(String, String)>,
 }
 
 impl Node {
@@ -399,11 +445,22 @@ impl Node {
             m.insert("load".into(), json!({"load1": l.load1, "load5": l.load5, "threads": l.threads}));
         }
         if self.psi != Psi::default() {
-            m.insert("psi".into(), json!({"cpu_some_avg60": self.psi.cpu_some, "io_full_avg60": self.psi.io_full}));
+            let mut p = json!({"cpu_some_avg60": self.psi.cpu_some, "io_full_avg60": self.psi.io_full});
+            if let Some(now) = self.psi.cpu_now { p["cpu_some_now"] = json!(now); }
+            m.insert("psi".into(), p);
+        }
+        if let Some(idle) = self.idle {
+            m.insert("idle_cpus".into(), json!(idle));
+        }
+        if !self.shut.is_empty() {
+            m.insert("shut".into(), Value::Array(self.shut.iter().map(|s| json!({"kind": s.kind, "limit": s.limit, "cgroup": s.cgroup})).collect()));
         }
         if !self.procs.is_empty() {
             let procs = self.procs.iter().map(|p| json!({"cores": p.cores, "cgroup": p.cgroup, "pid": p.pid, "comm": p.comm}));
             m.insert("procs".into(), Value::Array(procs.collect()));
+        }
+        if !self.boxes.is_empty() {
+            m.insert("boxes".into(), Value::Object(self.boxes.iter().map(|(id, job)| (id.clone(), json!(job))).collect()));
         }
         Value::Object(m)
     }
@@ -442,11 +499,17 @@ fn parse_node(out: &str, rc: i64, dout: &str, drc: i64) -> Node {
                     _ => {}
                 }
             }
+            (Some("PSI_NOW"), 3) if w[1] == "cpu" => {
+                row.psi.cpu_now = w[2].parse::<f64>().ok().filter(|p| (0.0..=100.0).contains(p));
+            }
+            (Some("IDLE"), 2) => row.idle = w[1].parse::<f64>().ok().filter(|i| i.is_finite() && *i >= 0.0),
+            (Some("SHUT"), 4) => row.shut.push(Shut { kind: w[1].to_owned(), limit: w[2].to_owned(), cgroup: w[3].to_owned() }),
             (Some("PROC"), 5) if digits(w[3]) => {
                 if let (Ok(cores), Ok(pid)) = (w[1].parse(), w[3].parse()) {
                     row.procs.push(Proc { cores, cgroup: w[2].to_owned(), pid, comm: w[4].to_owned() });
                 }
             }
+            (Some("BOX"), 3) => row.boxes.push((w[1].to_owned(), w[2].to_owned())),
             (Some("HOT"), 6 | 7) => row.hot.push(Hot {
                 gen: w[1].to_owned(),
                 path: w[2].to_owned(),
@@ -671,6 +734,10 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
     for r in rows(db, "SELECT job_id, wall_ms FROM jobs WHERE state IN ('DISPATCHED','RUNNING') AND wall_ms > 0", &[]).unwrap_or_default() {
         out.push(json!({"wall": r[0], "ms": r[1]}));
     }
+    // The most cores each running job may be granted: what its containers, which run beside its cgroup, are judged by.
+    for r in rows(db, "SELECT job_id, cpu_millicores FROM jobs WHERE state IN ('DISPATCHED','RUNNING')", &[])? {
+        out.push(json!({"granted": r[0], "cores": num(Some(&r[1])).unwrap_or(0.0) / 1000.0}));
+    }
     let newest = rows(db, "SELECT max(finished_at) FROM job_results", &[])?.first().and_then(|r| num(r.first())).unwrap_or(0.0);
     let since = (now - 3600.0).trunc() as i64 * if newest > STAMP_MS_ABOVE { 1000 } else { 1 };
     for r in rows(db, "SELECT project_id, count(*) FROM job_results WHERE finished_at > ? GROUP BY 1", &[&since])? {
@@ -690,12 +757,19 @@ fn db_rows(db: &Connection, now: f64, hist: i64, out: &mut Vec<Value>) -> Option
     // hold: node holds still in force; a fab book booking's cores, else (fab maint, a whole-box booking) the whole node.
     // A node's further bookings have their own table (an older fabd's database has none); a cards-only or yielded one holds 0.
     let at = now.trunc() as i64;
-    let mut held = rows(db, "SELECT node_id, reason, book FROM node_holds WHERE until > ?", &[&at]).unwrap_or_default();
-    held.extend(rows(db, "SELECT node_id, reason, book FROM node_more_bookings WHERE until > ? AND displaced = 0 ORDER BY node_id, seq", &[&at]).unwrap_or_default());
+    let ended = at - BOOKING_GRACE_S;
+    let mut held = rows(db, "SELECT node_id, reason, book, until FROM node_holds WHERE until > ?", &[&ended]).unwrap_or_default();
+    held.extend(rows(db, "SELECT node_id, reason, book, until FROM node_more_bookings WHERE until > ? AND displaced = 0 ORDER BY node_id, seq", &[&ended]).unwrap_or_default());
     for r in held {
         let b = parse_json(&r[2]).filter(Value::is_object).unwrap_or_else(|| json!({}));
         let cores = if truthy(b.get("cards_only")) || truthy(b.get("yielded")) { json!(0) }
             else { b.get("cores").filter(|c| c.is_number() && !truthy(b.get("whole"))).cloned().unwrap_or(Value::Null) };
+        // A whole booking keeps every other job off its node (fabd's `node_booked`), and is told by holder and end.
+        if truthy(Some(&b)) && cores.is_null() {
+            let by = b.pointer("/booked_from/seat").or_else(|| b.get("holder"));
+            out.push(json!({"booked": r[0], "by": by, "until": r[3]}));
+        }
+        if r[3].as_f64().is_some_and(|u| u <= now) { continue; }
         out.push(json!({"hold": r[0], "cores": cores, "id": b.get("id"), "holder": b.get("holder"), "why": head(r[1].as_str().unwrap_or(""), 80)}));
     }
     Some(())
@@ -733,6 +807,8 @@ fn server_rows(state: &Path, now: f64, hist: i64, loadavg: Option<Vec<f64>>) -> 
 /// longest wait of a p0, the core-minutes a job held and did not use, and how many of 1,000 jobs ended without a start.
 const DAY: [(&str, &str, f64); 5] = [("landing_middle_s", "landing's jobs waited in the middle, s", 10.0), ("landing_tenth_s", "in their slowest tenth, s", 15.0),
     ("p0_longest_s", "longest wait of a p0, s", 300.0), ("unused_core_min", "core-min a job held and did not use", 1.0), ("never_started", "of 1,000 jobs never started", 5.0)];
+/// How long after a whole booking's end a job it kept off still waits without ringing: the placer's next rounds take it.
+const BOOKING_GRACE_S: i64 = 300;
 /// The share by which a number may be worse than the day before, beside its own step in `DAY`.
 const DAY_WORSE: f64 = 0.25;
 /// A day begins at 08:00 UTC, in the estate's quiet hours.
@@ -794,7 +870,8 @@ fn worker_names(db: &Connection, limit: usize) -> Option<BTreeSet<String>> {
         let executor: String = row.get(0).ok()?;
         let name: String = row.get(1).ok()?;
         if executor.is_empty() || name.trim().is_empty() { return None; }
-        if executor != "local" || name != "local" { names.insert(name); }
+        // A machine lent for a time is on no tailnet, or fabd would have asked for its device first (its executor is `lent`).
+        if (executor != "local" || name != "local") && executor != "lent" { names.insert(name); }
     }
     (count != 0).then_some(names)
 }
@@ -807,6 +884,9 @@ fn owner_device_worker_register_includes_offline_and_rejects_partial_reads() {
         INSERT INTO nodes VALUES ('local','local',1), ('remote','alias',0), ('local','other',1);").unwrap();
     assert_eq!(worker_names(&db, 3), Some(BTreeSet::from(["alias".into(), "other".into()])));
     assert!(worker_names(&db, 2).is_none());
+    db.execute_batch("INSERT INTO nodes VALUES ('lent','rented',1)").unwrap();
+    assert_eq!(worker_names(&db, 4), Some(BTreeSet::from(["alias".into(), "other".into()])));
+    db.execute_batch("DELETE FROM nodes WHERE executor_id='lent'").unwrap();
     // fabd's node.remove deletes the row: its box asks no worker entry from the next read on.
     db.execute_batch("DELETE FROM nodes WHERE node_id='alias'").unwrap();
     assert_eq!(worker_names(&db, 3), Some(BTreeSet::from(["other".into()])));
@@ -963,11 +1043,30 @@ fn walls_of(server: &[Value]) -> BTreeMap<String, f64> {
 type Waiting = BTreeMap<String, Option<BTreeSet<String>>>;
 
 fn queue_flags(server: &[Value], c: &Conf, flags: &mut Vec<String>) -> Waiting {
+    // The rule `node_booked` in the placer's last reason: a whole booking keeps the job off node `pin`, bare for a pinned
+    // job or named with the node.
+    let waits_booked = |pin: &str, why: Option<&str>| why.unwrap_or("").split("; ").any(|clause| {
+        let clause = clause.split(" (judged ").next().unwrap_or("").trim();
+        let clause = clause.strip_prefix("placement: ").unwrap_or(clause);
+        clause == "node_booked" || clause.strip_prefix(pin).is_some_and(|rest| rest == ": node_booked")
+    });
     let mut waiting = Waiting::new();
     let (queue_wait, share_wait) = (c.i("fab_share.queue_wait_s"), c.i("fab_share.share_wait_s"));
     for r in rows_with(server, "queued") {
         let project = opt(r.get("queued"));
         let w = r.get("wait_s").and_then(Value::as_i64);
+        // Such a job waits as asked: printed with who and until when, under a word --post does not send, until that
+        // booking has been over for BOOKING_GRACE_S (then its row is not read and the job rings).
+        let pinned = r.get("pin").and_then(Value::as_str).filter(|p| !p.is_empty());
+        let booked = pinned.filter(|p| waits_booked(p, r.get("why").and_then(Value::as_str)));
+        let booking = booked.and_then(|p| rows_with(server, "booked").filter(|b| b["booked"] == *p).max_by_key(|b| b["until"].as_i64()));
+        if let (Some(pin), Some(b)) = (booked, booking) {
+            if w.is_some_and(|w| w >= share_wait) {
+                let until = b["until"].as_i64().map_or_else(|| "?".to_owned(), fleetd_infra::time::epoch_ts);
+                flags.push(format!("booked: {project} job {} waits for {pin}, booked by {} until {until}", opt(r.get("job")), opt(b.get("by"))));
+            }
+            continue;
+        }
         if let Some(w) = w.filter(|w| *w >= queue_wait) {
             flags.push(format!("queue: {project} job {} has waited {}m (bar {}m)", opt(r.get("job")), w.div_euclid(60), queue_wait.div_euclid(60)));
         }
@@ -983,7 +1082,8 @@ fn queue_flags(server: &[Value], c: &Conf, flags: &mut Vec<String>) -> Waiting {
             pins.insert(pin.to_owned());
         }
         // A pinned waiter waits on its one node, whoever holds the cores elsewhere.
-        let reason = pin_reason(pin, r.get("why").and_then(Value::as_str), c.i("fab_share.pin_reason_chars").max(0) as usize);
+        let reason = if booked.is_some() { "node_booked, and no booking of it reads".to_owned() }
+            else { pin_reason(pin, r.get("why").and_then(Value::as_str), c.i("fab_share.pin_reason_chars").max(0) as usize) };
         flags.push(format!("queue: {project} job {} waits {}m+ pinned to {pin}: {reason}", opt(r.get("job")), share_wait.div_euclid(60)));
     }
     waiting
@@ -1030,14 +1130,47 @@ fn flags_of(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64) -> V
     flags
 }
 
+/// What shuts a node's CPUs to its waiting cgroups: each limit once, with the first cgroup under it and how many more.
+fn shut_by(shut: &[Shut]) -> String {
+    let mut by: Vec<(&Shut, usize)> = Vec::new();
+    for s in shut {
+        match by.iter_mut().find(|(x, _)| x.kind == s.kind && x.limit == s.limit) {
+            Some((_, n)) => *n += 1,
+            None => by.push((s, 1)),
+        }
+    }
+    let said: Vec<String> = by.iter().take(4).map(|(s, n)| {
+        let name = s.cgroup.rsplit('/').next().unwrap_or(&s.cgroup);
+        let more = if *n > 1 { format!(" and {} more", n - 1) } else { String::new() };
+        if s.kind == "cap" { format!("cpu.max of {} CPUs on {name}{more}", s.limit) } else { format!("a cpuset of CPUs {} on {name}{more}", s.limit) }
+    }).collect();
+    match said.len() {
+        0 => "UNKNOWN (no cpu.max and no cpuset on what waits: a pinned process, a lock or a gate)".to_owned(),
+        n if n < by.len() => format!("{}, and {} other limits", said.join(", "), by.len() - n),
+        _ => said.join(", "),
+    }
+}
+
 /// A node's cpu and io flags: each pressure over its bar names its resource, load5 over threads the context. Load
 /// alone pages only where the kernel gives no cpu pressure.
 fn pressure_flags(host: &str, row: &Node, c: &Conf, flags: &mut Vec<String>) {
     let load = row.load.as_ref().filter(|l| l.threads > 0).map(|l| (l, l.load5 * 100.0 / l.threads as f64));
     let context = load.map_or_else(|| "load UNKNOWN".to_owned(), |(l, pct)| format!("load5 {:.1} on {} threads is {pct:.0}%", l.load5, l.threads));
+    let bar = c.f("fab_share.node_cpu_pressure_pct");
     match row.psi.cpu_some {
-        Some(cpu) if cpu > c.f("fab_share.node_cpu_pressure_pct") => {
-            flags.push(format!("cpu {host}: pressure some avg60 {cpu:.1}% (bar {}%); {context}", g(c.f("fab_share.node_cpu_pressure_pct"))));
+        Some(cpu) if cpu > bar => {
+            let waiting_now = row.psi.cpu_now.is_some_and(|p| p > bar) || !row.shut.is_empty();
+            let idle = row.idle.zip(load)
+                .filter(|_| waiting_now)
+                .filter(|(idle, (l, _))| idle * 100.0 >= c.f("fab_share.node_idle_pct") * l.threads as f64);
+            if let Some((idle, (l, _))) = idle {
+                flags.push(format!(
+                    "idle {host}: {idle:.0} of {} CPUs idle while jobs wait (bar {}%), so not busy: shut by {}; pressure some avg60 {cpu:.1}%; {context}",
+                    l.threads,
+                    g(c.f("fab_share.node_idle_pct")),
+                    shut_by(&row.shut)
+                ));
+            } else { flags.push(format!("cpu {host}: pressure some avg60 {cpu:.1}% (bar {}%); {context}", g(bar))); }
         }
         Some(_) => {}
         None => {
@@ -1069,21 +1202,50 @@ fn watched_flags(nodes: &[(String, Node)], server: &[Value], c: &Conf, now: f64)
         let holds: Vec<&Value> = rows_with(server, "hold").filter(|r| r.get("hold").and_then(Value::as_str) == Some(host.as_str())).collect();
         let whole = holds.iter().any(|h| h.get("cores").is_none_or(Value::is_null));
         let booked: f64 = holds.iter().filter_map(|h| num(h.get("cores"))).sum();
+        // A busy container's fab.job: Some(None) is a container whose label could not be read, None no container.
+        let job_of = |cgroup: &str| -> Option<Option<&str>> {
+            let id = cgroup.rsplit('/').next()?.strip_prefix("docker-")?.strip_suffix(".scope")?;
+            Some(row.boxes.iter().find(|(b, _)| b == id).map(|(_, job)| job.as_str()))
+        };
         for p in &row.procs {
             if !fab_cgroup.is_empty() && format!("{}/", p.cgroup).contains(&fab_cgroup) {
                 continue;
             }
-            if ignore.as_ref().is_some_and(|re| re.is_match(&p.cgroup)) || whole || p.cores - booked < c.f("fab_share.runaway_cores") {
+            if ignore.as_ref().is_some_and(|re| re.is_match(&p.cgroup)) || whole {
                 continue;
             }
+            let bar = c.f("fab_share.runaway_cores");
+            let label = job_of(&p.cgroup);
+            let job = label.flatten().filter(|j| *j != "-");
+            let granted = job.and_then(|j| rows_with(server, "granted").find(|r| r.get("granted").and_then(Value::as_str) == Some(j)));
             let name = p.cgroup.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty()).unwrap_or("/");
+            // A running job's containers are its own work until together they pass the most it may be granted by the bar.
+            if let (Some(job), Some(granted)) = (job, granted) {
+                let ceiling = num(granted.get("cores")).unwrap_or(0.0);
+                let used: f64 = row.procs.iter().filter(|q| job_of(&q.cgroup).flatten() == Some(job)).map(|q| q.cores).sum();
+                if used - ceiling >= bar {
+                    flags.push(format!(
+                        "runaway {host} {name}: {:.1} cores (busiest pid {} {}); fab job {job}'s containers use {used:.1} cores, {} or more over the {} it may be granted",
+                        p.cores, p.pid, p.comm, g(bar), g(ceiling)
+                    ));
+                }
+                continue;
+            }
+            if p.cores - booked < bar {
+                continue;
+            }
+            let why = match (label, job) {
+                (_, Some(job)) => format!("; its fab job {job} was not running when this pass read fabd"),
+                (Some(None), None) => "; its fab.job label could not be read".to_owned(),
+                _ => String::new(),
+            };
             flags.push(format!(
-                "runaway {host} {name}: {:.1} cores outside fab (busiest pid {} {}); fab bookings on {host} hold {} cores (bar {} unbooked)",
+                "runaway {host} {name}: {:.1} cores outside fab (busiest pid {} {}); fab bookings on {host} hold {} cores (bar {} unbooked){why}",
                 p.cores,
                 p.pid,
                 p.comm,
                 g(booked),
-                g(c.f("fab_share.runaway_cores"))
+                g(bar)
             ));
         }
     }
@@ -1761,11 +1923,12 @@ mod tests {
                 load5: l["load5"].as_f64().unwrap_or(0.0),
                 threads: l["threads"].as_i64().unwrap_or(0),
             }),
-            psi: v.get("psi").map_or_else(Psi::default, |p| Psi { cpu_some: p["cpu_some_avg60"].as_f64(), io_full: p["io_full_avg60"].as_f64() }),
+            psi: v.get("psi").map_or_else(Psi::default, |p| Psi { cpu_some: p["cpu_some_avg60"].as_f64(), cpu_now: p["cpu_some_now"].as_f64(), io_full: p["io_full_avg60"].as_f64() }),
             procs: list("procs")
                 .iter()
                 .map(|p| Proc { cores: p["cores"].as_f64().unwrap_or(0.0), cgroup: s(p, "cgroup"), pid: p["pid"].as_i64().unwrap_or(0), comm: s(p, "comm") })
                 .collect(),
+            ..Node::default()
         }
     }
 
@@ -1875,9 +2038,15 @@ mod tests {
         let load: Vec<f64> = d["loadavg"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
         let rows = server_rows(&dir, d["now"].as_f64().unwrap(), d["hist"].as_i64().unwrap(), Some(load));
         let _ = std::fs::remove_dir_all(&dir);
-        // The login rows are the port's own (the Python looked in one fixed home on every node).
+        // The login and granted rows are the port's own (the Python looked in one fixed home on every node, and read no
+        // container's job).
         let (logins, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r.get("login").is_some());
+        let (granted, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r.get("granted").is_some());
+        assert!(!granted.is_empty() && granted.iter().all(|r| r["cores"].as_f64().is_some_and(|c| c > 0.0)), "{granted:?}");
         assert_eq!(logins, vec![json!({"login": "node-b", "user": "fab"})]);
+        // So are the whole bookings, told beside the hold each one also is.
+        let (booked, rows): (Vec<Value>, Vec<Value>) = rows.into_iter().partition(|r| r.get("booked").is_some());
+        assert!(booked.iter().all(|r| r["until"].as_i64().is_some()), "{booked:?}");
         assert_eq!(sorted(rows), sorted(exp["db"]["rows"].as_array().unwrap().clone()));
     }
 
@@ -2200,9 +2369,10 @@ mod tests {
         let n = parse_node(&out, rc, "", 0);
         assert!(n.load.as_ref().is_some_and(|l| l.threads > 0), "{out}");
         if std::fs::read_to_string("/proc/pressure/cpu").is_ok_and(|t| t.contains("avg60=")) {
-            assert!(n.psi.cpu_some.is_some() && n.psi.io_full.is_some(), "a kernel with PSI reads both: {out}");
+            assert!(n.psi.cpu_some.is_some() && n.psi.cpu_now.is_some() && n.psi.io_full.is_some(), "a kernel with PSI reads all three: {out}");
         }
         assert_eq!(out.lines().filter(|l| l.starts_with("PROC ")).count(), n.procs.len(), "{out}");
+        assert!(n.idle.is_some_and(|i| i <= n.load.as_ref().unwrap().threads as f64), "{out}");
         assert!(!n.df.is_empty(), "{out}");
         let home = std::env::temp_dir().join(format!("fab-share-home-{}", std::process::id()));
         std::fs::create_dir_all(home.join("fabd-rb/hot/target")).unwrap();
@@ -2238,10 +2408,38 @@ mod tests {
             "a saturated cpu pages cpu"
         );
         assert_eq!(
+            judge("LOAD 204 170.7 128\nPSI cpu 76.60\nIDLE 82.3\nSHUT cpuset 0-15,64-79 /u/fab.slice/a.scope\nSHUT cpuset 0-15,64-79 /u/fab.slice/b.scope\nSHUT cap 25 /u/fab.slice/c.scope\n"),
+            ["idle node-a: 82 of 128 CPUs idle while jobs wait (bar 40%), so not busy: shut by a cpuset of CPUs 0-15,64-79 on a.scope and 1 more, cpu.max of 25 CPUs on c.scope; pressure some avg60 76.6%; load5 170.7 on 128 threads is 133%"],
+            "idle CPUs beside waiting jobs never read as a busy node"
+        );
+        assert!(judge("LOAD 5 5 32\nPSI cpu 94.60\nPSI_NOW cpu 90.00\nIDLE 20\n")[0].starts_with("idle node-a: 20 of 32 CPUs idle while jobs wait (bar 40%), so not busy: shut by UNKNOWN ("));
+        assert!(judge("LOAD 5 5 32\nPSI cpu 94.60\nPSI_NOW cpu 2.00\nIDLE 20\n")[0].starts_with("cpu node-a: "), "decayed avg60 after a finished burst never fires idle shut by UNKNOWN");
+        assert!(judge("LOAD 40 40 32\nPSI cpu 60.00\nIDLE 4\n")[0].starts_with("cpu node-a: "), "few idle CPUs: busy");
+        assert_eq!(
             judge("LOAD 76 76 8\n"),
             ["load node-a: load5 76.0 (load1 76.0) on 8 threads is 950% (bar 100%); no PSI on this node, judged by load"],
             "a kernel without PSI keeps the load rule and says so"
         );
+    }
+
+    #[test]
+    fn a_running_jobs_container_is_no_runaway() {
+        let (c, _) = conf(&Map::new());
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let proc = |id: &str, cores: u32| format!("PROC {cores}.00 /system.slice/docker-{id}.scope 7 mksquashfs\n");
+        let judge = |probe: String, server: &[Value]| watched_flags(&[("node-a".to_owned(), parse_node(&probe, 0, "", 0))], server, &c, 0.0);
+        let running = [json!({"granted": "job_a", "cores": 14.0})];
+        let one = proc(&a, 9) + &format!("BOX {a} job_a\n");
+        assert_eq!(judge(one.clone(), &running), Vec::<String>::new(), "its running job's own work");
+        let two = proc(&a, 15) + &proc(&b, 7) + &format!("BOX {a} job_a\nBOX {b} job_a\n");
+        let over = judge(two, &running);
+        assert!(over.len() == 2 && over.iter().all(|f| f.contains("job_a's containers use 22.0 cores, 8 or more over the 14 it may be granted")), "{over:?}");
+        let ended = judge(one, &[]);
+        assert!(ended.len() == 1 && ended[0].contains("; its fab job job_a was not running when this pass read fabd"), "{ended:?}");
+        let unread = judge(proc(&a, 9), &running);
+        assert!(unread.len() == 1 && unread[0].ends_with("; its fab.job label could not be read"), "{unread:?}");
+        let other = judge(proc(&a, 9) + &format!("BOX {a} -\n"), &running);
+        assert!(other.len() == 1 && other[0].ends_with("(bar 8 unbooked)"), "a container of no fab job reads as before: {other:?}");
     }
 
     #[test]

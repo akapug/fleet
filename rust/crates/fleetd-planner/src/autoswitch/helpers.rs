@@ -304,7 +304,17 @@ pub(super) fn before_copy(p: &Pass, rec: &Value, session: &str, lines: &mut Vec<
     let rec = rec.as_object()?;
     let since = rec.get("started_at").and_then(Value::as_f64).unwrap_or(0.0).max(p.now - p.num("autoswitch.resume_lookback_s"));
     let dirs = helperdoor::folders(rec, session, since).filter(|dirs| dirs[0].is_dir())?;
-    let found = helperdoor::living_brief(&dirs, since, None);
+    let ck = crate::census::Knobs::of(&p.s);
+    let stop = helperdoor::StopSettings {
+        stop_statuses: ck.stop_statuses,
+        waiting_marker: ck.waiting_marker,
+        interrupt_marker: ck.interrupt_marker,
+        notify_window_bytes: ck.notify_window_bytes,
+        tail_bytes: ck.tail_bytes,
+        count_budget_s: ck.count_budget_s,
+        live_max_age_s: ck.live_max_age_s,
+    };
+    let found = helperdoor::living_brief_with(&dirs, since, None, &stop);
     if let Some(why) = found.unknown() { lines.push(format!("helpers of session {session} before its copy: {why}")); }
     let home = Path::new(rec.get("config_home").and_then(Value::as_str).unwrap_or_default());
     let paths = Pass::session_files(&real(home).unwrap_or_else(|| home.to_path_buf()), session, false);

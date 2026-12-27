@@ -76,6 +76,41 @@ pub(crate) fn daily_with(
     Ok(rows)
 }
 
+/// What a call refused for want of a key leaves in its unit's journal: the client's own words ("no seat key", said before
+/// it dials) and the front's refusal class.
+const REFUSED_FOR_NO_KEY: &str = "no seat key|authentication_required";
+
+/// The days of journal a unit's refused calls are counted over.
+pub(crate) const REFUSED_DAYS: u32 = 7;
+
+/// {unit: refused calls} over the last [`REFUSED_DAYS`] of the user journal, from one `journalctl`; a unit with none is
+/// absent. The front names no unit for a call with no key, so the unit's own journal is the record: a script that throws
+/// its client's stderr away leaves nothing here.
+pub(crate) fn refused_calls(units: &[&str]) -> Result<BTreeMap<String, u64>, String> {
+    let mut cmd = std::process::Command::new("journalctl");
+    cmd.args(["--user", "-q", "-o", "json", "--output-fields=_SYSTEMD_USER_UNIT", "-g", REFUSED_FOR_NO_KEY]);
+    cmd.arg(format!("--since={REFUSED_DAYS} days ago"));
+    cmd.args(units.iter().map(|unit| format!("_SYSTEMD_USER_UNIT={unit}")));
+    let ran = fleetd_infra::child::bounded(&mut cmd, None, Duration::from_secs(300))
+        .map_err(|e| format!("journalctl --user: {e}"))?;
+    if !ran.finished() {
+        return Err("journalctl --user: timed out".to_owned());
+    }
+    // journalctl -g ends 1 with nothing said when no line matched.
+    let none_matched = ran.code() == Some(1) && ran.out_text().is_empty() && ran.err_text().trim().is_empty();
+    if !ran.ok() && !none_matched {
+        return Err(format!("journalctl --user exited {}: {}", ran.code().unwrap_or(-1), ran.err_text().trim()));
+    }
+    let mut counts = BTreeMap::new();
+    for line in ran.out_text().lines() {
+        let row: Value = serde_json::from_str(line).map_err(|e| format!("journalctl --user: a line does not read: {e}"))?;
+        if let Some(unit) = row.get("_SYSTEMD_USER_UNIT").and_then(Value::as_str) {
+            *counts.entry(unit.to_owned()).or_insert(0) += 1;
+        }
+    }
+    Ok(counts)
+}
+
 fn systemctl(words: &[&str]) -> Result<String, String> {
     let mut cmd = std::process::Command::new("systemctl");
     cmd.arg("--user").args(words);

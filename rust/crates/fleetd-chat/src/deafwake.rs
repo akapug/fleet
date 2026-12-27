@@ -185,11 +185,14 @@ fn unread_of(row: &Value) -> usize {
     owed_rows(row).len()
 }
 
+/// One owed row: its stamp, its sender, whether the rest route carried it to the lead.
+type OwedStamp = (f64, Option<String>, bool);
+
 /// The owed rows the census read, one entry a row: (room, id) -> its stamp. `seen` and `owed_at` are written in step
 /// (fleetd-seats backlog.rs: one pair and one stamp per owed hit), so a pair takes the stamp at its index; a row named
 /// twice (a room listed under two names) keeps one entry. Evidence with no `seen`, or one out of step with its stamps,
 /// keys each stamp by its index, so nothing is dropped.
-fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, (f64, Option<String>, bool)> {
+fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, OwedStamp> {
     let ev = row.get("undrained_evidence");
     let stamps: Vec<f64> = ev.and_then(|e| e.get("owed_at")).and_then(Value::as_array).into_iter().flatten()
         .map(|v| v.as_f64().filter(|f| f.is_finite()).unwrap_or(0.0)).collect();
@@ -204,10 +207,13 @@ fn owed_rows(row: &Value) -> std::collections::BTreeMap<String, (f64, Option<Str
         .unwrap_or_else(|| vec![false; stamps.len()]);
     let rows = stamps.into_iter().zip(from).zip(routed).map(|((at, from), routed)| (at, from, routed));
     let seen = ev.and_then(|e| e.get("seen")).and_then(Value::as_array).filter(|s| !s.is_empty() && s.len() == rows.len());
-    match seen {
+    let keyed: Vec<(String, OwedStamp)> = match seen {
         Some(seen) => seen.iter().map(Value::to_string).zip(rows).collect(),
         None => rows.enumerate().map(|(i, r)| (format!("#{i}"), r)).collect(),
-    }
+    };
+    // `owed_quiet`, in step too: the census marks what a sleeping expert's lead is owed no word of.
+    let quiet = ev.and_then(|e| e.get("owed_quiet")).and_then(Value::as_array).filter(|q| q.len() == keyed.len());
+    keyed.into_iter().enumerate().filter(|(i, _)| quiet.is_none_or(|q| q[*i] != true)).map(|(_, row)| row).collect()
 }
 
 /// The most senders a held seat's page names before it says how many more.
@@ -316,6 +322,9 @@ pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<S
     for row in rows {
         let Some(seat) = seat_of(row).filter(|_| row.get("verdict").and_then(Value::as_str) == Some("RESTING")) else { continue };
         let key = format!("{HELD}{seat}");
+        let owed = owed_rows(row);
+        // A sleeping expert with nothing that asks it: no page and no latch.
+        if owed.is_empty() && row["undrained_evidence"].get("owed_quiet").is_some() { continue }
         let rest = num(row.get("rest_since"));
         let mut entry = latch.get(&key).and_then(Value::as_object).cloned().unwrap_or_default();
         // The episode is the rest record's `at`: a new one starts a fresh entry. An entry from before episodes were
@@ -335,8 +344,7 @@ pub fn plan_held(rows: &[Value], latch: &Map<String, Value>, now: f64) -> (Map<S
         let told_unrouted = entry.get("unrouted").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
         let legacy_told = told.is_some() && told_unrouted.is_none();
         let rest_since = rest.unwrap_or(since);
-        let owed = owed_rows(row);
-        let inflow: Vec<(f64, Option<String>, bool)> = owed.values().filter(|(at, _, _)| *at >= rest_since).cloned().collect();
+        let inflow: Vec<OwedStamp> = owed.values().filter(|(at, _, _)| *at >= rest_since).cloned().collect();
         let newest = inflow.iter().map(|(at, _, _)| *at).reduce(f64::max);
         let unrouted = inflow.iter().filter(|(_, _, routed)| !routed).count();
         let unrouted_newest = inflow.iter().filter(|(_, _, routed)| !routed).map(|(at, _, _)| *at).reduce(f64::max);
@@ -465,6 +473,9 @@ pub struct Swept {
 pub fn sweep(global: &Path, rows: &[Value], now: f64, after_s: f64, held_to_lead: bool, seams: &dyn Seams) -> Result<Swept, String> {
     let path = latch_path(global);
     let latch = read_latch(&path)?;
+    // A seat on another computer has no pane here and fetches its rows itself; its silence is told (seatdots.rs).
+    let rows: Vec<Value> = rows.iter().filter(|r| seat_of(r).is_none_or(|s| fleetd_seats::told::machine(global, s).is_none())).cloned().collect();
+    let rows = rows.as_slice();
     let (mut next, due) = plan(rows, &latch, now, after_s);
     let held_due = if held_to_lead {
         // Each RESTING row learns when its active rest began (the rest record's `at`), so the plan splits inflow from

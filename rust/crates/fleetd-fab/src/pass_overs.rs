@@ -4,9 +4,9 @@
 //! row (`last_ms`, `passes`), so a row is one stretch of waiting and its minutes are `last_ms - first_ms`; a longer
 //! gap opens a new row. The table keeps at most `placement.pass_over_rows_max` rows (oldest first out) and none whose
 //! last pass is older than `placement.pass_over_keep_s`. It lives in fabd's memory: a restart starts it empty. Read it
-//! with `status.read` `{"pass_overs": true}` (read-only). A job that waited `placement.pass_over_note_s` has its own rows on
-//! its record (`WAITED_ON_KEY`), brought up to date each time one of them grew by as much and as it starts: a job cancelled while it
-//! waits keeps them, and a fabd that starts takes them back (`Table::take_back`), so no release forgets a wait.
+//! with `status.read` `{"pass_overs": true}` (read-only). A job has its own rows on its record
+//! (`WAITED_ON_KEY`) as it starts after `SAID_FROM_S`, and while it waits each time one grew by `placement.pass_over_note_s`: a job
+//! cancelled while it waits keeps them, and a fabd that starts takes them back (`Table::take_back`), so no release forgets a wait.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,9 +21,11 @@ pub const DEFAULT_KEEP_S: u64 = 86_400;
 /// `placement.pass_over_gap_s`: a refusal for the same job, rule and host within this of that row's last pass extends it.
 pub const GAP_S: &str = "placement.pass_over_gap_s";
 pub const DEFAULT_GAP_S: u64 = 120;
-/// `placement.pass_over_note_s`: a job that waited at least this long keeps why on its record.
+/// `placement.pass_over_note_s`: each time one reason grew by this long, a job that still waits brings its record up to date.
 pub const NOTE_S: &str = "placement.pass_over_note_s";
 pub const DEFAULT_NOTE_S: u64 = 60;
+/// A wait this long keeps its reasons as the job starts, in the write that starts it.
+pub const SAID_FROM_S: u64 = 5;
 /// The job record's key for its own waits, longest first and `BESIDE_ROOM` last: `[{rule, host, wait_s, passes}]`, at most `WAITED_ON_MAX` and that one.
 pub const WAITED_ON_KEY: &str = "waited_on";
 const WAITED_ON_MAX: usize = 12;
@@ -217,7 +219,7 @@ pub fn rule_key(reason: &str, disk: bool, held: bool, booked: bool, cores_short:
     const PHRASES: &[(&str, &str)] = &[
         ("fab want", FAB_WANT_RULE), ("booked cores leave", "booked_cores"), ("reserve threads", "reserve_threads"),
         ("exceed capacity", "claims_capacity"), ("is stalled", "stall"), ("io_settle_s", "io_settle"),
-        ("is under the floor", "speed_floor"), (crate::engine::KEPT_FOR_PIN, "strict_pin"), ("shadow withdrawal", "shadow_withdrawal"),
+        ("is under the floor", "speed_floor"), (crate::engine::KEPT_FOR_PIN, "strict_pin"), (crate::engine::KEPT_FOR_OWED, "owed_least"), ("shadow withdrawal", "shadow_withdrawal"),
         ("higher class was left behind", "research_hold"), ("is in game mode", "game_reserve"),
     ];
     // A hold carries its holder's own words, which may hold any phrase below.
@@ -254,6 +256,7 @@ mod tests {
         assert_eq!(rule_key("PASSED OVER: its seat build.bot is at dispatch.max_inflight_per_caller 4", false, false, false, false), "dispatch.max_inflight_per_caller");
         assert_eq!(rule_key("the job waits", true, false, false, false), "disk");
         assert_eq!(rule_key("the job waits", false, false, false, false), "other");
+        assert_eq!(rule_key("node-a has 5 cores owed to running work reclaiming its least (job_a): 1 free beside them, under ask 2", false, false, false, false), "owed_least");
     }
 
     #[test]

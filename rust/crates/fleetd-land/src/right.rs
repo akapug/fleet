@@ -128,7 +128,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
             let member = scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k));
             // Every name of the claim must name the seat: a name one writes for oneself lets into nothing.
             if let Some(key) = keys.iter().find(|key| !reads && !member.contains(*key)) {
-                return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat", who.name)));
+                return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat, or hand its sha to that lead", who.name)));
             }
             (keys.into_iter().next(), root)
         }
@@ -169,6 +169,9 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
         )))
     };
     let refuse_unread = || {
+        if let Some(path) = folder_of(url) {
+            return Err(no(format!("{path} is a folder of this machine that has a remote of its own (as a copy made by git clone --bare has), so what goes there may go on. Next: git -C {path} remote, and take that one out if nothing is to go on: git -C {path} remote remove NAME")));
+        }
         Err(no(format!(
             "nothing fresh says {url} is private. Next: wait for the registry pass, or allow it with: fleet settings set judge.outward_allowed --add {target} --because TEXT"
         )))
@@ -200,9 +203,32 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     Ok(Entry { project, root, lane, remote, branch, url })
 }
 
+/// May this seat have its project's first test add the project at the build machines (`fleet projects onboard`)? Only a
+/// member may: the project is in the registry and its authored team names the seat, by the same list and the same teams as
+/// [may]. Unlike a landing, a key issued for one repository gets nothing here, not even that one: guests hold such keys.
+pub fn member_of(who: &Caller, project: &str, global: &Path, fab_home: &Path) -> Result<(), String> {
+    if !who.teams {
+        return Err(format!("{} is a guest here, or its key was issued for one repository only. Next: a seat of {project}'s team that is no guest runs the first test", who.name));
+    }
+    let registry = Registry::new(&global.join("registry.json"), &fab_home.join("_global/registry-authored.json"))?;
+    if to_json(&registry.fold().map_err(|e| e.0)?.projects).get(project).is_none() {
+        return Err(format!("no registered project is named {project}. Next: fleet projects add CHECKOUT --apply"));
+    }
+    let settings = Product::fleet(global, Some(fab_home), Catalog::shipped_fleet_arc());
+    if !scoped::memberships(Some(&registry), who.name, &|k| scoped::lookup_from_product(&settings, k)).contains(project) {
+        return Err(format!("the team of {project} does not name {}. Next: fleet team {project} shows who leads it and the line that adds the seat, or a seat of that team runs the first test", who.name));
+    }
+    Ok(())
+}
+
 /// The registered checkout of a project.
 pub fn checkout(project: &str, facts: &Facts) -> Result<PathBuf, String> {
-    let registry = Registry::new(&facts.global.join("registry.json"), &facts.fab_home.join("_global/registry-authored.json"))?;
+    checkout_at(facts.global, facts.fab_home, project)
+}
+
+/// [checkout] over the two homes a caller derived itself, which is all this read needs of [Facts].
+pub fn checkout_at(global: &Path, fab_home: &Path, project: &str) -> Result<PathBuf, String> {
+    let registry = Registry::new(&global.join("registry.json"), &fab_home.join("_global/registry-authored.json"))?;
     let projects = to_json(&registry.fold().map_err(|e| e.0)?.projects);
     projects[project]["path"].as_str().map(PathBuf::from).ok_or_else(|| format!("the project list names no checkout of {project}. Next: fleet projects"))
 }
@@ -445,8 +471,12 @@ pub fn probe_anonymous(probe_url: &str) -> AnonProbe {
     AnonProbe::NoAnswer(why)
 }
 
+fn folder_of(url: &str) -> Option<&str> {
+    url.strip_prefix("file://").or(Some(url)).filter(|p| p.starts_with('/'))
+}
+
 fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
-    if let Some(path) = url.strip_prefix("file://").or(Some(url)).filter(|p| p.starts_with('/')) {
+    if let Some(path) = folder_of(url) {
         // A folder of this machine that hands on to nobody.
         let ends = git(Path::new(path), &["remote"]).is_some_and(|out| out.is_empty());
         return if ends { Reach::Inside } else { Reach::Unread };

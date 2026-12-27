@@ -414,7 +414,9 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         lines.push(format!("You are a TEST seat for {for_what}, ending {until}. At {until} run `fleet seat stop {seat}`; a test seat stops itself at its end."));
     }
     let claude = matches!(record.get("harness").and_then(Value::as_str), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY));
-    if claude && !crate::record::is_test_seat(record) && traits.on(role_traits::GOAL_LOOP) {
+    if !crate::record::is_test_seat(record) && traits.on(role_traits::GOAL_LOOP)
+        && crate::recipe::program_row(record).is_some_and(|row| row.own_loop)
+    {
         let period = traits.get(role_traits::GOAL_PERIOD).value;
         let prompt = text_of(setting("goals.refresh_prompt")).unwrap_or_default().replace("<room>", room.as_deref().unwrap_or("main")).replace("<seat>", seat);
         lines.push(pyfmt(&text_of(setting("seats.brief_goal_refresh_step")).unwrap_or_default(), &[("goal_period", &period), ("goal_prompt", &prompt)]));
@@ -438,7 +440,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let candidates = candidates(inp.global);
     if let Some(beacon) = seat_arm(&shell_quote(seat), record, &setting) {
         lines.push(if beacon.warm {
-            format!("At session start, arm `{}` with your native streaming monitor in this main conversation; each row arrives as its event, so re-arm only when it reports its timeout. Keep peer-wake arrival framing intact.", beacon.command)
+            format!("At session start, arm `{}` with your native streaming monitor in this main conversation; each row arrives as its event; {}. Keep peer-wake arrival framing intact.", beacon.command, crate::wake::waiters::REARM_WHEN)
         } else {
             format!("At session start, arm `{}` with your native background tool in this main conversation; re-arm after it exits. Keep peer-wake arrival framing intact.", beacon.command)
         });
@@ -573,6 +575,30 @@ mod tests {
             let lines = brief("seat-a", role.into());
             assert_eq!(loops(&lines).as_deref(), Some("LOOP 6h"), "{role}: {lines:?}");
             assert!(lines.contains(&"Own it.".to_owned()), "{role}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_program_without_its_own_loop_gets_no_boot_goal_line() {
+        let setting = |key: &str| -> Option<Value> {
+            match key {
+                "seats.role_traits" => Some(serde_json::json!(["*=goal_loop:on,goal_period:6h"])),
+                "seats.brief_goal_refresh_step" => Some(serde_json::json!("LOOP {goal_period} {goal_prompt}")),
+                "goals.refresh_prompt" => Some(serde_json::json!("prompt for <seat> in <room>")),
+                _ => None,
+            }
+        };
+        for (label, record) in [
+            ("agy", serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy", "role": "lead"})),
+            ("devin", serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin", "role": "lead"})),
+            ("vendor", serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "role": "lead"})),
+        ] {
+            let lines = boot_lines_with_settings(record, label, false, &setting);
+            assert!(!lines.iter().any(|l| l.contains("LOOP")), "{label}: a program without its own loop arms nothing at boot: {lines:?}");
+        }
+        for harness in [crate::recipe::CLAUDE_NATIVE, crate::recipe::CLAUDE_PROXY] {
+            let lines = boot_lines_with_settings(serde_json::json!({"harness": harness, "role": "lead"}), "claude", false, &setting);
+            assert!(lines.iter().any(|l| l == "LOOP 6h prompt for seat-a in main"), "{harness}: today's line, unchanged: {lines:?}");
         }
     }
 

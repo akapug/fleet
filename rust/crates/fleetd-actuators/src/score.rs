@@ -24,7 +24,7 @@ pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` p
 
 pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).\n  Under the board: what a landed change costs, each number with its parts and its limit (`scoreboard.cost.*`),\n  read once an hour by the timer.";
 
-const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down", "project": "fleet"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down", "project": "fleet"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down", "project": "fleet"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down", "project": "fleet"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down", "project": "fleet"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up", "project": "fleet"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up", "project": "fleet"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down", "project": "fleet"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
+const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
 const DEFAULT_STATE: &str = "{state}/score-readings.json";
 const DEFAULT_KEEP: i64 = 60;
 const DEFAULT_AGE: f64 = 7.0 * DAY;
@@ -47,17 +47,40 @@ const MEASURES: [(&str, &[&str]); 9] = [
 
 const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 
+/// A row's open status, read the way every reader of both records reads it: `status` when the row carries one, else the
+/// ledger's `state` through [`ledger_status`]. A native row carries `state` and no `status` (fleetd-tasks
+/// record::status_word), so a row whose only word is a ledger state reads open here too, and `open_fleet_rows` counts it.
+fn row_status(row: &Map<String, Value>) -> Option<&str> {
+    row.get("status")
+        .and_then(Value::as_str)
+        .or_else(|| ledger_status(row.get("state")))
+}
+
+fn ledger_status(state: Option<&Value>) -> Option<&'static str> {
+    match state.and_then(Value::as_str)? {
+        "open" | "orphaned" => Some("open"),
+        "active" | "late" | "met" => Some("in_progress"),
+        "done" => Some("closed"),
+        "abandoned" => Some("archived"),
+        _ => None,
+    }
+}
+
 pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
 /// The task rows a refresh reads, by id.
 pub type TaskRows = BTreeMap<String, Map<String, Value>>;
 /// The fields of a task row the measures read; a caller copies out no others (a row's comments are most of its bytes).
-pub const ROW_FIELDS: [&str; 5] = ["project", "status", "ts", "origin", "reask_days"];
+pub const ROW_FIELDS: [&str; 6] = ["project", "status", "state", "ts", "origin", "reask_days"];
 
 #[allow(clippy::type_complexity)]
 pub struct Binds<'a> {
     pub state_root: PathBuf,
     pub global_dir: PathBuf,
+    /// The fleet's own working copy: the checkout whose main is measured (`land.meter.repo`, else the release's home
+    /// repository). The register names the project it serves by its current word, so a metric's project follows a rename
+    /// through it instead of a fixed word. None: no checkout is measured, and the task-list metrics read under no project.
+    pub own_root: Option<PathBuf>,
     pub read_tasks: Option<&'a dyn Fn() -> Result<TaskRows, String>>,
     /// What the landing engine's log says of main (superfan::MainRead), or why it does not read. None: not bound here.
     pub verdicts: Option<&'a dyn Fn() -> Result<Vec<Value>, String>>,
@@ -236,8 +259,23 @@ fn project_path_by_basename(projects: &Map<String, Value>, name: &str) -> Option
     found
 }
 
+/// The project of the fleet this board reads: the registered project whose checkout is the fleet's own working copy
+/// ([`Binds::own_root`]). The register names it by its current word, so a rename (the names plan) follows without a
+/// fixed word here. Resolved by the git identity of that checkout against the register's registered paths and remotes
+/// ([`fleetd_infra::routeread::project_record_of_projects`]), the same way `fab task list` scopes a bare id to the
+/// caller's project. None when no checkout is bound or none registered matches: the task-list metrics then read under
+/// no project, and every row of every project is counted (the wrong place the board used to read).
+fn own_project(binds: &Binds) -> Option<String> {
+    let here = binds.own_root.as_deref()?;
+    let projects = registry_projects(&binds.global_dir).ok()?;
+    let doc = Value::Object(projects.into_iter().collect());
+    let match_ = fleetd_infra::routeread::project_record_of_projects(here, &doc, true)?;
+    Some(match_.project)
+}
+
 /// Resolve a declaring metric's `repo`, else the registered path of the first declaring project
-/// (exact registry key first, then a unique registered checkout whose path basename matches `project`).
+/// (exact registry key first, then a unique registered checkout whose path basename matches `project`). With no declaring
+/// project, the fleet's own working copy ([`Binds::own_root`]) is the measured checkout, the way `main_verdicts` reads it.
 fn project_repo(binds: &Binds, decls: &[&Decl]) -> Result<String, String> {
     if let Some(repo) = decls.iter().find_map(|d| d.repo.clone()) {
         return Ok(repo);
@@ -248,6 +286,9 @@ fn project_repo(binds: &Binds, decls: &[&Decl]) -> Result<String, String> {
             .or_else(|| project_path_by_basename(&projects, project));
         return path.ok_or_else(|| format!("project {project} names no repo path"));
     }
+    if let Some(root) = binds.own_root.as_deref() {
+        return Ok(root.to_string_lossy().into_owned());
+    }
     Err("no metric declared a repo or a project".into())
 }
 
@@ -257,6 +298,14 @@ pub(crate) fn registry_entry(global_dir: &Path, name: &str) -> Result<(String, S
     let path = project_path(&projects, name).or_else(|| project_path_by_basename(&projects, name)).ok_or_else(|| format!("project {name} names no repo path"))?;
     let key = if projects.contains_key(name) { Some(name) } else { projects.keys().map(String::as_str).find(|k| project_path(&projects, k).as_deref() == Some(path.as_str())) };
     Ok((key.unwrap_or(name).to_owned(), path))
+}
+
+fn task_project(global_dir: &Path, key: &str) -> Result<String, String> {
+    let policy = fleetd_seats::team::home_policy(global_dir)?;
+    let Some(lead) = fleetd_seats::team::lead(global_dir, key, &policy)? else { return Ok(key.to_owned()) };
+    let record = fleetd_seats::record::record_read(&global_dir.join("fleetd-front"), &lead).ok().flatten();
+    record.and_then(|r| r.get("project")?.as_str().filter(|p| !p.is_empty()).map(str::to_owned))
+        .ok_or_else(|| format!("the project of {lead}, lead of {key}, does not read"))
 }
 
 pub(crate) fn git(repo: &str, args: &[&str]) -> Result<String, String> {
@@ -372,7 +421,12 @@ fn read_source(name: &'static str, binds: &Binds, decls: &[Decl], now: f64, sour
         "trunk_ci" => src_trunk_ci(binds),
         "capacity_board" => match binds.board_read {
             None => unread("the capacity board's lanes fold is not composed for a refresh"),
-            Some(read) => Src { board: Some(read(mine.iter().find_map(|d| d.project.as_deref()))), ..Src::default() },
+            Some(read) => {
+                let declared = mine.iter().find_map(|d| d.project.as_deref());
+                let resolved = own_project(binds);
+                let project = declared.or(resolved.as_deref());
+                Src { board: Some(read(project)), ..Src::default() }
+            }
         },
         "second_time" => Src { unread_words: day_of(now).and_then(|day| fleetd_infra::ownerwords::ReadState::unread(&binds.global_dir, &day, now)), ..Src::default() },
         other => unread(format!("no source named {other}")),
@@ -402,7 +456,7 @@ fn project_rows<'a>(tl: &'a Src, project: Option<&str>) -> Vec<&'a Map<String, V
         .collect()
 }
 
-fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
+fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, binds: &Binds, now: f64) -> Got {
     match decl.key.as_str() {
         "main_reds" => {
             let t = &s["trunk_ci"];
@@ -430,11 +484,15 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
             if let Some(why) = &tl.unread {
                 return got(None, format!("task ledger unread: {why}"));
             }
-            let rows = project_rows(tl, decl.project.as_deref());
+            let project = match own_project(binds).map(|key| task_project(&binds.global_dir, &key)).transpose() {
+                Ok(project) => project,
+                Err(why) => return got(None, why),
+            };
+            let rows = project_rows(tl, project.as_deref());
             if rows.is_empty() {
                 return got(None, "empty list, so not trusted as a zero");
             }
-            let open = rows.iter().filter(|r| r.get("status").and_then(Value::as_str).is_some_and(|st| OPEN_STATUSES.contains(&st))).count();
+            let open = rows.iter().filter(|r| row_status(r).is_some_and(|st| OPEN_STATUSES.contains(&st))).count();
             got(Some(open as f64), format!("open={open} of {} rows", rows.len()))
         }
         "new_non_owner_rows_24h" => {
@@ -442,7 +500,11 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
             if let Some(why) = &tl.unread {
                 return got(None, format!("task ledger unread: {why}"));
             }
-            let rows = project_rows(tl, decl.project.as_deref());
+            let project = match own_project(binds).map(|key| task_project(&binds.global_dir, &key)).transpose() {
+                Ok(project) => project,
+                Err(why) => return got(None, why),
+            };
+            let rows = project_rows(tl, project.as_deref());
             if rows.is_empty() {
                 return got(None, "empty list");
             }
@@ -462,11 +524,15 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, now: f64) -> Got {
             if let Some(why) = &b.unread {
                 return got(None, format!("lanes unread: {why}"));
             }
-            let lanes = b.board.as_ref().and_then(|bd| bd.get("projects")).and_then(|p| p.get(decl.project.as_deref().unwrap_or("")));
+            let project = decl.project.as_deref().map(str::to_owned).or_else(|| own_project(binds));
+            let lanes = b.board.as_ref().and_then(|bd| bd.get("projects")).and_then(|p| project.as_deref().and_then(|name| p.get(name)));
             let lanes = lanes.and_then(|g| g.get("lanes"));
             let running = lanes.and_then(|l| l.get("running")).and_then(Value::as_f64);
-            let target = lanes.and_then(|l| l.get("target")).filter(|t| truthy(t)).cloned();
-            match (lanes.filter(|l| l.is_object() && !l.get("unread").is_some_and(truthy)), running, target) {
+            let target = lanes.as_ref().and_then(|l| l.get("target")).filter(|t| truthy(t)).cloned();
+            // A lanes fold that says it is unread is UNKNOWN, whatever its running count says.
+            // A lanes fold that says it is unread is UNKNOWN, whatever its running count says.
+            let lanes = lanes.filter(|l| l.is_object() && target.as_ref().is_some_and(truthy) && !l.get("unread").is_some_and(truthy));
+            match (lanes, running, target) {
                 (Some(_), Some(running), Some(target)) => Got {
                     value: Some(running),
                     detail: format!("target={}", py_text(Some(&target))),
@@ -600,7 +666,7 @@ pub fn refresh(binds: &Binds, setting: Setting, now: f64) -> Result<(Value, Vec<
         let blind = decl.sources.iter().find_map(|s| sources[s].unread.as_ref().map(|why| (s, why)));
         let got = match blind {
             Some((name, why)) => got(None, format!("source {name} unread: {why}")),
-            None => measure(decl, &sources, now),
+            None => measure(decl, &sources, binds, now),
         };
         let value = got.value.filter(|v| v.is_finite());
         let target = got.target.clone().unwrap_or_else(|| decl.target.clone());
@@ -793,6 +859,7 @@ pub type SettingReader = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 pub struct Score {
     global: PathBuf,
     state_root: PathBuf,
+    own_root: Option<PathBuf>,
     read_tasks: Option<TasksReader>,
     verdicts: Option<VerdictsReader>,
     setting: Option<SettingReader>,
@@ -804,6 +871,7 @@ impl Score {
         Self {
             global: global.to_path_buf(),
             state_root: state_root.to_path_buf(),
+            own_root: None,
             read_tasks: None,
             verdicts: None,
             setting: None,
@@ -823,6 +891,13 @@ impl Score {
 
     pub fn with_setting(mut self, setting: SettingReader) -> Self {
         self.setting = Some(setting);
+        self
+    }
+
+    /// Bind the fleet's own working copy (the checkout whose main is measured): the register names the project it
+    /// serves by its current word, so a metric's project follows a rename through it instead of a fixed word.
+    pub fn with_own_root(mut self, own_root: Option<PathBuf>) -> Self {
+        self.own_root = own_root;
         self
     }
 }
@@ -866,6 +941,7 @@ impl fleetd_infra::duty::Duty for Score {
         let binds = Binds {
             state_root: self.state_root.clone(),
             global_dir: self.global.clone(),
+            own_root: self.own_root.clone(),
             read_tasks: tasks_closure.as_ref().map(|f| f as &dyn Fn() -> Result<TaskRows, String>),
             verdicts: verdicts_closure.as_ref().map(|f| f as &dyn Fn() -> Result<Vec<Value>, String>),
             board_read: None,
@@ -897,6 +973,7 @@ mod tests {
         let binds = Binds {
             state_root: dir.clone(),
             global_dir: dir.clone(),
+            own_root: None,
             read_tasks: None,
             verdicts: None,
             board_read: None,
@@ -953,6 +1030,7 @@ mod tests {
         Binds {
             state_root: dir.to_path_buf(),
             global_dir: dir.to_path_buf(),
+            own_root: None,
             read_tasks: None,
             verdicts: None,
             board_read: None,
@@ -977,6 +1055,13 @@ mod tests {
         });
         std::fs::write(dir.join("registry.json"), alias_reg.to_string()).unwrap();
         assert_eq!(project_repo(&binds, &[&fleet]).unwrap(), "/srv/fleet");
+        assert_eq!(task_project(&dir, "fleet-trunk").unwrap(), "fleet-trunk", "no team: the registered name");
+        std::fs::write(dir.join("registry-authored.json"), json!({"projects": {"fleet-trunk": {"path": "/srv/fleet",
+            "team": {"v": 1, "members": [{"seat": "boss", "family": "anthropic", "role": "lead"}]}}}}).to_string()).unwrap();
+        assert!(task_project(&dir, "fleet-trunk").is_err(), "a lead with no record is unknown");
+        std::fs::create_dir_all(dir.join("fleetd-front/seats")).unwrap();
+        std::fs::write(dir.join("fleetd-front/seats/boss.json"), r#"{"project": "team-new-name"}"#).unwrap();
+        assert_eq!(task_project(&dir, "fleet-trunk").unwrap(), "team-new-name");
         assert_eq!(
             project_repo(&binds, &[&other]).unwrap_err(),
             "project other names no repo path"
@@ -1109,7 +1194,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let binds = binds_at(&dir);
+        let mut binds = binds_at(&dir);
+        binds.own_root = Some(repo.clone());
         let no_settings = |_: &str| None;
         let (doc, errors) = refresh(&binds, &no_settings, now).unwrap();
         assert!(errors.is_empty(), "{errors:?}");
@@ -1138,6 +1224,7 @@ mod tests {
     #[test]
     fn owner_repeats_today_sums_only_the_current_utc_day_buckets() {
         let now = 1_777_000_000.0;
+        let binds = binds_at(&scratch("owner-repeats"));
         let day_of = |at: f64| {
             fleetd_infra::time::UtcTimestamp::from_unix_parts(at.floor() as i64, 0)
                 .unwrap()
@@ -1181,23 +1268,23 @@ mod tests {
         let mut sources = BTreeMap::new();
         sources.insert("task_list", Src { rows, ..Src::default() });
         sources.insert("second_time", Src::default());
-        let got = measure(&decl, &sources, now);
+        let got = measure(&decl, &sources, &binds, now);
         assert_eq!(got.value, Some(2.0), "{}", got.detail);
         assert!(got.detail.contains("UTC"), "{}", got.detail);
 
         // The model left some of his messages unread: a count is the least it can be, and a 0 is no reading at all.
         let blind_reader = || Src { unread_words: Some("no route answered".into()), ..Src::default() };
         sources.insert("second_time", blind_reader());
-        let got = measure(&decl, &sources, now);
+        let got = measure(&decl, &sources, &binds, now);
         assert_eq!(got.value, Some(2.0));
         assert!(got.detail.contains("at least 2") && got.detail.contains("no route answered"), "{}", got.detail);
         let quiet = Map::from_iter([("title".to_owned(), json!("nothing said"))]);
         sources.insert("task_list", Src { rows: BTreeMap::from_iter([("task/a".to_owned(), quiet)]), ..Src::default() });
-        let got = measure(&decl, &sources, now);
+        let got = measure(&decl, &sources, &binds, now);
         assert_eq!(got.value, None, "unread is never 0: {}", got.detail);
         assert!(got.detail.starts_with("unread: "), "{}", got.detail);
         sources.insert("second_time", Src::default());
-        assert_eq!(measure(&decl, &sources, now).value, Some(0.0), "every message read and none said it: a true 0");
+        assert_eq!(measure(&decl, &sources, &binds, now).value, Some(0.0), "every message read and none said it: a true 0");
 
         // A `now` no UTC calendar names (outside years 0001-9999) is UNKNOWN, never summed under an
         // empty day key: with the empty key, a bucket stored under "" would read as a confident count.
@@ -1205,14 +1292,121 @@ mod tests {
         let mut weird = Map::new();
         weird.insert("reask_days".to_owned(), json!({"": 4}));
         odd.insert("task_list", Src { rows: BTreeMap::from_iter([("task/g".to_owned(), weird)]), ..Src::default() });
-        assert_eq!(measure(&decl, &odd, 1e18).value, None, "an unreadable day is UNKNOWN");
+        assert_eq!(measure(&decl, &odd, &binds, 1e18).value, None, "an unreadable day is UNKNOWN");
 
         // An unread ledger and an empty row set both read UNKNOWN, never a zero.
         let mut blind = BTreeMap::new();
         blind.insert("task_list", unread("ledger torn"));
-        assert_eq!(measure(&decl, &blind, now).value, None);
+        assert_eq!(measure(&decl, &blind, &binds, now).value, None);
         let mut empty = BTreeMap::new();
         empty.insert("task_list", Src::default());
-        assert_eq!(measure(&decl, &empty, now).value, None);
+        assert_eq!(measure(&decl, &empty, &binds, now).value, None);
+    }
+
+    #[test]
+    fn open_fleet_rows_counts_a_native_state_row() {
+        let now = 1_777_000_000.0;
+        let dir = scratch("native-state");
+        let binds = binds_at(&dir);
+        let decl = Decl {
+            key: "open_fleet_rows".into(),
+            row: "fleet/446".into(),
+            target: json!(60),
+            better: "down".into(),
+            project: None,
+            repo: None,
+            sources: vec!["task_list"],
+        };
+        let mut rows: TaskRows = BTreeMap::new();
+        // A native row: `state` open, no `status`.
+        rows.insert("task/1".into(), Map::from_iter([("state".to_owned(), json!("open"))]));
+        // A native row: `state` active reads in_progress, still open.
+        rows.insert("task/2".into(), Map::from_iter([("state".to_owned(), json!("active"))]));
+        // A native row: `state` done reads closed, not open.
+        rows.insert("task/3".into(), Map::from_iter([("state".to_owned(), json!("done"))]));
+        // A routed row: `status` open still counts.
+        rows.insert("task/4".into(), Map::from_iter([("status".to_owned(), json!("open"))]));
+        let mut sources = BTreeMap::new();
+        sources.insert("task_list", Src { rows, ..Src::default() });
+        let got = measure(&decl, &sources, &binds, now);
+        assert_eq!(got.value, Some(3.0), "{}", got.detail);
+        assert_eq!(got.detail, "open=3 of 4 rows", "{}", got.detail);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn own_project_follows_the_register_through_the_fleets_own_checkout() {
+        let dir = scratch("own-project");
+        let repo = dir.join("fleet-checkout");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let ran = std::process::Command::new("git")
+                .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+                .unwrap();
+            assert!(ran.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&ran.stderr));
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        // The register names the project by its current word (`trunk`), pointing at the fleet's own checkout.
+        let reg = json!({"projects": {"trunk": {"path": repo.to_string_lossy(), "kind": "git"}}});
+        std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();
+        let mut binds = binds_at(&dir);
+        binds.own_root = Some(repo.clone());
+        assert_eq!(own_project(&binds).as_deref(), Some("trunk"));
+        // A rename: the register's word changes, the checkout does not; the project follows the word.
+        let reg = json!({"projects": {"mainline": {"path": repo.to_string_lossy(), "kind": "git"}}});
+        std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();
+        assert_eq!(own_project(&binds).as_deref(), Some("mainline"));
+        // No checkout bound: no project, and the metrics read under none.
+        binds.own_root = None;
+        assert_eq!(own_project(&binds), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lanes_running_reads_the_projects_lanes_the_same_way_the_board_is_read() {
+        let dir = scratch("lanes-project");
+        let repo = dir.join("fleet-checkout");
+        let reg = json!({"projects": {"trunk": {"path": repo.to_string_lossy(), "kind": "git"}}});
+        std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();
+        let lanes = json!({"projects": {"trunk": {"lanes": {"running": 4.0, "target": 6}}}});
+        let sources = BTreeMap::from_iter([("capacity_board", Src { board: Some(lanes), ..Src::default() })]);
+        let decl = |project: Option<&str>| Decl {
+            key: "lanes_running".into(),
+            row: "fleet/449".into(),
+            target: json!("live"),
+            better: "up".into(),
+            project: project.map(str::to_string),
+            repo: None,
+            sources: vec!["capacity_board"],
+        };
+        let now = 1_777_000_000.0;
+        let mut binds = binds_at(&dir);
+        binds.own_root = Some(repo);
+        // No declared project: the register's word names the lanes the board read for.
+        let got = measure(&decl(None), &sources, &binds, now);
+        assert_eq!((got.value, got.target), (Some(4.0), Some(json!(6))), "{}", got.detail);
+        // A declared project names lanes the register does not resolve.
+        assert_eq!(measure(&decl(Some("other")), &sources, &binds, now).value, None);
+        // A lanes fold saying it is unread is UNKNOWN even with a running count and a target: the old guard stays.
+        let unread = json!({"projects": {"trunk": {"lanes": {"running": 4.0, "target": 6, "unread": true}}}});
+        let unread_sources = BTreeMap::from_iter([("capacity_board", Src { board: Some(unread), ..Src::default() })]);
+        let blind = measure(&decl(None), &unread_sources, &binds, now);
+        assert_eq!(blind.value, None, "an unread lanes fold is not a good reading: {}", blind.detail);
+        // The same fold without the mark still scores: the guard is the mark, not the shape of the fold.
+        assert_eq!(measure(&decl(None), &sources, &binds, now).value, Some(4.0));
+        // No checkout bound: no project, no lanes, never a fixed word.
+        binds.own_root = None;
+        assert_eq!(measure(&decl(None), &sources, &binds, now).value, None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

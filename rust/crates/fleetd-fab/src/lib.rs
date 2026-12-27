@@ -15,7 +15,7 @@ mod testwait;
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "fab: jobs, nodes, placement, execution";
 
-pub mod accepts; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
+pub mod accepts; pub(crate) mod cache_ram; pub(crate) mod claim_pool; pub mod client_cli; pub mod cold_outputs; pub mod compiler_use; pub mod compute_options; pub mod console_follow; pub mod daemon; mod job_feed; mod job_log;
 pub mod write_rate;
 pub mod door_bridge; pub mod engine; pub mod fabd_node; pub mod fabd_state; pub mod fabtest_trial; pub mod incremental; pub mod job_tmp; pub mod job_view; pub mod jobmeter; pub mod kind_identity; pub mod programs;
 pub mod measured_speed;
@@ -32,7 +32,7 @@ pub mod retention; pub mod rows; pub mod spec_text;
 mod requirements;
 pub mod node_contact; pub mod node_drain; pub mod node_lifecycle; pub mod node_power; pub mod node_reboot; pub mod node_runner; pub mod mirror; pub mod placement_health; pub mod policy; pub mod probe;
 pub mod policy_file; pub mod project_config; pub mod site_settings; pub mod relay; pub mod route_read; pub mod scoreboard; pub mod server; pub mod sources; pub mod sqlite_store;
-mod reds_first; pub mod start_use; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
+mod reds_first; pub mod start_use; pub(crate) mod lent; pub(crate) mod visit; pub mod storage; pub mod store; pub mod test_options; pub mod wire;
 
 pub use fleetd_infra::crypto::base64_encode;
 use crate::engine::{Executor, JobEngine, LocalProcessExecutor};
@@ -77,6 +77,8 @@ pub const DEFAULT_LEARNED_SCRATCH_ENABLED: bool = true; pub const DEFAULT_JOB_PR
 pub const DEFAULT_JOB_MIN_CORES: u32 = 1; pub const DEFAULT_JOB_MAX_CORES: u32 = 64;
 /// `dispatch.unasked_max_cores`: the most cores a job that names none may grow to (JobEngine::unasked_ceiling).
 pub const DEFAULT_UNASKED_MAX_CORES: u32 = 16;
+/// `dispatch.local_max_cores`: the most cores a job pinned to this computer itself may ask beside other boxes (JobEngine::local_bound).
+pub const DEFAULT_LOCAL_MAX_CORES: u32 = 1;
 pub const DEFAULT_JOB_MAX_ATTEMPTS: u32 = 3; pub const DEFAULT_JOB_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_JOB_WAIT_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_BOOKING_TTL_SECS: u64 = 3600;
@@ -169,6 +171,7 @@ pub const DEFAULT_FAMILY_PREFER: &[(&str, FamilyLean)] = &[
 pub const DEFAULT_JOB_SILENCE_S: u64 = 900;
 pub const DEFAULT_JOB_SILENCE_BUSY_CPU_S: u64 = 1;
 pub const DEFAULT_JOB_SILENCE_DECLARED_MAX_S: u64 = 86_400;
+pub const DEFAULT_JOB_SERVICE_IDLE_HELD_S: u64 = 60;
 pub const DEFAULT_JOB_SILENT_SNAPSHOT_BYTES: usize = 65_536;
 pub const SILENT_REASON_PREFIX: &str = "SILENT";
 pub const SNAPSHOT_ARTIFACT: &str = ".fab-silent/process-snapshot.txt";
@@ -369,7 +372,7 @@ pub struct FabConfig {
     pub measured_speed_min_wall_s: u64,
     pub measured_speed_half_life_s: u64, pub measured_speed_prior: f64,
     pub measured_speed_factor_min: f64, pub measured_speed_factor_max: f64, pub finish_runs_kept: usize,
-    pub job_silence_s: u64, pub job_silence_busy_cpu_s: u64, pub job_silence_declared_max_s: u64, pub job_silent_snapshot_bytes: usize,
+    pub job_silence_s: u64, pub job_silence_busy_cpu_s: u64, pub job_silence_declared_max_s: u64, pub job_service_idle_held_s: u64, pub job_silent_snapshot_bytes: usize,
     pub book_max_hours: u64, pub book_ended_list_hours: u64,
     pub read_waits_window_s: u64, pub read_waits_window_max_s: u64,
     /// The policy keys this fabd's config file (and --settings) named, each as it was accepted: capacity's
@@ -457,7 +460,7 @@ impl Default for FabConfig {
             measured_speed_factor_min: DEFAULT_MEASURED_SPEED_FACTOR_MIN, measured_speed_factor_max: DEFAULT_MEASURED_SPEED_FACTOR_MAX,
             finish_runs_kept: DEFAULT_FINISH_RUNS_KEPT,
             job_silence_s: DEFAULT_JOB_SILENCE_S, job_silence_busy_cpu_s: DEFAULT_JOB_SILENCE_BUSY_CPU_S,
-            job_silence_declared_max_s: DEFAULT_JOB_SILENCE_DECLARED_MAX_S, job_silent_snapshot_bytes: DEFAULT_JOB_SILENT_SNAPSHOT_BYTES,
+            job_silence_declared_max_s: DEFAULT_JOB_SILENCE_DECLARED_MAX_S, job_service_idle_held_s: DEFAULT_JOB_SERVICE_IDLE_HELD_S, job_silent_snapshot_bytes: DEFAULT_JOB_SILENT_SNAPSHOT_BYTES,
             book_max_hours: DEFAULT_BOOK_MAX_HOURS, book_ended_list_hours: DEFAULT_BOOK_ENDED_LIST_HOURS,
             read_waits_window_s: DEFAULT_READ_WAITS_WINDOW_S, read_waits_window_max_s: DEFAULT_READ_WAITS_WINDOW_MAX_S,
             policy_read: BTreeMap::new(), extra: BTreeMap::new(),
@@ -503,8 +506,12 @@ impl FabConfig {
         settings.get(key).and_then(|v| daemon::parse_reserve_words(key, v).ok())
     }
     /// Resolve core reserve for `host` from `fab.land_reserve`, live (exact host, then `*`, else none),
-    /// falling back to `land_reserve_cores` when `land_reserve` is empty at start.
+    /// falling back to `land_reserve_cores` when `land_reserve` is empty at start. A machine lent for a time holds nothing back
+    /// for landings unless its own name is there: two cores can be all it has.
     pub fn land_reserve_cores_for(&self, settings: &BTreeMap<String, Value>, host: &str) -> u32 {
+        if self.node_contact.lent(host).is_some() {
+            return Self::live_reserve_words::<u32>(settings, "fab.land_reserve").as_ref().unwrap_or(&self.land_reserve).get(host).copied().unwrap_or(0);
+        }
         if let Some(words) = Self::live_reserve_words::<u32>(settings, "fab.land_reserve") {
             return words.get(host).or_else(|| words.get(LAND_RESERVE_WILDCARD_HOST)).copied().unwrap_or(0);
         }
@@ -708,6 +715,10 @@ impl FabService {
             snapshot.settings.get("artifact.error_exit"),
             config.extra.get("artifact.error_exit"),
         );
+        let tasks_max = live_setting(&snapshot.settings, config, node_runner::TASKS_MAX)
+            .and_then(Value::as_u64)
+            .filter(|&n| n <= node_runner::MAX_TASKS_MAX)
+            .unwrap_or(node_runner::DEFAULT_TASKS_MAX);
         let local: Arc<dyn Executor> = Arc::new(
             LocalProcessExecutor::new(config.data_dir.join("results"), config.default_job_timeout_secs)
                 .with_poll(Duration::from_millis(config.executor_poll_ms))
@@ -715,7 +726,8 @@ impl FabService {
                 .with_local_cpu_weight(config.local_cpu_weight)
                 .with_local_cgroup_root(config.local_cgroup_root.clone())
                 .with_local_host_only(config.local_executor_host.clone())
-                .with_artifact_error_exit(art_err_exit),
+                .with_artifact_error_exit(art_err_exit)
+                .with_tasks_max(tasks_max),
         );
         let local = match visit::VisitExecutor::from_config(config) {
             Some(visits) => {
@@ -726,20 +738,11 @@ impl FabService {
             None => local,
         };
         let nr_cfg = node_runner::NodeRunnerConfig::from_fab_config(config);
-        if !nr_cfg.ssh_cmd.is_empty() {
-            let remote: Arc<dyn Executor> = Arc::new(node_runner::NodeRunnerExecutor::from_fab_config(
-                config,
-                nr_cfg,
-                snapshot,
-            ));
-            let comp = node_runner::CompositeExecutor::new(local, Some(remote));
-            for node in snapshot.nodes.values() {
-                let _ = comp.handles_node(node);
-            }
-            Arc::new(comp)
-        } else {
-            local
-        }
+        // Also with no ssh executor in fabd.json: a machine may be lent to this fabd at any time (crate::lent).
+        let remote: Arc<dyn Executor> = Arc::new(node_runner::NodeRunnerExecutor::from_fab_config(config, nr_cfg, snapshot));
+        let comp = node_runner::CompositeExecutor::new(local, Some(remote));
+        for node in snapshot.nodes.values() { let _ = comp.handles_node(node); }
+        Arc::new(comp)
     }
 
     pub fn open(mut config: FabConfig) -> Result<Self, FabError> {
@@ -844,6 +847,19 @@ impl FabService {
         }
     }
 
+    /// Stop and join the background `fabd-dispatch` and `fabd-watchdog` threads (idempotent).
+    /// Unlike `engine().stop_dispatch()`, this joins both threads so no in-flight background round can race
+    /// subsequent calls, while leaving the attempt pool open for running or later attempts.
+    pub fn stop_rounds(&self) {
+        self.engine.stop_round_loops();
+        if let Some(round) = self.dispatch.lock().ok().and_then(|mut g| g.take()) {
+            let _ = round.join();
+        }
+        if let Some(watch) = self.watchdog.lock().ok().and_then(|mut g| g.take()) {
+            let _ = watch.join();
+        }
+    }
+
     /// Start the bounded background node probe loop and runner probe pool (idempotent).
     pub fn start_probe_loop(&self) {
         self.node_runner.start_placement_probes();
@@ -858,11 +874,11 @@ impl FabService {
         self.node_runner.close_watches();
     }
 
-    /// Start the periodic `fabd-node-gc` loop: node passes when a remote SSH executor is configured and
+    /// Start the periodic `fabd-node-gc` loop: node passes while there is a machine to reach by ssh and
     /// `node.gc_every_s > 0` (never SSH work in local-only unit tests), the state root's retention round always (idempotent).
     pub fn start_node_gc_loop(&self) {
         let book = self.node_gc();
-        let nodes = self.node_runner.is_remote_enabled() && book.policy().gc_every_s > 0;
+        let nodes = book.policy().gc_every_s > 0;
         if self.config.effective_scheduler_role() == SchedulerRole::Worker
             || book.is_stopped() || self.is_draining()
         {
@@ -1598,12 +1614,7 @@ impl Drop for FabService {
         }
         if let Some(owner) = &self.node_reboot { owner.stop(); }
         if let Some(reboot) = self.reboot.get_mut().ok().and_then(Option::take) { let _ = reboot.join(); }
-        if let Some(round) = self.dispatch.get_mut().ok().and_then(Option::take) {
-            let _ = round.join();
-        }
-        if let Some(watch) = self.watchdog.get_mut().ok().and_then(Option::take) {
-            let _ = watch.join();
-        }
+        self.stop_rounds();
         // Last, because every attempt worker holds its own store Arc: joining them is what lets the store close (and
         // fabd.lock release) with the service instead of after Drop returns, when a reopen would find it still held.
         self.engine.join_attempts();

@@ -44,7 +44,7 @@ pub(crate) fn swatch(color: &str) -> String {
     format!("<i style=\"background:{color}\"></i>")
 }
 
-/// One series of a stacked chart: a value per bucket, drawn in `color` (a token of console_look.css). `href`
+/// One series of a stacked chart: a value per bucket, drawn in `color` (a token of console_charts.css). `href`
 /// (escaped, or empty) is where a press on its name leads.
 pub(crate) struct Series {
     pub label: String,
@@ -71,6 +71,8 @@ pub(crate) struct Bars<'a> {
     pub on: Option<usize>,
     /// Drawn over the plot, in fractions of its width.
     pub notes: &'a [Note],
+    /// The series a phone labels even where their band is thinner than a word.
+    pub lead: &'a [String],
 }
 
 /// What stands over a stretch of the plot: a time before the record, bars counted again, a moment something changed. Its
@@ -79,7 +81,7 @@ pub(crate) struct Note { pub from: f64, pub to: f64, pub kind: &'static str, pub
 
 impl<'a> Bars<'a> {
     pub(crate) fn of(buckets: &'a [i64], series: &'a [Series], what: &'a str) -> Bars<'a> {
-        Bars { buckets, step_s: 1800, series, over: None, over_hidden: false, what, unread: &[], href: None, on: None, notes: &[] }
+        Bars { buckets, step_s: 1800, series, over: None, over_hidden: false, what, unread: &[], href: None, on: None, notes: &[], lead: &[] }
     }
 }
 
@@ -214,7 +216,7 @@ pub(crate) fn stacked_bars(b: &Bars) -> String {
         if !m.says.is_empty() { let _ = write!(out, "<b style=\"left:{:.1}%;top:50%\">{}</b>", (m.from + m.to) * 50.0, esc(&m.says)); }
         out
     }).collect();
-    names.push_str(&band_names(n, series, ymax));
+    names.push_str(&band_names(n, series, ymax, b.lead));
     let mut line_svg = String::new();
     if let Some((name, values)) = over.filter(|_| !b.over_hidden) {
         if !over_path.is_empty() {
@@ -234,13 +236,15 @@ pub(crate) fn stacked_bars(b: &Bars) -> String {
 /// Each band's own name, inside the band: the run of buckets as wide as the word in which the band is thickest. A band
 /// with no room for a 12 px word gets none (the key below names it); one with room only on a wide screen is marked so a
 /// phone leaves it out. Bands never overlap, so neither do their names.
-fn band_names(n: usize, series: &[Series], ymax: f64) -> String {
+fn band_names(n: usize, series: &[Series], ymax: f64, lead: &[String]) -> String {
     /// The plot's least drawn height, px (console_look.css), and the room a word needs in it.
     const PHONE_PX: f64 = 220.0;
     const WIDE_PX: f64 = 320.0;
     const WORD_PX: f64 = 16.0;
     let mut base = vec![0.0_f64; n];
     let mut out = String::new();
+    // Where a phone's labels stand: (middle in buckets, height in px, half width in buckets).
+    let mut placed: Vec<(f64, f64, f64)> = Vec::new();
     for s in series {
         let top: Vec<f64> = (0..n).map(|i| base[i] + s.values.get(i).copied().unwrap_or(0.0).max(0.0)).collect();
         // (start, end, floor, ceiling) of the best run for a plot `px` wide.
@@ -256,12 +260,29 @@ fn band_names(n: usize, series: &[Series], ymax: f64) -> String {
                 .filter(|r| (r.3 - r.2) / ymax * high >= WORD_PX)
         };
         let (phone, wide) = (best(300.0, PHONE_PX), best(1000.0, WIDE_PX));
-        if let Some((a, b, floor, ceil)) = phone.or(wide) {
+        let mut at = phone.or(wide);
+        let mut on_phone = phone.is_some();
+        // A leading band too thin and ragged for a word inside it: its label stands where it is thickest on average, clear
+        // of the others.
+        if !on_phone && lead.contains(&s.label) {
+            let w = (((s.label.chars().count() as f64 * 6.4 + 6.0) / 300.0 * n as f64).ceil() as usize).clamp(1, n);
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+            let clear = |a: usize, floor: f64, ceil: f64| {
+                let (x, y) = (a as f64 + w as f64 / 2.0, (floor + ceil) / 2.0 / ymax * PHONE_PX);
+                placed.iter().all(|p| (p.0 - x).abs() >= p.2 + w as f64 / 2.0 || (p.1 - y).abs() >= WORD_PX)
+            };
+            let spot = (0..=n - w).map(|a| (a, a + w, mean(&base[a..a + w]), mean(&top[a..a + w])))
+                .filter(|r| r.3 > r.2 && clear(r.0, r.2, r.3))
+                .max_by(|a, b| (a.3 - a.2).total_cmp(&(b.3 - b.2)));
+            if spot.is_some() { at = spot; on_phone = true; }
+        }
+        if let Some((a, b, floor, ceil)) = at {
+            if on_phone { placed.push(((a + b) as f64 / 2.0, (floor + ceil) / 2.0 / ymax * PHONE_PX, (b - a) as f64 / 2.0)); }
             let name = if s.href.is_empty() { esc(&s.label) } else { format!("<a href=\"{}\">{}</a>", s.href, esc(&s.label)) };
             let _ = write!(
                 out,
                 "<b{} style=\"left:{:.1}%;top:{:.1}%\">{name}</b>",
-                if phone.is_some() { "" } else { " class=\"wide\"" },
+                if on_phone { "" } else { " class=\"wide\"" },
                 (a + b) as f64 / 2.0 / n as f64 * 100.0,
                 (1.0 - (floor + ceil) / 2.0 / ymax) * 100.0,
             );

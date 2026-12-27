@@ -116,6 +116,15 @@ pub(super) fn insert_grants(tx: &mut dyn Tx, principal: &str, project: &str, rep
     Ok(())
 }
 
+/// End `principal`'s live grant of `capability` in `project`/`repo`, and no other row.
+pub(super) fn revoke_grant(tx: &mut dyn Tx, principal: &str, project: &str, repo: &Option<String>, capability: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE grants SET revoked=1 WHERE principal_id=? AND project_id=? AND repo_id IS ? AND capability=? AND revoked=0",
+        &[Sql::Text(principal.to_owned()), Sql::Text(project.to_owned()), repo.clone().map(Sql::Text).unwrap_or(Sql::Null), Sql::Text(capability.to_owned())],
+    )?;
+    Ok(())
+}
+
 fn validate_request(request: &Map<String, Value>) -> Result<GrantRequest, StoreError> {
     let (name, public_key) = named_key(request)?;
     let wanted_arr = request.get("capabilities").and_then(Value::as_array);
@@ -315,10 +324,7 @@ pub fn grant<D: Driver>(
         }
         if ask.revoke {
             for cap in &missing {
-                tx.execute(
-                    "UPDATE grants SET revoked=1 WHERE principal_id=? AND project_id=? AND repo_id IS ? AND capability=? AND revoked=0",
-                    &[Sql::Text(principal.clone()), Sql::Text(project.clone()), repo.clone().map(Sql::Text).unwrap_or(Sql::Null), Sql::Text(cap.clone())],
-                )?;
+                revoke_grant(tx, &principal, &project, &repo, cap)?;
             }
             return Ok(serde_json::json!({ "name": ask.name, "revoked": missing }));
         }

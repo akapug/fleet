@@ -49,20 +49,32 @@ struct Knobs {
 
 fn knobs(root: &Path) -> Knobs {
     let v = values(root);
-    let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).unwrap_or(d);
-    let flag = |k: &str, d: bool| v.get(k).and_then(Value::as_bool).unwrap_or(d);
+    let num = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(k))
+    };
+    let flag = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool(k))
+    };
     Knobs {
         config: OutboundConfig {
-            enabled: flag("bones.outbound.enabled", true),
-            due_min: num("bones.outbound.due_min", 60.0),
-            min_window_min: num("bones.outbound.min_window_min", 15.0),
-            reminders: num("bones.outbound.reminders", 3.0).max(0.0) as u32,
-            horizon_hours: num("bones.outbound.horizon_hours", 24.0),
-            refused_min: num("bones.outbound.refused_min", 2.0).max(0.0) as u64,
+            enabled: flag("bones.outbound.enabled"),
+            due_min: num("bones.outbound.due_min"),
+            min_window_min: num("bones.outbound.min_window_min"),
+            reminders: num("bones.outbound.reminders").max(0.0) as u32,
+            horizon_hours: num("bones.outbound.horizon_hours"),
+            refused_min: num("bones.outbound.refused_min").max(0.0) as u64,
         },
         poll_s: {
-            let raw = num("bones.poll_s", 60.0);
-            if raw.is_finite() { raw.clamp(0.05, crate::clock::MAX_DURATION_S) } else { 60.0 }
+            let raw = num("bones.poll_s");
+            if raw.is_finite() {
+                raw.clamp(0.05, crate::clock::MAX_DURATION_S)
+            } else {
+                fleetd_infra::settings_read::fleet_default_f64("bones.poll_s")
+            }
         },
     }
 }

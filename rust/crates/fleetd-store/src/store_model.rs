@@ -280,6 +280,10 @@ pub(crate) struct ResolveDisplay {
     pub pending_revision_statement: String,
     pub pending_revision_ts: String,
     pub pending_revision_by: String,
+    pub previous_statement: String,
+    pub previous_ts: String,
+    pub previous_by: String,
+    pub seen_on: String,
 }
 
 fn cap_sum<const N: usize>(fields: [&String; N]) -> usize {
@@ -303,6 +307,10 @@ impl ResolveDisplay {
             &self.pending_revision_statement,
             &self.pending_revision_ts,
             &self.pending_revision_by,
+            &self.previous_statement,
+            &self.previous_ts,
+            &self.previous_by,
+            &self.seen_on,
         ])
     }
 }
@@ -380,6 +388,16 @@ impl StoreEntry {
     /// The record's own `source` field (the owner's words it was stated from, or where it was adopted).
     pub fn source(&self) -> &str {
         &self.display.source
+    }
+
+    /// Foreign program version(s) this rule was seen on (`<program>@<version>`, comma-separated).
+    pub fn seen_on(&self) -> &str {
+        &self.display.seen_on
+    }
+
+    /// Parsed `(program, version)` pairs from `seen_on`.
+    pub(crate) fn seen_on_pairs(&self) -> Vec<(String, String)> {
+        parse_seen_on(&self.display.seen_on).unwrap_or_default()
     }
 
     /// Compact one-line summary for whisper/inject rendering.
@@ -1400,7 +1418,65 @@ fn parse_display(fm: &HashMap<String, String>, lexicon_kind: String) -> ResolveD
         pending_revision_statement: p_stmt,
         pending_revision_ts: p_ts,
         pending_revision_by: p_by,
+        previous_statement: fm_str(fm, "previous_statement"),
+        previous_ts: fm_str(fm, "previous_ts"),
+        previous_by: fm_str(fm, "previous_by"),
+        seen_on: fm_str(fm, "seen_on"),
     }
+}
+
+/// Parse `<program>@<version>` tokens (comma-separated) naming the foreign program version(s) a rule was seen on.
+pub(crate) fn parse_seen_on(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let Some((prog, ver)) = tok.split_once('@') else {
+            return Err(format!(
+                "invalid --seen-on '{tok}': expected <program>@<version> (e.g. claude-code@2.1.358)"
+            ));
+        };
+        let prog = prog.trim().to_ascii_lowercase();
+        let ver = ver.trim();
+        if prog.is_empty()
+            || prog.starts_with('.')
+            || !prog
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(format!(
+                "invalid program name in --seen-on '{tok}': expected [a-z0-9._-]"
+            ));
+        }
+        if ver.is_empty() || ver.chars().any(char::is_whitespace) {
+            return Err(format!(
+                "invalid version in --seen-on '{tok}': version must be non-empty without whitespace"
+            ));
+        }
+        out.push((prog, ver.to_string()));
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "invalid --seen-on '{raw}': expected <program>@<version>"
+        ));
+    }
+    Ok(out)
+}
+
+/// Normalize a `seen_on` value to canonical `program@version, ...` form.
+pub(crate) fn normalize_seen_on(raw: &str) -> Result<String, String> {
+    let pairs = parse_seen_on(raw)?;
+    Ok(pairs
+        .into_iter()
+        .map(|(p, v)| format!("{p}@{v}"))
+        .collect::<Vec<_>>()
+        .join(", "))
 }
 
 fn push_yaml(out: &mut String, key: &str, val: &str) {
@@ -1490,6 +1566,7 @@ fn render_display_fields(out: &mut String, entry: &StoreEntry) {
         ("retired_why", &d.retired_why),
         ("retracted_ts", &d.retracted_ts),
         ("retracted_by", &d.retracted_by),
+        ("seen_on", &d.seen_on),
     ] {
         push_yaml(out, k, v);
     }
@@ -1497,6 +1574,11 @@ fn render_display_fields(out: &mut String, entry: &StoreEntry) {
         push_yaml(out, "pending_revision_statement", &d.pending_revision_statement);
         push_yaml(out, "pending_revision_ts", &d.pending_revision_ts);
         push_yaml(out, "pending_revision_by", &d.pending_revision_by);
+    }
+    if !d.previous_statement.is_empty() {
+        push_yaml(out, "previous_statement", &d.previous_statement);
+        push_yaml(out, "previous_ts", &d.previous_ts);
+        push_yaml(out, "previous_by", &d.previous_by);
     }
 }
 

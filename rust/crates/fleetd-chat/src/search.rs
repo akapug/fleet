@@ -3,7 +3,7 @@ use crate::read::{list_room_names, room_name_is_slug};
 use crate::readop::{now_epoch, parse_ts_epoch};
 use crate::ownerclock::OwnerClock;
 use crate::render::{clip, cut_tail, day_stamp, field, launder, py_repr, Budget, Row};
-use crate::search_cache::{evict, read_bounded_line, read_row_span, search_room_cached, CacheSearchOutcome, HitRow, NewestHits};
+use crate::search_cache::{evict, read_bounded_line, read_row_span, search_room_cached, CacheSearchOutcome, CachedSink, HitRow, NewestHits};
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 use serde_json::Value;
@@ -57,12 +57,16 @@ fn stamp(m: &Row, settings: &Settings) -> String {
 /// A counted search's sums: how many matching rows each seat wrote on each day of the owner's clock. A `BTreeMap` keys
 /// it in the order it prints, by seat then day, over every match met, whatever `chat.search_max_hits` allows keeping.
 #[derive(Default)]
-struct SeatDay(BTreeMap<(String, String), u64>);
+pub(crate) struct SeatDay(BTreeMap<(String, String), u64>);
 
 impl SeatDay {
     fn offer(&mut self, m: &Row, ts: i64, clock: &OwnerClock) {
-        let seat = field(m, "from", "?").to_string();
-        *self.0.entry((seat, clock.day(ts))).or_default() += 1;
+        self.offer_parts(&field(m, "from", "?"), ts, clock);
+    }
+
+    pub(crate) fn offer_parts(&mut self, from: &str, ts: i64, clock: &OwnerClock) {
+        let seat = if from.is_empty() { "?" } else { from };
+        *self.0.entry((seat.to_owned(), clock.day(ts))).or_default() += 1;
     }
 
     fn lines(&self, at_least: bool) -> Vec<String> {
@@ -219,6 +223,17 @@ fn stream_room_uncached(file: &File, name: &str, lowered: &str, ascii_hint: bool
     room_stopped
 }
 
+/// The pattern signs a caller would read as a pattern and this search does not honour: the text is taken word for word.
+/// Returns the signs found, in the order they first stand, or None when the text holds none.
+fn taken_word_for_word(pattern: &str) -> Option<String> {
+    const SIGNS: &[char] = &['|', '*', '?', '+', '[', ']', '(', ')', '{', '}', '^', '$', '.', '\\'];
+    let mut seen = String::new();
+    for c in pattern.chars().filter(|c| SIGNS.contains(c)) {
+        if !seen.contains(c) { seen.push(c); }
+    }
+    (!seen.is_empty()).then_some(seen)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room: Option<&str>, pinned_rooms: Option<&[(String, PathBuf)]>, seat: Option<&str>, since_spec: Option<&str>, until_spec: Option<&str>, full: bool, literal: bool, caller_deadline: Option<Instant>, count_spec: Option<&str>) -> (Vec<String>, Vec<String>, i64) {
     let usage = "usage: fleet chat search <pattern> [--room R] [--seat S] [--since DUR|ISO] [--until DUR|ISO] [--count seat,day] [--full]";
@@ -278,12 +293,18 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         };
         let Ok(meta) = file.metadata() else { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; };
         if !meta.is_file() { evict(path); searched.push(name.clone()); faults.push(format!("{name} (unreadable)")); continue; }
-        // A counted search reads each room whole through the stream, summing as it goes: the cache keeps the newest
-        // `chat.search_max_hits` rows only, so a count taken from it would stop at that cap.
+        // Both regular and `--count seat,day` searches read through `search_room_cached`: the cache holds every row's
+        // `(from, ts, text)` index across all chunks (never capped to `chat.search_max_hits`), so counted queries avoid
+        // streaming every live room whole from byte 0 on every call and fall back to streaming only on overflow.
         let room_stopped = if counted {
-            stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, stop, line_cap, deadline, &mut Sink::Count(&mut counts, &clock), &mut faults)
+            let mut sink = CachedSink::Count(&mut counts, &clock);
+            match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, stop, line_cap, Some(&spill_dir), deadline, &mut sink, &mut faults) {
+                CacheSearchOutcome::Done { room_stopped } => room_stopped,
+                CacheSearchOutcome::FallbackStream => stream_room_uncached(&file, name, &lowered, ascii_hint, seat, cutoff, stop, line_cap, deadline, &mut Sink::Count(&mut counts, &clock), &mut faults),
+            }
         } else {
-            match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, stop, line_cap, Some(&spill_dir), deadline, &mut hits, &mut faults) {
+            let mut sink = CachedSink::Hits(&mut hits);
+            match search_room_cached(&file, path, &meta, name, &lowered, seat, cutoff, stop, line_cap, Some(&spill_dir), deadline, &mut sink, &mut faults) {
                 CacheSearchOutcome::Done { room_stopped } => {
                     if hits.kept.keys().any(|&(_, r, _)| r == at) {
                         opened.insert(at, file);
@@ -311,7 +332,11 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         notes.push(format!("fleet chat search: live room{} unread whole ({}); the rows above may not be all of them", if faults.len() == 1 { "" } else { "s" }, launder(&faults.join("; "))));
     } else if !had_printed {
         let gaps = if faults.is_empty() { String::new() } else { format!(", {}", faults.iter().map(|f| format!("live {}", launder(f))).collect::<Vec<_>>().join(", ")) };
-        notes.push(format!("fleet chat search: no row matches {} (searched {} live room{}{gaps})", py_repr(&Value::String(pattern.to_string())), searched.len(), if searched.len() == 1 { "" } else { "s" }));
+        let word_for_word = match taken_word_for_word(pattern) {
+            Some(signs) => format!(", taken word for word and not as a pattern ({signs} stands in it); ask each word alone"),
+            None => String::new(),
+        };
+        notes.push(format!("fleet chat search: no row matches {} (searched {} live room{}{gaps}){word_for_word}", py_repr(&Value::String(pattern.to_string())), searched.len(), if searched.len() == 1 { "" } else { "s" }));
     }
     (lines, notes, 0)
 }
@@ -433,5 +458,62 @@ mod failopen_hardening_tests {
         let (found, _, rc) = search_answer(&store, &settings, "absent-needle-47", None, Some(&pinned), None, None, None, false, false, None, None);
         assert_eq!((rc, found.len()), (0, 1));
         for (_, p) in &pinned { evict(p); }
+    }
+
+    /// danger: stuck: chat.search --count seat,day bypasses search_cache and streams every live room whole (~160 MiB/call, 2.04 MiB/s live)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn counted_search_uses_search_cache_and_matches_uncached_past_max_hits() {
+        use std::io::Write;
+        let scratch = Scratch::new("counted-cached");
+        let store = scratch.store();
+        let settings = store.settings();
+        let room_path = store.room_path("counted");
+        let pad = "p".repeat(520);
+        {
+            let mut f = fs::File::create(&room_path).unwrap();
+            // 50 rows before --since, 1150 rows inside window (> search_max_hits 1000), 50 rows at/after --until.
+            for i in 0..1250u64 {
+                let (ts, from) = if i < 50 {
+                    (format!("2026-12-22T12:00:{:02}Z", i % 60), "seat-a")
+                } else if i < 650 {
+                    (format!("2026-12-23T15:{:02}:{:02}Z", (i / 60) % 60, i % 60), "seat-a")
+                } else if i < 1200 {
+                    (format!("2026-12-24T15:{:02}:{:02}Z", (i / 60) % 60, i % 60), "seat-b")
+                } else {
+                    (format!("2026-12-26T15:00:{:02}Z", i % 60), "seat-b")
+                };
+                let row = serde_json::json!({
+                    "id": format!("c{i:06x}"), "ts": ts, "from": from, "room": "counted",
+                    "text": format!("needle-count row={i} {pad}"),
+                });
+                writeln!(f, "{row}").unwrap();
+            }
+        }
+        let pinned = [("counted".to_string(), room_path.clone())];
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+        let since = Some("2026-12-23T00:00:00Z");
+        let until = Some("2026-12-25T00:00:00Z");
+
+        let (cold, _, rc1) = search_answer(&store, &settings, "needle-count", None, Some(&pinned), None, since, until, false, false, None, Some("seat,day"));
+        assert_eq!(rc1, 0);
+        assert_eq!(cold.last().map(String::as_str), Some("total 1150"), "must count past search_max_hits (1000): {cold:?}");
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let (warm, _, rc2) = search_answer(&store, &settings, "needle-count", None, Some(&pinned), None, since, until, false, false, None, Some("seat,day"));
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(rc2, 0);
+        assert_eq!(warm, cold, "warm counted search must match cold verbatim");
+        assert!(
+            warm_rchar < 64 * 1024,
+            "warm --count seat,day read {warm_rchar} B (expected < 64 KiB via search_cache)"
+        );
+
+        let mut f = fs::OpenOptions::new().append(true).open(&room_path).unwrap();
+        writeln!(f, "{}", serde_json::json!({"id": "c999999", "ts": "2026-12-24T16:00:00Z", "from": "seat-b", "room": "counted", "text": "needle-count appended"})).unwrap();
+        let (after, _, rc3) = search_answer(&store, &settings, "needle-count", None, Some(&pinned), None, since, until, false, false, None, Some("seat,day"));
+        assert_eq!(rc3, 0);
+        assert_eq!(after.last().map(String::as_str), Some("total 1151"), "append must update count: {after:?}");
+        evict(&room_path);
     }
 }

@@ -3,7 +3,7 @@ use fleetd_infra::filecache::FileStamp;
 use crate::residentpasses::Setting;
 use fleetd_bones::clock::hold;
 use fleetd_bones::stack_pass::layers::readiness::{Page, Reading, PROMISE};
-use fleetd_gates::switch_arrivals::{landings, CatalogLimits, Landed};
+use fleetd_gates::switch_arrivals::{carried, keep, landings, CatalogLimits, Landed};
 use fleetd_infra::time::{safe_duration_secs, UtcTimestamp};
 use fleetd_store::settings::off_census::{CensusReading, ReadySince};
 use serde_json::Value;
@@ -171,7 +171,8 @@ impl Meter {
     }
 
     // The release and both catalogs are immutable for this process. Do not
-    // replay history every minute. Retry missing evidence; never cache an error.
+    // replay history every minute, nor at each start what the last process dated
+    // and no commit since changed. Retry missing evidence; never cache an error.
     fn origins(&self, census: &CensusReading, needs_branch: bool) -> Result<Landed, String> {
         let release = self.release.as_deref().ok_or("not an installed release")?;
         let trunk = self
@@ -184,12 +185,18 @@ impl Meter {
             .ok_or("git bound unread")?;
         // A wider window can resolve a cached unknown. Batch size only changes I/O.
         let limits = catalog_limits(&self.settings)?;
+        let store = self.global.join(".state").join("switch-dates.json");
         let mut dates = {
-            let cache = hold(&self.cache);
-            if cache.0 == trunk && cache.1 == limits.revisions {
-                cache.2.clone()
+            let mut cache = hold(&self.cache);
+            if cache.0 != trunk || cache.1 != limits.revisions {
+                let held = carried(&store, &self.repo, release, &trunk, limits, safe_duration_secs(timeout));
+                if !held.is_empty() {
+                    keep(&store, release, &trunk, limits, &held);
+                    *cache = (trunk.clone(), limits.revisions, held.clone());
+                }
+                held
             } else {
-                Landed::new()
+                cache.2.clone()
             }
         };
         let mut missing = Vec::new();
@@ -228,6 +235,7 @@ impl Meter {
                     .into_iter()
                     .filter(|((p, _), v)| p != "branch" || v.is_some()),
             );
+            keep(&store, release, &trunk, limits, &dates);
             *hold(&self.cache) = (trunk, limits.revisions, dates.clone());
         }
         Ok(dates)

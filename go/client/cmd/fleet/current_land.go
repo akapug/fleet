@@ -46,7 +46,7 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	if errors.As(err, &lost) {
 		return routeOutcome{served: true, exit: lost.finish(args, logs)}
 	}
-	var down *serverDown
+	var down *sock.ServerDown
 	if errors.As(err, &down) {
 		fmt.Fprintf(os.Stderr, "%s: %v\n", strings.Join(append([]string{"fleet land"}, args[:min(len(args), 1)]...), " "), down)
 		return routeOutcome{served: true, exit: 1}
@@ -244,18 +244,37 @@ func landLogs() map[string]int64 {
 // landUndone waits for the row by which exactly this undo (its WHY, as the front joins it) took a change out, and says it.
 // "" when none came in landLostFor.
 func landUndone(args []string, logs map[string]int64) string {
+	// Mirror next_undo and stand::plain_undo. Preview and withdrawal never take a change out.
 	words := []string{}
+	seenRepo := false
+options:
 	for i := 0; i < len(args); i++ {
-		if args[i] == "--repo" {
+		switch args[i] {
+		case "--":
+			words = append(words, args[i+1:]...)
+			break options
+		case "--repo":
+			if seenRepo || i+1 == len(args) || args[i+1] == "--" {
+				return ""
+			}
+			seenRepo = true
 			i++
+		case "--read-first":
 			continue
+		default:
+			if strings.HasPrefix(args[i], "--") {
+				return ""
+			}
+			words = append(words, args[i])
 		}
-		words = append(words, args[i])
 	}
-	if len(words) < 2 {
+	if len(words) < 2 || strings.HasPrefix(words[0], "-") {
 		return ""
 	}
 	why := strings.Join(words[1:], " ")
+	if strings.TrimSpace(why) == "" {
+		return ""
+	}
 	for until := time.Now().Add(landLostFor); ; time.Sleep(landLostPause) {
 		for path, from := range logs {
 			if out := landTakenOut(path, from, why); out != "" {

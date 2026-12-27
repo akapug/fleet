@@ -673,6 +673,96 @@ impl Index {
     }
 }
 
+/// One text match from [`nearest_texts`]: candidate index, BM25 score, and heaviest shared terms.
+#[derive(Clone, Debug)]
+pub struct TextHit {
+    pub index: usize,
+    pub score: f64,
+    pub shared: Vec<String>,
+}
+
+/// Rank `docs` nearest in meaning to `query` using this module's own stemmer, common-word filter,
+/// single+bigram term extractor, and BM25 weights (`K`, `B`, `RARE_MOST`, `LEAST_SHARED`).
+/// Returns up to `show` hits, best first; empty when no candidate shares at least `LEAST_SHARED` terms.
+pub fn nearest_texts<S: AsRef<str>>(query: &str, docs: &[S], show: usize) -> Vec<TextHit> {
+    if show == 0 || docs.is_empty() || query.trim().is_empty() {
+        return Vec::new();
+    }
+    let (q_single, q_joined) = terms(&fold(query));
+    let mut q_terms: HashMap<(u8, String), (String, f64)> = HashMap::new();
+    let single = q_single.into_iter().filter(|t| !common().contains(t.key.as_str())).map(|t| (SINGLE, t));
+    for (kind, term) in single.chain(q_joined.into_iter().map(|t| (JOINED, t))) {
+        q_terms.entry((kind, term.key)).or_insert_with(|| (term.shown, 0.0)).1 += 1.0;
+    }
+    if q_terms.is_empty() {
+        return Vec::new();
+    }
+    let mut doc_lens: Vec<u32> = Vec::with_capacity(docs.len());
+    let mut held: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+    let (mut count, mut sum) = (0f64, 0f64);
+    for (idx, doc) in docs.iter().enumerate() {
+        let (single, joined) = terms(&fold(doc.as_ref()));
+        let len = single.len() as u32;
+        doc_lens.push(len);
+        if len == 0 {
+            continue;
+        }
+        count += 1.0;
+        sum += f64::from(len);
+        let mut counts: HashMap<u64, u32> = HashMap::new();
+        for term in &single {
+            *counts.entry(hash(SINGLE, &term.key)).or_default() += 1;
+        }
+        for term in &joined {
+            counts.insert(hash(JOINED, &term.key), 1);
+        }
+        let n = idx as u32;
+        for (term, c) in counts {
+            held.entry(term).or_default().push((n, c));
+        }
+    }
+    if count == 0.0 {
+        return Vec::new();
+    }
+    let mean = (sum / count).max(1.0);
+    let mut scores: HashMap<u32, (f64, Vec<(String, f64)>)> = HashMap::new();
+    for ((kind, key), (shown, times)) in q_terms {
+        let mut posting: HashMap<u32, u32> = held.get(&hash(SINGLE, &key)).into_iter().flatten().copied().collect();
+        if kind == JOINED {
+            posting.extend(held.get(&hash(JOINED, &key)).into_iter().flatten().copied());
+        }
+        if posting.is_empty() {
+            continue;
+        }
+        let df = posting.len() as f64;
+        let weight = times.sqrt() * (1.0 + (count - df + 0.5) / (df + 0.5)).ln().min(RARE_MOST);
+        for (n, tf) in posting {
+            let tf = f64::from(tf);
+            let len = f64::from(doc_lens[n as usize]);
+            let (score, shared) = scores.entry(n).or_default();
+            *score += weight * tf * (K + 1.0) / (tf + K * (1.0 - B + B * len / mean));
+            shared.push((shown.clone(), weight));
+        }
+    }
+    let mut hits: Vec<TextHit> = scores
+        .into_iter()
+        .filter(|(_, (_, shared))| shared.len() >= LEAST_SHARED)
+        .map(|(n, (score, mut shared))| {
+            shared.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut seen = HashSet::new();
+            let words = shared
+                .into_iter()
+                .filter_map(|(w, _)| seen.insert(w.clone()).then_some(w))
+                .take(SHARED_SHOWN)
+                .collect();
+            TextHit { index: n as usize, score, shared: words }
+        })
+        .collect();
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
+    hits.truncate(show);
+    hits
+}
+
 /// A question's terms with how often it says each, its asking sentences counted more.
 fn question(text: &str) -> HashMap<(u8, String), (String, f64)> {
     static RX: OnceLock<[Regex; 2]> = OnceLock::new();

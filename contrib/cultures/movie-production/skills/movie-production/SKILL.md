@@ -62,7 +62,7 @@ Before doing the work yourself, ask:
 4. What is the durable return channel for DONE / blocked / findings?
 
 **Mesh** (direct member-to-member) for primitive work: review findings, test failures
-and repros, architecture input, "you missed this case, add a test," safe mechanical
+and repros, architecture input, "you missed this case, check this repro," safe mechanical
 follow-up a reviewer can apply.
 
 **Star** (through the orchestrator) for: scope changes, human-owned decisions, file or

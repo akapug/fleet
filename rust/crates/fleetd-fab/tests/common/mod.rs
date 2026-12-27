@@ -268,3 +268,50 @@ pub fn map_workers(fleet: &Path, hosts: &[&str]) {
     std::fs::create_dir_all(fleet.join("_global")).expect("fleet global dir");
     std::fs::write(fleet.join("_global/settings.json"), serde_json::json!({ "console.worker_devices": pairs }).to_string()).expect("fleet settings");
 }
+
+/// A manual gc pass with its dry run asked first: the dry run touches nothing, and names all that the pass then takes. Every
+/// node gc test goes through here, so a step added without a plan is red wherever it is tested.
+/// danger: lost-data: a dry run that leaves a step out is a yes to something nobody read.
+pub fn dry_then_gc(book: &fleetd_fab::node_gc::NodeGcBook, runner: &fleetd_fab::node_runner::NodeRunner, root: &Path, days: u64, caps: fleetd_fab::node_gc::NodeGcCaps) -> (String, i32) {
+    fn walk(at: &Path, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(at).into_iter().flatten().flatten() {
+            out.push(e.path());
+            if e.file_type().is_ok_and(|t| t.is_dir()) { walk(&e.path(), out); }
+        }
+    }
+    // A fixture that acts in the middle of a pass, once, would act in the dry one.
+    let bed = root.parent().unwrap();
+    if ["swap", concat!("bin/fl", "ock"), "bin/find", "bin/du", "bin/rm", "root/incoming"].iter().any(|f| bed.join(f).exists()) {
+        return book.run_manual_gc(runner, "nodes", "box", days, caps).expect("the gc pass ran");
+    }
+    let mut before = Vec::new();
+    walk(root, &mut before);
+    let links: std::collections::BTreeMap<PathBuf, PathBuf> = before.iter().filter_map(|p| Some((p.clone(), fs::read_link(p).ok()?))).collect();
+    let dry = book.dry_lines(runner, "box", days, caps);
+    let lost: Vec<&PathBuf> = before.iter().filter(|p| p.symlink_metadata().is_err()).collect();
+    assert!(lost.is_empty(), "the dry run took {lost:?}: {dry:?}");
+    let (report, rc) = book.run_manual_gc(runner, "nodes", "box", days, caps).expect("the gc pass ran");
+    let dry = match dry {
+        Ok(lines) => lines,
+        Err(why) => { assert_ne!(rc, 0, "the dry run failed and the pass did not: {why}"); return (report, rc); }
+    };
+    assert!(!dry.iter().any(|l| l.starts_with("dry: ")), "a step with no plan: {dry:#?}");
+    let said = |name: &str| dry.iter().any(|l| l.starts_with("would ") && l.contains(&format!(" {name} (")));
+    for row in report.lines().filter_map(|l| l.trim_start().strip_prefix("gc-took: ")) {
+        let name = row.split('\t').nth(3).unwrap_or_default();
+        assert!(said(name), "the pass took {name}, which its dry run did not name: {dry:#?}\n{report}");
+    }
+    // What went with no word at all: every path that is gone lies in a thing the dry run named, or is one of the many it counts.
+    for path in before.iter().filter(|p| p.symlink_metadata().is_err()) {
+        // The link to a moved folder goes with the folder it names, and one a cut-short move set aside goes back.
+        if path.components().any(|c| c.as_os_str().to_string_lossy().starts_with(".fab-aside.")) || links.get(path).is_some_and(|to| said(&to.to_string_lossy())) { continue; }
+        let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+        let counted = ["home/fab/logs/", "home/fab/step-fingerprints/", "hot/blobs/", "hot/target/.lease/", "hot/mirrors/", "gc-quarantine", "state/", "claims/"];
+        if counted.iter().any(|c| rel.starts_with(c)) || rel.starts_with("hot/target/") && dry.iter().any(|l| l.contains("unit(s) of it")) { continue; }
+        let short = rel.strip_prefix("hot/jobs/").map(|r| format!("hot/{r}")).or_else(|| rel.strip_prefix("home/fab/").map(str::to_owned))
+            .unwrap_or_else(|| rel.strip_prefix("hot/").unwrap_or(&rel).to_owned());
+        assert!(path.ancestors().any(|a| said(&a.to_string_lossy())) || Path::new(&short).ancestors().any(|a| said(&a.to_string_lossy())),
+            "{rel} is gone and the dry run named nothing it lies in: {dry:#?}\n{report}");
+    }
+    (report, rc)
+}

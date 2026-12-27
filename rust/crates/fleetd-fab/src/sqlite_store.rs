@@ -15,6 +15,7 @@ use crate::store::{
     PrincipalKey, PrincipalToken, Project, Receipt, Repo, RoomDelivery, RoomGrant, StateLease, StoreSnapshot, WallSample, ATTEMPT_SEQ_KEY, REVOKED_KEY,
 };
 use crate::rows::{Before, Rows};
+use crate::server::ONBOARDED_KEY;
 use crate::run_history::RunHistory;
 use crate::{now_ms, ErrorCode, FabConfig, FabError, DEFAULT_LOCK_FILE_NAME};
 use fleetd_infra::crypto::{hex_decode_lower, hex_encode, random_bytes, sha256_hex};
@@ -288,6 +289,7 @@ struct Written {
     /// How many of the snapshot's room operations are written; there are only ever more.
     room_ops: usize,
     pending_ends: PendingEnds,
+    removed_projects: BTreeMap<String, Value>,
 }
 
 impl Written {
@@ -297,7 +299,7 @@ impl Written {
             grants: snap.grants.iter().map(|g| (g.id.clone(), g.clone())).collect(),
             nodes: snap.nodes.clone(), state_leases: snap.state_leases.clone(), holds: snap.node_holds.clone(), red_holds: snap.red_holds.clone(), under_holds: snap.under_holds.clone(),
             bookings: snap.bookings.clone(), displaced: snap.displaced_bookings.clone(), ends: snap.booking_ends.len(), pending_ends,
-            room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(),
+            room_grants: snap.room_grants.clone(), room_ops: snap.room_ops.len(), removed_projects: snap.removed_projects.clone(),
         }
     }
 }
@@ -739,6 +741,7 @@ impl SqliteStore {
         let s = &mut self.snapshot;
         s.principals = w.principals.clone();
         s.projects = w.projects.clone();
+        s.removed_projects = w.removed_projects.clone();
         s.repos = w.repos.clone();
         s.grants = w.grants.values().cloned().collect();
         s.nodes = w.nodes.clone();
@@ -817,6 +820,10 @@ fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes
         let p = row?;
         snap.projects.insert(p.name.clone(), p);
     }
+    // A row under "deleted.<id>" was removed on purpose. One keyed by its name is known by it even with no record of who and
+    // when (REMOVED_PROJECT, which load_extras lays over this).
+    let mut st = conn.prepare("SELECT project_id FROM projects WHERE display_name = 'deleted.' || project_id")?;
+    for id in st.query_map([], |r| r.get::<_, String>(0))? { snap.removed_projects.insert(id?, json!({})); }
     let mut st = conn.prepare("SELECT c.project_id, c.doc, c.revision, c.doc_hash FROM project_configs c WHERE c.revision = (SELECT MAX(revision) FROM project_configs m WHERE m.project_id = c.project_id)")?;
     for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)))? {
         let (project, doc, revision, hash) = row?;
@@ -879,6 +886,9 @@ fn load(conn: &Connection, root: &Path, snap: &mut StoreSnapshot, finished_bytes
     Ok((load_ends(conn, snap)?, window))
 }
 
+/// The record_extras kind of a project name an admin removed ({by, at_ms}).
+const REMOVED_PROJECT: &str = "removed_project";
+
 /// What `Tx::keep` wrote: the room relay, and what is put back on the records it belongs to. A record with no document reads as its own row alone.
 fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String> {
     let mut st = conn.prepare("SELECT kind, id, doc FROM record_extras ORDER BY rowid").map_err(|e| e.to_string())?;
@@ -896,7 +906,11 @@ fn load_extras(conn: &Connection, snap: &mut StoreSnapshot) -> Result<(), String
                 (p.active, p.created_ms) = (doc["active"] == true, created_ms);
                 if doc["revoked"].is_object() { p.extra.insert(REVOKED_KEY.to_owned(), doc["revoked"].clone()); }
             },
-            "project" => if let Some(p) = snap.projects.get_mut(&id) { (p.description, p.created_ms) = (text("description"), created_ms); },
+            "project" => if let Some(p) = snap.projects.get_mut(&id) { 
+                (p.description, p.created_ms) = (text("description"), created_ms);
+                if doc[ONBOARDED_KEY].is_object() { p.extra.insert(ONBOARDED_KEY.to_owned(), doc[ONBOARDED_KEY].clone()); }
+            },
+            REMOVED_PROJECT => { snap.removed_projects.insert(id, doc); }
             "repo" => if let Some(r) = snap.repos.get_mut(&id) { (r.default_branch, r.created_ms) = (text("default_branch"), created_ms); },
             "grant" => if let Some(g) = grants.get_mut(&id) { (g.shared, g.granted_by, g.created_ms) = (doc["shared"] == true, text("granted_by"), created_ms); },
             NODE_TOOLS => if let Some(n) = snap.nodes.get_mut(&id) { crate::probe::restore_tools(n, doc); },
@@ -1771,7 +1785,7 @@ impl Tx<'_> {
                     "INSERT INTO projects VALUES (?,(SELECT team_id FROM teams LIMIT 1),?) ON CONFLICT(project_id) DO UPDATE SET display_name=excluded.display_name",
                     params![p.name, display],
                 )?;
-                self.keep("project", &p.name, &json!({"description": p.description, "created_ms": p.created_ms}))?;
+                self.keep("project", &p.name, &json!({"description": p.description, "created_ms": p.created_ms, ONBOARDED_KEY: p.extra.get(ONBOARDED_KEY)}))?;
                 let revision = |x: &Project| x.extra.get(crate::kind_identity::PROJECT_CONFIG_REVISION_KEY).and_then(Value::as_u64);
                 if let (Some(rev), Some(doc)) = (revision(p), p.extra.get(crate::kind_identity::PROJECT_CONFIG_KEY)) {
                     if prev.and_then(revision) != Some(rev) {
@@ -2565,6 +2579,7 @@ impl FabStore for SqliteStore {
         let (snap, w) = (&self.snapshot, &self.written);
         let principals = changes(&w.principals, &snap.principals);
         let projects = changes(&w.projects, &snap.projects);
+        let removals = changes(&w.removed_projects, &snap.removed_projects);
         let repos = changes(&w.repos, &snap.repos);
         let grant_changes = grants.as_ref().map(|now| changes(&w.grants, now)).unwrap_or_default();
         let jobs = changes_among(&jobs_before, &snap.jobs);
@@ -2607,6 +2622,7 @@ impl FabStore for SqliteStore {
         if receipt.is_none()
             && principals.is_empty()
             && projects.is_empty()
+            && removals.is_empty()
             && repos.is_empty()
             && grant_changes.is_empty()
             && db_jobs.is_empty()
@@ -2636,6 +2652,12 @@ impl FabStore for SqliteStore {
             let tx = Tx { conn, epoch: self.held_epoch, domain_id: &snap.domain_id, now, principals: &snap.principals, jobs: &snap.jobs, nodes: &snap.nodes };
             principals.into_iter().try_for_each(|(_, c)| tx.principal(c))?;
             projects.into_iter().try_for_each(|(_, c)| tx.project(c))?;
+            for (name, change) in removals {
+                match change {
+                    Change::Put(_, record) => tx.keep(REMOVED_PROJECT, name, record)?,
+                    Change::Gone(_) => { tx.exec("DELETE FROM record_extras WHERE kind=? AND id=?", params![REMOVED_PROJECT, name])?; }
+                }
+            }
             repos.into_iter().try_for_each(|(_, c)| tx.repo(c))?;
             grant_changes.into_iter().try_for_each(|(_, c)| tx.grant(c))?;
             db_nodes.into_iter().try_for_each(|(_, c)| tx.node(c))?;
@@ -2687,6 +2709,7 @@ impl FabStore for SqliteStore {
         let (pk, prk, rk, gk, nk, lk) = touched;
         sync(&mut self.written.principals, &self.snapshot.principals, pk);
         sync(&mut self.written.projects, &self.snapshot.projects, prk);
+        self.written.removed_projects.clone_from(&self.snapshot.removed_projects);
         sync(&mut self.written.repos, &self.snapshot.repos, rk);
         if let Some(now) = &grants { sync(&mut self.written.grants, now, gk); }
         sync(&mut self.written.nodes, &self.snapshot.nodes, nk);

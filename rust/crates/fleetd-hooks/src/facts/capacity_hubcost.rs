@@ -38,6 +38,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("hubcost.unit_glob", read_hubcost_unit_glob),
     ("capacity.read", read_capacity_read), ("capacity.line", read_capacity_line),
     ("capacity.seat_record", |c, a| Ok(read_capacity_read(c, a)?.get("seat_record").cloned().unwrap_or(Value::Null))),
+    ("capacity.sendable", read_capacity_sendable),
     ("stack.board", read_stack_board),
     ("stack.current", read_stack_current),
     ("stack.phrase", read_stack_phrase), ("stack.layer_index", read_stack_layer_index),
@@ -160,37 +161,91 @@ fn read_hubcost_pa_search(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
 const PA_SEARCH_MAX_EXAMINED: u64 = 8192;
 /// How far below the searched dir the census looks for repositories (the criterion's "one or two levels down").
 const PA_SEARCH_DEPTH: usize = 2;
+const PA_SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn dir_dev(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(path).ok().map(|m| m.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
 
 fn pa_dir_census(dir: &str) -> Value {
+    pa_dir_census_with(dir, PA_SEARCH_BUDGET, dir_dev)
+}
+
+fn pa_dir_census_with<F>(dir: &str, budget: std::time::Duration, mut dev_of: F) -> Value
+where
+    F: FnMut(&Path) -> Option<u64>,
+{
     let base = realpath(dir).unwrap_or_else(|_| dir.to_string());
     let base_path = Path::new(&base);
     if !dir.starts_with('/') || base_path.join(".git").exists() {
         return json!({ "dir": dir, "self": true, "repos": 0, "plain": 0, "complete": true });
     }
+    let root_dev = dev_of(base_path);
+    let deadline = std::time::Instant::now() + budget;
     let mut repos = 0u64;
     let mut plain = 0u64;
     let mut examined = 0u64;
     let mut complete = true;
     let mut queue = VecDeque::from([(base_path.to_path_buf(), 1usize)]);
     while let Some((folder, depth)) = queue.pop_front() {
+        if std::time::Instant::now() >= deadline {
+            complete = false;
+            break;
+        }
         let Ok(entries) = fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
+            if examined & 63 == 0 && std::time::Instant::now() >= deadline {
+                complete = false;
+                break;
+            }
             let name = entry.file_name();
             if matches!(name.to_str(), Some(".git" | "node_modules" | "target")) { continue; }
             examined += 1;
             if examined > PA_SEARCH_MAX_EXAMINED { complete = false; break; }
             // DirEntry::file_type does not follow a link, as the CLI's own read does not.
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
-            if entry.path().join(".git").exists() {
+            let child = entry.path();
+            // Never cross filesystem mount boundaries (e.g. FUSE/rclone mounts under $HOME):
+            // fail closed (`complete: false`) without entering or stating inside the foreign mount.
+            if let Some(rdev) = root_dev {
+                if dev_of(&child).is_some_and(|cdev| cdev != rdev) {
+                    plain += 1;
+                    complete = false;
+                    break;
+                }
+            }
+            if child.join(".git").exists() {
                 repos += 1;
             } else {
                 plain += 1;
-                if depth < PA_SEARCH_DEPTH { queue.push_back((entry.path(), depth + 1)); }
+                if depth < PA_SEARCH_DEPTH { queue.push_back((child, depth + 1)); }
             }
         }
         if !complete { break; }
     }
     json!({ "dir": dir, "self": false, "repos": repos, "plain": plain, "complete": complete })
+}
+
+/// Whether `dir` is an existing directory outside any git checkout that holds mostly git repositories
+/// one or two levels down (`hubcost.pa_search`'s census, bounded by mount boundary and wall-time cap).
+pub(crate) fn is_repo_folder(dir: &str) -> bool {
+    let path = Path::new(dir);
+    if !dir.starts_with('/') || !fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    let row = pa_dir_census(dir);
+    row["self"].as_bool() == Some(false)
+        && row["complete"].as_bool() == Some(true)
+        && row["repos"].as_u64().is_some_and(|r| r > 3 && r > row["plain"].as_u64().unwrap_or(u64::MAX))
 }
 
 /// The pa install the call names: `program` as an absolute path, or its first executable-looking file on
@@ -860,6 +915,36 @@ fn read_capacity_read(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
     let seat = args.as_str().unwrap_or("");
     if seat.is_empty() { return Ok(Value::Null); }
     Ok(super::seat::read_json_cached(&ctx.global_dir.join(".state/capacity").join(format!("{seat}.json"))).ok().flatten().map_or(Value::Null, |v| (*v).clone()))
+}
+
+fn read_capacity_sendable(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    use fleetd_infra::role_traits::{Traits, OFFERS};
+    // The board's tier words, dearest first; `offboarded` is no tier work is sent to.
+    const TIERS: [&str; 5] = ["paced", "scheduled", "always-on", "marginal", "probationary"];
+    const CHEAP_FROM: usize = 2;
+    let asker = args.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("capacity.sendable: no seat")?;
+    let names = args.get("names").and_then(Value::as_array).ok_or("capacity.sendable: no names")?;
+    let table = fleetd_seats::tiers::load_tier_table_shared(&ctx.global_dir);
+    let traits = fleetd_seats::duty::role_trait_rows(&ctx.global_dir);
+    let record = |seat: &str| super::seat::read_seat_record(ctx, &json!(seat)).ok().and_then(|r| r.as_object().cloned());
+    let rank = |seat: &str, rec: &Map<String, Value>| {
+        let word = fleetd_seats::tiers::seat_tier(&table, seat, rec)?;
+        TIERS.iter().position(|t| *t == word)
+    };
+    let own = record(asker).and_then(|rec| rank(asker, &rec)).filter(|own| *own >= CHEAP_FROM);
+    let now = ctx.now_epoch;
+    let allowed: Vec<&str> = names.iter().filter_map(Value::as_str).filter(|name| {
+        let rec = record(name);
+        let role = rec.as_ref().and_then(|r| r.get("role")).and_then(Value::as_str);
+        Traits::new(&traits, name, role).on(OFFERS)
+            && !rec.as_ref().is_some_and(fleetd_seats::record::is_test_seat)
+            && match fleetd_seats::lifecycle::read_rest(&ctx.global_dir, name) {
+                fleetd_seats::lifecycle::RestReading::Unreadable(_) => false,
+                reading => reading.standing(now).is_none(),
+            }
+            && own.is_none_or(|own| rec.as_ref().and_then(|r| rank(name, r)).is_some_and(|r| r >= own))
+    }).collect();
+    Ok(json!({"cheap": own.is_some(), "names": allowed}))
 }
 
 fn read_capacity_line(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
@@ -2394,5 +2479,44 @@ mod live_register_tests {
         let names: Vec<&String> = doc["seats"].as_object().expect("seats").keys().collect();
         assert_eq!(names, ["livealone"]);
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: stuck: without it pa_dir_census crosses remote FUSE mounts and stalls PreToolUse hooks for tens of seconds
+    #[test]
+    fn pa_dir_census_respects_mount_boundaries_and_wall_budget() {
+        let base = std::env::temp_dir().join(format!("pa-census-bound-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repos = base.join("repos");
+        for i in 0..5 {
+            fs::create_dir_all(repos.join(format!("r{i}/.git"))).unwrap();
+        }
+        fs::create_dir_all(repos.join("docs")).unwrap();
+        let foreign = repos.join("remote_mount");
+        fs::create_dir_all(foreign.join("nested_repo/.git")).unwrap();
+
+        let root_str = repos.to_str().unwrap();
+        // Same mount + normal budget: completes cleanly with repos > plain.
+        let ok = pa_dir_census_with(root_str, PA_SEARCH_BUDGET, |_| Some(100));
+        assert_eq!(ok["self"], false);
+        assert_eq!(ok["complete"], true);
+        assert_eq!(ok["repos"], 6); // r0..r4 + nested_repo
+        assert_eq!(ok["plain"], 2); // docs + remote_mount
+
+        // Foreign mount: never enters `remote_mount` (so nested_repo is unseen) and fails closed.
+        let foreign_canon = realpath(foreign.to_str().unwrap()).unwrap();
+        let crossed = pa_dir_census_with(root_str, PA_SEARCH_BUDGET, |p| {
+            Some(if p.to_str() == Some(foreign_canon.as_str()) { 200 } else { 100 })
+        });
+        assert_eq!(crossed["complete"], false, "mount crossing must fail closed: {crossed}");
+
+        // Zero wall budget: fails closed immediately.
+        let timed_out = pa_dir_census_with(root_str, std::time::Duration::ZERO, |_| Some(100));
+        assert_eq!(timed_out["complete"], false, "expired wall budget must fail closed: {timed_out}");
+
+        // Helper `is_repo_folder` agrees on real same-mount dirs.
+        assert!(is_repo_folder(root_str));
+        assert!(!is_repo_folder(repos.join("docs").to_str().unwrap()));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

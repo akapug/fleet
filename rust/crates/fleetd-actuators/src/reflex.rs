@@ -1366,7 +1366,7 @@ fn history_path(global: &Path, setting: &dyn Fn(&str) -> Option<Value>) -> PathB
     let name = setting("reflex.tune_history_file")
         .and_then(|v| v.as_str().map(str::to_owned))
         .filter(|n| safe_component(n))
-        .unwrap_or_else(|| "steer-tune-history.jsonl".to_owned());
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text("reflex.tune_history_file"));
     global.join(".state").join(name)
 }
 
@@ -1456,7 +1456,7 @@ fn history_lines(global: &Path, setting: &dyn Fn(&str) -> Option<Value>, limit: 
         setting("reflex.tune_trend_points")
             .and_then(|v| v.as_i64())
             .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(12)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize("reflex.tune_trend_points"))
     });
     let rows = read_jsonl_tail(&path, cap);
     if rows.is_empty() {

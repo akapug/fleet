@@ -7,7 +7,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const LEND_PROJECTS_KEY: &str = "runnext.lend_projects";
-pub const LENDERS_KEY: &str = "custody.any_project_seats";
+/// Not `custody.any_project_seats`: a seat there may claim every project's rows, private ones too.
+pub const LENDERS_KEY: &str = "runnext.move_seats";
+/// The row's own word that another project's helper may take it; a lead keeps every row without it.
+pub const LEND_LABEL: &str = "lend";
+
+/// Whether `row` carries [`LEND_LABEL`].
+pub fn row_allows(row: &Value) -> bool {
+    row["labels"].as_array().into_iter().flatten().any(|l| l.as_str() == Some(LEND_LABEL))
+}
 
 /// One parsed `PROJECT=FAMILY:N` rule from `runnext.lend_projects` (canonical project key, lowercased family word,
 /// maximum simultaneous borrowed helpers of that family).
@@ -16,6 +24,13 @@ pub struct LendRule {
     pub project: String,
     pub family: String,
     pub limit: usize,
+}
+
+/// Whether `row` never leaves its project whatever its labels say: private by `capacity.private_projects` or by the row.
+pub fn row_is_private(root: &Path, row: &Value, s: &Settings) -> bool {
+    let private = s.words("capacity.private_projects");
+    let project = canonical_project(root, row["project"].as_str().or_else(|| row["about"].as_str()).unwrap_or_default());
+    crate::doorb::row_is_private(row, &private) || private.iter().any(|p| canonical_project(root, p) == project)
 }
 
 /// Canonicalize a project label through `<root>/registry.json`, falling back to its trimmed text.
@@ -105,8 +120,8 @@ pub fn family_matches(want: &str, seat_family: &str, s: &Settings) -> bool {
     name_family(&want, s) == name_family(&seat, s)
 }
 
-/// Whether `seat` is listed in `custody.any_project_seats` (the fleet-wide list of seats that may lend lanes across
-/// projects).
+/// Whether `seat` is named in `runnext.move_seats`, so that it lends where a `runnext.lend_projects` word names its
+/// family.
 pub fn is_lender_seat(seat: &str, s: &Settings) -> bool {
     let want = seat.trim();
     !want.is_empty() && s.words(LENDERS_KEY).iter().any(|w| w.trim().eq_ignore_ascii_case(want))
@@ -142,6 +157,8 @@ pub struct ProjectBorrow {
     pub by_family: BTreeMap<String, (Option<usize>, usize)>,
     /// Borrowed open row ids (sorted).
     pub rows: Vec<String>,
+    /// Open rows labelled [`LEND_LABEL`] that no other project's seat holds.
+    pub wait: usize,
 }
 
 impl ProjectBorrow {
@@ -155,6 +172,7 @@ impl ProjectBorrow {
             "limit": self.limit,
             "by_family": by_fam,
             "rows": self.rows,
+            "wait": self.wait,
         })
     }
 
@@ -184,7 +202,9 @@ impl ProjectBorrow {
             (None, l) if l > 0 => format!("borrowing UNKNOWN of {l}"),
             (None, _) => return None,
         };
-        Some(format!("{head}{detail}"))
+        let wait = obj.get("wait").and_then(Value::as_u64).filter(|n| *n > 0);
+        let wait = wait.map_or_else(String::new, |n| format!("; {n} rows labelled {LEND_LABEL} wait"));
+        Some(format!("{head}{detail}{wait}"))
     }
 }
 
@@ -248,8 +268,10 @@ pub fn project_borrowing(
             }
         }
     }
-    for pb in out.values_mut() {
+    for (project, pb) in &mut out {
         pb.rows.sort();
+        pb.wait = rows.iter().filter(|r| row_allows(r) && canonical_project(root, r["project"].as_str().unwrap_or_default()) == *project
+            && !r["id"].as_str().is_some_and(|id| pb.rows.iter().any(|x| x == id))).count();
     }
     out
 }

@@ -300,6 +300,16 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let (mut would, mut collected, mut deferred, mut refusals) = (Vec::new(), Vec::new(), 0usize, Vec::new());
     let mut stays: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut ended: BTreeSet<String> = BTreeSet::new();
+    let mut ending: BTreeSet<String> = BTreeSet::new();
+    // The names that go with a room: its branch and the lease its landing ended. A dry pass asks this too, or it would
+    // leave out the branches the next pass deletes.
+    let goes_with = |r: &Room, grants: Option<&Grants>| {
+        let branch = room_admin(&r.path).or_else(|| r.admin.clone()).and_then(|a| admin_branch(&a, settings));
+        let lease = resolve_room_gitdirs(&r.path, &gc).filter(|_| r.verdict != Verdict::Record).and_then(|(admin, room_common, _)| {
+            ended_by_landing(&r.path, &admin, &room_common, repo, trunk.as_deref(), grants, &gc, settings, now_s)
+        });
+        (branch.filter(|b| b.starts_with("lane/")), lease)
+    };
     for (n, r) in eligible.iter().enumerate() {
         if n >= cap {
             lines.push(format!("  DEFER   {}  past work.gc_per_pass ({cap}) this pass; the next pass takes it", r.path.display()));
@@ -308,13 +318,16 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
             lines.push(format!("  {} {}  {}", r.verdict.word(), r.path.display(), r.why));
             would.push(r.path.display().to_string());
             forecast.sources.push(r.move_source()?.to_path_buf());
+            let (branch, lease) = goes_with(r, grants_ref);
+            ended.extend(branch);
+            if let Some((res, grant)) = lease {
+                let holder = grant.get("holder").and_then(Value::as_str).unwrap_or("nobody named");
+                lines.push(format!("  LEASE   {res} of {holder} would end with its landing"));
+                ending.insert(res);
+            }
         } else {
-            let branch = room_admin(&r.path).or_else(|| r.admin.clone()).and_then(|a| admin_branch(&a, settings));
             // Read before the room goes: its record goes with it.
-            let lease = resolve_room_gitdirs(&r.path, &gc).filter(|_| r.verdict != Verdict::Record).and_then(|(admin, room_common, _)| {
-                let grants = Book::open(state_root, settings).read().ok();
-                ended_by_landing(&r.path, &admin, &room_common, repo, trunk.as_deref(), grants.as_ref(), &gc, settings, now_s)
-            });
+            let (branch, lease) = goes_with(r, Book::open(state_root, settings).read().ok().as_ref());
             let recheck = || {
                 let grants = Book::open(state_root, settings).read().ok();
                 let (verdict, why) = if r.verdict == Verdict::Record {
@@ -383,7 +396,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
                         });
                     }
                     collected.push(r.path.display().to_string());
-                    ended.extend(branch.filter(|b| b.starts_with("lane/")));
+                    ended.extend(branch);
                     if let Some(why) = ledger_row(&moves_ledger_path(state_root), &r.path, &line, now_s) {
                         lines.push(format!("  FAILED the moves ledger: {why}"));
                     }
@@ -398,9 +411,14 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let (mut pins_retired, mut retired, mut sent, mut landed) = (0, json!(0), json!([]), json!({"rows": [], "unread": 0}));
     // The names of landed lanes and the pushes are the whole repository's: a pass over one named room leaves them.
     if only.is_none() {
-        let named = names::retire(state_root, repo, common.as_deref(), trunk.as_deref(), settings, &gc, &ended, now_s, apply);
+        let named = names::retire(state_root, repo, common.as_deref(), trunk.as_deref(), settings, &gc, &ended, &ending, now_s, apply);
         lines.extend(named.lines);
         refusals.extend(named.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));
+        if let Some(common) = common.as_deref() {
+            let swept = names::sweep_config(repo, common, &gc, apply);
+            lines.extend(swept.lines);
+            refusals.extend(swept.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));
+        }
         let pushed = names::push_unpushed(repo, common.as_deref(), trunk.as_deref(), settings, &gc, now_s, &rooms, panes, apply);
         lines.extend(pushed.lines);
         refusals.extend(pushed.failed.into_iter().map(|why| json!({"path": format!("{} names", repo.display()), "reason": why})));

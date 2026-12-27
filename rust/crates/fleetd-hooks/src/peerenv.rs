@@ -42,6 +42,9 @@ pub(crate) const HANDED: &[&str] = &[
     "FLEET_PROFILE",
     // Which day "tomorrow" is when `owner.timezone` is unset (facts/seat.rs).
     "TZ",
+    "TMPDIR",
+    "CLAUDE_CODE_TMPDIR",
+    "FLEET_HELPER_AGENT",
 ];
 
 /// Asked for by a reader and held back on purpose, with why. The reader sees the name as not set.
@@ -174,6 +177,7 @@ mod tests {
                 let n = match n.as_str() {
                     "const PANE_ENV" => fleetd_seats::host::PANE_ENV.to_owned(),
                     "const ENV_ENABLE" => crate::powercompact::ENV_ENABLE.to_owned(),
+                    "const HELPER_AGENT_ENV" => fleetd_chat::delivery::HELPER_AGENT_ENV.to_owned(),
                     // Read from the whole request, not from the list.
                     "const PATIENCE_ENV" => continue,
                     n => n.to_owned(),

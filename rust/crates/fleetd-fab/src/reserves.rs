@@ -21,6 +21,7 @@
 use crate::store::NodeHold;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// The kill switch: false holds every reserve whole (no lending, no yield round).
 pub const LEND_KEY: &str = "placement.reserves_lend";
@@ -67,6 +68,9 @@ pub const HOLD_AFTER_WAIT_KEY: &str = "placement.hold_after_wait_s";
 /// 211 waiting jobs start earlier, 1,705 to 2,369 min in all, for 137 to 201 idle core-min and 53 to 184 min of delay to the
 /// jobs turned away. 600 holds a node 80 % of the time, 1800 saves a third less.
 pub const DEFAULT_HOLD_AFTER_WAIT_S: u64 = 1200;
+/// true: no core is kept for work that is not there, neither the land reserve nor a project floor among them
+/// (`JobEngine::keeps_none`); this table's booking, game, interactive and threads records stand. false: as before.
+pub const KEEP_NONE_KEY: &str = "placement.keep_no_cores";
 pub const DEFAULT_LAND_FLOOR_MILLI: u32 = 500;
 pub const DEFAULT_LAND_PATIENCE_S: u64 = 300;
 /// LAND_FLOOR_WAIT_KEY's default: the land floor's own patience (300).
@@ -253,7 +257,45 @@ pub struct Policy {
     pub land_hold_normal_nodes: u64,
     /// HOLD_AFTER_WAIT_KEY (default DEFAULT_HOLD_AFTER_WAIT_S).
     pub hold_after_wait_s: u64,
+    /// KEEP_NONE_KEY (default false).
+    pub keeps_none: bool,
 }
+
+/// Every setting key `Policy::read` inspects.
+const SETTING_KEYS: [&str; 11] = [
+    LEND_KEY, TABLE_KEY, LAND_FLOOR_KEY, LAND_PATIENCE_KEY, LAND_FINISH_AWARE_KEY,
+    LAND_FLOOR_WAIT_KEY, LAND_FIRST_KEY, LAND_HOLD_MAX_KEY, LAND_HOLD_NORMAL_NODES_KEY, HOLD_AFTER_WAIT_KEY, KEEP_NONE_KEY,
+];
+
+type CachedPolicy = ([Option<Value>; SETTING_KEYS.len()], Arc<Policy>);
+
+/// Cached `Policy` keyed on the live reserve settings over immutable `config.extra`.
+pub(crate) struct PolicyCache {
+    default: Arc<Policy>,
+    live: Mutex<Option<CachedPolicy>>,
+}
+
+impl PolicyCache {
+    pub(crate) fn new(extra: &BTreeMap<String, Value>) -> Self {
+        Self { default: Arc::new(Policy::read(&BTreeMap::new(), extra)), live: Mutex::new(None) }
+    }
+
+    pub(crate) fn read(&self, settings: &BTreeMap<String, Value>, extra: &BTreeMap<String, Value>) -> Arc<Policy> {
+        if settings.is_empty() || !SETTING_KEYS.iter().any(|k| settings.contains_key(*k)) {
+            return Arc::clone(&self.default);
+        }
+        let key: [Option<Value>; SETTING_KEYS.len()] = std::array::from_fn(|i| settings.get(SETTING_KEYS[i]).cloned());
+        let Ok(mut kept) = self.live.lock() else { return Arc::new(Policy::read(settings, extra)) };
+        if let Some((prev, policy)) = kept.as_ref() {
+            if *prev == key { return Arc::clone(policy); }
+        }
+        let policy = Arc::new(Policy::read(settings, extra));
+        *kept = Some((key, Arc::clone(&policy)));
+        policy
+    }
+}
+
+static SHIPPED_RECORDS: LazyLock<Vec<Record>> = LazyLock::new(|| parse_table(&shipped_table()).unwrap_or_default());
 
 fn idx(k: Kind) -> usize { Kind::ALL.iter().position(|x| *x == k).unwrap_or(0) }
 
@@ -273,9 +315,10 @@ impl Policy {
             land_hold_max_s: get(LAND_HOLD_MAX_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_HOLD_MAX_S),
             land_hold_normal_nodes: get(LAND_HOLD_NORMAL_NODES_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_HOLD_NORMAL_NODES),
             hold_after_wait_s: get(HOLD_AFTER_WAIT_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_HOLD_AFTER_WAIT_S),
+            keeps_none: get(KEEP_NONE_KEY).and_then(Value::as_bool).unwrap_or(false),
         };
-        let shipped = parse_table(&shipped_table()).unwrap_or_default();
-        let live = get(TABLE_KEY).and_then(|v| parse_table(v).ok()).unwrap_or_default();
+        let shipped = &*SHIPPED_RECORDS;
+        let live = settings.get(TABLE_KEY).or_else(|| extra.get(TABLE_KEY)).and_then(|v| parse_table(v).ok()).unwrap_or_default();
         for k in Kind::ALL {
             for r in [shipped.iter(), live.iter()].into_iter().flatten().filter(|r| r.owner == k && r.floor.is_none()) {
                 if let Some(s) = r.lend_share { p.share[idx(k)] = s; }
@@ -291,7 +334,7 @@ impl Policy {
                 if let Some(s) = r.mem_share { p.game_mem_share = s; }
             }
         }
-        p.floors = live.into_iter().filter_map(|r| r.floor).collect();
+        if !p.keeps_none { p.floors = live.into_iter().filter_map(|r| r.floor).collect(); }
         p
     }
 
@@ -352,6 +395,7 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     if key == LEND_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FLOOR_KEY { return Some(ok(v.as_f64().is_some_and(|f| f.is_finite() && f > 0.0 && f <= 100.0), "a core speed above 0")); }
     if key == LAND_PATIENCE_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
+    if key == KEEP_NONE_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FIRST_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FINISH_AWARE_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_HOLD_MAX_KEY { return Some(ok(v.is_u64(), "a whole number of seconds (0: off)")); }

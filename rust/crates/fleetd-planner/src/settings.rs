@@ -21,6 +21,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.family_lanes_active_share", "true"),
     ("runnext.tick_s", "3600"),
     ("runnext.tick_first_s", "600"),
+    ("runnext.count_budget_s", "10"),
     ("runnext.tick_top", "3"),
     ("runnext.tick_pairs", "5"),
     ("runnext.tick_close_asks", "5"),
@@ -40,6 +41,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // Work moves down the tier list: the always-on seats are paired before a frontier seat (planlead.rs `match_pairs`).
     ("runnext.tier_fill", "true"),
     ("tasks.tier_briefs", r#"["none=claude,codex,gpt,opus,anthropic-api-opus,openai-api-astra","say=gemini-agy,antigravity,gemini","default=brief"]"#),
+    ("bones.idleseat.advisory_modes", r#"["codex=SIP"]"#),
     ("tasks.tier_brief_grace_h", "48"),
     ("tasks.tier_brief_min_pct", "80"),
     ("capacity.teammate_families", r#"["savant","qwen4","devin"]"#),
@@ -261,7 +263,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.loop_test.weak_factor", "2"),
     ("capacity.loop_test.least_pct", "3"),
     ("capacity.loop_test.by_meter", "[]"),
-    ("capacity.door_b.mode", r#""off""#),
+    ("capacity.door_b.mode", r#""""#),
     ("capacity.door_b.lead_model_roof", "[]"),
     ("capacity.door_b.timed_bounds", "[]"),
     ("capacity.door_b.card_gates", "[]"),
@@ -496,6 +498,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.unbound_seat_draws", "false"),
     ("pace.main_window_s", "7200"),
     ("pace.main_over_ratio", "1.25"),
+    ("pace.main_stop_window_s", "86400"),
+    ("pace.main_stop_ratio", "1.5"),
     ("pace.main_min_rest_s", "900"),
     ("pace.main_max_rest_s", "10800"),
     ("pace.main_rest_enabled", "true"),
@@ -595,6 +599,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     // The head a cursor keeps beside the file's identity: a file truncated and regrown in place reads cold.
     ("codemode.head_bytes", "4096"),
     ("seat.helper_kind_models", r#"["build=claude-sonnet-5-6", "cure=claude-sonnet-5-6", "sweep=claude-sonnet-5-6", "read=claude-sonnet-5-6", "guard=claude-opus-5-6", "path=claude-opus-5-6", "login=claude-opus-5-6", "deletion=claude-opus-5-6", "design=claude-opus-5-6", "long-build=claude-opus-5-6", "last-read=claude-opus-5-6"]"#),
+    ("seat.helper_kind_model_wins", "true"),
     ("agentcost.retain_h", "48"),
     ("agentcost.window_h", "24"),
     ("agentcost.checkpoint_every_s", "600"),
@@ -701,7 +706,12 @@ fn by_word(file: &std::sync::Arc<Map<String, Value>>) -> std::sync::Arc<Map<Stri
     for (key, default) in DEFAULTS {
         let Ok(decoded) = fleetd_infra::json::decode::<Value>(default.as_bytes()) else { continue };
         let Some(base) = words(&decoded) else { continue };
-        let Some(over) = map.get(*key).and_then(words) else { continue };
+        let Some(raw) = map.get(*key) else { continue };
+        if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, raw) {
+            map.insert((*key).to_owned(), merged.into());
+            continue;
+        }
+        let Some(over) = words(raw) else { continue };
         if !keyed(key) {
             continue;
         }

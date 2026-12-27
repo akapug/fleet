@@ -590,7 +590,9 @@ pub(in crate::land) fn leads(fleet_home: &Path, fab_home: &Path, root: &Path, se
 pub(in crate::land) fn room_of(fleet_home: &Path, fab_home: &Path, root: &Path) -> Result<String, String> {
     let at = now();
     let named = || over(&read_settings_doc(fleet_home), ROOM_KEY, at).and_then(|v| Some(v.as_str()?.trim().to_owned())).filter(|r| !r.is_empty());
-    land_lead(fleet_home, fab_home, root, at).and_then(|(_, room)| room).or_else(named)
+    // With no room named anywhere the project's own name is its room, so that the author hears what went out.
+    let own = || project_of(fleet_home, root).map(|(name, _, _)| name);
+    land_lead(fleet_home, fab_home, root, at).and_then(|(_, room)| room).or_else(named).or_else(own)
         .ok_or_else(|| "no room is named for this project. Next: fleet settings get land.red_cap.room".into())
 }
 

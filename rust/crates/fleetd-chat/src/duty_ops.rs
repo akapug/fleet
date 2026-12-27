@@ -333,7 +333,9 @@ impl ChatDuty {
         let for_others = args.iter().any(|a| a == crate::ackbreakglass::FLAG);
         let (lines, notes, rc) = if for_others {
             let clean: Vec<String> = args.into_iter().filter(|a| a != crate::ackbreakglass::FLAG).collect();
-            let ctx = crate::ackbreakglass::CallerContext { name: seat.clone(), principal_id: call.caller_text("principal_id").map(str::to_string) };
+            let ctx = crate::ackbreakglass::CallerContext { name: seat.clone(), principal_id: call.caller_text("principal_id").map(str::to_string),
+                seated: call.caller_text("seat_id").is_some_and(|s| !s.trim().is_empty()),
+                public_key_hex: call.caller_text("public_key_hex").map(str::to_string) };
             let hooks = crate::ackbreakglass::DefaultHooks { store: &self.store };
             crate::ackbreakglass::serve(&self.store, &self.settings, &ctx, &clean, note, session, &hooks)
         } else {
@@ -399,29 +401,40 @@ impl ChatDuty {
                 if !live.iter().any(|x| x == r) {
                     return err_reply(format!("fleet chat: no room named {r}"));
                 }
-                let checked = crate::rows::read_checked(&self.store, r);
-                if checked.fault.as_deref() == Some("unreadable") {
-                    return err_reply(format!("fleet chat: room {r} is unreadable"));
-                }
-                let mut exact = None;
-                let mut prefix_hits: Vec<String> = Vec::new();
-                for row in &checked.rows {
-                    let Some(cand) = row.get("id").and_then(Value::as_str) else { continue };
-                    if cand == id {
-                        exact = Some(cand.to_owned());
-                        break;
-                    }
-                    if id.len() >= 4 && cand.starts_with(id) && !prefix_hits.iter().any(|p| p == cand) {
-                        prefix_hits.push(cand.to_owned());
-                    }
-                }
-                match exact {
-                    Some(found) => (found, r.to_owned()),
-                    None if prefix_hits.len() == 1 => (prefix_hits.remove(0), r.to_owned()),
-                    None if prefix_hits.len() > 1 => {
+                match crate::span_index::resolve_id_or_prefix_path(&self.store.room_path(r), id) {
+                    Ok(crate::span_index::IdResolve::Found(found)) => (found, r.to_owned()),
+                    Ok(crate::span_index::IdResolve::Ambiguous) => {
                         return err_reply(format!("fleet chat: id '{id}' is ambiguous in #{r} — use more of it"));
                     }
-                    None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}")),
+                    Ok(crate::span_index::IdResolve::NotFound) => {
+                        return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}"));
+                    }
+                    Err(_) => {
+                        let checked = crate::rows::read_checked(&self.store, r);
+                        if checked.fault.as_deref() == Some("unreadable") {
+                            return err_reply(format!("fleet chat: room {r} is unreadable"));
+                        }
+                        let mut exact = None;
+                        let mut prefix_hits: Vec<String> = Vec::new();
+                        for row in &checked.rows {
+                            let Some(cand) = row.get("id").and_then(Value::as_str) else { continue };
+                            if cand == id {
+                                exact = Some(cand.to_owned());
+                                break;
+                            }
+                            if id.len() >= 4 && cand.starts_with(id) && !prefix_hits.iter().any(|p| p == cand) {
+                                prefix_hits.push(cand.to_owned());
+                            }
+                        }
+                        match exact {
+                            Some(found) => (found, r.to_owned()),
+                            None if prefix_hits.len() == 1 => (prefix_hits.remove(0), r.to_owned()),
+                            None if prefix_hits.len() > 1 => {
+                                return err_reply(format!("fleet chat: id '{id}' is ambiguous in #{r} — use more of it"));
+                            }
+                            None => return err_reply(format!("fleet chat: no message matches id '{id}' in #{r}")),
+                        }
+                    }
                 }
             }
             None => match crate::locate::locate_rows_for_seat(&self.store, &[id.to_owned()], "react", &seat).into_iter().next() {

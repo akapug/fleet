@@ -11,12 +11,12 @@ use crate::render::{launder, py_str, truthy};
 use crate::store::{slug, ChatStore, DM_PREFIX};
 use fleetd_infra::fs::LockGuard;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const FAMILY: &str = "owedask";
@@ -24,35 +24,149 @@ const NS: i128 = 1_000_000_000;
 /// `names.MAX_BYTES`: an ask's text is kept, and a span or id said, clipped to this.
 const MAX_BYTES: usize = 200;
 const OWED_CACHE_MAX: usize = 256;
+const OWED_GATE_CACHE_MAX: usize = 256;
 
 type Acks = AckMap;
+type GateRowEntry = (u64, crate::statkey::Stamp, Option<Arc<Map<String, Value>>>);
+
+#[derive(Default)]
+struct GateRowCache {
+    tick: u64,
+    entries: HashMap<(PathBuf, String), GateRowEntry>,
+}
+
+impl GateRowCache {
+    fn get_settled(
+        &mut self,
+        path: &Path,
+        aid: &str,
+        stamp: crate::statkey::Stamp,
+    ) -> Option<Option<Arc<Map<String, Value>>>> {
+        let key = (path.to_path_buf(), aid.to_owned());
+        let entry = self.entries.get_mut(&key)?;
+        if entry.1 != stamp {
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        entry.0 = self.tick;
+        Some(entry.2.clone())
+    }
+
+    fn put_settled(
+        &mut self,
+        path: PathBuf,
+        aid: String,
+        stamp: crate::statkey::Stamp,
+        row: Option<Arc<Map<String, Value>>>,
+    ) {
+        let key = (path, aid);
+        if !self.entries.contains_key(&key) && self.entries.len() >= OWED_GATE_CACHE_MAX {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _, _))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, (self.tick, stamp, row));
+    }
+}
 
 static OWED_CACHE: OnceLock<crate::statkey::StatCache<Arc<Map<String, Value>>>> = OnceLock::new();
+static FLOOR_CACHE: OnceLock<crate::statkey::StatCache<Arc<Map<String, Value>>>> = OnceLock::new();
+static OWED_GATE_ROW_CACHE: OnceLock<Mutex<GateRowCache>> = OnceLock::new();
 
 fn owed_cache() -> &'static crate::statkey::StatCache<Arc<Map<String, Value>>> {
     OWED_CACHE.get_or_init(|| crate::statkey::StatCache::with_cap(OWED_CACHE_MAX))
 }
 
-/// Heap census reading for the bounded write-through + settled `owed.<slug>` ledger cache.
+fn floor_cache() -> &'static crate::statkey::StatCache<Arc<Map<String, Value>>> {
+    FLOOR_CACHE.get_or_init(|| crate::statkey::StatCache::with_cap(OWED_CACHE_MAX))
+}
+
+fn gate_row_cache() -> &'static Mutex<GateRowCache> {
+    OWED_GATE_ROW_CACHE.get_or_init(Default::default)
+}
+
+fn gate_row_cached(
+    store: &ChatStore,
+    room: &str,
+    aid: &str,
+) -> Option<Arc<Map<String, Value>>> {
+    let path = store.room_path(room);
+    let before = crate::statkey::settled(&path);
+    if let Some(stamp) = before {
+        if let Some(hit) = gate_row_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_settled(&path, aid, stamp)
+        {
+            return hit;
+        }
+    }
+    let found = crate::span_index::find_first_obj_by_id_fast(store, room, aid)
+        .ok()?
+        .map(Arc::new);
+    if let Some(stamp) = before {
+        if crate::statkey::settled(&path) == Some(stamp) {
+            gate_row_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .put_settled(path, aid.to_owned(), stamp, found.clone());
+        }
+    }
+    found
+}
+
+/// Heap census reading for the bounded write-through + settled `owed.<slug>`, `floor.<slug>`, and gate-row caches.
 pub(crate) fn census() -> Vec<fleetd_infra::heap::Reading> {
-    let Some(cache) = OWED_CACHE.get() else {
-        return Vec::new();
-    };
-    vec![cache.census_reading(
-        "chat.owedasks.cache",
-        "owedasks.rs:OWED_CACHE",
-        "OWED_CACHE_MAX",
-        |doc| fleetd_infra::heap::HeapSize::heap_bytes(&**doc),
-    )]
+    let mut out = Vec::with_capacity(3);
+    if let Some(cache) = OWED_CACHE.get() {
+        out.push(cache.census_reading(
+            "chat.owedasks.cache",
+            "owedasks.rs:OWED_CACHE",
+            "OWED_CACHE_MAX",
+            |doc| fleetd_infra::heap::HeapSize::heap_bytes(&**doc),
+        ));
+    }
+    if let Some(cache) = FLOOR_CACHE.get() {
+        out.push(cache.census_reading(
+            "chat.owedasks.floor_cache",
+            "owedasks.rs:FLOOR_CACHE",
+            "OWED_CACHE_MAX",
+            |doc| fleetd_infra::heap::HeapSize::heap_bytes(&**doc),
+        ));
+    }
+    if let Some(cache) = OWED_GATE_ROW_CACHE.get() {
+        out.push(
+            fleetd_infra::heap::Reading::new(
+                "chat.owedasks.gate_rows",
+                "owedasks.rs:OWED_GATE_ROW_CACHE",
+                "OWED_GATE_CACHE_MAX",
+            )
+            .bound(OWED_GATE_CACHE_MAX)
+            .read(cache, |r, c| {
+                let bytes: u64 = c
+                    .entries
+                    .iter()
+                    .map(|((p, id), (_, _, row))| {
+                        (p.as_os_str().len() + id.capacity() + 96) as u64
+                            + row.as_ref().map_or(0, |m| fleetd_infra::heap::HeapSize::heap_bytes(&**m) as u64)
+                    })
+                    .sum();
+                r.entries(c.entries.len()).bytes(bytes)
+            }),
+        );
+    }
+    out
 }
 
 fn empty_owed_doc() -> Arc<Map<String, Value>> {
     static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))
-}
-
-fn evict_owed_cache(path: &Path) {
-    owed_cache().remove(path);
 }
 
 /// The settings the ledger reads (`chat.owed_ask_after_s`, `chat.owed_ask_seen_after_s`, `chat.owed_ask_horizon_s`,
@@ -117,13 +231,17 @@ fn load(path: &Path) -> Result<Map<String, Value>, String> {
     Ok(read_ledger(path)?.map_or_else(Map::new, |(m, _)| m))
 }
 
-/// Settled `statkey`-validated + inode-verified write-through shared view of `owed.<slug>` for hot-path `due()` reads.
-/// Never caches absence, errors, symlinks, or external racy writes; opens `O_NOFOLLOW` and never holds the cache lock across I/O.
-fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
+/// Settled `statkey`-validated + inode-verified write-through shared view of a ledger JSON file (`owed.<slug>` or
+/// `floor.<slug>`). Never caches absence, errors, symlinks, or external racy writes; opens `O_NOFOLLOW` and never
+/// holds the cache lock across I/O.
+fn load_cached_in(
+    cache: &crate::statkey::StatCache<Arc<Map<String, Value>>>,
+    path: &Path,
+) -> Result<Arc<Map<String, Value>>, String> {
     let pre_meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            evict_owed_cache(path);
+            cache.remove(path);
             return Ok(empty_owed_doc());
         }
         Err(e) => return Err(format!("OSError: {e}")),
@@ -131,30 +249,44 @@ fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
     if pre_meta.file_type().is_file() {
         if let Some(stamp) = crate::statkey::checked_stamp_of(&pre_meta) {
             let settled = crate::statkey::is_settled(stamp);
-            if let Some(doc) = owed_cache().get(path, stamp, settled) {
+            if let Some(doc) = cache.get(path, stamp, settled) {
                 return Ok(doc);
             }
         }
     } else {
-        evict_owed_cache(path);
+        cache.remove(path);
     }
     let Some((m, meta)) = read_ledger(path)? else {
-        evict_owed_cache(path);
+        cache.remove(path);
         return Ok(empty_owed_doc());
     };
     let doc = Arc::new(m);
     if let Some(stamp) = crate::pending::settled_regular_stamp(&meta) {
-        owed_cache().put_settled(path.to_path_buf(), stamp, Arc::clone(&doc));
+        cache.put_settled(path.to_path_buf(), stamp, Arc::clone(&doc));
     }
     Ok(doc)
 }
 
+fn load_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
+    load_cached_in(owed_cache(), path)
+}
+
+fn load_floor_shared(path: &Path) -> Result<Arc<Map<String, Value>>, String> {
+    load_cached_in(floor_cache(), path)
+}
+
 /// `_save`: `json.dumps(data, sort_keys=True)`, written whole and renamed over (folder 0700).
-/// Populates the inode-verified write-through cache so immediate `PostToolUse` `due()` reads within the 2 s
-/// racy window serve from memory. Writers publish by atomic replacement under the seat lock.
+/// Populates the inode-verified write-through cache so immediate `PostToolUse` `due()` and `work()` reads within the
+/// 2 s racy window serve from memory. Writers publish by atomic replacement under the seat lock.
 fn save(path: &Path, data: &Map<String, Value>) -> Result<(), String> {
     let (ino, len) = write_ledger(path, data)?;
     owed_cache().put_written(path, Arc::new(data.clone()), ino, len);
+    Ok(())
+}
+
+fn save_floor(path: &Path, data: &Map<String, Value>) -> Result<(), String> {
+    let (ino, len) = write_ledger(path, data)?;
+    floor_cache().put_written(path, Arc::new(data.clone()), ino, len);
     Ok(())
 }
 
@@ -549,7 +681,7 @@ pub struct Scanned {
 fn commit(store: &ChatStore, seat: &str, state: &Map<String, Value>, scanned: Option<&Scanned>) -> Result<(), String> {
     save(&ledger_path(store, seat, "owed"), state)?;
     let Some(scanned) = scanned else { return Ok(()) };
-    write_ledger(&ledger_path(store, seat, "floor"), &scanned.floor)?;
+    save_floor(&ledger_path(store, seat, "floor"), &scanned.floor)?;
     if let Some(Value::Object(cursor)) = state.get("cursor") {
         let mut mirror = cursor.clone();
         if let Some(Value::Object(rooms)) = mirror.get_mut("rooms") {
@@ -597,7 +729,7 @@ pub fn scan(store: &ChatStore, seat: &str, names: &[String], state: &mut Map<Str
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let mut floor = load(&ledger_path(store, seat, "floor"))?;
+    let mut floor = (*load_floor_shared(&ledger_path(store, seat, "floor"))?).clone();
     let first = !truthy(cur.get("rooms")) && !truthy(cur.get("baselined")) && floor.is_empty();
     let horizon_floor = now - s.horizon_s as f64;
     let mut ans = settle(state, names, now, s.horizon_s)?;
@@ -828,9 +960,13 @@ pub fn work(store: &ChatStore, seat: &str, names: &[String], marks: &[String], s
         return Ok(false);
     };
     let path = ledger_path(store, seat, "owed");
-    let mut state = load(&path)?;
-    let scanned = float_or_zero(state.get("scanned")).ok_or("ValueError: owed state's scanned is not a number")?;
+    let shared = load_shared(&path)?;
+    let scanned = float_or_zero(shared.get("scanned")).ok_or("ValueError: owed state's scanned is not a number")?;
     let scanning = scan_asked && now - scanned >= s.scan_every_s as f64;
+    if !scanning && marks.is_empty() {
+        return Ok(false);
+    }
+    let mut state = (*shared).clone();
     let pass_scan = if scanning {
         Some(scan(store, seat, names, &mut state, now, s)?)
     } else {
@@ -1090,7 +1226,7 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
         }
         if !room.is_empty() {
             let gate = ack_gate.get_or_insert_with(|| crate::ackop::AckGate::for_seat(store, seat));
-            if let Ok(Some(row)) = crate::span_index::find_first_obj_by_id_fast(store, &room, aid) {
+            if let Some(row) = gate_row_cached(store, &room, aid) {
                 if !gate.allows(&room, &row) {
                     continue;
                 }
@@ -2118,6 +2254,95 @@ mod tests {
             delta < 256 * 1024,
             "owedasks::due over cold {}-byte room with clean rowindex read {delta} B (expected < 256 KiB single-row pread)",
             body.len()
+        );
+    }
+
+    /// danger: stuck: owedasks::work and scan re-read 100-153 KiB owed.<slug> and 36 KiB floor.<slug> uncached on every settle:record hook call
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owedasks_work_reuses_owed_and_floor_caches() {
+        let (root, store) = chat("work-cache");
+        let seat = "seat-work-cache";
+        let names = vec![seat.to_string()];
+        let owed_path = ledger_path(&store, seat, "owed");
+        let floor_path = ledger_path(&store, seat, "floor");
+        let mut ids = Map::new();
+        for i in 0..1600 {
+            ids.insert(format!("other\0id{i:010}"), json!(((NOW + 100.0) * 1e9) as i64));
+        }
+        let mut floor_doc = Map::new();
+        for i in 0..600 {
+            floor_doc.insert(format!("room-pad-{i:04}-long-name"), json!([1, i + 10, 4096]));
+        }
+        let mut doc = Map::new();
+        doc.insert("scanned".into(), json!(NOW + 100.0));
+        doc.insert("asks".into(), json!({}));
+        doc.insert("ids".into(), Value::Object(ids));
+        doc.insert("proofs".into(), json!({}));
+        doc.insert("cursor".into(), json!({"baselined": true, "rooms": {}, "faults": []}));
+        save(&owed_path, &doc).unwrap();
+        write_ledger(&floor_path, &floor_doc).unwrap();
+
+        let mut cfg = limits(0);
+        cfg.scan_every_s = 60;
+        // Not due yet: must hit OWED_CACHE at ~0 B instead of uncached load(&path).
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let ran_skip = work(&store, seat, &names, &[], true, NOW + 110.0, &cfg).unwrap();
+        let d_skip = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert!(!ran_skip);
+        assert!(d_skip < 16 * 1024, "non-due owedasks::work read {d_skip} B (expected < 16 KiB via OWED_CACHE)");
+
+        // First due scan warms FLOOR_CACHE; second due scan must hit both OWED_CACHE and FLOOR_CACHE.
+        assert!(work(&store, seat, &names, &[], true, NOW + 170.0, &cfg).unwrap());
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(work(&store, seat, &names, &[], true, NOW + 240.0, &cfg).unwrap());
+        let d_scan = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        let _ = fs::remove_dir_all(&root);
+        assert!(d_scan < 32 * 1024, "warm due owedasks::work scan read {d_scan} B (expected < 32 KiB via OWED_CACHE + FLOOR_CACHE)");
+    }
+
+    /// danger: stuck: owedasks::due re-reads each due ask's source row from disk on every PostToolUse (~24 KiB/call, #1 steady-state hook rung)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owedasks_due_caches_settled_gate_rows_across_repeated_calls() {
+        let (root, store) = chat("gate-row-cache");
+        let seat = "seat-gate-cache";
+        let at = "2026-09-21T14:13:20Z";
+        let mut asks = Map::new();
+        let mut proofs = Map::new();
+        for i in 0..4usize {
+            let rname = format!("gateroom{i}");
+            let aid = format!("bbbb1409300{i}");
+            let pad = "x".repeat(4000);
+            let mut body = String::new();
+            for j in 0..10 {
+                body.push_str(&format!("{}\n", json!({"ts": at, "from": "other", "id": format!("p{i}_{j:08}"), "room": rname, "text": pad})));
+            }
+            body.push_str(&format!(
+                "{}\n",
+                json!({"ts": at, "from": "lead", "id": aid, "room": rname, "to": [seat], "text": format!("[ACT] @{seat} work item {i} {pad}")})
+            ));
+            fs::write(store.room_path(&rname), &body).unwrap();
+            asks.insert(aid, json!({"room": rname, "from": "lead", "ts": at, "text": format!("[ACT] @{seat} work item {i}"), "generation": 1, "told": 0}));
+            proofs.insert(rname, json!({"availability": "observed", "generation": 1, "complete": true}));
+        }
+        let doc = json!({"scanned": NOW + 1000.0, "asks": asks, "proofs": proofs});
+        save(&ledger_path(&store, seat, "owed"), doc.as_object().unwrap()).unwrap();
+        let _clk = fleetd_infra::time::advance_test_clock(Duration::from_secs(5));
+
+        let (first, _) = due(&store, seat, || vec![seat.into()], NOW + 2000.0, &limits(0)).unwrap();
+        assert_eq!(first.len(), 4);
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        for _ in 0..20 {
+            let (rows, _) = due(&store, seat, || vec![seat.into()], NOW + 2000.0, &limits(0)).unwrap();
+            assert_eq!(rows.len(), 4);
+        }
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            delta < 16 * 1024,
+            "20 warm owedasks::due calls over 4 settled rooms read {delta} B (expected < 16 KiB)"
         );
     }
 }

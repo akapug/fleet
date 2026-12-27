@@ -15,7 +15,9 @@ use super::wordgrammar;
 
 mod lead_handoff;
 mod rename;
+mod temporary;
 mod words;
+use temporary::{put_back_said, Reason};
 pub use lead_handoff::{LeadHandoffEntry, LeadHandoffOpts, LeadHandoffReport, KEYS_SETTING as LEAD_HANDOFF_KEYS_SETTING};
 pub use rename::{Grant, GrantAnswer, SeatSetting};
 
@@ -61,15 +63,21 @@ pub struct WordEdit<'a> {
     pub drop: &'a [String],
 }
 
-/// The words list `canon` writes for `edit`: `standing`, the list it reads live, with `edit.drop` taken out and
+/// How `edit_words` writes the updated override for a `words` key.
+pub(super) enum WordEditMode<'a> {
+    /// Keyed list (`keyed: true`): override holds `<word>=<value>` / `<word>=` rows over `beneath`.
+    Keyed { beneath: &'a Value, raw: &'a Value },
+    /// Plain list (`keyed: false`) with no override or an existing delta override: writes `{"add": [...], "drop": [...]}`.
+    Delta { beneath: &'a Value, raw: Option<&'a Value> },
+    /// Plain list (`keyed: false`) with an existing whole-list array override: stays a whole-list array.
+    Whole,
+}
+
+/// The words override `canon` writes for `edit`: `standing`, the list it reads live, with `edit.drop` taken out and
 /// then `edit.add` appended, each word matched whole. A word to add that the list already holds, or one to drop
 /// that it does not hold, refuses by name: a write that changes nothing for a word it names is a mistake to show,
 /// never a quiet success.
-///
-/// A keyed list's override is merged over the list beneath it by word (`fleetd_infra::settings_keyed`), so `keyed`
-/// carries that list and the override's own rows: the edit changes those rows only, a dropped word the list beneath
-/// still names is taken out by `<word>=`, and a word that list already reads leaves no row of its own.
-fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, edit: &WordEdit<'_>) -> Result<Value, String> {
+fn edit_words(canon: &str, standing: &Value, mode: WordEditMode<'_>, edit: &WordEdit<'_>) -> Result<Value, String> {
     let Some(had) = val::as_list(standing) else {
         return Err(format!("{canon} reads {}, not a list of words: write it whole", val::repr_py(standing)));
     };
@@ -112,75 +120,94 @@ fn edit_words(canon: &str, standing: &Value, keyed: Option<(&Value, &Value)>, ed
     if !idle.is_empty() {
         return Err(format!("nothing to change: {}", idle.join("; ")));
     }
-    let Some((beneath, raw)) = keyed else {
-        return Ok(Value::Array(words));
-    };
     let strs = |v: &Value| -> Vec<String> {
         val::as_list(v).unwrap_or_default().iter().filter_map(Value::as_str).map(str::to_owned).collect()
     };
-    let name = |w: &str| w.split_once('=').map(|(n, _)| n.trim().to_owned());
-    let is_role_traits = canon == fleetd_infra::role_traits::KEY;
-    let same_who = |a: &str, b: &str| if is_role_traits { a.eq_ignore_ascii_case(b) } else { a == b };
-    let merge = |base: &[String], rows: &[String]| {
-        if is_role_traits {
-            fleetd_infra::role_traits::merge_rows(base, rows)
-        } else {
-            catalog::keyed_merge_words(base, rows)
-        }
-    };
-    let base = strs(beneath);
-    let mut rows = strs(raw);
-    for (w, add) in expanded.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
-        let n = name(w);
-        let mut prior_for_who = Vec::new();
-        rows.retain(|r| {
-            let hit = match &n {
-                Some(n) => name(r).as_deref().is_some_and(|rn| same_who(rn, n)),
-                None => r == w,
-            };
-            if hit {
-                prior_for_who.push(r.clone());
-            }
-            !hit
-        });
-        let reads = merge(&base, &rows);
-        if add {
-            if is_role_traits {
-                if let Some((who, does)) = w.split_once('=').map(|(a, b)| (a.trim(), b.trim())).filter(|(a, _)| !a.is_empty()) {
-                    if let Some(why) = fleetd_infra::role_traits::row_error(w) {
-                        return Err(why);
-                    }
-                    if does.is_empty() {
-                        if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, who))) {
-                            rows.push(w.clone());
-                        }
-                    } else if prior_for_who.is_empty() {
-                        if !reads.contains(w) {
-                            rows.push(w.clone());
-                        }
-                    } else {
-                        let merged = fleetd_infra::role_traits::merge_rows(&prior_for_who, std::slice::from_ref(w));
-                        let mut candidate = rows.clone();
-                        candidate.extend(merged);
-                        if merge(&base, &candidate) != reads {
-                            rows = candidate;
-                        }
-                    }
-                } else if !reads.contains(w) {
-                    rows.push(w.clone());
+    match mode {
+        WordEditMode::Whole => Ok(Value::Array(words)),
+        WordEditMode::Delta { beneath, raw } => {
+            let base = strs(beneath);
+            let (mut add, mut drop) = raw.and_then(catalog::delta_parts).unwrap_or_default();
+            for w in &expanded {
+                add.retain(|x| x != w);
+                if base.contains(w) && !drop.contains(w) {
+                    drop.push(w.clone());
                 }
-            } else if !reads.contains(w) {
-                rows.push(w.clone());
             }
-        } else if let Some(n) = n {
-            if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, &n))) {
-                rows.push(format!("{n}="));
+            for w in edit.add {
+                drop.retain(|x| x != w);
+                if !base.contains(w) && !add.contains(w) {
+                    add.push(w.clone());
+                }
             }
-        } else if reads.contains(w) {
-            return Err(format!("{w} is in the list beneath this override, and a keyed list takes out only a <word>=<value> row"));
+            Ok(catalog::make_delta(add, drop))
+        }
+        WordEditMode::Keyed { beneath, raw } => {
+            let name = |w: &str| w.split_once('=').map(|(n, _)| n.trim().to_owned());
+            let is_role_traits = canon == fleetd_infra::role_traits::KEY;
+            let same_who = |a: &str, b: &str| if is_role_traits { a.eq_ignore_ascii_case(b) } else { a == b };
+            let merge = |base: &[String], rows: &[String]| {
+                if is_role_traits {
+                    fleetd_infra::role_traits::merge_rows(base, rows)
+                } else {
+                    catalog::keyed_merge_words(base, rows)
+                }
+            };
+            let base = strs(beneath);
+            let mut rows = strs(raw);
+            for (w, add) in expanded.iter().map(|w| (w, false)).chain(edit.add.iter().map(|w| (w, true))) {
+                let n = name(w);
+                let mut prior_for_who = Vec::new();
+                rows.retain(|r| {
+                    let hit = match &n {
+                        Some(n) => name(r).as_deref().is_some_and(|rn| same_who(rn, n)),
+                        None => r == w,
+                    };
+                    if hit {
+                        prior_for_who.push(r.clone());
+                    }
+                    !hit
+                });
+                let reads = merge(&base, &rows);
+                if add {
+                    if is_role_traits {
+                        if let Some((who, does)) = w.split_once('=').map(|(a, b)| (a.trim(), b.trim())).filter(|(a, _)| !a.is_empty()) {
+                            if let Some(why) = fleetd_infra::role_traits::row_error(w) {
+                                return Err(why);
+                            }
+                            if does.is_empty() {
+                                if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, who))) {
+                                    rows.push(w.clone());
+                                }
+                            } else if prior_for_who.is_empty() {
+                                if !reads.contains(w) {
+                                    rows.push(w.clone());
+                                }
+                            } else {
+                                let merged = fleetd_infra::role_traits::merge_rows(&prior_for_who, std::slice::from_ref(w));
+                                let mut candidate = rows.clone();
+                                candidate.extend(merged);
+                                if merge(&base, &candidate) != reads {
+                                    rows = candidate;
+                                }
+                            }
+                        } else if !reads.contains(w) {
+                            rows.push(w.clone());
+                        }
+                    } else if !reads.contains(w) {
+                        rows.push(w.clone());
+                    }
+                } else if let Some(n) = n {
+                    if reads.iter().any(|r| name(r).as_deref().is_some_and(|rn| same_who(rn, &n))) {
+                        rows.push(format!("{n}="));
+                    }
+                } else if reads.contains(w) {
+                    return Err(format!("{w} is in the list beneath this override, and a keyed list takes out only a <word>=<value> row"));
+                }
+            }
+            Ok(Value::Array(rows.into_iter().map(Value::Str).collect()))
         }
     }
-    Ok(Value::Array(rows.into_iter().map(Value::Str).collect()))
 }
 
 /// The catalog key whose phrases mark a write's reason as temporary: such a write without `--until` is refused.
@@ -487,9 +514,7 @@ impl Product {
                 }
             }
         }
-        if let Some(why) = self.unnamed_end_refusal(opts, canon) {
-            return Err(WriteErr::Refused(why));
-        }
+        self.reason_end(opts, canon, entry, true, Self::now_secs()).map_err(WriteErr::Refused)?;
         if let Some(proj) = opts.project {
             if let Some(why) = products::check_project_name(proj) {
                 return Err(WriteErr::Refused(why));
@@ -571,41 +596,6 @@ impl Product {
         Ok(WordApply { changed: true, old_words, new_words })
     }
 
-    /// Why a write whose reason names an end the clock cannot keep is refused until it names one, or None: a
-    /// temporary span (`settings.temporary_words`) wants `--until` itself; a condition
-    /// (`settings.condition_words`) wants the re-judge day `--until` gives it, or a reason that says the change
-    /// stands or ends by hand. Neither check runs for a writer whose end lives elsewhere (`ends_elsewhere`)
-    /// or that already names `--until`; either words setting emptied on the host asks nothing.
-    fn unnamed_end_refusal(&self, opts: &SetOpts<'_>, canon: &str) -> Option<String> {
-        if opts.ends_elsewhere || opts.until.is_some_and(|u| !u.trim().is_empty()) {
-            return None;
-        }
-        let phrase_of = |key: &str| {
-            self.lookup(key, None)
-                .map(|(v, _)| v)
-                .as_ref()
-                .and_then(val::as_list)
-                .and_then(|w| temporary_phrase(opts.because, w).map(str::to_string))
-        };
-        if let Some(phrase) = phrase_of(TEMPORARY_WORDS) {
-            return Some(format!(
-                "the reason reads as temporary ({phrase:?}, one of {TEMPORARY_WORDS}), so the write names its end: \
-                 add --until TIME (30m, 2h, 1d or an ISO UTC instant) and the clock reverts it then; if the change is \
-                 meant to stand, say so in --because without those words"
-            ));
-        }
-        if let Some(phrase) = phrase_of(CONDITION_WORDS) {
-            return Some(format!(
-                "the reason ends on a condition ({phrase:?}, one of {CONDITION_WORDS}), which names no time the clock can keep: \
-                 the write names its end with --until TIME (30m, 2h, 1d or an ISO UTC instant), the day it is re-judged and the \
-                 clock reverts it then; if the change is meant to stand, or ends by hand (`{} settings revert {canon} --because TEXT`), \
-                 say so in --because without those words",
-                self.name
-            ));
-        }
-        None
-    }
-
     fn set_key_inner(
         &self,
         key: &str,
@@ -627,12 +617,10 @@ impl Product {
         if self.cat.fabd_reads(canon).is_some() {
             return Err(WriteErr::Refused(super::cli::fabd_only(self.name, canon)));
         }
-        // A reason that names an end the clock cannot keep is asked for that end. A temporary span wants --until itself; a
-        // condition wants the re-judge day --until gives it, or a reason that says the change stands or ends by hand. The
-        // words are settings; an emptied list asks nothing.
-        if let Some(why) = self.unnamed_end_refusal(opts, canon) {
-            return Err(WriteErr::Refused(why));
-        }
+        // A reason that reads as meant for a while ends by the clock (products_write/temporary.rs).
+        let reason = self
+            .reason_end(opts, canon, entry, expected.is_some(), Self::now_secs())
+            .map_err(WriteErr::Refused)?;
         if let Some(proj) = opts.project {
             if let Some(why) = products::check_project_name(proj) {
                 return Err(WriteErr::Refused(why));
@@ -674,12 +662,12 @@ impl Product {
             && self.at_default_with_area(canon, entry, &value, opts, kept_area.is_some());
         if at_default && opts.follow_default && !opts.pin {
             self.refuse_lost_words(canon, entry, &value, who, opts, Self::now_secs())?;
-            return self.follow_default(canon, value, who, opts, admit);
+            return self.follow_default(canon, value, who, opts, admit).map(|r| put_back_said(r, &reason));
         }
 
         let (target, guard) = self.lock_override(opts.project, opts.expected_version)?;
         let now = Self::now_secs();
-        let until_iso = match opts.until {
+        let asked_until = match opts.until {
             Some(raw) if !raw.trim().is_empty() => Some(timed::parse_until(raw, now).map_err(WriteErr::Refused)?.1),
             _ => None,
         };
@@ -693,8 +681,8 @@ impl Product {
             self.refuse_lost_words(canon, entry, &value, who, opts, now)?;
         }
         // Words added to or dropped from a list that has an end leave that end to the other words.
-        let under_end = self.edit_under_end(canon, entry, opts, until_iso.as_deref(), now)?;
-        let until_iso = under_end.as_ref().map_or(until_iso, |held| Some(held.until.clone()));
+        let under_end = self.edit_under_end(canon, entry, opts, asked_until.as_deref(), now)?;
+        let until_iso = under_end.as_ref().map_or_else(|| asked_until.clone(), |held| Some(held.until.clone()));
 
         // A person naming what the override already holds, with another reason than its newest write's, renews the reason:
         // one row, the file untouched. The same reason again stays the no-op below, so a loop cannot fill the ledger. A
@@ -732,11 +720,12 @@ impl Product {
             }
         }
 
-        // A keyed list's edit changes the override's own rows, over the list it reads with none (the host's for a project).
-        let keyed_base = (opts.word_edit.is_some() && entry.get("keyed") == Some(&Value::Bool(true)))
-            .then(|| if opts.project.is_some() { self.lookup_at(canon, None, now).map(|(v, _)| v) } else { self.shipped(canon, entry, now) })
-            .flatten();
-        let raw_edit = match &keyed_base {
+        // For `--add`/`--drop`, read what the key reads with no override in the target file (the host's for a project)
+        // and any existing raw override, so keyed lists edit their own rows and plain lists edit a `{add, drop}` delta
+        // unless an explicit whole-list array override already stands.
+        let is_keyed = entry.get("keyed") == Some(&Value::Bool(true));
+        let word_beneath = opts.word_edit.is_some().then(|| self.words_beneath(canon, entry, opts.project, now));
+        let raw_edit = match &word_beneath {
             Some(_) => read_override_pairs(&target)?.into_iter().find(|(k, _)| k == canon).map(|(_, v)| v),
             None => None,
         };
@@ -745,13 +734,20 @@ impl Product {
             .get("default")
             .and_then(val::as_list)
             .unwrap_or(&[]);
-        let (new_val, kept_area) = match (opts.word_edit, opts.drop_name, opts.scope) {
+        let (raw_val, kept_area) = match (opts.word_edit, opts.drop_name, opts.scope) {
             (Some(edit), _, _) => match &under_end {
                 Some(held) => (held.live.clone(), kept_area),
                 None => {
                     let none = Value::Array(vec![]);
-                    let keyed = keyed_base.as_ref().map(|base| (base, raw_edit.as_ref().unwrap_or(&none)));
-                    (edit_words(canon, &old_val, keyed, &edit).map_err(WriteErr::Refused)?, kept_area)
+                    let beneath = word_beneath.as_ref().unwrap_or(&none);
+                    let mode = if is_keyed {
+                        WordEditMode::Keyed { beneath, raw: raw_edit.as_ref().unwrap_or(&none) }
+                    } else if raw_edit.as_ref().is_some_and(|r| catalog::delta_parts(r).is_none()) {
+                        WordEditMode::Whole
+                    } else {
+                        WordEditMode::Delta { beneath, raw: raw_edit.as_ref() }
+                    };
+                    (edit_words(canon, &old_val, mode, &edit).map_err(WriteErr::Refused)?, kept_area)
                 }
             },
             (None, Some(drop_name), Some(scope)) => (
@@ -770,12 +766,22 @@ impl Product {
                 .map_err(WriteErr::AdmitDenied)?,
             (None, None, None) => (value, None),
         };
+        // For a `{add, drop}` delta override, validate, log and report the effective resolved list while storing the
+        // delta object in `settings.json` (and `_settings_until[canon].value`).
+        let is_delta_write = catalog::delta_parts(&raw_val).is_some();
+        let new_val = if is_delta_write {
+            let beneath = word_beneath.clone().unwrap_or_else(|| self.words_beneath(canon, entry, opts.project, now));
+            catalog::resolve_words_override(entry, &beneath, &raw_val)
+                .map_or_else(|| raw_val.clone(), |(resolved, _)| resolved)
+        } else {
+            raw_val.clone()
+        };
 
         if let Some(why) = catalog::value_error(canon, &new_val, entry, Some(&self.state_root))
             .or_else(|| catalog::write_error_against(canon, Some(&old_val), &new_val, entry))
             .or_else(|| {
                 under_end.as_ref().and_then(|held| {
-                    held.after
+                    held.after_resolved
                         .as_ref()
                         .and_then(|after| catalog::write_error_against(canon, Some(&held.prior), after, entry))
                 })
@@ -786,19 +792,33 @@ impl Product {
         }
         // An edit that leaves the list where it reads with no override (a dropped word added back) follows the default,
         // as a whole-list write at that value does.
-        if opts.word_edit.is_some() && opts.follow_default && !opts.pin && until_iso.is_none() {
+        if opts.word_edit.is_some() && opts.follow_default && !opts.pin && asked_until.is_none() && under_end.is_none() {
             let whole = SetOpts { word_edit: None, ..opts.clone() };
-            let reads = match &keyed_base {
-                Some(base) => val::as_list(&new_val).is_some_and(<[Value]>::is_empty).then(|| base.clone()),
-                None => self.at_default(canon, entry, &new_val, &whole).then(|| new_val.clone()),
+            let reads = if is_keyed {
+                val::as_list(&raw_val).is_some_and(<[Value]>::is_empty).then(|| word_beneath.clone().unwrap_or_else(|| Value::Array(vec![])))
+            } else if is_delta_write {
+                catalog::delta_parts(&raw_val)
+                    .is_some_and(|(add, drop)| add.is_empty() && drop.is_empty())
+                    .then(|| new_val.clone())
+            } else {
+                self.at_default(canon, entry, &new_val, &whole).then(|| new_val.clone())
             };
             if let Some(reads) = reads {
                 drop(guard);
-                return self.follow_default(canon, reads, who, &whole, admit);
+                return self.follow_default(canon, reads, who, &whole, admit).map(|r| put_back_said(r, &reason));
             }
         }
 
         let mut pairs = read_override_pairs(&target)?;
+        let (guessed, no_end) = match &reason {
+            Some(Reason::Ends { iso, .. }) => match self.no_guessed_end(opts, canon, entry, &pairs, &old_val, &new_val, now) {
+                None => (Some(iso.clone()), None),
+                Some(line) => (None, line),
+            },
+            _ => (None, None),
+        };
+        let ends_by_reason = guessed.is_some();
+        let until_iso = until_iso.or(guessed);
         let already_in_file = pairs.iter().any(|(k, _)| k == canon);
         if let Some(Expected::RawOverride(before)) = expected {
             let raw = pairs.iter().find(|(k, _)| k == canon).map(|(_, v)| v);
@@ -854,14 +874,14 @@ impl Product {
             None
         };
         if let Some(held) = &under_end {
-            timed::edit_live(&mut pairs, canon, &new_val, held.after.as_ref());
+            timed::edit_live(&mut pairs, canon, &raw_val, held.after.as_ref());
         } else {
             let previous_raw = val::map_remove(&mut pairs, canon);
-            pairs.push((canon.to_string(), new_val.clone()));
+            pairs.push((canon.to_string(), raw_val.clone()));
             timed::record_with_prior(
                 &mut pairs,
                 canon,
-                &new_val,
+                &raw_val,
                 previous_raw.as_ref(),
                 until_iso.as_deref(),
                 credited_prior,
@@ -885,6 +905,20 @@ impl Product {
             Some(until_iso.as_deref()),
             extra,
         )?;
+        // What a guessed end goes back to, read from the record just made.
+        let back = ends_by_reason
+            .then(|| timed::live_restore(&Value::Object(pairs.clone()), canon, now))
+            .flatten()
+            .map(|(prior, _)| {
+                let beneath = self.words_beneath(canon, entry, opts.project, now);
+                match prior {
+                    Some(raw) => {
+                        let reads = catalog::resolve_words_override(entry, &beneath, &raw).map_or(raw, |(v, _)| v);
+                        val::repr_py(&reads)
+                    }
+                    None => format!("the default {}", val::repr_py(&beneath)),
+                }
+            });
         // Step 2: Atomic publish of `settings.json`
         write_override_pairs(&target, pairs)?;
 
@@ -911,6 +945,26 @@ impl Product {
         }
         if let Some(held) = &under_end {
             out.insert(1, held.said());
+        }
+        match (&reason, &back) {
+            (Some(Reason::Ends { why, .. }), Some(back)) => {
+                let keep = if opts.word_edit.is_some() {
+                    format!("`{} settings revert {canon}`, then the same words with --pin", self.name)
+                } else {
+                    "--pin".to_string()
+                };
+                let iso = until_iso.as_deref().unwrap_or_default();
+                out.insert(1, format!("  ends {iso}: {why}; then back to {back}. keep it: {keep}"));
+            }
+            (Some(Reason::Open { phrase }), _) if until_iso.is_none() => out.insert(1, format!(
+                "  no end: the reason ends on a condition ({phrase:?}), which no clock reads; it stands until `{} settings \
+                 revert {canon} --because TEXT`. to give it an end, revert it and set it again with --until TIME",
+                self.name
+            )),
+            _ => {}
+        }
+        if let Some(line) = no_end {
+            out.insert(1, line);
         }
         if until_iso.is_none() {
             out.extend(self.exemption_note(canon, &old_val, &new_val));

@@ -28,7 +28,7 @@ func TestNodeRemoveAsksFabdOnce(t *testing.T) {
 		t.Fatal("a refused removal exited 0")
 	}
 	before := len(asked)
-	for _, argv := range [][]string{{"node", "remove"}, {"node", "remove", "box-a", "--no-wait"}, {"node", "remove", "box-a", "--gen", "d1"}} {
+	for _, argv := range [][]string{{"node", "remove"}, {"node", "remove", "box-a", "--within", "5"}, {"node", "remove", "box-a", "--gen", "d1"}} {
 		if code := run(argv); code == 0 {
 			t.Errorf("%v exited 0", argv)
 		}

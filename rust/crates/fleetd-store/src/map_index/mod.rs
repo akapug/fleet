@@ -518,38 +518,40 @@ impl MapIndex {
             .map(|(v, _)| val::to_serde(&v))
     }
 
-    fn int_setting(&self, key: &str, default: usize) -> usize {
+    fn int_setting(&self, key: &str) -> usize {
+        let default = || fleetd_infra::settings_read::fleet_default_usize(key);
         match self.setting(key) {
             Some(JsonValue::Number(n)) => {
                 if n.is_f64() {
                     n.as_f64()
                         .filter(|f| f.is_finite() && *f >= 0.0)
                         .map(|f| f as usize)
-                        .unwrap_or(default)
+                        .unwrap_or_else(default)
                 } else {
                     n.as_i64()
                         .filter(|i| *i >= 0)
                         .map(|i| i as usize)
-                        .unwrap_or(default)
+                        .unwrap_or_else(default)
                 }
             }
-            _ => default,
+            _ => default(),
         }
     }
 
-    fn float_setting(&self, key: &str, default: f64) -> f64 {
+    fn float_setting(&self, key: &str) -> f64 {
+        let default = || fleetd_infra::settings_read::fleet_default_f64(key);
         match self.setting(key) {
             Some(JsonValue::Number(n)) => {
                 if n.is_f64() {
-                    n.as_f64().filter(|f| f.is_finite()).unwrap_or(default)
+                    n.as_f64().filter(|f| f.is_finite()).unwrap_or_else(default)
                 } else {
                     n.as_i64()
                         .map(|i| i as f64)
                         .or_else(|| n.as_u64().map(|u| u as f64))
-                        .unwrap_or(default)
+                        .unwrap_or_else(default)
                 }
             }
-            _ => default,
+            _ => default(),
         }
     }
 
@@ -563,10 +565,10 @@ impl MapIndex {
         }
     }
 
-    fn str_setting(&self, key: &str, default: &str) -> String {
+    fn str_setting(&self, key: &str) -> String {
         self.setting(key)
             .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| default.to_string())
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text(key))
     }
 
     fn stopwords(&self) -> HashSet<String> {
@@ -716,8 +718,8 @@ impl MapIndex {
             faults.insert("tasks".to_string(), e);
         }
         let crepos = self.commit_repos();
-        let days = self.float_setting("map.commits_days", 14.0);
-        let cap = self.int_setting("map.commits_max_index", 20_000);
+        let days = self.float_setting("map.commits_days");
+        let cap = self.int_setting("map.commits_max_index");
         if let Err(e) = self.commits.refresh(&crepos, days, cap) {
             faults.insert("commits".to_string(), e);
         }
@@ -778,7 +780,7 @@ impl MapIndex {
 
     /// Trigger a background refresh when stale; wait only on the first build when `wait == true`.
     pub fn current(self: &Arc<Self>, wait: bool, budget_s: Option<f64>) -> bool {
-        let refresh_s = self.float_setting("map.refresh_s", 30.0);
+        let refresh_s = self.float_setting("map.refresh_s");
         let (built, start_now) = {
             let mut st = relock(&self.refresh_state);
             let stale = match st.refreshed {
@@ -797,7 +799,7 @@ impl MapIndex {
             self.refresh_cv.notify_all();
         }
         if !built && wait {
-            let wait_s = budget_s.unwrap_or_else(|| self.float_setting("map.wall_budget_s", 3.0));
+            let wait_s = budget_s.unwrap_or_else(|| self.float_setting("map.wall_budget_s"));
             if wait_s > 0.0 {
                 let deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(wait_s);
                 let mut st = relock(&self.refresh_state);
@@ -851,7 +853,7 @@ impl MapIndex {
     // -- hit & gist helpers ----------------------------------------------
 
     fn gist(&self, text: &str) -> String {
-        let n = self.int_setting("map.gist_chars", 60);
+        let n = self.int_setting("map.gist_chars");
         let cleaned = launder(text);
         let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.chars().count() <= n {
@@ -887,8 +889,8 @@ impl MapIndex {
     }
 
     fn floor(&self, terms: &[String]) -> usize {
-        let strict = self.int_setting("map.coverage_strict_max", 2);
-        let slop = self.int_setting("map.coverage_slop", 1);
+        let strict = self.int_setting("map.coverage_strict_max");
+        let slop = self.int_setting("map.coverage_slop");
         if terms.len() <= strict {
             terms.len()
         } else {

@@ -472,6 +472,9 @@ pub struct CostWindow {
     /// Jobs whose first call since this process started falls inside the window: that call's CPU seconds. A restart
     /// empties every in-memory cache, so a job's first call pays to fill them.
     pub cold: BTreeMap<String, f64>,
+    /// Seconds since this process started when the window was read (the first mark is the earliest evidence of the
+    /// process's clock): `stack.hub.front_start_grace_s` judges the whole window against it.
+    pub since_start_s: f64,
 }
 
 /// What the hub look reads the clock's cost through: `(now, window_s)` to the window, None before a mark exists.
@@ -483,12 +486,15 @@ const MARKS_MAX: usize = 1500;
 #[derive(Default)]
 pub struct CostMarks {
     marks: VecDeque<(f64, f64, Totals)>,
+    /// The first mark ever: the earliest evidence of this process's clock, the start the grace counts from.
+    started_at: Option<f64>,
 }
 
 impl CostMarks {
     /// Keep a mark at `at` unless one is under a minute old.
     pub fn mark(&mut self, at: f64, totals: &Totals) {
         if self.marks.back().is_none_or(|m| at - m.0 >= 60.0) {
+            self.started_at.get_or_insert(at);
             let cpu = totals.values().map(|(c, _, _)| c).sum();
             self.marks.push_back((at, cpu, totals.clone()));
             while self.marks.len() > MARKS_MAX {
@@ -515,7 +521,9 @@ impl CostMarks {
                 }
             }
         }
-        Some(CostWindow { elapsed_s, cpu_s, share_pct: 100.0 * cpu_s / elapsed_s, jobs, cold })
+        // An unknown start judges: a window no mark anchors is no evidence of a start to hold out.
+        let since_start_s = self.started_at.map_or(f64::INFINITY, |at| now - at);
+        Some(CostWindow { elapsed_s, cpu_s, share_pct: 100.0 * cpu_s / elapsed_s, jobs, cold, since_start_s })
     }
 }
 
@@ -536,6 +544,9 @@ pub fn clock_cost(book: impl Fn() -> Totals + Send + Sync + 'static) -> CostRead
 pub struct CostSettings {
     pub window_s: f64,
     pub share_pct: f64,
+    /// `stack.hub.front_start_grace_s`: seconds after this process starts whose whole clock cost window is the start's
+    /// cost, read on its own and never broken. 0 judges every window, the start's included.
+    pub start_grace_s: f64,
     pub tick_ms: BTreeMap<String, f64>,
     /// Calls a job or an obligation family needs inside the window, its first since start left out, before its cost per call is
     /// judged (`bones.cost.family_calls`).
@@ -549,7 +560,7 @@ impl CostSettings {
             Some(m) if !m.is_empty() => m.iter().filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v))).collect(),
             _ => BTreeMap::from([("*".to_owned(), 250.0)]),
         };
-        Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
+        Ok(CostSettings { window_s: num("bones.cost.window_s")?, share_pct: num("bones.cost.share_pct")?, start_grace_s: num("stack.hub.front_start_grace_s")?, tick_ms, family_calls: num("bones.cost.family_calls")? as u64 })
     }
 
     /// A job's CPU ms a call: the budget its job id (an obligation's family) names, else its legacy `fleet q clock` alias
@@ -601,9 +612,10 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
     let mut jobs: Vec<(&str, (f64, u64))> = named.into_iter().collect();
     jobs.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0).then_with(|| a.0.cmp(b.0)));
     let top = jobs.iter().take(3).map(|(job, (cpu, _))| format!("{job} {cpu:.1}s")).collect::<Vec<_>>().join(", ");
-    let share = StackItem::new(
+    let start_window = settings.start_grace_s > 0.0 && got.since_start_s < settings.start_grace_s;
+    let mut share = StackItem::new(
         "bones clock cpu",
-        if got.share_pct >= settings.share_pct { LayerState::Broken } else { LayerState::Ok },
+        if start_window { LayerState::Ok } else if got.share_pct >= settings.share_pct { LayerState::Broken } else { LayerState::Ok },
         format!(
             "{:.1}% of a core over {} ({:.1} CPU-s; top: {})",
             got.share_pct,
@@ -613,6 +625,9 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
         ),
         format!("< {}% of a core", fmt_g(settings.share_pct)),
     );
+    if start_window {
+        share.reading.push_str(&format!("; inside the {} start window, read as the start's cost", fmt_g(settings.start_grace_s)));
+    }
     // (job, ms per call, calls judged, bar, ms over bar, the first call left out)
     type Judged<'a> = (&'a str, f64, u64, f64, f64, Option<f64>);
     let mut worst: Option<Judged> = None;
@@ -639,7 +654,7 @@ pub fn clock_items(got: Option<&CostWindow>, settings: &CostSettings) -> Vec<Sta
         share,
         StackItem::new(
             "bones clock job",
-            if over > 1.0 { LayerState::Broken } else { LayerState::Ok },
+            if start_window { LayerState::Ok } else if over > 1.0 { LayerState::Broken } else { LayerState::Ok },
             format!("{job} {ms:.0}ms per call over {calls} calls{after}"),
             format!("< {}ms per call ({job})", fmt_g(bar)),
         ),

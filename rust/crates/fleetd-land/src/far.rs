@@ -136,6 +136,8 @@ struct Mode {
     stop: Option<Arc<AtomicBool>>,
     /// The room that was waited for before there was a question.
     kept: Option<Kept>,
+    /// When the question was first asked, and how many more rooms may be asked if a line breaks with nothing answered.
+    again: Option<(u64, usize)>,
 }
 
 /// A room that somebody waited for before there was a question, or word that none was free in time. Unasked it goes back.
@@ -527,6 +529,7 @@ impl Far {
             if self.stopped(stop) {
                 break None;
             }
+            free.lines.retain(|line| !closed(line));
             if let Some(n) = free.of(&me) {
                 break free.lines.remove(n);
             }
@@ -586,9 +589,10 @@ impl Far {
     /// Asks one room, once; what it says comes by `tell`. The other end of its line, to end the wait for it, since when it is
     /// asked, and its box.
     fn ask(&self, place: &Place, checks: Vec<Vec<String>>, asks: &[&Ask], not_on: &BTreeSet<String>, mode: &mut Mode, tell: Sender<Heard>) -> Said<(TcpStream, u64, String)> {
+        let held_room = usize::from(mode.kept.as_ref().is_some_and(|kept| kept.line.is_some()));
+        let (from_ms, _) = *mode.again.get_or_insert_with(|| (self.time.now_ms(), (held(&self.shared.free).lines.len() + held_room).saturating_sub(1)));
         let kept = mode.kept.take();
         let stop = mode.stop.as_deref();
-        let from_ms = self.time.now_ms();
         let wall_ms = asks.iter().map(|ask| ask.wall_ms).max().unwrap_or(0);
         let free_ms = self.conf.free_ms.min(wall_ms);
         let turn = if is_second(asks, not_on) { 0 } else { asks.iter().map(|ask| turn(ask.why)).min().unwrap_or(0) };
@@ -643,7 +647,7 @@ impl Far {
         let not_on = BTreeSet::from([on.to_owned()]);
         let stop = Arc::new(AtomicBool::new(false));
         let (far, asked, boxes, checks, off) = (Arc::clone(self), ask.clone(), not_on.clone(), checks.to_vec(), Arc::clone(&stop));
-        let mode = Mode { wait_room: false, track_now: false, early: false, stop: Some(off), kept: None };
+        let mode = Mode { wait_room: false, track_now: false, early: false, stop: Some(off), kept: None, again: None };
         let said = std::thread::spawn(move || far.either(&asked.place, &[&asked], checks, &boxes, mode));
         if let Some(old) = held(&self.second).replace(Second { ask: ask.clone(), not_on, stop: Arc::clone(&stop), said }) {
             old.stop.store(true, Ordering::SeqCst);
@@ -669,6 +673,7 @@ impl Far {
 
     /// A box that has said nothing for long has its lowest number again.
     fn age(&self, rooms: &mut Rooms) {
+        rooms.lines.retain(|line| !closed(line));
         let Some(f) = self.conf.follow else { return };
         for (on, site) in rooms.boxes.iter_mut().filter(|(_, site)| site.open > f.lowest) {
             if self.time.now_ms().saturating_sub(site.read_ms) > self.conf.silent_ms {
@@ -1006,6 +1011,16 @@ impl Far {
         };
         if let Some(Heard::Room(answered, said)) = first {
             drop(line); // else a room whose answer is none could not call again before the jobs end
+            // A line that broke with nothing answered is no answer about the change: the next free room is asked.
+            match (&said, mode.again, &looked) {
+                (Err(why), Some((from_ms, more @ 1..)), None) if closed(&answered) => {
+                    (self.tell)(&format!("{}: {why} on {}, and the next free room is asked", place.commit, answered.on));
+                    drop(answered);
+                    mode.again = Some((from_ms, more - 1));
+                    return self.either(place, asks, checks, &boxes, mode);
+                }
+                _ => {}
+            }
             let proofs = self.proofs(place, asks, asked_ms, answered, said).unwrap_or_else(|why| {
                 self.run_jobs(place, asks, &why, &boxes, mode.track_now, mode.stop.as_ref())
             });
@@ -1097,7 +1112,7 @@ impl Far {
             std::thread::sleep(LOOK);
         };
         let kept = Kept { far: self.clone(), line: Some(line), free_ms: 0 };
-        let mut mode = Mode { wait_room: false, track_now: false, early: false, stop: None, kept: Some(kept) };
+        let mut mode = Mode { wait_room: false, track_now: false, early: false, stop: None, kept: Some(kept), again: None };
         let (tell, hear) = channel();
         let (line, asked_ms, _) = self.ask(&ask.place, checks, &[ask], &BTreeSet::new(), &mut mode, tell)?;
         loop {
@@ -1117,7 +1132,7 @@ impl Far {
     }
 
     /// All checks of one place, side by side in one room.
-    fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool, kept: Option<Kept>) -> Vec<(usize, Proof)> {
+    fn together(self: &Arc<Self>, place: &Place, asks: &[(usize, &Ask)], not_on: &BTreeSet<String>, wait_room: bool, kept: Option<Kept>, stop: Option<Arc<AtomicBool>>) -> Vec<(usize, Proof)> {
         let (mut all, mut known, mut checks) = (Vec::new(), Vec::new(), Vec::new());
         let project = (self.project)();
         for (n, ask) in asks {
@@ -1132,7 +1147,7 @@ impl Far {
         if !known.is_empty() {
             let (at, asks): (Vec<usize>, Vec<&Ask>) = known.into_iter().unzip();
             let boxes = self.boxes(not_on);
-            let mode = Mode { wait_room: wait_room && !is_second(&asks, &boxes), track_now: true, early: is_main(&asks) && not_on.is_empty(), stop: None, kept };
+            let mode = Mode { wait_room: wait_room && !is_second(&asks, &boxes), track_now: true, early: is_main(&asks) && not_on.is_empty(), stop, kept, again: None };
             all.extend(at.into_iter().zip(self.seconded(&asks, &boxes).unwrap_or_else(|| self.either(place, &asks, checks, &boxes, mode))));
             held(&self.now).remove(&place.commit);
         }
@@ -1140,28 +1155,69 @@ impl Far {
     }
 
     /// `kept` is for the type check, and what is asked beside it of the same place.
-    fn asks(self: &Arc<Self>, asks: &[Ask], not_on: &BTreeSet<String>, mut kept: Option<Kept>) -> Vec<Proof> {
+    fn asks(self: &Arc<Self>, asks: &[Ask], not_on: &BTreeSet<String>, kept: Option<Kept>) -> Vec<Proof> {
+        let all: Mutex<BTreeMap<usize, Proof>> = Mutex::default();
+        self.asks_each(asks, not_on, kept, &|batch| {
+            held(&all).extend(batch);
+            true
+        });
+        all.into_inner().unwrap_or_else(PoisonError::into_inner).into_values().collect()
+    }
+
+    /// Asks each place side by side and hands its answers to `said` as soon as that place finishes, rather than joining
+    /// every place first. Returning `false` from `said` calls off the remaining places at once and ignores their results.
+    fn asks_each(self: &Arc<Self>, asks: &[Ask], not_on: &BTreeSet<String>, mut kept: Option<Kept>, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
         // A lone secret scan (no type check beside it, e.g. a second look after main moved) takes a room only when one is free
         // at once, else it goes to an ordinary job at once instead of waiting behind type checks. Scans asked beside a group's
         // type check stay in the room, or one group would start an urgent job per change.
         let wait_room = !matches!(asks, [ask] if ask.check == Check::Secrets);
-        let mut places: Vec<(&Place, Vec<(usize, &Ask)>)> = Vec::new();
+        let mut places: Vec<(Place, Vec<(usize, Ask)>)> = Vec::new();
         for (n, ask) in asks.iter().enumerate() {
-            match places.iter_mut().find(|(p, _)| **p == ask.place) {
-                Some((_, all)) => all.push((n, ask)),
-                None => places.push((&ask.place, vec![(n, ask)])),
+            match places.iter_mut().find(|(p, _)| *p == ask.place) {
+                Some((_, all)) => all.push((n, ask.clone())),
+                None => places.push((ask.place.clone(), vec![(n, ask.clone())])),
             }
         }
+        if places.is_empty() {
+            return;
+        }
         let types = places.iter().position(|(_, asks)| asks.iter().any(|(_, ask)| matches!(ask.check, Check::Types(_)))).unwrap_or(0);
-        let all: BTreeMap<usize, Proof> = std::thread::scope(|s| {
-            let mut jobs = Vec::new();
-            for (n, (place, asks)) in places.iter().enumerate() {
-                let kept = if n == types { kept.take() } else { None };
-                jobs.push(s.spawn(move || self.together(place, asks, not_on, wait_room, kept)));
+        if places.len() == 1 {
+            let (place, asks) = places.remove(0);
+            let refs: Vec<(usize, &Ask)> = asks.iter().map(|(i, a)| (*i, a)).collect();
+            let batch = self.together(&place, &refs, not_on, wait_room, kept, None);
+            if !batch.is_empty() {
+                let _ = said(batch);
             }
-            jobs.into_iter().filter_map(|j| j.join().ok()).flatten().collect()
-        });
-        all.into_values().collect()
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = channel::<Vec<(usize, Proof)>>();
+        for (n, (place, asks)) in places.into_iter().enumerate() {
+            let far = Arc::clone(self);
+            let not_on = not_on.clone();
+            let stop = Arc::clone(&stop);
+            let tx = tx.clone();
+            let kept = if n == types { kept.take() } else { None };
+            std::thread::spawn(move || {
+                let refs: Vec<(usize, &Ask)> = asks.iter().map(|(i, a)| (*i, a)).collect();
+                let batch = far.together(&place, &refs, &not_on, wait_room, kept, Some(Arc::clone(&stop)));
+                if !stop.load(Ordering::SeqCst) {
+                    let _ = tx.send(batch); // fail-open-allow: the caller already decided and stopped listening
+                }
+            });
+        }
+        drop(tx);
+        while let Ok(batch) = rx.recv() {
+            if stop.load(Ordering::SeqCst) {
+                break;
+            }
+            if !batch.is_empty() && !said(batch) {
+                stop.store(true, Ordering::SeqCst);
+                self.shared.back.notify_all();
+                break;
+            }
+        }
     }
 
     fn keep(&self, place: &Place, check: &Check, said: &str) -> (String, bool) {
@@ -1175,6 +1231,9 @@ impl Far {
 impl Run for Arc<Far> {
     fn run(&self, asks: &[Ask]) -> Vec<Proof> {
         self.run_but(asks, &BTreeSet::new())
+    }
+    fn one_place(&self) -> bool {
+        self.jobs.one_place()
     }
     fn at(&self, commit: &Oid) -> Option<String> {
         held(&self.now).get(commit).cloned()
@@ -1207,6 +1266,19 @@ impl Run for Arc<Far> {
     /// Neither in a room on such a box nor in a job there.
     fn run_but(&self, asks: &[Ask], not_on: &BTreeSet<String>) -> Vec<Proof> {
         self.asks(asks, not_on, None)
+    }
+    fn run_each(&self, asks: &[Ask], not_on: &BTreeSet<String>, _solo: bool, said: &(dyn Fn(Vec<(usize, Proof)>) -> bool + Sync)) {
+        self.asks_each(asks, not_on, None, said);
+    }
+}
+
+/// The other end has closed this line, on which nothing is being asked. It looks and does not wait.
+fn closed(line: &Line) -> bool {
+    let look = line.say.set_nonblocking(true).and_then(|()| line.say.peek(&mut [0]));
+    let back = line.say.set_nonblocking(false);
+    back.is_err() || match look {
+        Ok(bytes) => bytes == 0,
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
     }
 }
 
@@ -1694,6 +1766,32 @@ mod tests {
         assert!(held(&toy.far.shared.free).lines.is_empty());
     }
 
+    /// danger: stuck: a line to a room that died sends the change to a cold ordinary job while another room stands free
+    #[test]
+    fn a_line_that_breaks_gives_the_change_to_the_next_free_room() {
+        // Closed while it was free; and closed after it had heard the question and before it said a word.
+        for (case, heard) in [("dead_free", false), ("dead_asked", true)] {
+            let toy = toy(case, 0);
+            let (first, second) = (toy.room_on("one"), toy.room_on("two"));
+            std::thread::scope(|s| {
+                if heard {
+                    s.spawn(move || question(&mut BufReader::new(first)));
+                } else {
+                    drop(first);
+                }
+                s.spawn(move || {
+                    second.set_read_timeout(Some(PATIENCE)).unwrap();
+                    let mut room = BufReader::new(second);
+                    question(&mut room);
+                    answer(&mut room, Some(0), "fine");
+                });
+                let said = toy.checked();
+                assert!(said.iter().all(|p| p.runner == "rooms:two"), "{case}: {said:?} {:?}", held(&toy.told));
+            });
+            assert!(held(&toy.jobs.1).is_empty(), "{case}");
+        }
+    }
+
     #[test]
     fn with_a_free_room_no_ordinary_job_is_asked() {
         let toy = toy("free", 0);
@@ -2047,7 +2145,8 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
                 let _ = second_tx.send(());
                 room2.read_line(&mut String::new())
             });
-            let got = run_early_red_then_green(&toy, room1, second_rx);
+            // Its end stays open here: a room that closed its line is no free room any more.
+            let got = run_early_red_then_green(&toy, room1.try_clone().unwrap(), second_rx);
             (got, room2_eof.join().unwrap())
         });
         assert_eq!(at_during.as_deref(), Some("on one"), "background second must not overwrite at(commit)");
@@ -2356,6 +2455,60 @@ cd "$3" && echo $$ >> pids && echo up >> starts && FAB_CACHE_HOME="$3/cache" exe
             let (reused_commit, reused_objs) = r2_rx.recv_timeout(PATIENCE).unwrap();
             assert_eq!(reused_commit, p1.commit.as_str());
             assert_eq!(reused_objs, 0, "prewarmed room two already has commit c1");
+            held(&toy.far.shared.free).lines.clear();
+        });
+    }
+
+    /// danger: stuck: a slow place in Far::run_each holds back an already-deciding fast place and is not called off.
+    #[test]
+    fn run_each_delivers_fast_place_first_and_calls_off_slow_neighbour() {
+        let toy = toy("run_each", 0);
+        let (p1, p2) = (commit_on(&toy, "fast"), commit_on(&toy, "slow"));
+        let asks = vec![
+            Ask { check: Check::Types(["app".into()].into()), place: p1.clone(), why: For::Blame, change: None, wall_ms: WALL_MS },
+            Ask { check: Check::Types(["app".into()].into()), place: p2.clone(), why: For::Blame, change: None, wall_ms: WALL_MS },
+        ];
+        let room1 = toy.room_on("one");
+        let room2 = toy.room_on("two");
+        let slow_cancelled = Arc::new(AtomicBool::new(false));
+        let both_asked = Arc::new(std::sync::Barrier::new(2));
+        let (heard_tx, heard_rx) = channel();
+        std::thread::scope(|s| {
+            // Both rooms wait at the barrier once each has received its question, guaranteeing both are in flight when `p1` answers fast.
+            let p1_fast = p1.commit.clone();
+            let handle_room = |mut stream: TcpStream, is_fast_commit: Oid, cancelled: Arc<AtomicBool>, barrier: Arc<std::sync::Barrier>| {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (commit, _) = question(&mut reader);
+                barrier.wait();
+                if commit == is_fast_commit.as_str() {
+                    let one = serde_json::json!([{"code": 0, "ms": 1, "core_ms": 1, "said": "ok"}]);
+                    let _ = stream.write_all(format!("{one}\n").as_bytes());
+                } else {
+                    // Slow neighbour: wait until the room TCP connection is shut down (called off).
+                    let _ = stream.set_read_timeout(Some(PATIENCE));
+                    let mut buf = [0u8; 16];
+                    if matches!(stream.read(&mut buf), Ok(0) | Err(_)) {
+                        cancelled.store(true, Ordering::SeqCst);
+                    }
+                }
+            };
+            let (c1, b1, p1_a) = (Arc::clone(&slow_cancelled), Arc::clone(&both_asked), p1_fast.clone());
+            s.spawn(move || handle_room(room1, p1_a, c1, b1));
+            let (c2, b2) = (Arc::clone(&slow_cancelled), Arc::clone(&both_asked));
+            s.spawn(move || handle_room(room2, p1_fast, c2, b2));
+
+            let delivered = Mutex::new(Vec::new());
+            toy.far.run_each(&asks, &BTreeSet::new(), true, &|batch| {
+                let mut got = held(&delivered);
+                got.extend(batch.iter().map(|(i, p)| (*i, p.place.commit.clone(), p.answer.clone())));
+                let _ = heard_tx.send(got.len());
+                // Decide immediately on the first answer and call off the slow neighbour.
+                false
+            });
+            assert_eq!(heard_rx.recv_timeout(PATIENCE).unwrap(), 1);
+            let got = held(&delivered).clone();
+            assert_eq!(got, vec![(0, p1.commit.clone(), Answer::Passed)], "only the fast place should be delivered");
+            crate::testwait::until("slow room connection shut down", || slow_cancelled.load(Ordering::SeqCst));
             held(&toy.far.shared.free).lines.clear();
         });
     }

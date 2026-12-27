@@ -3,6 +3,8 @@ use fleetd_infra::json::truthy;
 
 type Rows = BTreeMap<String, Value>;
 pub type Select<'a> = dyn Fn(&Rows, BTreeSet<String>) -> Result<Evidence, String> + 'a;
+/// (project, commit) -> whether a repository of that project holds it, or why none could be read.
+pub type Holds = dyn Fn(&str, &str) -> Result<bool, String> + Send + Sync;
 pub type ReadRows = dyn Fn(&Select<'_>) -> Result<Result<Evidence, String>, String> + Send + Sync;
 
 /// All data escaping the borrow is owned. No further ledger, room, identity or seat reads in this module.

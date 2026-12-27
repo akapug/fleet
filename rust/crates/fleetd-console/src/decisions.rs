@@ -41,7 +41,6 @@ fn meta_stamp_of(meta: &fs::Metadata) -> FileStamp {
 }
 
 struct AsksCacheEntry {
-    path: PathBuf,
     stamp: FileStamp,
     max_bytes: usize,
     latest: Arc<BTreeMap<String, Value>>,
@@ -56,8 +55,12 @@ pub struct DecisionStore {
     owner_name: String,
     /// The owner's decision cards (fleetd-chat owner_cards), folded on read under one lock across this door's threads.
     cards: Arc<Mutex<Cards>>,
-    /// Stat-keyed cache for `owner-asks.jsonl`, avoiding repeated full-file reads and JSON parses across Home / `/on-you`.
-    asks_cache: Arc<Mutex<Option<AsksCacheEntry>>>,
+    /// The same ledger folded again for the readers of the open cards: Home waits on nobody who draws On You or presses
+    /// there, and reads every answer that is written down.
+    open_cards: Arc<Mutex<Cards>>,
+    /// Stat-keyed cache of the ledgers read by their last row per id (`owner-asks.jsonl`, `his-asks.jsonl`), so Home and
+    /// `/on-you` parse an unchanged file once.
+    asks_cache: Arc<Mutex<BTreeMap<PathBuf, AsksCacheEntry>>>,
     notice_max: usize,
     max_bytes: usize,
     rest_door: Option<Door<fleetd_seats::atrest::Press>>,
@@ -79,7 +82,29 @@ pub struct DecisionStore {
     choose: Option<Door<PaneChoose>>,
     /// The agents he started from the page, each with when its start was answered ([`DecisionStore::starting`]).
     started: Arc<Mutex<BTreeMap<String, std::time::Instant>>>,
-    home_marks: Arc<Mutex<Option<(std::time::Instant, Marks)>>>,
+    home_marks: crate::cache::Kept<Marks>,
+    /// Home's tile of what he asked for, and how old the task rows under it were when it was made.
+    home_asked: crate::cache::Kept<(Value, u64)>,
+    /// The open cards and the asks Home's share of On You counts.
+    home_waiting: crate::cache::Kept<(Value, Result<Vec<Value>, String>)>,
+}
+
+/// Home's word for a part that no reading has ended for.
+const NOT_READ_YET: &str = "not read yet";
+
+/// A fact read `age` seconds ago says when, once that is past the `held_s` it is held anyway.
+fn dated(mut fact: Value, age: u64, held_s: f64) -> Value {
+    if age as f64 > held_s { fact["at"] = json!(now_s() as u64 - age); }
+    fact
+}
+
+/// The open cards and the asks as one reading, or why either did not read.
+fn both_read((queue, asks): (Value, Result<Vec<Value>, String>)) -> Result<(Value, Vec<Value>), String> {
+    let unread = (queue.get("unavailable") == Some(&Value::Bool(true))).then(|| queue["why"].as_str().unwrap_or("unknown").to_owned());
+    match (asks, unread) {
+        (Ok(asks), None) => Ok((queue, asks)),
+        (asks, unread) => Err([unread, asks.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
+    }
 }
 
 /// The task rows marked as his, and why the task record did not read.
@@ -138,15 +163,19 @@ impl DecisionStore {
             .map(|s| s.trim()).find(|s| !s.is_empty()).map(str::to_owned)
             .or_else(|| ["LOGNAME", "USER", "LNAME", "USERNAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())))
             .unwrap_or_else(|| OWNER.to_owned());
-        let mut cards = Cards::new(global_dir.join(DECISIONS_LEDGER), Bounds::default());
-        cards.set_owner_names(owner_names);
+        let fold = || {
+            let mut cards = Cards::new(global_dir.join(DECISIONS_LEDGER), Bounds::default());
+            cards.set_owner_names(owner_names.clone());
+            Arc::new(Mutex::new(cards))
+        };
         Self {
-            cards: Arc::new(Mutex::new(cards)),
-            asks_cache: Arc::new(Mutex::new(None)),
+            cards: fold(),
+            open_cards: fold(),
+            asks_cache: Arc::default(),
             global_dir, chat_dir, state_root, owner_name,
             notice_max: DEFAULT_NOTICE_MAX, max_bytes: ConsoleSettings::default().decisions_read_bytes,
             rest_door: None, seat_verb: None, node_verb: None, land_verb: None, ops: crate::live::Bound::default(), owner_tasks: crate::live::Bound::default(),
-            break_glass: crate::live::Bound::default(), tasks: None, panes: None, choose: None, started: Arc::default(), home_marks: Arc::default(),
+            break_glass: crate::live::Bound::default(), tasks: None, panes: None, choose: None, started: Arc::default(), home_marks: Default::default(), home_asked: Default::default(), home_waiting: Default::default(),
         }
     }
 
@@ -232,15 +261,15 @@ impl DecisionStore {
         use std::io::BufRead;
         let (p, ledger_max, line_max) = (path.display(), self.max_bytes, self.max_bytes.min(256 * 1024));
         let clear_cache = || {
-            *self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(path);
         };
         let pre_stamp = match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_file() => {
                 let stamp = meta_stamp_of(&meta);
                 if stamp.settled() {
                     let guard = self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(entry) = guard.as_ref() {
-                        if entry.path == path && entry.stamp == stamp && entry.max_bytes == ledger_max {
+                    if let Some(entry) = guard.get(path) {
+                        if entry.stamp == stamp && entry.max_bytes == ledger_max {
                             return Ok(Arc::clone(&entry.latest));
                         }
                     }
@@ -306,8 +335,7 @@ impl DecisionStore {
         let latest = Arc::new(latest);
         if let (Some(pre), Some(post)) = (pre_stamp, post_stamp) {
             if pre == post && post.settled() {
-                *self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(AsksCacheEntry {
-                    path: path.to_path_buf(),
+                self.asks_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(path.to_path_buf(), AsksCacheEntry {
                     stamp: post,
                     max_bytes: ledger_max,
                     latest: Arc::clone(&latest),
@@ -332,8 +360,10 @@ impl DecisionStore {
 
     /// The cards for one press or one read. A press that panicked mid-arm poisons the lock; the ledger, not this fold,
     /// is the record, and the fold catches up to it on its next read, so the door reads on.
-    fn cards(&self) -> std::sync::MutexGuard<'_, Cards> {
-        let mut cards = self.cards.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn cards(&self) -> std::sync::MutexGuard<'_, Cards> { self.folded(&self.cards) }
+
+    fn folded<'a>(&self, cards: &'a Mutex<Cards>) -> std::sync::MutexGuard<'a, Cards> {
+        let mut cards = cards.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         cards.book.set_web_read_bytes(self.max_bytes);
         cards
     }
@@ -346,7 +376,7 @@ impl DecisionStore {
     fn open_queue(&self) -> Value {
         match gone(&self.cards_path()) {
             Some(why) => json!({"unavailable": true, "why": why}),
-            None => self.cards().open_queue(),
+            None => self.folded(&self.open_cards).open_queue(),
         }
     }
 
@@ -593,23 +623,22 @@ impl DecisionStore {
         (marked, why.filter(|why| why != crate::home_work::TASKS_NOT_BOUND))
     }
 
-    /// [`Self::marks`] as read at most `held_s` ago.
-    fn held_marks(&self, settings: &ConsoleSettings, held_s: f64) -> Marks {
-        let mut held = self.home_marks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((_, marks)) = held.as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < held_s) { return marks.clone(); }
-        let marks = self.marks(settings);
-        *held = Some((std::time::Instant::now(), marks.clone()));
-        marks
+    /// [`Self::marks`] as read at most `held_s` ago, or as [`crate::cache::Kept::read`] gives the one before.
+    fn held_marks(&self, settings: &ConsoleSettings, held_s: f64, by: Option<std::time::Instant>) -> Option<(Marks, u64)> {
+        let (me, settings) = (self.clone(), settings.clone());
+        self.home_marks.read(held_s, by, move || me.marks(&settings))
+    }
+
+    /// Home's numbers of [`crate::his_asks`]; None when its file does not read.
+    fn asked_of_the_record(&self, settings: &ConsoleSettings) -> Option<Value> {
+        let tasks = self.tasks.as_ref().and_then(|tasks| tasks().ok()).unwrap_or_default();
+        let rows = self.his_asks(settings, &tasks, list(&self.open_queue(), "requests")).ok()?;
+        Some(crate::his_asks::tile(&rows))
     }
 
     /// The cards and the asks, without drawing a page. A ledger that does not read is an error, never a count of zero.
     fn waiting_reads(&self, project_of: &impl Fn(&str) -> Option<String>) -> Result<(Value, Vec<Value>), String> {
-        let queue = self.open_queue();
-        let unread = (queue.get("unavailable") == Some(&Value::Bool(true))).then(|| queue["why"].as_str().unwrap_or("unknown").to_owned());
-        match (self.ask_rows(project_of), unread) {
-            (Ok(asks), None) => Ok((queue, asks)),
-            (asks, unread) => Err([unread, asks.err()].into_iter().flatten().collect::<Vec<_>>().join("; ")),
-        }
+        both_read((self.open_queue(), self.ask_rows(project_of)))
     }
 
     /// The questions standing in agents' own windows, each as the page's row, and the windows that were not read; None when
@@ -625,25 +654,60 @@ impl DecisionStore {
         }))
     }
 
-    /// What he asked for, counted as On You's own list counts it: Home's tile says these.
-    pub(crate) fn read_asked(&self, settings: &ConsoleSettings) -> Value {
-        if self.tasks.is_none() { return json!({"state": "unknown", "why": crate::home_work::TASKS_NOT_BOUND}); }
-        let (mut asks, why) = self.held_marks(settings, settings.page_ttl_s("home"));
-        if let Some(why) = why { return json!({"state": "unknown", "why": why}); }
+    /// The rows of [`crate::his_asks`], or why the file did not read. `tasks` are the open task rows.
+    fn his_asks(&self, settings: &ConsoleSettings, tasks: &[Value], requests: &[Value]) -> Result<Vec<Value>, String> {
+        let path = self.global_dir.join(crate::his_asks::FILE);
+        if !path.is_file() { return Err(format!("{} is not there", path.display())); }
+        let latest = self.read_jsonl_latest(&path)?;
+        // Waiting for him as On You's cards say it: the row's marks or words, or a live stand-down on him, and not
+        // while his answer to it stands.
+        let says = |row: &Value| fleetd_infra::owner_wait::waits_on_owner(row, &self.owner_name, &settings.owner_wait_phrases);
+        let owner_waits = |row: &Value| {
+            let stood = rests_until(row, now_s()).is_some() && says(&json!({"next": str_field(&row["standdown"], "reason")}));
+            let asked = fleetd_infra::owner_wait::last_asked(row);
+            (stood || says(row)) && close_proposal(row).is_none()
+                && fleetd_infra::owner_wait::answered(str_field(row, "id"), asked, requests.iter().filter_map(Value::as_object)).is_none()
+        };
+        Ok(crate::his_asks::rows(&latest, tasks, owner_waits))
+    }
+
+    /// What he asked for: the record's counts when its file reads, else as On You's own list counts it. Home's tile says
+    /// these. No draw somebody waits for (`by`) reads any of it: the reading is beside it, and held as long as Home is.
+    pub(crate) fn read_asked(&self, settings: &ConsoleSettings, by: Option<std::time::Instant>) -> Value {
+        let ttl = settings.page_ttl_s("home");
+        let (me, settings) = (self.clone(), settings.clone());
+        let Some(((fact, under), age)) = self.home_asked.read(ttl, by, move || me.asked_now(&settings, ttl)) else { return json!({"state": "unknown", "why": NOT_READ_YET}) };
+        if fact["state"] == "ok" { dated(fact, age + under, ttl) } else { fact }
+    }
+
+    /// [`Self::read_asked`]'s reading, and the age of the task rows under it.
+    fn asked_now(&self, settings: &ConsoleSettings, ttl: f64) -> (Value, u64) {
+        let unknown = |why: &str| (json!({"state": "unknown", "why": why}), 0);
+        if self.global_dir.join(crate::his_asks::FILE).is_file() {
+            if let Some(asked) = self.asked_of_the_record(settings) { return (asked, 0) }
+        }
+        if self.tasks.is_none() { return unknown(crate::home_work::TASKS_NOT_BOUND); }
+        // Nobody waits here: a read of the task rows already under way is waited for, not made twice.
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(3600);
+        let Some(((mut asks, why), age)) = self.held_marks(settings, ttl, Some(by)) else { return unknown(NOT_READ_YET) };
+        if let Some(why) = why { return unknown(&why); }
         mark_answered(&mut asks, list(&self.open_queue(), "requests"));
         let (late, _) = late_and_waiting(&asks, &owner_zone(settings), now_s());
-        json!({"state": "ok", "late": late, "open": asks.len()})
+        (json!({"state": "ok", "late": late, "open": asks.len()}), age)
     }
 
     /// Home's share of On You: the size of its list, split as it says it, and the card it opens with.
-    pub(crate) fn read_on_you_tile(&self, settings: &ConsoleSettings) -> Value {
+    pub(crate) fn read_on_you_tile(&self, settings: &ConsoleSettings, by: Option<std::time::Instant>) -> Value {
         let unknown = |why: String| json!({"state": "unknown", "why": why});
-        // The tile names no project, so a warm Home draw reads no registry either.
-        let (queue, asks) = match self.waiting_reads(&|_| None) {
+        let ttl = settings.page_ttl_s("home");
+        // The cards and the asks are read anew at each draw, beside it. The tile names no project, so no registry is read.
+        let me = self.clone();
+        let Some((read, cards_age)) = self.home_waiting.read(0.0, by, move || (me.open_queue(), me.ask_rows(&|_| None))) else { return unknown(NOT_READ_YET.to_owned()) };
+        let (queue, asks) = match both_read(read) {
             Ok(read) => read,
             Err(why) => return unknown(why),
         };
-        let (mut owner_asks, tasks_why) = self.held_marks(settings, settings.page_ttl_s("home"));
+        let Some(((mut owner_asks, tasks_why), age)) = self.held_marks(settings, ttl, by) else { return unknown(NOT_READ_YET.to_owned()) };
         let read = self.pane_rows();
         let panes = read.as_ref().and_then(|read| read.as_ref().ok()).map_or(&[][..], |read| read.0.as_slice());
         mark_answered(&mut owner_asks, list(&queue, "requests"));
@@ -664,7 +728,7 @@ impl DecisionStore {
             Some(Err(_)) => tile["panes_unread"] = json!(true),
             None => {}
         }
-        tile
+        dated(tile, age.max(cards_age), ttl)
     }
 
     /// The open-card ledger as the page reads it; one that is gone, or does not read, says so.
@@ -735,19 +799,19 @@ impl DecisionStore {
         })
     }
 
-    pub(crate) fn waiting_titles(&self, settings: &ConsoleSettings) -> Result<Vec<String>, String> {
+    pub(crate) fn waiting_titles(&self, settings: &ConsoleSettings) -> Result<Vec<(bool, String)>, String> {
         self.with_waits(settings, &|_| None, |waits| {
             let at = |row: &Value, key: &str| stamp_epoch(&field_str(row, key)).unwrap_or(0.0);
-            let mut titled: Vec<(f64, String)> = waits.panes.iter().map(|q| (at(q, "since"), spoken_title(str_field(q, "words"), str_field(q, "seat"))))
-                .chain(waits.questions.iter().map(|c| (at(c, "ts"), spoken_title(str_field(c, "title"), str_field(c, "asker")))))
+            let mut titled: Vec<(f64, bool, String)> = waits.panes.iter().map(|q| (at(q, "since"), true, spoken_title(str_field(q, "words"), str_field(q, "seat"))))
+                .chain(waits.questions.iter().map(|c| (at(c, "ts"), true, spoken_title(str_field(c, "title"), str_field(c, "asker")))))
                 .chain(waits.errands.iter().map(|r| {
                     let what = [str_field(r, "do"), str_field(r, "ask")].into_iter().find(|w| !w.is_empty()).unwrap_or_default();
-                    (at(r, "ts"), spoken_title(what, str_field(r, "seat")))
+                    (at(r, "ts"), false, spoken_title(what, str_field(r, "seat")))
                 }))
-                .chain(waits.tasks.iter().map(|r| (at(r, "since"), spoken_title(task_title(r), str_field(r, "owner")))))
+                .chain(waits.tasks.iter().map(|r| (at(r, "since"), false, spoken_title(task_title(r), str_field(r, "owner")))))
                 .collect();
             titled.sort_by(|a, b| b.0.total_cmp(&a.0));
-            titled.into_iter().map(|(_, title)| title).collect()
+            titled.into_iter().map(|(_, question, title)| (question, title)).collect()
         })
     }
 
@@ -783,10 +847,13 @@ impl DecisionStore {
                 (Value::Null, Value::String(why))
             }
         };
+        // What he asked, from the record's own file. While it reads, the labelled rows are only what waits for him.
+        let his_asks = self.his_asks(settings, rows.as_deref().unwrap_or(&[]), list(&decisions, "requests"));
         // The owner's asks from the records: the owner's own words (owner-words.jsonl), state/owner/by-when/link (task
         // rows carrying the owner-ask label, `console.owner_ask_label`). A closed ask leaves within one refresh because
         // the record is read fresh on every read.
-        let (mut owner_asks, owner_asks_why) = self.read_owner_asks_from(settings, rows);
+        let tasks_unread = rows.is_err();
+        let (mut owner_asks, owner_asks_why) = self.read_owner_asks_inner(settings, rows, his_asks.is_err());
         if let Some(rows) = owner_asks.as_array_mut() { mark_answered(rows, list(&decisions, "requests")); }
         reports.push(match &owner_asks_why {
             Some(why) => SourceReport::unknown("owner asks", &self.owner_record_path(), true, why),
@@ -804,6 +871,13 @@ impl DecisionStore {
             "tasks_unread": owner_asks_why.as_deref().is_some_and(|why| why != crate::home_work::TASKS_NOT_BOUND),
             "owner_asks": owner_asks, "owner_asks_why": owner_asks_why, "owner_name": self.owner_name,
         }) else { unreachable!("json object") };
+        match his_asks {
+            Ok(rows) => {
+                facts.insert("his_asks".into(), Value::Array(rows));
+                if tasks_unread { facts.insert("tasks_unread".into(), Value::Bool(true)); }
+            }
+            Err(why) => { facts.insert("his_asks".into(), Value::Null); facts.insert("his_asks_why".into(), Value::String(why)); }
+        }
         match self.pane_rows() {
             Some(Ok((mut rows, unread))) => {
                 for row in &mut rows { row["project"] = json!(project_of(str_field(row, "seat"))); }
@@ -824,18 +898,15 @@ impl DecisionStore {
 
     #[cfg(test)]
     fn read_owner_asks(&self, settings: &ConsoleSettings) -> (Value, Option<String>) {
-        self.read_owner_asks_from(settings, self.tasks.as_ref().expect("the test binds a task record")())
+        self.read_owner_asks_inner(settings, self.tasks.as_ref().expect("the test binds a task record")(), true)
     }
 
     /// The owner's asks from the records: each open task row carrying the owner-ask label (`console.owner_ask_label`),
     /// with the owner's own words from the owner's record (`quote_check.record_file`), and state, owner, by-when and the
     /// link to the task from the row itself. A closed row is absent from the task record, so it leaves within one
-    /// refresh; the records are read fresh on every read, so nothing is held and nothing is typed by hand. Returns the
+    /// refresh; the records are read fresh on every read, so nothing is held and nothing is typed by hand. Without
+    /// `include_words` the owner's record is not read. Returns the
     /// array and, on a record that did not read, why.
-    fn read_owner_asks_from(&self, settings: &ConsoleSettings, rows: Result<Vec<Value>, String>) -> (Value, Option<String>) {
-        self.read_owner_asks_inner(settings, rows, true)
-    }
-
     fn read_owner_asks_inner(&self, settings: &ConsoleSettings, rows: Result<Vec<Value>, String>, include_words: bool) -> (Value, Option<String>) {
         let rows = match rows {
             Ok(rows) => rows,
@@ -886,7 +957,7 @@ impl DecisionStore {
                     // What a card is headed by and says: the title without its stage, and the next step.
                     "subject": str_field(row, "title"), "next": str_field(row, "next"),
                     "do": str_field(row, "do"), "where": str_field(row, "where"), "takes": str_field(row, "takes"),
-                    "if_not": str_field(row, "if_not"),
+                    "if_not": str_field(row, "if_not"), "tried": str_field(row, "tried"),
                     "words": words.unwrap_or(Value::Null),
                     // A native record says `state`, a routed row `status`.
                     "state": match str_field(row, "state") { "" => str_field(row, "status"), state => state }, "owner": owner,
@@ -898,7 +969,7 @@ impl DecisionStore {
                     // Whose move it is, from the row's own words (fleetd_infra::owner_wait): the owner's when the row's
                     // next step, note or last clock move says he must act, and since when he was asked.
                     "waits": fleetd_infra::owner_wait::waits_on_owner(row, &self.owner_name, &settings.owner_wait_phrases),
-                    "asked": fleetd_infra::owner_wait::last_asked(row, &self.owner_name, &settings.owner_wait_phrases),
+                    "asked": fleetd_infra::owner_wait::last_asked(row), "asked_before": str_field(row, "asked_before"),
                     "since": fleetd_infra::owner_wait::asked_at(row, label).map_or(String::new(), |t| (t as i64).to_string()),
                     "close_proposal": row.get("close_proposal").filter(|p| !p.is_null()).cloned().unwrap_or(Value::Null),
                 })
@@ -1100,12 +1171,13 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
     for line in String::from_utf8_lossy(slice).lines() {
         if line.trim().is_empty() { continue; }
         let Ok(Value::Object(row)) = serde_json::from_str::<Value>(line) else { continue };
-        let row = Value::Object(row);
-        let text = str_field(&row, "text");
+        // Only what a trusted source gives to him is shown as his proven words.
+        let Ok(text) = fleetd_infra::ownerwords::attributed(&row) else { continue };
         if text.trim().is_empty() { continue; }
+        let folded = fold_text(&text);
+        let row = Value::Object(row);
         let id = str_field(&row, "id").to_owned();
         let at = str_field(&row, "at").to_owned();
-        let folded = fold_text(text);
         approx_bytes = approx_bytes
             .saturating_add(std::mem::size_of::<OwnerWordsRow>())
             .saturating_add(id.capacity())
@@ -1251,6 +1323,12 @@ fn wait_key(row: &Value, errand: bool) -> WaitKey {
     (due.is_none(), due.unwrap_or(i64::MAX), errand, std::cmp::Reverse(ts_id_key(row)))
 }
 
+/// "3 questions to answer and 1 thing to do", as On You and the voice on his line say it.
+pub(crate) fn asked_and_to_do(asked: usize, to_do: usize) -> String {
+    let some = |n: usize, one: &str, more: &str| match n { 0 => None, 1 => Some(format!("1 {one}")), n => Some(format!("{} {more}", crate::render::capped(n))) };
+    [some(asked, "question to answer", "questions to answer"), some(to_do, "thing to do", "things to do")].into_iter().flatten().collect::<Vec<_>>().join(" and ")
+}
+
 /// A waiting row as Home names it: its sort key, what it asks and by when.
 fn first_waiting(row: &Value, errand: bool) -> (WaitKey, Value) {
     (wait_key(row, errand), said(str_field(row, if errand { "do" } else { "title" }), row))
@@ -1267,7 +1345,7 @@ fn list<'a>(queue: &'a Value, key: &str) -> &'a [Value] { queue.get(key).and_the
 fn now_s() -> i64 { UtcTimestamp::now().map(|n| n.as_unix_f64()).unwrap_or(0.0) as i64 }
 
 /// The page's tabs: what waits for him, what he waits for, asks nobody could act on, and what is over.
-pub(crate) const TABS: [(&str, &str); 4] = [("now", "Now"), ("asked", "You asked for"), ("unclear", UNCLEAR), ("answered", "Answered")];
+pub(crate) const TABS: [(&str, &str); 4] = [("now", "Now"), ("asked", "What you asked"), ("unclear", UNCLEAR), ("answered", "Answered")];
 
 /// What the asks that do not say what to do are called: whose turn it is, so nobody reads it as his own answer.
 pub(crate) const UNCLEAR: &str = "Agent's turn";
@@ -1276,41 +1354,16 @@ pub(crate) const UNCLEAR: &str = "Agent's turn";
 /// in a new tab, everything else exactly as `free_text` draws it. The address is found in the RAW words first, so
 /// an escaped `&amp;` inside its query is never mistaken for the link's end; the href carries the escaped address
 /// with no `<wbr>` inside it (a break hint is not part of an address), while the visible words keep `free_text`'s
-/// breaks so a long one still wraps. The address runs to the first whitespace or `<`, `>`, `"` or `'`, and trailing
-/// prose punctuation (`. , ; : ! ? ) ] }`) stays outside the link — "see https://x.io." links `https://x.io` only.
+/// breaks so a long one still wraps. Which words are an address is [`fleetd_infra::text::web_links`]'s answer.
 /// Only for fields [`crate::signed`] takes from a reader without a session. A title or a name stays in [`free_text`].
 pub fn linked_text(s: &str) -> String {
     let mut out = String::new();
     let mut at = 0usize; // the plain text not yet drawn starts here
-    let mut i = 0usize; // the scan for the next "http" starts here
-    while let Some(rel) = s[i..].find("http") {
-        let start = i + rel;
-        let rest = &s[start..];
-        let scheme = if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { i = start + 4; continue };
-        // Keep paired closers in paths and IPv6 hosts, not the surrounding sentence's punctuation.
-        let mut depth = [0usize; 3];
-        let mut end = start + scheme;
-        let mut url_end = end;
-        for ch in rest[scheme..].chars() {
-            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'') { break; }
-            end += ch.len_utf8();
-            if let Some(index) = "([{".find(ch) {
-                depth[index] += 1;
-            } else if let Some(index) = ")]}".find(ch) {
-                if depth[index] == 0 { continue; }
-                depth[index] -= 1;
-            } else if ".,;:!?".contains(ch) {
-                continue;
-            }
-            url_end = end;
-        }
-        // A bare "https://" with nothing after it is words, not an address.
-        if url_end == start + scheme { i = end; continue; }
-        out.push_str(&free_text(&s[at..start]));
-        let url = &s[start..url_end];
+    for link in fleetd_infra::text::web_links(s) {
+        out.push_str(&free_text(&s[at..link.start]));
+        let url = &s[link.clone()];
         let _ = write!(out, "<a href=\"{}\" target=\"_blank\" rel=\"noreferrer\">{}</a>", esc(url), free_text(url));
-        at = url_end;
-        i = end;
+        at = link.end;
     }
     out.push_str(&free_text(&s[at..]));
     out
@@ -1401,6 +1454,11 @@ fn task_title(task: &Value) -> &str {
     [str_field(task, "subject"), str_field(task, "title")].into_iter().find(|t| !t.is_empty() && *t != id).unwrap_or("Something only you can do")
 }
 
+/// Whether `/on-you?card=` can name this id: a push's card, or a row behind a closed fold.
+fn opens_alone(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-' | b'/'))
+}
+
 /// `/on-you`: what needs this person now (late and due soonest first, questions before errands), each as one card, with
 /// everything else behind its own tab. What did not read is one quiet line that keeps its reason inside. The console's
 /// settings carry the owner's clock (`clock.zone`), which is what his times read in.
@@ -1411,16 +1469,12 @@ pub fn draw_on_you_with(data: &PageData, settings: &ConsoleSettings, query: &Map
         facts.get("answers").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
     } else { Vec::new() };
     let on = crate::look::tab_on(&TABS, query);
-    let featured = query.get("card").and_then(Value::as_str).filter(|c| {
-        !c.is_empty()
-            && c.len() <= 128
-            && c.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
-    });
+    let featured = query.get("card").and_then(Value::as_str).filter(|c| opens_alone(c));
     let mut body = String::new();
     if !answers.is_empty() { body.push_str("<p id=\"said\" class=\"said\" role=\"status\"></p>"); }
     let view = View { facts, answers: &answers, zone: owner_zone(settings), now, featured };
     match on {
-        "asked" => view.asked(&mut body),
+        "asked" => view.asked(&mut body, query.get("only").and_then(Value::as_str)),
         "unclear" => view.unclear(&mut body),
         "answered" => view.answered(&mut body),
         _ => view.now(&mut body),
@@ -1469,12 +1523,6 @@ impl View<'_> {
             Some(id) if self.reads("decisions") => entries.into_iter().partition(|c| str_field(c, "id") == id),
             _ => (Vec::new(), entries),
         };
-        if let Some(&card) = featured.first() {
-            if str_field(card, "status") != "open" { out.push_str("<p class=\"lead\">This card is closed.</p>"); }
-            cards(out, |o| self.card(card, o));
-        } else if let Some(id) = self.featured.filter(|_| self.reads("decisions")) {
-            self.closed_featured(id, out);
-        }
         let (open, stuck): (Vec<&Value>, Vec<&Value>) = entries.iter().copied().partition(|c| str_field(c, "status") == "open");
         let later: Vec<&Value> = open.into_iter().filter(|c| put_off(c)).collect();
         let mut later: Vec<Waiting<'_>> = later.into_iter().map(Waiting::Question)
@@ -1482,7 +1530,7 @@ impl View<'_> {
                 .map(|r| if says_what(r) || r["errand"] == true { Waiting::Errand(r) } else { Waiting::Unclear(r) })).collect();
         later.sort_by_key(|w| match w { Waiting::Pane(r) | Waiting::Question(r) | Waiting::Errand(r) | Waiting::Unclear(r) => r["back_at"].as_i64() });
         let vague = self.asks().1;
-        let Waits { panes, questions: asked_now, errands, tasks, told } = waiting_now(self.rows("panes"), self.list("entries"),
+        let Waits { panes, questions: asked_now, errands, mut tasks, mut told } = waiting_now(self.rows("panes"), self.list("entries"),
             self.rows("asks"), self.rows("owner_asks"), self.now);
         let (asked, to_do) = (panes.len() + asked_now.len(), errands.len() + tasks.len());
         // The push's card already stands at the top: it is counted, and not drawn twice.
@@ -1491,6 +1539,33 @@ impl View<'_> {
         waiting.sort_by_cached_key(|w| match w { Waiting::Question(r) => wait_key(r, false), Waiting::Pane(r) | Waiting::Errand(r) | Waiting::Unclear(r) => wait_key(r, true) });
         // An agent stopped in its own window does nothing until he answers, so it stands first.
         waiting.splice(0..0, panes.into_iter().map(Waiting::Pane));
+        let draw = |w: &Waiting<'_>, o: &mut String| match w {
+            Waiting::Pane(q) => draw_pane(q, self.facts.get("chooses") == Some(&Value::Bool(true)), &self.zone, self.now, o),
+            Waiting::Question(c) => self.card(c, o),
+            Waiting::Errand(r) => draw_errand(r, self.answers, &self.zone, self.now, o),
+            Waiting::Unclear(r) => self.vague(r, o),
+        };
+        // The count names first what stands first on the page.
+        let errand_first = featured.is_empty() && matches!(waiting.first(), Some(Waiting::Errand(_)));
+        // The card the address names stands alone at the top: a push's, or a line of a closed fold, which leaves its fold.
+        if let Some(&card) = featured.first() {
+            if str_field(card, "status") != "open" { out.push_str("<p class=\"lead\">This card is closed.</p>"); }
+            cards(out, |o| self.card(card, o));
+        } else if let Some(id) = self.featured {
+            let named = |r: &&Value| str_field(r, "id") == id;
+            let row = |w: &Waiting<'_>| matches!(w, Waiting::Question(r) | Waiting::Errand(r) | Waiting::Unclear(r) if named(r));
+            if let Some(at) = waiting.iter().position(row) {
+                cards(out, |o| draw(&waiting.remove(at), o));
+            } else if let Some(at) = later.iter().position(row) {
+                cards(out, |o| draw(&later.remove(at), o));
+            } else if let Some(at) = tasks.iter().position(named) {
+                cards(out, |o| self.task(tasks.remove(at), o));
+            } else if let Some(at) = told.iter().position(named) {
+                cards(out, |o| self.task(told.remove(at), o));
+            } else if self.reads("decisions") {
+                self.closed_featured(id, out);
+            }
+        }
         let (questions, things) = (self.facts.get("decisions").is_some_and(Value::is_object), self.facts.get("asks").is_some_and(Value::is_array) && self.facts.get("tasks_unread") != Some(&Value::Bool(true)));
         let panes = self.facts.get("panes").is_none_or(Value::is_array);
         let complete = questions && things && panes;
@@ -1500,13 +1575,15 @@ impl View<'_> {
             (true, false) => "The things only you can do",
             _ => "Your questions and the things only you can do",
         };
-        let some = |n: usize, one: &str, more: &str| match n { 0 => None, 1 => Some(format!("1 {one}")), n => Some(format!("{} {more}", crate::render::capped(n))) };
         let lead = match (asked + to_do, complete) {
             (0, true) => "Nothing needs you right now.".to_owned(),
             (0, false) => format!("{unread} could not be read. Something may be waiting for you."),
             (1, _) => format!("One thing needs you: {}.", if asked == 1 { "a question to answer" } else { "something only you can do" }),
-            (n, _) => format!("{} things need you: {}.", crate::render::capped(n),
-                [some(asked, "question to answer", "questions to answer"), some(to_do, "thing to do", "things to do")].into_iter().flatten().collect::<Vec<_>>().join(" and ")),
+            (n, _) => {
+                let both = asked_and_to_do(asked, to_do);
+                let both = match both.split_once(" and ") { Some((asks, does)) if errand_first => format!("{does} and {asks}"), _ => both };
+                format!("{} things need you: {both}.", crate::render::capped(n))
+            }
         };
         let _ = write!(out, "<p class=\"lead\">{lead}</p>");
         if asked + to_do == 0 && complete {
@@ -1522,29 +1599,58 @@ impl View<'_> {
             let _ = write!(out, "<p class=\"notice sent\">Sent to <b>{}</b>: {} <small>{}, {}</small></p>",
                 who(str_field(r, "asker")), his_answer(r), free_text(str_field(r, "title")), when(r));
         }
-        let draw = |w: &Waiting<'_>, o: &mut String| match w {
-            Waiting::Pane(q) => draw_pane(q, self.facts.get("chooses") == Some(&Value::Bool(true)), &self.zone, self.now, o),
-            Waiting::Question(c) => self.card(c, o),
-            Waiting::Errand(r) => draw_errand(r, self.answers, &self.zone, self.now, o),
-            Waiting::Unclear(r) => self.vague(r, o),
-        };
         let (first, rest) = waiting.split_at(waiting.len().min(OPENS_WITH));
         let (first_tasks, rest_tasks) = tasks.split_at(tasks.len().min(OPENS_WITH));
         if !first.is_empty() || !first_tasks.is_empty() {
             cards(out, |o| { for w in first { draw(w, o); } for r in first_tasks { self.task(r, o); } });
         }
-        fold(out, "More that waits for you", rest.len() + rest_tasks.len(), false, |o| cards(o, |o| { for w in rest { draw(w, o); } for r in rest_tasks { self.task(r, o); } }));
-        fold(out, "You answered, and the agent has it", told.len(), false, |o| cards(o, |o| for r in &told { self.task(r, o); }));
-        fold(out, "Put off until later", later.len(), false, |o| cards(o, |o| for w in &later { draw(w, o); }));
-        fold(out, "Answered, but not delivered yet", stuck.len(), stuck.len() <= OPENS_WITH, |o| cards(o, |o| for c in &stuck { self.card(c, o); }));
+        let line = |w: &Waiting<'_>, state: Option<String>, o: &mut String| {
+            let (row, title, by) = match w {
+                Waiting::Question(r) => (r, str_field(r, "title").to_owned(), str_field(r, "asker")),
+                Waiting::Errand(r) => (r, match str_field(r, "do") { "" => "Something only you can do", what => what }.to_owned(), errand_from(r)),
+                Waiting::Unclear(r) => (r, match str_field(r, "ask") { "" => "Sign in to read it.".to_owned(), words => crate::look_home::clipped(words, 120) }, vague_from(r)),
+                Waiting::Pane(_) => return draw(w, o),
+            };
+            if !opens_alone(str_field(row, "id")) { return draw(w, o); }
+            let state = state.or_else(|| due_words(row, &self.zone, self.now)).unwrap_or_else(|| "open".to_owned());
+            push_line(o, row, &title, by, &state);
+        };
+        let task_line = |task: &Value, state: Option<String>, o: &mut String| {
+            if !opens_alone(str_field(task, "id")) { return self.task(task, o); }
+            let state = state.or_else(|| due_words(task, &self.zone, self.now)).unwrap_or_else(|| "open".to_owned());
+            let row = json!({"id": task["id"], "ts": str_field(task, "since")});
+            push_line(o, &row, &crate::look_home::clipped(task_title(task), 120), self.task_agent(task), &state);
+        };
+        fold(out, "More that waits for you", rest.len() + rest_tasks.len(), false, |o| lines(o, |o| {
+            for w in rest { line(w, None, o); }
+            for r in rest_tasks { task_line(r, None, o); }
+        }));
+        fold(out, "You answered, and the agent has it", told.len(), false, |o| lines(o, |o| for r in &told {
+            let sent = self.list("requests").iter().find(|q| q["id"] == r["told"]);
+            task_line(r, Some(sent.map_or_else(|| "you answered".to_owned(), |q| format!("you answered {}", when(q)))), o);
+        }));
+        fold(out, "Put off until later", later.len(), false, |o| lines(o, |o| for w in &later {
+            let back = match w { Waiting::Pane(r) | Waiting::Question(r) | Waiting::Errand(r) | Waiting::Unclear(r) => field_str(r, "back_at") };
+            line(w, Some(format!("back {}", owner_when(&back, &self.zone, self.now))), o);
+        }));
+        fold(out, "Answered, but not delivered yet", stuck.len(), stuck.len() <= OPENS_WITH, |o| lines(o, |o| for c in &stuck {
+            line(&Waiting::Question(c), Some("answered, not delivered".to_owned()), o);
+        }));
         let missed: Vec<String> = self.facts.get("panes_missed").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(who).collect();
         if !missed.is_empty() {
             let _ = write!(out, "<p class=\"sub\">A question may also stand in a window that was not read: {}.</p>", missed.join(", "));
         }
+        if let Some(line) = crate::his_asks::link_line(self.facts) { out.push_str(&line); }
         if !vague.is_empty() {
             let (n, s) = (vague.len(), if vague.len() == 1 { "" } else { "s" });
             let _ = write!(out, "<p class=\"sub\"><a href=\"/on-you?tab=unclear\">{UNCLEAR}: {n} other ask{s}</a>. Nothing says yet what you should do.</p>");
         }
+    }
+
+    /// Who works on a task row: its owner, unless that is nobody or the person reading.
+    fn task_agent<'t>(&self, task: &'t Value) -> &'t str {
+        let agent = str_field(task, "owner");
+        if agent == str_of(self.facts, "owner_name") { "" } else { agent }
     }
 
     /// A task row that waits for his move: what it is, who works on it, its next step, and one button that answers them.
@@ -1552,9 +1658,16 @@ impl View<'_> {
     fn task(&self, task: &Value, out: &mut String) {
         let (id, agent) = (str_field(task, "id"), str_field(task, "owner"));
         let title = crate::look_home::clipped(task_title(task), 120);
-        let nobody = agent.is_empty() || agent == str_of(self.facts, "owner_name");
+        let nobody = self.task_agent(task).is_empty();
         let head = json!({"id": id, "due": task["due"], "waits": true, "ts": str_field(task, "since")});
-        push_card_head(out, &head, &title, "Asked by", if nobody { "" } else { agent }, "", CardClock { zone: &self.zone, now: self.now });
+        push_card_head(out, &head, &title, "Asked by", self.task_agent(task), "", CardClock { zone: &self.zone, now: self.now });
+        // A row he answered that asks again says first what is new.
+        let new = str_field(task, "asked_before");
+        let before = fleetd_infra::owner_wait::answered(id, None, self.list("requests").iter().filter_map(Value::as_object));
+        if let Some(sent) = before.filter(|_| waits_on_you(task) && !new.is_empty()) {
+            let sent = Value::Object(sent.clone());
+            let _ = write!(out, "<p class=\"lead\">You answered this {}. New: {}</p>", when(&sent), linked_text(new));
+        }
         answers_quiet(task, out);
         push_story(out, str_field(task, "next"));
         let proposed = close_proposal(task);
@@ -1594,20 +1707,39 @@ impl View<'_> {
         out.push_str("<p class=\"sub\">It is no longer on On You.</p>");
     }
 
-    fn asked(&self, out: &mut String) {
-        if let Some(asks) = self.facts.get("owner_asks").and_then(Value::as_array) {
-            let n = asks.len();
-            let (late, rest) = late_and_waiting(asks, &self.zone, self.now);
-            let rest = if rest == 0 { String::new() } else { format!(", {rest} waiting for a set day") };
-            let lead = if n == 0 { "Nothing you asked for is open.".to_owned() } else { format!("{n} open, {late} late{rest}.") };
-            let _ = write!(out, "<p class=\"lead\">{lead}</p>");
-        }
-        push_owner_asks(out, self.facts, &self.zone, self.now);
+    fn asked(&self, out: &mut String, only: Option<&str>) {
+        let record = self.facts.get("his_asks").and_then(Value::as_array);
         let requests: Vec<&Value> = self.list("requests").iter().filter(|r| str_field(r, "status") == "open").collect();
+        let open = requests.len();
+        if let Some(rows) = record {
+            crate::his_asks::draw(out, rows, self.facts, only, &self.zone, self.now);
+        } else {
+            if self.facts.contains_key("his_asks_why") {
+                out.push_str("<p class=\"sub\">The record of what you asked did not read. Below is only what an agent labelled by hand.</p>");
+                push_unread(out, self.facts, &[("his_asks", "the record of what you asked")]);
+            }
+            if let Some(asks) = self.facts.get("owner_asks").and_then(Value::as_array) {
+                let n = asks.len();
+                let (late, rest) = late_and_waiting(asks, &self.zone, self.now);
+                let rest = if rest == 0 { String::new() } else { format!(", {rest} waiting for a set day") };
+                // The page's one sentence about what is open counts the requests filed from it too.
+                let filed = match open { 1 => "1 request of yours is open, below.".to_owned(), m => format!("{m} requests of yours are open, below.") };
+                let lead = match (n, open) {
+                    (0, 0) => "Nothing you asked for is open.".to_owned(),
+                    (0, _) => filed,
+                    (_, 0) => format!("{n} open, {late} late{rest}."),
+                    _ => format!("{n} open, {late} late{rest}; {filed}"),
+                };
+                let _ = write!(out, "<p class=\"lead\">{lead}</p>");
+            }
+            push_owner_asks(out, self.facts, &self.zone, self.now);
+        }
         let may_file = self.answers.contains(&"file");
-        if may_file || !requests.is_empty() {
-            let title = if may_file { "Ask an agent for something" } else { "What you asked agents for" };
-            fold_any(out, title, requests.len(), false, |o| {
+        if may_file || open > 0 {
+            // What waits is never behind a closed fold: only the empty form is.
+            let title = if open == 0 { "Ask an agent for something" } else { "What you asked agents for" };
+            fold_any(out, title, open, open > 0, |o| {
+                if open > 0 { cards(o, |o| for r in &requests { draw_request(r, self.answers, &self.zone, self.now, o); }); }
                 if may_file {
                     o.push_str(
                         "<div class=\"node card\" id=\"file-card\">\
@@ -1617,10 +1749,9 @@ impl View<'_> {
                          <button type=\"button\" data-decide=\"file\">Send the request</button></div>",
                     );
                 }
-                cards(o, |o| for r in &requests { draw_request(r, self.answers, &self.zone, self.now, o); });
             });
         }
-        push_unread(out, self.facts, &[("owner_asks", "what you asked for")]);
+        if record.is_none() { push_unread(out, self.facts, &[("owner_asks", "what you asked for")]); }
         out.push_str("<p class=\"sub\"><a href=\"/work\">Who has what, on Work</a></p>");
     }
 
@@ -1657,6 +1788,21 @@ impl View<'_> {
     }
 }
 
+/// One card behind a fold, in one line: its title (a link that opens it alone at the top of the page), who asked, when,
+/// and where it stands.
+fn push_line(out: &mut String, item: &Value, title: &str, by: &str, state: &str) {
+    let project = match str_field(item, "project") { "" => String::new(), p => format!(", for the project {}", free_text(p)) };
+    let age = match when(item) { w if w.is_empty() => w, w => format!(", {w}") };
+    let _ = write!(out, "<li><a href=\"/on-you?card={}\">{}</a> <span class=\"sub\">Asked by {}{age}{project}, {}</span></li>",
+        esc(str_field(item, "id")), free_text(title), asker(by), esc(state));
+}
+
+fn lines(out: &mut String, body: impl FnOnce(&mut String)) {
+    out.push_str("<ul>");
+    body(out);
+    out.push_str("</ul>");
+}
+
 fn cards(out: &mut String, body: impl FnOnce(&mut String)) {
     out.push_str("<div class=\"cards needs\">");
     body(out);
@@ -1669,7 +1815,7 @@ fn fold(out: &mut String, title: &str, n: usize, open: bool, body: impl FnOnce(&
     if n > 0 { fold_any(out, title, n, open, body); }
 }
 
-fn fold_any(out: &mut String, title: &str, n: usize, open: bool, body: impl FnOnce(&mut String)) {
+pub(crate) fn fold_any(out: &mut String, title: &str, n: usize, open: bool, body: impl FnOnce(&mut String)) {
     let count = if n > 0 { format!("<small>{n}</small>") } else { String::new() };
     let _ = write!(out, "<details class=\"fold\"{}><summary>{title} {count}</summary>", if open { " open" } else { "" });
     body(out);
@@ -1824,7 +1970,7 @@ fn weekday_abbr(days: i64) -> &'static str {
 
 /// The month's three letters. The same three the other two date readers in this crate name (`look::day`,
 /// `look_feed::stamp`); a third spelling would make the console say two things for one month.
-fn month_abbr(month: i64) -> &'static str {
+pub(crate) fn month_abbr(month: i64) -> &'static str {
     const NAMES: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
     NAMES[(month - 1).rem_euclid(12) as usize]
 }
@@ -1844,6 +1990,11 @@ fn span_words(secs: i64) -> String {
 /// passed. The row's `due` reads as a NUMBER (the task record's own form) or as an RFC 3339 stamp; a stamp that does not
 /// read stays as it stands. Nothing reads "no date" only when the row carries no due at all.
 pub(crate) fn by_when(item: &Value, zone: &Zone, now: i64) -> String {
+    if let Some(row) = item.as_object() {
+        if let Some(wait) = fleetd_tasks::resident::offer::is_waiting(row, now as f64) {
+            return wait;
+        }
+    }
     let due = field_str(item, "due");
     if due.trim().is_empty() { return "no date".to_owned(); }
     let Some(epoch) = stamp_epoch(&due) else { return due.to_owned() };
@@ -1959,16 +2110,25 @@ struct CardClock<'a> {
     now: i64,
 }
 
+/// A row's date as a card and a fold's line say it, or nothing when it has none.
+fn due_words(item: &Value, zone: &Zone, now: i64) -> Option<String> {
+    match by_when(item, zone, now) {
+        d if d == "no date" => None,
+        d if d.starts_with("late") => Some(d),
+        d => Some(format!("by {d}")),
+    }
+}
+
 /// A card's opening tag, its question, and who wrote it when. `says` is the verb line before the name.
 fn push_card_head(out: &mut String, item: &Value, title: &str, says: &str, by: &str, extra: &str, clock: CardClock<'_>) {
     let rev = item.get("rev").and_then(Value::as_u64).unwrap_or(1);
     let project = match str_field(item, "project") { "" => String::new(), p => format!(", for the project {}", free_text(p)) };
     let state = str_field(item, "status");
     let state = if matches!(state, "" | "open") { String::new() } else { format!("<span class=\"st\">{}</span>", esc(state)) };
-    let due = match by_when(item, clock.zone, clock.now) {
-        d if d == "no date" => String::new(),
-        d if d.starts_with("late") => format!("<span class=\"by late\">{}</span>", esc(&d)),
-        d => format!("<span class=\"by\">by {}</span>", esc(&d)),
+    let due = match due_words(item, clock.zone, clock.now) {
+        None => String::new(),
+        Some(d) if d.starts_with("late") => format!("<span class=\"by late\">{}</span>", esc(&d)),
+        Some(d) => format!("<span class=\"by\">{}</span>", esc(&d)),
     };
     let age = match when(item) { w if w.is_empty() => w, w => format!(", {w}") };
     let _ = write!(
@@ -2069,19 +2229,31 @@ fn end_card(card: &Value, ledger: OwnerLedger, answers: &[&str], words: &str, cl
 
 fn answers_quiet(card: &Value, out: &mut String) {
     let (where_, takes, if_not) = (str_field(card, "where"), str_field(card, "takes"), str_field(card, "if_not"));
-    if where_.is_empty() && takes.is_empty() && if_not.is_empty() { return; }
+    let tried = str_field(card, "tried");
+    if where_.is_empty() && takes.is_empty() && if_not.is_empty() && tried.is_empty() { return; }
     let _ = write!(out, "<dl class=\"say\"><dt>Where</dt><dd>{}</dd><dt>How long</dt><dd>{}</dd></dl>",
         linked_text(where_), linked_text(takes));
     if !if_not.is_empty() {
         out.push_str(&format!("<p class=\"sub quiet\">If you do nothing: {}.</p>", linked_text(if_not)));
     }
+    if !tried.is_empty() {
+        out.push_str(&format!("<p class=\"sub quiet\">Tried without you: {}.</p>", linked_text(tried)));
+    }
 }
+
+/// Who asked for an errand.
+fn errand_from(ask: &Value) -> &str {
+    [str_field(ask, "seat"), str_field(ask, "tell"), str_field(ask, "source")].into_iter().find(|s| !s.is_empty()).unwrap_or("")
+}
+
+/// Who wrote an ask that does not say what to do.
+fn vague_from(ask: &Value) -> &str { match str_field(ask, "seat") { "" => str_field(ask, "source"), seat => seat } }
 
 /// Something only this person can do: what, where and how long first, then the story behind it.
 fn draw_errand(ask: &Value, answers: &[&str], zone: &Zone, now: i64, out: &mut String) {
     let hidden = str_field(ask, "do").is_empty();
     let seat = str_field(ask, "seat");
-    let from = [seat, str_field(ask, "tell"), str_field(ask, "source")].into_iter().find(|s| !s.is_empty()).unwrap_or("");
+    let from = errand_from(ask);
     push_card_head(out, ask, if hidden { "Something only you can do" } else { str_field(ask, "do") }, "Asked by", from, "", CardClock { zone, now });
     if hidden { out.push_str("<p class=\"sub\">Sign in to read what it is.</p></div>"); return; }
     answers_quiet(ask, out);
@@ -2129,7 +2301,7 @@ fn draw_pane(q: &Value, may: bool, zone: &Zone, now: i64, out: &mut String) {
 /// file by hand. Once asked, the row says so instead.
 fn draw_vague(ask: &Value, requests: &[Value], answers: &[&str], clock: CardClock<'_>, out: &mut String) {
     let id = str_field(ask, "id");
-    let from = match str_field(ask, "seat") { "" => str_field(ask, "source"), seat => seat };
+    let from = vague_from(ask);
     let _ = write!(out, "<div class=\"node card\" data-id=\"{}\" data-who=\"{}\"><div class=\"ctx\">{}</div><p class=\"sub\">Written by {}, {}</p>",
         esc(id), who(from).replace("<wbr>", ""), match str_field(ask, "ask") { "" => "Sign in to read it.".to_owned(), words => linked_text(words) }, asker(from), when(ask));
     let asked = requests.iter().find(|r| str_field(r, "status") == "open" && str_field(r, "context").contains(&format!("your ask {id}")));
@@ -2387,6 +2559,16 @@ mod asks_due_tests {
             "takes": "about 10 minutes", "due": due})
     }
 
+    // danger: login: a line filed from another person's computer is drawn as markup on the owner's page.
+    #[test]
+    fn words_that_look_like_markup_are_drawn_as_text() {
+        let mut wish = ask("ask/wish", Value::Null);
+        wish["ask"] = json!("<script>alert(1)</script> <a href=\"x\">press</a> [me](javascript:alert(1))");
+        let html = draw_on_you(&estate(&[wish]).read_on_you(&ConsoleSettings::default()));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && html.contains("[me](javascript:alert(1))"), "{html}");
+        assert!(!html.contains("<script>alert") && !html.contains("<a href=\"x\">"), "{html}");
+    }
+
     /// The ask's `due` reaches the page. `fleet asks add --due` stores it on the row as a NUMBER — a whole second for a
     /// stamp, a float for `Nd`/`Nh`/`Nm` — and the /on-you projection built a fixed row (id, ts, ask, source, needs,
     /// status, done_ref, the SAYS_WHAT fields, project) that DROPPED it, so the by-when read "no date" and the due sort
@@ -2459,7 +2641,7 @@ mod asks_due_tests {
         assert!(at("demo-lead waits for an answer in its terminal window") < at("move the cable"), "{html}");
         for said in ["Since today ", ", for the project demo<", "Which &lt;color&gt;? 1:1", "Answer in the terminal window where demo-lead runs.", "A question may also stand in a window that was not read: demo-two."] { at(said); }
         assert_eq!(store.waiting_cards(&ConsoleSettings::default()).unwrap()[0], (Some("demo".to_owned()), Some("demo-lead".to_owned())));
-        let tile = store.read_on_you_tile(&ConsoleSettings::default());
+        let tile = store.read_on_you_tile(&ConsoleSettings::default(), None);
         assert_eq!((&tile["panes"], &tile["first"]["title"]), (&json!(1), &json!("demo-lead waits for an answer in its terminal window")));
         let mut unsigned = store.read_on_you(&ConsoleSettings::default());
         crate::signed::hide(&mut unsigned);
@@ -2472,7 +2654,7 @@ mod asks_due_tests {
         fs::write(store.asks_path(), "").unwrap();
         let blind = page(&store);
         assert!(!blind.contains("Nothing needs you") && blind.contains("What agents ask in their own windows could not be read."), "{blind}");
-        assert_eq!(store.read_on_you_tile(&ConsoleSettings::default())["panes_unread"], json!(true));
+        assert_eq!(store.read_on_you_tile(&ConsoleSettings::default(), None)["panes_unread"], json!(true));
         assert!(store.waiting_cards(&ConsoleSettings::default()).is_err());
     }
 
@@ -2591,6 +2773,93 @@ mod owner_asks_tests {
     const TEST_LABEL: &str = "test-ask";
 
     /// A fresh estate: `<root>/_global` as the fleet global dir, `<root>/chat`.
+    // danger: secret: his asks and what is missing on them are read by whoever opens the page without signing in.
+    #[test]
+    fn a_reader_without_a_session_gets_the_counts_of_his_asks_and_none_of_their_words() {
+        let st = store();
+        write_asks(&st, &[json!({"id": "a1", "at": "2026-12-23T10:00:00Z", "gist": "paint the shed green", "state": "nobody", "task": "",
+            "evidence": "sha 0abc seen on the shed", "missing": "brushes"})]);
+        let st = st.with_tasks(Arc::new(|| Ok(Vec::new())) as TaskRows);
+        let mut data = st.read_on_you(&ConsoleSettings::default());
+        let signed_in = draw_tab(&data, "asked");
+        assert!(signed_in.contains("paint the shed green") && signed_in.contains("missing: brushes"), "{signed_in}");
+        crate::signed::hide(&mut data);
+        for tab in ["asked", "now"] {
+            let out = draw_tab(&data, tab);
+            assert!(out.contains("1 nobody has it"), "{out}");
+            assert!(!out.contains("shed") && !out.contains("brushes"), "{out}");
+        }
+        assert!(!data.facts["his_asks"].to_string().contains("brushes"), "{:?}", data.facts["his_asks"]);
+    }
+
+    // danger: stuck: an ask written as done while its task is open again drops out of sight.
+    #[test]
+    fn an_open_task_says_where_an_ask_stands_whatever_the_file_wrote() {
+        let st = store();
+        let ask = |id: &str, task: &str| json!({"id": id, "at": "2026-12-23T10:00:00Z", "gist": "mend the gate", "state": "works", "task": task});
+        write_asks(&st, &[ask("a1", "task/1"), ask("a2", "task/2"), ask("a3", "task/3")]);
+        let tasks = vec![
+            json!({"id": "task/1", "state": "open"}),
+            json!({"id": "task/2", "state": "open", "labels": ["waits:owner"]}),
+        ];
+        let st = st.with_tasks(Arc::new(move || Ok(tasks.clone())) as TaskRows);
+        let data = st.read_on_you(&ConsoleSettings::default());
+        let states: Vec<&str> = data.facts["his_asks"].as_array().unwrap().iter().map(|r| str_field(r, "state")).collect();
+        assert_eq!(states, ["work", "waits", "works"]);
+    }
+
+    fn write_asks(st: &DecisionStore, rows: &[Value]) {
+        let path = st.global_dir().join(crate::his_asks::FILE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+    }
+
+    // danger: reached-people: an answered card asks the owner again
+    /// Home's count of the cards is read while somebody holds them for On You or a press, and an answer written down is in it.
+    #[test]
+    fn home_reads_the_cards_and_their_answers_while_the_page_of_them_is_held() {
+        let store = store();
+        let card = store.cards().file_decision("Ship it?", "c", fleetd_chat::owner_cards::default_options(), "demo-lead", Vec::new(), None, &Map::new()).unwrap();
+        let count = |store: &DecisionStore| {
+            let (reader, (tx, rx)) = (store.clone(), std::sync::mpsc::channel());
+            std::thread::spawn(move || tx.send(reader.read_on_you_tile(&ConsoleSettings::default(), None)["decisions"].clone()));
+            crate::testwait::until("Home's count while the cards are held", || rx.try_recv().ok())
+        };
+        let held = store.cards();
+        assert_eq!(count(&store), json!(1));
+        drop(held);
+        let pressed = json!({"id": sk(&card, "id"), "choice": "approve"});
+        assert_eq!(store.handle_post("/api/decisions/verdict", pressed.as_object().unwrap()).unwrap().0, 200);
+        let held = store.cards();
+        assert_eq!(count(&store), json!(0), "answered, it is not on Home again");
+        drop(held);
+
+        // Nor on any other read of Home's (stood for by its own fold of the cards, held), also with a record of his asks
+        // that is missing or broken: each tile gives its last read.
+        let record = store.global_dir().join(crate::his_asks::FILE);
+        for broken in [false, true] {
+            if broken {
+                fs::create_dir_all(record.parent().unwrap()).unwrap();
+                fs::write(&record, "not a row\n").unwrap();
+            }
+            let fresh = DecisionStore::new(store.global_dir().to_path_buf(), store.chat_dir.clone(), store.state_root.clone())
+                .with_tasks(Arc::new(|| Ok(Vec::new())) as TaskRows);
+            let both = |store: &DecisionStore, wait: Option<u64>| {
+                let by = || wait.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+                [store.read_on_you_tile(&ConsoleSettings::default(), by()), store.read_asked(&ConsoleSettings::default(), by())]
+            };
+            let read = both(&fresh, None);
+            assert_eq!((&read[0]["decisions"], &read[1]["open"]), (&json!(0), &json!(0)), "{read:?}");
+            let held = fresh.folded(&fresh.open_cards);
+            let (reader, (tx, rx)) = (fresh.clone(), std::sync::mpsc::channel());
+            let began = std::time::Instant::now();
+            std::thread::spawn(move || tx.send(both(&reader, Some(120))));
+            assert_eq!(crate::testwait::until("Home's tiles while their read is held", || rx.try_recv().ok()), read);
+            eprintln!("record broken: {broken}, both tiles drawn in {} ms with their read held", began.elapsed().as_millis());
+            drop(held);
+        }
+    }
+
     fn store() -> DecisionStore {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let root = std::env::temp_dir().join(format!("fleet-onyou-owner-asks-{}-{nanos}", std::process::id()));
@@ -2675,7 +2944,7 @@ mod owner_asks_tests {
     fn a_card_of_every_door_shows_the_four_and_an_old_one_still_stands() {
         let zone = Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap();
         let now = UtcTimestamp::now().unwrap().as_unix_f64() as i64;
-        let four = json!({"do": "Plug in the new backup disk", "where": "the kitchen", "takes": "5 minutes", "if_not": "the copy fails again tonight"});
+        let four = json!({"do": "Plug in the new backup disk", "where": "the kitchen", "takes": "5 minutes", "if_not": "the copy fails again tonight", "tried": "signed in to the machine and ran the test ourselves"});
         // A decision card (`fleet decide file`): the title is the sentence, the rest is drawn under it.
         let mut card = json!({"id": "dec/1", "status": "open", "title": "Plug in the new backup disk", "context": "The disk is dead.",
                               "options": [{"label": "Yes", "consequence": "the copy runs tonight"}], "do": four["do"], "where": four["where"],
@@ -2684,8 +2953,12 @@ mod owner_asks_tests {
         draw_card(&card, &["verdict"], "quinn", false, &zone, now, &mut out);
         assert!(out.contains("Plug in the new backup disk") && out.contains("Where") && out.contains("the kitchen")
             && out.contains("How long") && out.contains("If you do nothing: the copy fails again tonight."), "{out}");
+        card.as_object_mut().unwrap().insert("tried".into(), json!("signed in to the machine and ran the test ourselves"));
+        let mut with_tried = String::new();
+        draw_card(&card, &["verdict"], "quinn", false, &zone, now, &mut with_tried);
+        assert!(with_tried.contains("Tried without you: signed in to the machine and ran the test ourselves."), "{with_tried}");
         // A card filed before the four: it stands, under its own title, with no fourth line.
-        for key in ["do", "where", "takes", "if_not"] { card.as_object_mut().unwrap().remove(key); }
+        for key in ["do", "where", "takes", "if_not", "tried"] { card.as_object_mut().unwrap().remove(key); }
         let mut old = String::new();
         draw_card(&card, &["verdict"], "quinn", false, &zone, now, &mut old);
         assert!(old.contains("Plug in the new backup disk") && !old.contains("If you do nothing"), "an old card stands without the fourth: {old}");
@@ -2693,12 +2966,12 @@ mod owner_asks_tests {
         let rows = vec![json!({"id": "task/21850", "kind": "task", "state": "open", "owner": "lead-seat", "title": "revoke two vendor API keys",
                                "labels": ["waits:owner"], "created": 1_790_000_000_i64, "due": 1_795_000_000_i64,
                                "next": "Revoke the two keys at the vendor.", "do": four["do"], "where": four["where"],
-                               "takes": four["takes"], "if_not": four["if_not"]})];
+                               "takes": four["takes"], "if_not": four["if_not"], "tried": "signed in to the machine and ran the test ourselves"})];
         let st = store().with_tasks(Arc::new(move || Ok(rows.clone())) as TaskRows);
         let settings = ConsoleSettings { owner_ask_label: TEST_LABEL.into(), ..Default::default() };
         let (asks, why) = st.read_owner_asks(&settings);
         assert!(why.is_none(), "{why:?}");
-        for key in ["do", "where", "takes", "if_not"] {
+        for key in ["do", "where", "takes", "if_not", "tried"] {
             assert_eq!(asks.as_array().unwrap()[0][key], four[key], "the row's {key} reaches the page");
         }
         let Value::Object(facts) = json!({"owner_asks": asks, "owner_name": OWNER_NAME}) else { unreachable!() };
@@ -2814,6 +3087,12 @@ mod owner_asks_tests {
         assert_eq!(found(), json!(true), "the newest act decides");
         fs::write(&sidecar, "{torn\n").unwrap();
         assert_ne!(found(), json!(true), "a sidecar that does not read proves nothing");
+        // Nor does a row that says itself that he typed nothing.
+        fs::remove_file(&sidecar).unwrap();
+        let mut spoken = record_row("msg-22", "ship it, quinn", "2026-12-26T00:00:00Z");
+        (spoken["speaker_by"], spoken["device"]) = (json!("console"), json!("phone"));
+        write_words(&global, &[spoken]);
+        assert_eq!(found(), json!(false), "what he said on the phone is no typed word");
     }
 
     /// Whose move it is: a row whose own words say the owner must act reads "waiting on you since <when>" and "late

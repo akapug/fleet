@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -819,5 +820,39 @@ func TestJobRootResolvesPastTheBoundCapAndFromTheIndexedCanonicalProject(t *test
 		if tc.asks > 0 && asks.Load() != tc.asks {
 			t.Fatalf("ResolveCall(%v) asked fabd %d times, want %d (the named binding first)", args, asks.Load(), tc.asks)
 		}
+	}
+}
+
+func TestRouteSettingsWordsDeltaResolvesDefaultAndProject(t *testing.T) {
+	dir := t.TempDir()
+	tree := filepath.Join(dir, "tree")
+	home := filepath.Join(dir, "fab")
+	if err := os.MkdirAll(filepath.Join(tree, "fleetd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "_global"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "proj"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cat := `{"keys":{"dispatch.class_first":{"type":"words","scope":"project","default":["a","b","c"],"empty_ok":true}}}`
+	if err := os.WriteFile(filepath.Join(tree, "fleetd", "fab-defaults.json"), []byte(cat), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "_global", "settings.json"), []byte(`{"dispatch.class_first":{"add":["d"],"drop":["b"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "proj", "settings.json"), []byte(`{"dispatch.class_first":{"add":["e"],"drop":["a"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := newRouteSettings(tree, home)
+	got, err := r.Setting("dispatch.class_first", "proj")
+	if err != nil {
+		t.Fatalf("Setting: %v", err)
+	}
+	want := []any{"c", "d", "e"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("project delta = %#v, want %#v", got, want)
 	}
 }

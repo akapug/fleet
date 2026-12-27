@@ -27,7 +27,8 @@ pub(crate) fn reopen(t: &Tasks, args: &[String], caller: &Caller, cwd: Option<&s
         return Ok(say.fail(2, REOPEN_USAGE));
     };
     if crate::verbs::goal_id(&id) {
-        return Ok(say.fail(2, "fab task reopen: use a full canonical task id, not a goal id"));
+        return Ok(say.fail(2, &format!("fab task reopen: use a full canonical task id, not a goal id: {id} is a goal, and reopen \
+            takes a task/N row (fab task list shows them; fab task show {id} reads the goal)")));
     }
     let id = match t.with_record(|r| {
         r.refresh()?;
@@ -86,6 +87,9 @@ pub(crate) fn reopen(t: &Tasks, args: &[String], caller: &Caller, cwd: Option<&s
                 }
                 let at = now();
                 let mut next = current.clone();
+                if crate::close_proposal::provisional_look_owed(&current) {
+                    crate::close_proposal::record_reopen_of_provisional(&mut next, by, None, &because, at);
+                }
                 next.insert("state".into(), serde_json::Value::from("open"));
                 next.remove("close_proposal");
                 crate::verbs::stamp(&mut next, "reopen", by, serde_json::Value::from(because.as_str()), at);

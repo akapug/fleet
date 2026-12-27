@@ -37,6 +37,9 @@ type servePhase struct {
 	Phase      string `json:"phase"`
 	Warm   float64 `json:"warm"`
 	WarmBy float64 `json:"warm_by"`
+	// Asked is the signal that asked for a stop on purpose, on a stopping record alone, and Since its time (StoppedAt).
+	Asked string  `json:"asked"`
+	Since float64 `json:"since"`
 }
 
 // readPhase reads the record. The state root is this account's own, but this

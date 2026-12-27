@@ -669,8 +669,10 @@ pub(crate) fn small_copy(old: &Path, new: &Path, old_id: &str, new_id: &str) -> 
     let end = author.metadata().map_err(said)?.len();
     let mut tail = compact_tail(&author, end, &RESTART_COPY_STEPS).map_err(said)?
         .ok_or_else(|| format!("no self-contained compaction boundary in its last {} MB", RESTART_COPY_STEPS[RESTART_COPY_STEPS.len() - 1] >> 20))?;
-    tail.truncate(tail.iter().rposition(|&b| b == b'\n').map_or(0, |at| at + 1));
-    if tail.is_empty() || tail.len() as u64 >= end {
+    if !tail.ends_with(b"\n") {
+        return Err("the last conversation record has no final newline".to_owned());
+    }
+    if tail.len() as u64 >= end {
         return Err("a copy from its last compaction would be no smaller".to_owned());
     }
     for key in ["sessionId", "session_id"] {
@@ -1222,8 +1224,10 @@ mod tests {
         assert_eq!(copy, after.replace(&format!("\"sessionId\":\"{old_id}\""), &format!("\"sessionId\":\"{new_id}\"")), "from the boundary on, and only the ids move");
         assert!(size as usize == copy.len() && copy.contains(&format!("said of {old_id}")));
         assert_eq!(std::fs::read_to_string(&old).unwrap(), before.clone() + &after);
-        // No boundary, or a boundary at the first byte: no copy, and nothing left behind.
-        for text in [before, after] {
+        // Even valid JSON without its final newline must not lose the last record on restart.
+        let unterminated = before.clone() + after.strip_suffix('\n').unwrap();
+        // No boundary, boundary at the first byte, or unterminated tail: no copy and nothing left behind.
+        for text in [before, after, unterminated] {
             std::fs::write(&old, text).unwrap();
             assert!(small_copy(&old, &dir.join("none.jsonl"), old_id, new_id).is_err());
         }

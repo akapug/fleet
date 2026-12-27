@@ -34,14 +34,15 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         return format!(r#"<section class="panel" data-view="work">{head}<p class="notice warn">{}: {}</p>{}</section>"#, esc(text("state")), esc(text("why")), same_cli(&["fab task list --all-projects"]));
     }
     let rows = open_rows(data);
+    let health = health_line_html(&data.facts, qv(query, "project"));
     let body = match on {
         "byproject" => projects_tab(rows),
         "all" => all_tab(rows, door, query, work_default),
         "take" => take_tab(data, query),
         // One task was asked for: his list of changes to take out stays on Work's own first tab, one press away.
         _ if !qv(query, "task").is_empty() || !qv(query, "force").is_empty() =>
-            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default)),
-        _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default)),
+            format!("{}{}", if crate::veto::draw_section(&data.facts, door).is_empty() { "" } else { r#"<p><a href="/work">Changes you can take out</a></p>"# }, now_tab(rows, door, work_default, &health)),
+        _ => format!("{}{}", crate::veto::draw_section(&data.facts, door), now_tab(rows, door, work_default, &health)),
     };
     let notes: String = doc.get("notes").and_then(Value::as_array).into_iter().flatten().map(|n| {
         let said = val_str(n);
@@ -52,13 +53,57 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
     let foot = if data.state == "unknown" {
         format!(r#"<p class="notice warn">The task list did not read: {}.</p>"#, esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given")))
     } else { format!(
-        r#"<p class="sub">{}; {gate}; {age}. Closed tasks are not in this list; lanes are on <a href="/lanes">Lanes</a>, lands on <a href="/landed">Landed</a>.</p>"#,
-        // The first tab has said the whole number once, in its first tile.
+        r#"<p class="sub">{}; {gate}; {age}. Closed tasks are not in this list; branches are on <a href="/lanes">Branches</a>, lands on <a href="/landed">Landed</a>.</p>"#,
+        // The first tab has said the whole number once, in its top row.
         if on == "now" { "Every project is counted".to_owned() } else { format!("{} open tasks in every project", rows.len()) },
     ) };
+    let top_health = if on == "now" { "" } else { health.as_str() };
     // The reach check's count is for whoever builds fleet: folded at the foot.
-    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("Code nothing runs", &line) };
-    format!(r#"<section class="panel" data-view="work">{head}{}{notes}{foot}{dead_parts}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID"]))
+    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("How much of fleet's code is never run", &line) };
+    format!(r#"<section class="panel" data-view="work">{head}{top_health}{}{notes}{foot}{dead_parts}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID", "fab task health"]))
+}
+
+pub(crate) fn health_fact(read: &crate::home_work::TaskHealth) -> Value {
+    let snap = match read() {
+        Ok(snap) => snap,
+        Err(why) => return serde_json::json!({"state": "unknown", "why": why}),
+    };
+    let lines: Vec<String> = snap
+        .by_project
+        .iter()
+        .map(|(name, fig)| fleetd_tasks::health::line(name, fig))
+        .collect();
+    serde_json::json!({
+        "state": "ok",
+        "scope": "all projects",
+        "line": fleetd_tasks::health::line("all projects", &snap.all),
+        "lines": lines,
+    })
+}
+
+pub(crate) fn health_line_html(facts: &Map<String, Value>, project: &str) -> String {
+    let Some(h) = facts.get("task_health") else { return String::new() };
+    match h.get("state").and_then(Value::as_str) {
+        Some("ok") => {
+            let head = format!("{project}: ");
+            let line = if project.is_empty() { h.get("line").and_then(Value::as_str).unwrap_or("").to_owned() } else {
+                h.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|l| l.starts_with(&head))
+                    .map_or_else(|| fleetd_tasks::health::line(project, &Default::default()), str::to_owned)
+            };
+            if line.is_empty() { String::new() } else { format!(r#"<p class="sub task-health">{}</p>"#, esc(&line)) }
+        }
+        _ => {
+            let why = h.get("why").and_then(Value::as_str).unwrap_or("task health did not read");
+            format!(r#"<p class="notice warn">Task health did not read: {}.</p>"#, esc(why))
+        }
+    }
+}
+
+pub(crate) fn burndown_health_html(facts: &Map<String, Value>, project: &str) -> String {
+    let lines = facts.get("task_health").and_then(|h| h.get("lines")).and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(|line| format!("<li>{}</li>", esc(line))).collect::<String>();
+    let each = if lines.is_empty() || !project.is_empty() { String::new() } else { folded("Each project", &format!("<ul>{lines}</ul>")) };
+    health_line_html(facts, project) + &each
 }
 
 fn dead_parts_line(facts: &Map<String, Value>) -> String {
@@ -71,10 +116,10 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
             let head = dp.get("head").and_then(Value::as_str).map(|h| format!(", judged at {}", h.chars().take(12).collect::<String>())).unwrap_or_default();
             format!(r#"<p class="sub">{count} parts of fleet's code are never run{size}{head}.</p>"#)
         }
-        Some("none") => format!(r#"<p class="sub">None yet: {}.</p>"#, esc(dp.get("why").and_then(Value::as_str).unwrap_or("no count was taken"))),
+        Some("none") => format!(r#"<p class="sub">No count yet of fleet's code that nothing runs: {}.</p>"#, esc(dp.get("why").and_then(Value::as_str).unwrap_or("no count was taken"))),
         _ => {
             let why = dp.get("why").and_then(Value::as_str).unwrap_or("the count did not read");
-            format!(r#"<p class="notice warn">The count did not read: {why}.</p>"#)
+            format!(r#"<p class="notice warn">Fleet's code that nothing runs was not counted: {why}.</p>"#)
         }
     }
 }
@@ -94,19 +139,36 @@ fn order(a: &Value, b: &Value) -> std::cmp::Ordering {
 
 type Counts = (usize, usize, usize);
 
-fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str) -> String {
+fn now_tab(rows: &[Value], door: Option<&str>, work_default: &str, health: &str) -> String {
     let now = now_epoch();
     let count = |f: &dyn Fn(&Value) -> bool| rows.iter().filter(|r| f(r)).count() as u64;
     let building = |r: &Value| task_stage(r) == "building";
     let undated = count(&|r| building(r) && moved(r).is_none());
     let unread = count(&|r| task_stage(r) == "unread");
+    let abandoned = count(&|r| task_stage(r) == "abandoned");
     let fact = |label, n, note: String, find: &str, warn| Fact { label, value: Some(n), note, href: format!("/work?tab=all&{find}"), warn };
-    let numbers = facts(&[
-        fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("of {} open; {unread} more whose state did not read", rows.len()) } else { format!("of {} open", rows.len()) }, "state=building", false),
-        fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
-        fact("abandoned", count(&|r| task_stage(r) == "abandoned"), "nobody has spoken for them lately".into(), "state=abandoned", true),
-        fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
-    ]);
+    let numbers = if health.is_empty() {
+        facts(&[
+            fact("being worked on", being_worked_on(rows) as u64, if unread > 0 { format!("of {} open; {unread} more whose state did not read", rows.len()) } else { format!("of {} open", rows.len()) }, "state=building", false),
+            fact("quiet over 7 days", count(&|r| quiet(r, now)), if undated > 0 { format!("of those; {undated} more of unknown age") } else { "of those".into() }, "quiet=1", true),
+            fact("abandoned", abandoned, "nobody has spoken for them lately".into(), "state=abandoned", true),
+            fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
+        ])
+    } else {
+        // The task-health line already states open and quiet counts from one function, so it stands in the
+        // repeated tiles' place inside the top row rather than pushing the page down above it.
+        let doing_note = match (abandoned, unread) {
+            (0, 0) => "in progress now".into(),
+            (a, 0) => format!("{a} abandoned"),
+            (0, u) => format!("{u} whose state did not read"),
+            (a, u) => format!("{a} abandoned; {u} state not read"),
+        };
+        let rest = facts(&[
+            fact("being worked on", being_worked_on(rows) as u64, doing_note, "state=building", false),
+            fact("nobody owns", count(&|r| owner(r).is_empty()), "free to take".into(), "owner=none", false),
+        ]);
+        rest.replacen(r#"<div class="facts">"#, &format!(r#"<div class="facts"><div class="fact health">{health}</div>"#), 1)
+    };
     if rows.is_empty() { return format!(r#"{numbers}<p class="sub">No open task in any project.</p>"#); }
     // The P0s, then what else is worked on, as far as one screen goes.
     let (mut urgent, mut others): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| priority(r) == "P0");
@@ -156,9 +218,7 @@ fn named(rows: &[Value]) -> bool { rows.iter().any(|r| !sv(r, "project").is_empt
 
 fn task_table(lines: &str, by_project: bool) -> String {
     let project = if by_project { "<th>Project</th>" } else { "" };
-    // The legend stands above the table, before the first marked row is met.
-    let legend = if lines.contains("[probe]") || lines.contains("[scale]") { r#"<p class="sub">[probe] tries something out and never ships; [scale] is meant to ship.</p>"# } else { "" };
-    format!(r#"{legend}<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
+    format!(r#"<div class="scroll"><table class="cols labelled line"><thead><tr><th>What</th><th>Who</th>{project}<th>State</th><th>Last touched</th></tr></thead><tbody>{lines}</tbody></table></div>"#)
 }
 
 /// The owner's own forms for a task, pressed on the hub alone. A row that carries a verdict or a successor is an older ledger's: it is read-only.
@@ -186,8 +246,25 @@ pub(crate) fn own_list_words(gate: u64, projects: &[String]) -> String {
     }
 }
 
-fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, work_default: &str) -> String {
-    let title = format!("{}{}", fleetd_infra::intent::prefix(r, work_default), sv(r, "title"));
+fn title_words(r: &Value) -> String {
+    let id = sv(r, "id");
+    let mut t = fleetd_infra::intent::bare(sv(r, "title")).trim().to_owned();
+    while !id.is_empty() {
+        let Some(rest) = t.strip_prefix(id) else { break };
+        // The id counts only where a separator or the end follows: "task/9-2" is another name, not this row twice.
+        let separated = rest.is_empty()
+            || rest.starts_with(|c: char| c.is_whitespace() || c == ':' || c == '—')
+            || rest.starts_with("- ");
+        if !separated { break; }
+        let mut rest = rest.trim_start();
+        for sep in [":", "—", "- "] { if let Some(r2) = rest.strip_prefix(sep) { rest = r2.trim_start(); break; } }
+        t = rest.to_owned();
+    }
+    t
+}
+
+fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, _work_default: &str) -> String {
+    let title = title_words(r);
     let project = if by_project { format!(r#"<td data-l="Project">{}</td>"#, esc(&ledger_of(r))) } else { String::new() };
     let who = match owner(r) { "" => "nobody yet", w => w };
     let verdict = [sopt(r, "verdict"), sopt(r, "successor").or_else(|| sopt(r, "continued_as"))].into_iter().flatten().collect::<Vec<_>>().join(", now ");
@@ -310,7 +387,7 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
     let (page, nav) = row_window(&items, query, "page", "/work", ROWS_A_PAGE);
     let lines: String = page.iter().map(|r| format!(
         r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary></details></td><td data-l="Project">{}</td><td data-l="Can start now" class="seats">{}</td><td data-l="Later">{}</td></tr>"#,
-        esc(sv(r, "id")), esc(sv(r, "title")), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
+        esc(sv(r, "id")), esc(&title_words(r)), esc(match sv(r, "project") { "" => "none named", p => p }), names(r, "now"), later(r),
     )).collect();
     format!(r#"{lead}<div class="scroll"><table class="cols labelled take"><thead><tr><th>What</th><th>Project</th><th>Can start now</th><th>Later</th></tr></thead><tbody>{lines}</tbody></table></div>{nav}"#)
 }
@@ -371,6 +448,15 @@ mod plan_seat_tests {
         assert_eq!(items[1]["now"][0]["seat"], "s1");
     }
 
+    #[test]
+    fn a_title_says_its_stage_mark_and_own_id_once() {
+        assert_eq!(title_words(&json!({"id": "task/5674", "title": "[probe] task/5674 task/5674 fix the gate"})), "fix the gate");
+        assert_eq!(title_words(&json!({"id": "task/9", "title": "[scale] meant to ship"})), "meant to ship");
+        assert_eq!(title_words(&json!({"id": "task/9", "title": "task/9: with a colon"})), "with a colon");
+        assert_eq!(title_words(&json!({"id": "task/9", "title": "task/9-2 keep the dash"})), "task/9-2 keep the dash");
+        assert_eq!(title_words(&json!({"id": "task/9", "title": "plain words"})), "plain words");
+    }
+
     /// danger: false-green: when every waiting task on /work?tab=take has an unread state, the lead
     /// must still say their states did not read so /work?tab=take never silently disagrees with All's "Not started".
     #[test]
@@ -421,5 +507,33 @@ mod dead_parts_line_tests {
         );
         let bare = dead_parts_line(&facts);
         assert!(bare.contains("138 parts") && !bare.contains("judged at"), "{bare}");
+
+        let now = 1_798_260_000.0;
+        let row = json!({"id": "task/1", "kind": "task", "title": "t", "owner": "seat-a", "state": "open", "created": now - 3_600.0, "touched": now - 3_600.0, "project": "fleet"});
+        let rows = [row.as_object().unwrap().clone()];
+        let snap = fleetd_tasks::health::snapshot_rows(rows.iter(), now, &[]);
+        let expected_all = fleetd_tasks::health::line("all projects", &snap.all);
+        let expected_fleet = fleetd_tasks::health::line("fleet", &snap.for_project("fleet"));
+        let reader: crate::home_work::TaskHealth = std::sync::Arc::new(move || Ok(snap.clone()));
+
+        let mut wf = Map::new();
+        wf.insert("document".into(), json!({"state": "ok", "tasks": []}));
+        wf.insert("task_health".into(), health_fact(&reader));
+        let html_all = draw(&PageData::ready(Vec::new(), wf.clone()), None, &Map::new(), "");
+        assert!(html_all.contains(&esc(&expected_all)), "Work (all) must carry health::line: {html_all}");
+        let burn_all = burndown_health_html(&wf, "");
+        assert!(burn_all.contains(&esc(&expected_fleet)), "Burndown (all) must carry per-project health::line: {burn_all}");
+
+        let mut q = Map::new();
+        q.insert("project".into(), json!("fleet"));
+        let html_proj = draw(&PageData::ready(Vec::new(), wf.clone()), None, &q, "");
+        assert!(html_proj.contains(&esc(&expected_fleet)) && !html_proj.contains(&esc(&expected_all)), "Work (?project=fleet) must carry project health::line: {html_proj}");
+        let burn_proj = burndown_health_html(&wf, "fleet");
+        assert!(burn_proj.contains(&esc(&expected_fleet)), "Burndown (?project=fleet) must carry project health::line: {burn_proj}");
+
+        let failing: crate::home_work::TaskHealth = std::sync::Arc::new(|| Err("ledger unreadable".into()));
+        let mut ef = Map::new();
+        ef.insert("task_health".into(), health_fact(&failing));
+        assert!(health_line_html(&ef, "").contains("Task health did not read: ledger unreadable."));
     }
 }

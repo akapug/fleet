@@ -1111,6 +1111,8 @@ fn chatdelivery_discharge_large_room_avoids_offset_zero_thrash() {
         now: 1000.0,
         payload: Some(&payload),
         tool_use_id: Some("tu-1"),
+        helper_agent: None,
+        tasks: None,
     };
 
     // Warm once.

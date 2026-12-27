@@ -1,25 +1,12 @@
 //! What a node's running jobs are charged of its hot disk together, for placement and for the refusal that says it.
 
 use super::*;
-
-/// What the jobs of one node are charged together (`CLAIM_POOLED`).
-#[derive(Default)]
-struct DiskPool { sum: u64, most: u64, squares: f64 }
-
-impl DiskPool {
-    fn add(&mut self, bytes: u64) {
-        (self.sum, self.most, self.squares) = (self.sum.saturating_add(bytes), self.most.max(bytes), self.squares + (bytes as f64).powi(2));
-    }
-    fn charged(&self, pooled: bool) -> u64 {
-        if !pooled { return self.sum; }
-        let rest = (self.squares - (self.most as f64).powi(2)).max(0.0).sqrt().ceil() as u64;
-        self.most.saturating_add(rest).min(self.sum)
-    }
-}
+use crate::claim_pool::ClaimPool;
 
 impl JobEngine {
-    fn pools_claims(&self, snap: &StoreSnapshot) -> bool {
-        self.live_setting(snap, CLAIM_POOLED).and_then(Value::as_bool).unwrap_or(DEFAULT_CLAIM_POOLED)
+    /// What the jobs of one node are charged together (`CLAIM_POOLED`).
+    fn charged_together(&self, snap: &StoreSnapshot, pool: &ClaimPool) -> u64 {
+        if self.live_setting(snap, CLAIM_POOLED).and_then(Value::as_bool).unwrap_or(DEFAULT_CLAIM_POOLED) { pool.charged() } else { pool.sum }
     }
 
     /// What a node keeps free for one of its jobs that still writes all it was placed on after quiet readings: the most
@@ -32,7 +19,7 @@ impl JobEngine {
         if !dp.disk_claims {
             return (0, 0, 0);
         }
-        let (mut total, mut reserve, mut claimers, mut given_up) = (DiskPool::default(), 0u64, 0usize, 0u64);
+        let (mut total, mut reserve, mut claimers, mut given_up) = (ClaimPool::default(), 0u64, 0usize, 0u64);
         let snap = store.snapshot();
         // Hot-store slot_now readings belong strictly to the hot tier; never credit them against overflow volume claims.
         let slot_now = (volume == ScratchVolume::Hot).then(|| self.slot_now_on(snap, host)).flatten();
@@ -53,14 +40,14 @@ impl JobEngine {
                 reserve = reserve.saturating_add(whole);
             }
         }
-        (total.charged(self.pools_claims(snap)).saturating_add(self.kept_for_one(given_up)), reserve, claimers)
+        (self.charged_together(snap, &total).saturating_add(self.kept_for_one(given_up)), reserve, claimers)
     }
 
     /// A refusal for disk with every figure it was judged on (`placement_disk`), and what its sentence says of the claims.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_disk_refusal(&self, store: &dyn FabStore, host: &str, free_bytes: u64, needs: &PlacementNeeds<'_>, keep_bytes: u64, min_free_gb: u64, dp: &compiler_use::DiskClaimPolicy, now: u64) -> (Value, String) {
         let cap = self.config.disk_refusal_claims_max;
-        let (mut gross, mut pool, mut read, mut unread, mut given_up, mut wrote) = (0u64, DiskPool::default(), 0u64, 0u64, 0u64, 0u64);
+        let (mut gross, mut pool, mut read, mut unread, mut given_up, mut wrote) = (0u64, ClaimPool::default(), 0u64, 0u64, 0u64, 0u64);
         let mut sources: BTreeMap<String, u64> = BTreeMap::new();
         let mut claims: Vec<Value> = Vec::new();
         let snap = store.snapshot();
@@ -94,7 +81,7 @@ impl JobEngine {
         // Claims off (placement.disk_claims): admission charges none of them (disk_claims_summary), so neither does its
         // refusal, which still names every holder and what it claims.
         let for_one = if dp.disk_claims { self.kept_for_one(given_up) } else { 0 };
-        let unpaid = if dp.disk_claims { pool.charged(self.pools_claims(snap)).saturating_add(for_one) } else { 0 };
+        let unpaid = if dp.disk_claims { self.charged_together(snap, &pool).saturating_add(for_one) } else { 0 };
         let mut src_note = if !dp.disk_claims || sources.is_empty() { String::new() } else {
             let s: Vec<String> = sources.iter().map(|(k, v)| format!("{v} {k}")).collect();
             format!("; claimed on {}", s.join(", "))

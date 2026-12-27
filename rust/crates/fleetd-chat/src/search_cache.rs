@@ -260,6 +260,7 @@ struct TextChunk {
     raw_len: usize,
     compressed: bool,
     data: ChunkData,
+    min_ts: i64,
     max_ts: i64,
 }
 
@@ -330,6 +331,7 @@ struct HeldSearchRoom {
     sealed_chunk_bytes: usize,
     tail_row_start: usize,
     tail_text: Vec<u8>,
+    tail_min_ts: i64,
     tail_max_ts: i64,
     seats: Vec<Box<str>>,
     undecodable: usize,
@@ -355,6 +357,7 @@ impl HeldSearchRoom {
             sealed_chunk_bytes: 0,
             tail_row_start: 0,
             tail_text: Vec::new(),
+            tail_min_ts: TS_NONE,
             tail_max_ts: TS_NONE,
             seats: Vec::new(),
             undecodable: 0,
@@ -472,9 +475,11 @@ impl HeldSearchRoom {
             raw_len,
             compressed,
             data: stored,
+            min_ts: self.tail_min_ts,
             max_ts: self.tail_max_ts,
         });
         self.tail_row_start = self.rows.len();
+        self.tail_min_ts = TS_NONE;
         self.tail_max_ts = TS_NONE;
         if self.tail_text.capacity() > CHUNK_RAW_TARGET.saturating_mul(2) {
             self.tail_text = Vec::new();
@@ -497,8 +502,13 @@ impl HeldSearchRoom {
             return false;
         };
         self.tail_text.extend_from_slice(add_bytes);
-        if ts_epoch != TS_NONE && (self.tail_max_ts == TS_NONE || ts_epoch > self.tail_max_ts) {
-            self.tail_max_ts = ts_epoch;
+        if ts_epoch != TS_NONE {
+            if self.tail_min_ts == TS_NONE || ts_epoch < self.tail_min_ts {
+                self.tail_min_ts = ts_epoch;
+            }
+            if self.tail_max_ts == TS_NONE || ts_epoch > self.tail_max_ts {
+                self.tail_max_ts = ts_epoch;
+            }
         }
         self.rows.push(CachedRow {
             at,
@@ -695,10 +705,17 @@ pub(crate) enum CacheSearchOutcome {
     FallbackStream,
 }
 
+/// Destination for matches scanned out of [`HeldSearchRoom`]: newest bounded spans or full seat/day counts.
+pub(crate) enum CachedSink<'a> {
+    Hits(&'a mut NewestHits),
+    Count(&'a mut crate::search::SeatDay, &'a crate::ownerclock::OwnerClock),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scan_row_range(
     rows: &[CachedRow],
     from_idxs: &[u16],
+    seats: &[Box<str>],
     row_start: usize,
     row_end: usize,
     raw_buf: &[u8],
@@ -707,7 +724,7 @@ fn scan_row_range(
     cutoff: Option<i64>,
     stop: Option<i64>,
     deadline: Instant,
-    hits: &mut NewestHits,
+    sink: &mut CachedSink<'_>,
     room_stopped: &mut bool,
 ) {
     for idx in (row_start..row_end).rev() {
@@ -738,7 +755,17 @@ fn scan_row_range(
         if !std::str::from_utf8(text).is_ok_and(|t| t.contains(lowered)) {
             continue;
         }
-        hits.offer_span(Some(row.ts_epoch), row.at, row.len);
+        match sink {
+            CachedSink::Hits(hits) => {
+                hits.offer_span(Some(row.ts_epoch), row.at, row.len);
+            }
+            CachedSink::Count(counts, clock) => {
+                if row.ts_epoch != TS_NONE {
+                    let who = seats.get(from_idxs[idx] as usize).map(Box::as_ref).unwrap_or("");
+                    counts.offer_parts(who, row.ts_epoch, clock);
+                }
+            }
+        }
     }
 }
 
@@ -755,7 +782,7 @@ pub(crate) fn search_room_cached(
     line_cap: u64,
     spill_dir: Option<&Path>,
     deadline: Instant,
-    hits: &mut NewestHits,
+    sink: &mut CachedSink<'_>,
     faults: &mut Vec<String>,
 ) -> CacheSearchOutcome {
     let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
@@ -926,7 +953,16 @@ pub(crate) fn search_room_cached(
             // A row with no timestamp is out under `stop`, as the uncached stream keeps it out.
             let matches_stop = stop.is_none_or(|up| t.ts_epoch.is_some_and(|ep| ep < up));
             if matches_seat && matches_since && matches_stop && t.text_lower.contains(lowered) {
-                hits.offer_span(t.ts_epoch, t.at, t.len);
+                match sink {
+                    CachedSink::Hits(hits) => {
+                        hits.offer_span(t.ts_epoch, t.at, t.len);
+                    }
+                    CachedSink::Count(counts, clock) => {
+                        if let Some(ep) = t.ts_epoch {
+                            counts.offer_parts(&t.from, ep, clock);
+                        }
+                    }
+                }
             }
         }
         let seat_idx = seat.map(|s| h.find_seat(s));
@@ -937,12 +973,15 @@ pub(crate) fn search_room_cached(
             if h.tail_row_start < h.rows.len() {
                 let tail_skip_cutoff =
                     cutoff.is_some_and(|cut| h.tail_max_ts == TS_NONE || h.tail_max_ts < cut);
+                let tail_skip_stop =
+                    stop.is_some_and(|up| h.tail_min_ts == TS_NONE || h.tail_min_ts >= up);
                 let tail_skip_seat =
                     want_seat.is_some_and(|w| !h.from_idxs[h.tail_row_start..].contains(&w));
-                if !tail_skip_cutoff && !tail_skip_seat {
+                if !tail_skip_cutoff && !tail_skip_stop && !tail_skip_seat {
                     scan_row_range(
                         &h.rows,
                         &h.from_idxs,
+                        &h.seats,
                         h.tail_row_start,
                         h.rows.len(),
                         &h.tail_text,
@@ -951,7 +990,7 @@ pub(crate) fn search_room_cached(
                         cutoff,
                         stop,
                         deadline,
-                        hits,
+                        sink,
                         &mut room_stopped,
                     );
                 }
@@ -967,8 +1006,9 @@ pub(crate) fn search_room_cached(
                 if cutoff.is_some_and(|cut| chunk.max_ts == TS_NONE || chunk.max_ts < cut) {
                     continue;
                 }
-                // No chunk-level skip for `stop`: a chunk's newest being at or after `stop` says nothing about its
-                // older rows, which `scan_row_range` drops one at a time.
+                if stop.is_some_and(|up| chunk.min_ts == TS_NONE || chunk.min_ts >= up) {
+                    continue;
+                }
                 if let Some(w) = want_seat {
                     if !h.from_idxs[chunk.row_start..chunk.row_end].contains(&w) {
                         continue;
@@ -1002,6 +1042,7 @@ pub(crate) fn search_room_cached(
                 scan_row_range(
                     &h.rows,
                     &h.from_idxs,
+                    &h.seats,
                     chunk.row_start,
                     chunk.row_end,
                     raw_buf,
@@ -1010,7 +1051,7 @@ pub(crate) fn search_room_cached(
                     cutoff,
                     stop,
                     deadline,
-                    hits,
+                    sink,
                     &mut room_stopped,
                 );
             }
@@ -1183,6 +1224,7 @@ mod tests {
             let meta = file.metadata().unwrap();
             let mut hits = NewestHits::new(100);
             let mut faults = Vec::new();
+            let mut sink = CachedSink::Hits(&mut hits);
             let outcome = search_room_cached(
                 &file,
                 &path,
@@ -1195,7 +1237,7 @@ mod tests {
                 1 << 20,
                 Some(&spill_dir),
                 Instant::now() + Duration::from_secs(60),
-                &mut hits,
+                &mut sink,
                 &mut faults,
             );
             assert!(matches!(outcome, CacheSearchOutcome::Done { room_stopped: false }));
@@ -1385,6 +1427,7 @@ mod tests {
             let meta = file.metadata().unwrap();
             let mut hits = NewestHits::new(100);
             let mut faults = Vec::new();
+            let mut sink = CachedSink::Hits(&mut hits);
             let outcome = search_room_cached(
                 &file,
                 &path,
@@ -1397,7 +1440,7 @@ mod tests {
                 1 << 20,
                 Some(&spill_dir),
                 Instant::now() + Duration::from_secs(120),
-                &mut hits,
+                &mut sink,
                 &mut faults,
             );
             assert!(faults.is_empty(), "unexpected faults: {faults:?}");

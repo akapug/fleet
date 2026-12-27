@@ -15,11 +15,11 @@ Your chat, tasks, settings, seats and projects stay. The installer of 0.1.3 and 
 
 **If the update stops,** for example without a network or with a full disk, you keep the release you had, unless it stopped at the very end: `fleet --version` tells. Then run `fleet-upgrade` again. A download needs about 100 MB in `/tmp` (`TMPDIR=FOLDER fleet-upgrade` uses another folder) and an installed release about 260 MB in `~/.fleet`, plus the download while it unpacks.
 
-**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We tested going back from 0.1.4 to 0.1.3 on Linux and forward again: chat, settings and projects stayed. On a Mac, skip 0.1.3: its installer stops with a syntax error and changes nothing. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
+**To go back,** run `fleet-upgrade TAG`, for example `fleet-upgrade v0.1.2`, then restart as in steps 2 and 3. We try this on Linux before each release, back to the release before and forward again: chat, settings and agents stay. On a Mac, skip 0.1.3: its installer stops with a syntax error and changes nothing. If you go back to a version without `fleet-upgrade`, download the later release's `install` and run `sh install` in its folder to return.
 
 Old releases stay in `~/.fleet/_global/artifacts/fleet/runtime/releases`, so going back to one downloads only its small files. To free the space, delete a folder there that `live` does not point to and that nothing runs from.
 
-`fleet-upgrade` checks the signature with the keys in your installed release before running anything from the next one. A signature says who made a release, not that it is good. If your release names no key yet, `fleet-upgrade` warns that it cannot verify the publisher. The first install has no trusted key.
+`fleet-upgrade` checks the signature with the keys in your installed release before running anything from the next one. That needs OpenSSH 8.1 or newer. A signature says who made a release, not that it is good. If your release names no key yet, `fleet-upgrade` warns that it cannot verify the publisher. The first install has no trusted key.
 
 ## Start at login
 
@@ -39,7 +39,7 @@ Keep the empty `ExecStart=` line: without it systemd refuses the service.
 
 ## In every new terminal
 
-The installer prints three `export` lines: `FLEET_ARTIFACT_ROOT`, `PATH` and `FLEETD_KEY_FILE`. The server and the commands you run need the same three. Save them in your shell profile for future terminals, as the installer says: `~/.zshrc` or `~/.zprofile` in zsh, `~/.bash_profile` or `~/.bashrc` on a Mac with bash, `~/.bashrc` or `~/.profile` with bash on Linux, and with `$SHELL` unset `~/.zshrc` or `~/.zprofile` on a Mac and `~/.profile` or `~/.bashrc` on Linux; any other shell gets `~/.profile`.
+The installer prints three `export` lines: `FLEET_ARTIFACT_ROOT`, `PATH` and `FLEETD_KEY_FILE`. The server and the commands you run need the same three. The third one, as printed, leaves a key alone that is there already, so an agent whose shell reads your profile keeps its own. A line you saved from 0.1.8 or before sets yours over it: replace it with the new one. Save them in your shell profile for future terminals, as the installer says: `~/.zshrc` or `~/.zprofile` in zsh, `~/.bash_profile` or `~/.bashrc` on a Mac with bash, `~/.bashrc` or `~/.profile` with bash on Linux, and with `$SHELL` unset `~/.zshrc` or `~/.zprofile` on a Mac and `~/.profile` or `~/.bashrc` on Linux; any other shell gets `~/.profile`.
 
 In your own terminal the commands find your key by themselves. Elsewhere, for example in a timer, export `FLEETD_KEY_FILE` first or pass `--key-file PATH`. Otherwise `fleet projects add` stops with `no seat key (pass --key-file or set FLEETD_KEY_FILE)`, or with `authentication_required: this call needs a seat key` where the key does not prove itself.
 

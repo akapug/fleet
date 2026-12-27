@@ -53,7 +53,8 @@ pub struct NeedsSettings {
     /// `autoswitch.every`, in seconds: the account-switch pass's interval; stale past three of its intervals it reads
     /// broken ([`NeedsSettings::switch_stale_after_s`]).
     pub switch_every_s: f64,
-    /// `stack.comms.unanswered_max_s`: the oldest a row addressed to a live seat may sit unanswered.
+    /// `stack.comms.unanswered_max_s`: the oldest a row addressed to a live seat may sit unanswered: an hour past the
+    /// reminder its own seat gets (`chat.owed_ask_after_s`), which ends most of them.
     pub unanswered_max_s: f64,
     /// `stack.memory.window_s`: how far back a session's last compaction is judged.
     pub memory_window_s: f64,
@@ -77,20 +78,7 @@ pub struct NeedsSettings {
 
 impl Default for NeedsSettings {
     fn default() -> Self {
-        Self {
-            wall_route_grace_s: 600.0,
-            wall_short_s: 3600.0,
-            switch_every_s: 300.0,
-            unanswered_max_s: 1800.0,
-            memory_window_s: 86_400.0,
-            carry_grace_s: 600.0,
-            fold_scan_bytes: 16 * 1024 * 1024,
-            esteem_disagree_max: 0,
-            holders: Default::default(),
-            fold_child_memory_bytes: 11_274_289_152,
-            fold_working_set_ratio: 6.0,
-            fold_source_tail_bytes: 1_073_741_824,
-        }
+        Self::from_values(&serde_json::Map::new())
     }
 }
 
@@ -100,34 +88,44 @@ impl NeedsSettings {
         3.0 * self.switch_every_s
     }
 
-    /// Read the needs/esteem keys from a flat `{key: value}` settings map; absent or wrong-typed keys take defaults.
+    /// Read the needs/esteem keys from a flat `{key: value}` settings map; absent or wrong-typed keys take shipped defaults.
     pub fn from_values(values: &serde_json::Map<String, Value>) -> Self {
-        let d = Self::default();
-        let num = |k: &str, dflt: f64| {
-            values.get(k).and_then(Value::as_f64).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(dflt)
+        let num = |k: &str| {
+            values
+                .get(k)
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(k))
         };
-        let count = |k: &str, dflt: u64| values.get(k).and_then(Value::as_u64).unwrap_or(dflt);
+        let count = |k: &str| {
+            values
+                .get(k)
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64(k))
+        };
+        let switch_default = span_secs(&fleetd_infra::settings_read::fleet_default_text("autoswitch.every"))
+            .expect("shipped autoswitch.every is a valid span");
         Self {
-            wall_route_grace_s: num("stack.tokens.wall_route_grace_s", d.wall_route_grace_s),
-            wall_short_s: num("stack.tokens.wall_short_s", d.wall_short_s),
+            wall_route_grace_s: num("stack.tokens.wall_route_grace_s"),
+            wall_short_s: num("stack.tokens.wall_short_s"),
             switch_every_s: values
                 .get("autoswitch.every")
                 .and_then(Value::as_str)
                 .and_then(span_secs)
-                .unwrap_or(d.switch_every_s),
-            unanswered_max_s: num("stack.comms.unanswered_max_s", d.unanswered_max_s),
-            memory_window_s: num("stack.memory.window_s", d.memory_window_s),
-            carry_grace_s: num("stack.memory.carry_grace_s", d.carry_grace_s),
+                .unwrap_or(switch_default),
+            unanswered_max_s: num("stack.comms.unanswered_max_s"),
+            memory_window_s: num("stack.memory.window_s"),
+            carry_grace_s: num("stack.memory.carry_grace_s"),
             fold_scan_bytes: values
                 .get("compaction.powercompact_stale_scan_bytes")
                 .and_then(Value::as_u64)
                 .filter(|b| (4096..=268_435_456).contains(b))
-                .unwrap_or(d.fold_scan_bytes),
-            esteem_disagree_max: count("stack.esteem.disagree_max", d.esteem_disagree_max),
+                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("compaction.powercompact_stale_scan_bytes")),
+            esteem_disagree_max: count("stack.esteem.disagree_max"),
             holders: crate::holder::Holders::read(values, crate::settings::now_secs()),
-            fold_child_memory_bytes: count("compaction.fold_child_memory_bytes", d.fold_child_memory_bytes),
-            fold_working_set_ratio: num("compaction.fold_working_set_ratio", d.fold_working_set_ratio),
-            fold_source_tail_bytes: count("compaction.fold_source_tail_bytes", d.fold_source_tail_bytes),
+            fold_child_memory_bytes: count("compaction.fold_child_memory_bytes"),
+            fold_working_set_ratio: num("compaction.fold_working_set_ratio"),
+            fold_source_tail_bytes: count("compaction.fold_source_tail_bytes"),
         }
     }
 

@@ -14,6 +14,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -134,7 +135,7 @@ func init() {
 		"vitest":         {help: asked(helpText), run: func(a []string) int { return cmdJS("vitest", a) }},
 		"js":             {help: asked(helpText), run: func(a []string) int { return cmdJS("js", a) }},
 		"maint":          {help: asked(helpText), run: cmdMaint},
-		"node":           {help: asked(nodeUsage), run: cmdNode},
+		"node":           {help: nodeHelp, run: cmdNode},
 		"book":           {help: asked(helpText), run: cmdBook},
 		"gc":             {help: asked(helpText), run: cmdGc},
 		"wake":           {help: asked(helpText), run: cmdWake},
@@ -349,7 +350,7 @@ esac`
 // jsBoolFlags take no value; every other --flag before "--" takes one.
 var jsBoolFlags = map[string]bool{"--detach": true, "--json": true, "--quiet": true,
 	"--quiet-node": true, "--independent-of-key": true, "--isolated-home": true,
-	"--open-home": true, "--docker": true, "--fallback": true, "--help": true, "-h": true}
+	"--open-home": true, "--send-loose": true, "--docker": true, "--fallback": true, "--help": true, "-h": true}
 
 // cmdJS splits argv into the job's flags and the runner's args, checks the
 // hub-side facts the old CLI checked (package.json, the script exists),
@@ -637,6 +638,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	if len(sendNamed) > 0 && servedRef != "" {
 		return die("fab: --send names a file git does not track, and --ref sends a commit: drop one. Nothing was submitted")
 	}
+	sendLoose, argv := flag(argv, "--send-loose")
 	serves, err := servesWords(servesNamed, repoDir, servedRef)
 	if err != nil {
 		return die(err.Error())
@@ -875,7 +877,8 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 	} else {
 		// One git start reads HEAD, its tree, the git dir and the shallow flag (fabd.SnapshotSafe).
-		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID), fabd.Sending{Named: sendNamed, Quiet: quiet})
+		tip, tree, err = fabd.SnapshotSafe(repoDir, fabd.Held(binding, project, repoID), fabd.Sending{Named: sendNamed, Quiet: quiet,
+			Loose: sendLoose, Limits: looseLimits})
 		if err != nil {
 			return die(err.Error())
 		}
@@ -887,6 +890,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 	// --control runs main, not this tree.
 	if !controlFound && repoDir != "" {
 		if why := missingTestTarget(repoDir, tree, command); why != "" {
+			return die(why)
+		}
+		// A word naming a file only this machine holds is read here, not there: the job ships the tree and --input
+		// and nothing else, so it would be spent to answer 127 on the node.
+		if why := hubOnlyPath(repoDir, inputPath, command); why != "" {
 			return die(why)
 		}
 	}
@@ -930,9 +938,11 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		say = func(m string) { errf("%s", m) }
 	}
 
-	// The protected region: ship, submit, follow, log — Unreachable and
-	// Refused are the only answers with their own exit codes; everything
-	// else (git, a missing receipt field) exits 1 inside the same try.
+	built := repoDir
+	if abs, err := filepath.Abs(repoDir); err == nil {
+		built = abs
+	}
+	say(fmt.Sprintf("builds commit %.12s of %s", tip, built))
 	if _, err := fabd.ShipSource(binding, repoDir, project, repoID, tip, say); err != nil {
 		return classifyTestErr(err, key)
 	}
@@ -1197,7 +1207,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		errf("job %s %s (receipt %s, commit %d)%s",
 			fabd.PyStr(jobAny), fabd.PyStr(outcome), fabd.PyStr(receiptID), commit, suffix)
-		errf("job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow", fabd.PyStr(jobAny), fabd.PyStr(jobAny))
+		errf("job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow (if a tool cuts this output, the failed tests stand at the end of that log)", fabd.PyStr(jobAny), fabd.PyStr(jobAny))
 	}
 	var lines *fabd.RunnerLines
 	var see func(map[string]any)
@@ -1516,12 +1526,28 @@ const jobHelp = `usage: fab job VERB JOB [--project P]
   fab job priority JOB CLASS       put your own waiting job in another class: p0, normal or background
   fab job reconcile JOB --decision not-started|failed   settle a launch fabd could not observe
   fab job artifacts JOB            fetch its result files, into .fab-artifacts/JOB here
+  fab job artifacts JOB --file PATH [--to FILE]   only that one file, into FILE or .fab-artifacts/JOB.files/PATH
                                    -- they come back only if --artifact PATH named them when the job started:
                                    name each file or folder, one --artifact per file or folder
   fab job top JOB [--json]         what a RUNNING job's processes are doing on its node, no ssh: cpu.max,
                                    CPUWeight, cpu.stat, cpu/io/memory pressure, the busiest processes over one
                                    sample (job.top_sample_s) and the busiest one's threads
 fab status lists job ids.`
+
+// jobEnding is one line of a followed job: its state word, then how it ended (exit code, failure class, fabd's reason).
+func jobEnding(job string, rec map[string]any) string {
+	line := "job " + job + " ended: " + fabd.Str(rec["state"])
+	if code, ok := fabd.NumIntOK(rec["exit_code"]); ok && code >= 0 {
+		line += fmt.Sprintf(", exit %d", code)
+	}
+	if class := fabd.Str(rec["failure_class"]); class != "" {
+		line += ", " + class + " failure"
+	}
+	if why := fabd.Str(rec["reason"]); why != "" {
+		line += ": " + why
+	}
+	return line
+}
 
 func cmdJob(argv []string) int { return cmdJobWaiting(argv, false) }
 
@@ -1641,6 +1667,8 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		argv = argv[1:]
 	}
 
+	classifyJobErr := func(err error) int { return classifyJobErr(notYourJob(err, project, job)) }
+
 	// list answers before the name-a-job check, and --limit is taken
 	// inside the try — its errors exit 1 like the Python's ValueError.
 	if verb == "list" {
@@ -1723,13 +1751,13 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		return die("fab job " + verb + ": name a job")
 	}
 	switch verb {
-	case "get", "show", "state", "wait", "log": // never a verb that writes
+	case "get", "show", "status", "state", "wait", "log": // never a verb that writes
 		if job, err = wholeJobID(binding, project, job); err != nil {
 			return classifyJobErr(err)
 		}
 	}
 	switch verb {
-	case "get", "show":
+	case "get", "show", "status": // status is what a caller types for it first: the same read
 		compact, rest := flag(argv, "--push-qualification-only")
 		// `fab job get` prints the record as JSON already, so --json is a no-op it accepts: a caller that asks for
 		// JSON by name (rust/crates/fleetd-gates/src/land/pushtests/job.rs does) is not refused for it.
@@ -1749,10 +1777,12 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		if !ok {
 			return die("fab: job.get reply carried no job")
 		}
-		// A job that ran off its pin, or was moved off a node it overran, says so on stderr ahead of the record,
-		// never only inside it (client.py's job get).
 		if jobDoc, _ := doc.(map[string]any); jobDoc != nil {
-			for _, note := range []string{"placement_note", "overrun_note"} {
+			notes := []string{"overrun_note"}
+			if !fabd.Truthy(jobDoc["terminal"]) {
+				notes = append([]string{"placement_note"}, notes...)
+			}
+			for _, note := range notes {
 				if fabd.Str(jobDoc[note]) != "" {
 					errf("job %s: %s", job, fabd.Str(jobDoc[note]))
 				}
@@ -1808,6 +1838,8 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		}
 		stampJobID(final)
 		dumpIndent1(final)
+		// The record ends in fields, not in an answer: the verdict is the last line, on stderr beside the JSON.
+		errf("%s", jobEnding(job, final))
 		return fabd.ExitFor(final)
 	case "log":
 		offset, hasOffset, rest, err := take(argv, "--offset")
@@ -1827,6 +1859,14 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		}
 		if err := fabd.PrintLog(binding, project, job, os.Stdout); err != nil {
 			return classifyJobErr(err)
+		}
+		// A running job's log holds no more than it has printed: say so, or its banner reads as all it ever said.
+		if reply, err := fabd.CallRetrying(binding, proto.Request{Op: "job.get", Fields: map[string]any{"project": project, "job": job}}, ""); err == nil {
+			if doc, _ := reply["job"].(map[string]any); doc != nil {
+				if words := unfinishedLog(job, doc); words != "" {
+					errf("%s", words)
+				}
+			}
 		}
 		return 0
 	case "cancel":
@@ -1896,10 +1936,25 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		fmt.Println(fabd.PyStr(said))
 		return 0
 	case "artifacts":
-		if len(argv) != 0 {
-			return die("fab job artifacts: unknown argument(s): " + strings.Join(argv, " ") + "; it takes no option")
+		path, asked, argv, err := take(argv, "--file")
+		if err != nil {
+			return die(err.Error())
 		}
-		if !fetchArtifacts(binding, project, job, func(m string) { errf("%s", m) }) {
+		to, named, argv, err := take(argv, "--to")
+		if err != nil {
+			return die(err.Error())
+		}
+		if len(argv) != 0 {
+			return die("fab job artifacts: unknown argument(s): " + strings.Join(argv, " ") + "; it takes --file PATH [--to FILE]")
+		}
+		if (asked && path == "") || (named && (!asked || to == "")) {
+			return die("fab job artifacts: --file PATH names one file of the job's artifacts, and --to FILE goes with it")
+		}
+		var one *oneArtifact
+		if asked {
+			one = &oneArtifact{path, to}
+		}
+		if !fetchDelivery(binding, project, job, one, func(m string) { errf("%s", m) }) {
 			return exitArtifact
 		}
 		return 0
@@ -2148,4 +2203,34 @@ func cmdWhoami(argv []string) int {
 		{"name", reply["name"]}, {"domain_id", reply["domain_id"]},
 	}, 0))
 	return 0
+}
+
+// unfinishedLog is what follows `fab job log JOB` of a job that has not ended; "" for an ended or UNKNOWN one.
+func unfinishedLog(id string, doc map[string]any) string {
+	state, node := fabd.PyStr(doc["state"]), fabd.Str(doc["node"])
+	switch {
+	case fabd.Truthy(doc["terminal"]) || state == "UNKNOWN":
+		return ""
+	case state == "ACCEPTED" || state == "DISPATCHED":
+		return notStarted(id, state, node)
+	}
+	since := ""
+	if attempts, _ := doc["attempts"].([]any); len(attempts) > 0 {
+		last, _ := attempts[len(attempts)-1].(map[string]any)
+		if ms, ok := fabd.NumIntOK(last["started_ms"]); ok && ms > 0 {
+			since = " since " + time.UnixMilli(ms).Format("3:04 PM MST")
+		}
+	}
+	return fmt.Sprintf("%s is running%s and its log holds no more than the above so far; `fab job log %s --offset 0 --follow` waits and prints the rest", id, since, id)
+}
+
+// notYourJob says what fabd's bare DENIED means for a verb that names a job: it answers so for a job of another project
+// and for one this login holds no grant on, and never which.
+func notYourJob(err error, project, job string) error {
+	var ref *fabd.Refused
+	if job == "" || !errors.As(err, &ref) || ref.Code != "FORBIDDEN" || ref.Detail != "DENIED" {
+		return err
+	}
+	return &fabd.Refused{Code: ref.Code, Reply: ref.Reply,
+		Detail: fmt.Sprintf("%s is not in project %s, or your login may not read it; --project P names the job's own", job, project)}
 }

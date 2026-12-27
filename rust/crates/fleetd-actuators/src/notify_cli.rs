@@ -2,6 +2,7 @@
 //! read or effect.
 use crate::Duty14Context;
 use fleetd_infra::duty::CliAnswer;
+use fleetd_infra::pushproof::{self, Owed, Sent};
 use fleetd_infra::text::repr;
 use fleetd_seats::identity::has_capability;
 use serde::Serialize;
@@ -75,6 +76,8 @@ impl Settings {
             "alive.notifications",
             fleetd_infra::parts::PHONE,
             REVIEW_WINDOW_KEY,
+            pushproof::SHOWN_DAYS_KEY,
+            pushproof::SHOWN_WAIT_KEY,
         ];
         let duty = fleetd_store::SettingsDuty::new(global);
         let mut values = BTreeMap::new();
@@ -401,7 +404,8 @@ pub trait WebLeg: Send + Sync {
     /// Whether a device would be sent to now.
     fn ready(&self) -> bool;
     /// Send the card(s) `card` names, or with no card the alarm `title`; Ok when a push service took it.
-    fn send(&self, card: Option<&str>, title: &str) -> Result<(), String>;
+    /// The push carries `id` and `kind`, which the device's worker answers "shown" by.
+    fn send(&self, card: Option<&str>, title: &str, id: &str, kind: &str) -> Result<(), String>;
 }
 
 /// The bound Web Push leg of each fleet global: one for the resident's, so no caller of a push carries it.
@@ -423,6 +427,8 @@ struct Notifier<'a> {
     global: &'a Path,
     now: Option<u64>,
     web: Option<&'a dyn WebLeg>,
+    /// Whether the resident can pay the ntfy leg later: a proven kind goes by the web alone only then.
+    later: bool,
 }
 
 impl Notifier<'_> {
@@ -564,8 +570,7 @@ impl Notifier<'_> {
             return Vec::new();
         }
         record(self.global, &row);
-        let card = (source == CARD_SOURCE).then(|| reference.unwrap_or(""));
-        let out = self.send_legs(body, title, priority, card);
+        let out = self.send_legs(body, title, priority, &row);
         let accepted = out.iter().any(|(_, ok, _)| *ok);
         record(
             self.global,
@@ -595,29 +600,77 @@ impl Notifier<'_> {
         }
     }
 
-    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>, card: Option<&str>) -> Vec<(String, bool, String)> {
+    fn send_legs(&self, body: &str, title: &str, priority: Option<&str>, row: &PushRow) -> Vec<(String, bool, String)> {
         if !self.settings.switched_on() {
             return vec![("switch".to_string(), false, "alive.notifications is off".to_string())];
         }
-        let mut out = Vec::new();
-        if let Some(url) = self.endpoint() {
-            let sent = (|| -> Result<(), String> {
-                let mut headers = vec![("Title", title_header(title)?)];
-                if let Some(p) = priority.filter(|p| !p.is_empty()) {
-                    headers.push(("Priority", header_value(p)?));
-                }
-                post(self.host, &url, &headers, &self.body(body)).map(|_| ()).map_err(|PostError(e)| e)
-            })();
-            match sent {
-                Ok(()) => out.push(("ntfy".to_string(), true, String::new())),
-                Err(e) => out.push(("ntfy".to_string(), false, self.scrub(&e, &url))),
+        let url = self.endpoint();
+        let web = self.web_leg();
+        // The id is on record before the push leaves, with the message itself when it goes by the web alone: a
+        // restart or an early "shown" finds it.
+        let mut alone = false;
+        if web.is_some() {
+            let owed = (url.is_some() && self.web_alone(&row.kind)).then(|| Owed {
+                due: self.clock() + self.wait_s(&row.kind),
+                title: title.to_string(),
+                body: String::from_utf8_lossy(&self.body(body)).into_owned(),
+                priority: priority.map(str::to_string),
+                source: row.source.clone(),
+                reference: row.reference.clone(),
+                rule: row.rule.clone(),
+            });
+            let held = owed.is_some();
+            let noted = pushproof::note_sent(self.global, Sent { id: row.id.clone(), kind: row.kind.clone(), at: row.at, owed });
+            alone = held && matches!(noted, Ok(true));
+            if let Err(e) = noted {
+                eprintln!("owner-push: {} was not put on record, so no \"shown\" will count for it: {e}", row.id);
             }
         }
-        if let Some(web) = self.web_leg() {
-            let sent = web.send(card, title);
+        let mut out = Vec::new();
+        if let Some(url) = url.as_deref().filter(|_| !alone) {
+            out.push(self.ntfy(url, body, title, priority));
+        }
+        if let Some(web) = web {
+            let card = (row.source == CARD_SOURCE).then(|| row.reference.as_deref().unwrap_or(""));
+            let sent = web.send(card, title, &row.id, &row.kind);
+            let failed = sent.is_err();
             out.push(("webpush".to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default()));
+            // The web failed: the other rail now, not in a minute.
+            if let Some(url) = url.as_deref().filter(|_| alone && failed) {
+                let said = self.ntfy(url, body, title, priority);
+                if said.1 {
+                    let _ = pushproof::settle(self.global, &row.id, None);
+                }
+                out.push(said);
+            }
         }
         out
+    }
+
+    fn ntfy(&self, url: &str, body: &str, title: &str, priority: Option<&str>) -> (String, bool, String) {
+        let sent = (|| -> Result<(), String> {
+            let mut headers = vec![("Title", title_header(title)?)];
+            if let Some(p) = priority.filter(|p| !p.is_empty()) {
+                headers.push(("Priority", header_value(p)?));
+            }
+            post(self.host, url, &headers, &self.body(body)).map(|_| ()).map_err(|PostError(e)| e)
+        })();
+        match sent {
+            Ok(()) => ("ntfy".to_string(), true, String::new()),
+            Err(e) => ("ntfy".to_string(), false, self.scrub(&e, url)),
+        }
+    }
+
+    /// `notify.phone` is "proven", a device showed this kind lately, and ntfy can still be paid later.
+    fn web_alone(&self, kind: &str) -> bool {
+        let days = pushproof::days(self.settings.values.get(pushproof::SHOWN_DAYS_KEY));
+        self.later
+            && self.settings.phone() == Some(pushproof::PROVEN)
+            && pushproof::read(self.global).is_ok_and(|book| book.proven(kind, self.clock(), days))
+    }
+
+    fn wait_s(&self, kind: &str) -> f64 {
+        pushproof::wait_s(kind, self.settings.values.get(pushproof::SHOWN_WAIT_KEY))
     }
 
     fn scrub(&self, text: &str, url: &str) -> String {
@@ -649,8 +702,110 @@ pub fn owner_push_card(global: &Path, body: &str, title: &str, reference: &str) 
 #[allow(clippy::too_many_arguments)]
 fn push_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>, body: &str, title: &str, kind: &str, source: &str, reference: Option<&str>) -> bool {
     let settings = Settings::read(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web };
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, later: true };
     notifier.deliver(body, title, None, kind, source, reference).iter().any(|(_, ok, _)| *ok)
+}
+
+/// An owed message is given up this long after it was sent, with its failures on record.
+const OWED_FOR_S: f64 = 86_400.0;
+
+/// The ntfy leg of every web-alone message no device said "shown" to in time, once each; the seconds until the next
+/// is due. The front's clock calls this, at its start too, so a restart pays what is still owed.
+pub fn send_unshown(global: &Path, state_root: &Path) -> Option<f64> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+    unshown_at(global, state_root, &resident_host_for(global), now)
+}
+
+fn unshown_at(global: &Path, state_root: &Path, host: &Host, now: f64) -> Option<f64> {
+    let book = match pushproof::read(global) {
+        Ok(book) => book,
+        Err(e) => {
+            eprintln!("owner-push: what is owed a second rail did not read: {e}");
+            return Some(pushproof::SHOWN_WAIT_DEFAULT);
+        }
+    };
+    let owing: Vec<&Sent> = book.sent.iter().filter(|r| r.owed.is_some()).collect();
+    if owing.is_empty() {
+        return None;
+    }
+    let settings = Settings::read(global);
+    let mut env = host.env.clone();
+    let mut notifier = Notifier { settings: &settings, env: env.clone(), host, global, now: Some(now as u64), web: None, later: false };
+    // The sender's topic may have been the vault's, which the environment does not hold.
+    if notifier.topic().is_empty() {
+        if let Ok(topic) = crate::secrets_cli::read_secret(global, state_root, REFERENCE) {
+            env.insert("FLEET_NTFY_TOPIC".to_string(), topic);
+            notifier.env = env;
+        }
+    }
+    let mut next: Option<f64> = None;
+    for row in owing {
+        let Some(owed) = &row.owed else { continue };
+        let mut due = owed.due;
+        if due <= now {
+            // Muted, or ntfy no longer chosen: his word, and nothing is owed. No topic to be had is tried again.
+            let muted = !settings.switched_on() || notifier.opted_out() || !fleetd_infra::parts::phone_ntfy(settings.phone());
+            let said = notifier.endpoint().map(|url| notifier.ntfy(&url, &owed.body, &owed.title, owed.priority.as_deref()));
+            let paid = muted || said.as_ref().is_some_and(|s| s.1);
+            let given_up = now - row.at > OWED_FOR_S;
+            due = now + notifier.wait_s(&row.kind);
+            if let Err(e) = pushproof::settle(global, &row.id, (!paid && !given_up).then_some(due)) {
+                eprintln!("owner-push: {} stays owed, its record did not write: {e}", row.id);
+            }
+            if let Some(said) = said {
+                let why = "no device said shown in time".to_string();
+                record(global, &PushRow {
+                    v: 1,
+                    id: row.id.clone(),
+                    at: now,
+                    kind: row.kind.clone(),
+                    source: owed.source.clone(),
+                    reference: owed.reference.clone(),
+                    title: chars_prefix(&owed.title, 200),
+                    why: Some(why.clone()),
+                    rule: owed.rule.clone(),
+                    priority: owed.priority.clone(),
+                    phase: "outcome",
+                    accepted: Some(true),
+                    legs: Some(vec![("webpush".to_string(), true, why), said]),
+                });
+            }
+            if paid || given_up {
+                continue;
+            }
+        }
+        next = Some(next.map_or(due - now, |n: f64| n.min(due - now)));
+    }
+    next.map(|s| s.max(1.0))
+}
+
+/// `fleet notify push --each-kind`: one message naming them all, then each kind once, marked as a test.
+fn each_kind(notifier: &Notifier, source: &str, dry_run: bool) -> CliAnswer {
+    let mut kinds = notifier.settings.phone_kinds();
+    kinds.sort();
+    kinds.dedup();
+    let named = kinds.join(", ");
+    let mut messages = vec![(UNNAMED.to_string(), format!("test: {} messages follow", kinds.len()), format!("Test messages, one of each kind, follow: {named}."))];
+    for kind in &kinds {
+        messages.push((kind.clone(), format!("test: {kind}"), format!("This is a test of the {kind} kind. Nothing to do.")));
+    }
+    let mut lines = Vec::new();
+    let mut lost = 0;
+    for (kind, title, body) in &messages {
+        if dry_run {
+            let alone = notifier.web_leg().is_some() && notifier.web_alone(kind);
+            let rails = if alone { "webpush, ntfy if not shown".to_string() } else { notifier.legs().join(", ") };
+            lines.push(format!("would send [{kind}] {title} ({rails})"));
+            continue;
+        }
+        let took = notifier.deliver(body, title, None, kind, source, None).iter().any(|(_, ok, _)| *ok);
+        lost += usize::from(!took);
+        lines.push(format!("{} [{kind}] {title}", if took { "sent" } else { "NOT SENT" }));
+    }
+    if dry_run {
+        lines.push("DRY RUN: nothing sent".to_string());
+    }
+    CliAnswer { lines, notes: vec![], rc: i32::from(lost > 0) }
 }
 
 pub fn owner_unreachable_note(global: &Path) -> Option<String> {
@@ -660,7 +815,7 @@ pub fn owner_unreachable_note(global: &Path) -> Option<String> {
 /// [`owner_unreachable_note`] over an explicit host environment.
 fn unreachable_through(global: &Path, host: &Host, web: Option<&dyn WebLeg>) -> Option<String> {
     let settings = Settings::read(global);
-    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web };
+    let notifier = Notifier { settings: &settings, env: host.env.clone(), host, global, now: None, web, later: true };
     notifier.unreachable_note()
 }
 
@@ -671,6 +826,7 @@ const SECRETS_USE: &str = "tool_secrets.use";
 pub const REFERENCE: &str = "ntfy-topic";
 const PRIORITIES: [&str; 11] = ["1", "2", "3", "4", "5", "min", "low", "default", "high", "max", "urgent"];
 const NOTIFY_USAGE: &str = "usage: fleet notify push --title T [--kind K] [--priority P] [--dry-run]    (the body on stdin)\n\
+       fleet notify push --each-kind [--dry-run]    (one message naming the kinds, then each once, marked test)\n\
 One push to the owner's phone through ntfy. K is what he is asked to see: decision, release, \
 login, storm, milestone or notice (none: unnamed); notify.phone_kinds decides which kinds reach the phone, any other is \
 held for the digest (fleet q pushes), and every push is recorded. Exit 0 only when a transport (or the digest) accepted \
@@ -686,6 +842,7 @@ struct PushOpts {
     priority: Option<String>,
     kind: Option<String>,
     dry_run: bool,
+    each_kind: bool,
 }
 
 /// The kind word: `\A[a-z][a-z0-9-]{0,31}\Z`.
@@ -731,6 +888,9 @@ fn parse_push(args: &[&str]) -> Result<PushOpts, String> {
                 return Err(format!("{name} given twice"));
             }
             *slot = Some(value.to_string());
+        } else if word == "--each-kind" {
+            opts.each_kind = true;
+            i += 1;
         } else if word == "--dry-run" {
             opts.dry_run = true;
             i += 1;
@@ -751,7 +911,10 @@ fn parse_push(args: &[&str]) -> Result<PushOpts, String> {
     if opts.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
         return Err("--title is empty".to_string());
     }
-    if !opts.dry_run && opts.title.is_none() {
+    if opts.each_kind && (opts.title.is_some() || opts.kind.is_some() || opts.priority.is_some()) {
+        return Err("--each-kind takes --dry-run alone".to_string());
+    }
+    if !opts.dry_run && !opts.each_kind && opts.title.is_none() {
         return Err("--title is required".to_string());
     }
     Ok(opts)
@@ -924,7 +1087,12 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
         vault_said = format!("the vault's {REFERENCE} {vault_why}");
     }
     let web = bound_web_leg(&ctx.global);
-    let notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: web.as_deref() };
+    let mut notifier = Notifier { settings: &settings, env, host, global: &ctx.global, now: ctx.now_override, web: web.as_deref(), later: false };
+    // A topic only the caller holds is one the resident cannot pay with a minute later.
+    let mut resident = host.env.clone();
+    fleetd_infra::scoped_env::apply(&ctx.global, &mut resident);
+    let theirs = TOPIC_ENVS.iter().find_map(|n| resident.get(*n).map(|v| v.trim()).filter(|v| !v.is_empty()));
+    notifier.later = source.get("ntfy") == Some(&"vault") || theirs == Some(notifier.topic().as_str());
     let kind = opts.kind.as_deref().map_or(UNNAMED.to_string(), |k| k.trim().to_lowercase());
     let (reaches, rule) = notifier.phone_rule(&kind);
     let legs = notifier.legs();
@@ -943,6 +1111,9 @@ fn notify_verb_outcome(args: &[&str], ctx: &Duty14Context, host: &Host, outcome:
     }
     if !vault_said.is_empty() {
         notes.push(format!("fleet notify push: {vault_said}; using the environment"));
+    }
+    if opts.each_kind {
+        return each_kind(&notifier, &source_name, opts.dry_run);
     }
     if opts.dry_run {
         let line = format!("transport configured: {}. kind {kind}: {rule}. DRY RUN: nothing sent", where_from(&legs, &source));
@@ -993,7 +1164,7 @@ mod tests {
         struct Web(Result<(), String>, Mutex<Vec<(Option<String>, String)>>);
         impl WebLeg for Web {
             fn ready(&self) -> bool { true }
-            fn send(&self, card: Option<&str>, title: &str) -> Result<(), String> {
+            fn send(&self, card: Option<&str>, title: &str, _id: &str, _kind: &str) -> Result<(), String> {
                 self.1.lock().unwrap().push((card.map(str::to_string), title.to_string()));
                 self.0.clone()
             }
@@ -1057,6 +1228,77 @@ mod tests {
         host.env.insert("FLEET_NTFY_TOPIC".into(), "http://127.0.0.1:9/dead".into());
         assert!(!push(&host));
         assert!(std::fs::read_to_string(ledger_path(&global)).unwrap().contains(r#"["ntfy",false,"#));
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    // danger: lost-data: a notice to the owner that no device showed is gone unless ntfy gets it, once
+    #[test]
+    fn a_kind_goes_by_the_web_alone_only_once_shown_and_unshown_pays_ntfy_once() {
+        struct Web(Mutex<Vec<String>>, bool);
+        impl WebLeg for Web {
+            fn ready(&self) -> bool { true }
+            fn send(&self, _card: Option<&str>, _title: &str, id: &str, _kind: &str) -> Result<(), String> {
+                self.0.lock().unwrap().push(id.to_string());
+                if self.1 { Ok(()) } else { Err("answered 403".into()) }
+            }
+        }
+        // A stand-in ntfy on this machine that counts what reaches it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/t", listener.local_addr().unwrap());
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut got = [0_u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut got);
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+        let count = || hits.load(std::sync::atomic::Ordering::SeqCst);
+        let global = std::env::temp_dir().join(format!("phone-proven-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"notify.phone": "proven"}"#).unwrap();
+        let mut host = Host::resident();
+        host.env.retain(|name, _| name == "PATH");
+        host.env.insert("FLEET_NTFY_TOPIC".into(), url);
+        let (web, broken) = (Web(Default::default(), true), Web(Default::default(), false));
+        let push = |web: &Web| push_through(&global, &host, Some(web), "b", "t", "storm", "land-still", None);
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+
+        assert!(push(&web));
+        assert_eq!(count(), 1, "a kind never shown goes both ways");
+        let id = web.0.lock().unwrap()[0].clone();
+        assert!(pushproof::note_shown(&global, &id, "o/phone", true, now()).unwrap());
+
+        assert!(push(&web));
+        assert_eq!(count(), 1, "a shown kind goes by the web alone");
+        let early = unshown_at(&global, &global, &host, now());
+        assert!(early.is_some_and(|s| s <= 60.0) && count() == 1, "{early:?}");
+        assert_eq!(unshown_at(&global, &global, &host, now() + 61.0), None);
+        assert_eq!(unshown_at(&global, &global, &host, now() + 122.0), None);
+        assert_eq!(count(), 2, "no shown within the minute gives exactly one ntfy");
+
+        assert!(push(&broken));
+        assert_eq!(count(), 3, "a failed web push goes by ntfy at once");
+        assert_eq!(unshown_at(&global, &global, &host, now() + 61.0), None);
+        assert_eq!(count(), 3);
+
+        // A computer showed it, the phone did not: no proof for the kind, and what the phone is owed stays owed.
+        let computer = || pushproof::note_shown(&global, web.0.lock().unwrap().last().unwrap(), "o/computer", false, now()).unwrap();
+        let login = || push_through(&global, &host, Some(&web), "b", "t", "login", "land-still", None);
+        assert!(login() && computer() && login());
+        assert_eq!(count(), 5, "a computer showed it: ntfy is sent");
+        assert!(push(&web) && computer());
+        assert_eq!(count(), 5);
+        assert_eq!(unshown_at(&global, &global, &host, now() + 61.0), None);
+        assert_eq!(count(), 6, "the computer's answer does not cancel the phone's ntfy");
+
+        let before = std::fs::read(pushproof::path(&global)).unwrap();
+        assert!(!pushproof::note_shown(&global, "000000000000", "o/phone", true, now()).unwrap());
+        assert_eq!(std::fs::read(pushproof::path(&global)).unwrap(), before, "an unknown id writes nothing");
         let _ = std::fs::remove_dir_all(&global);
     }
 

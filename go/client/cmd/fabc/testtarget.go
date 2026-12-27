@@ -6,7 +6,9 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -324,4 +326,136 @@ func missingTestTarget(repo, tree string, command []string) string {
 		}
 	}
 	return ""
+}
+
+// machineDirs names the directories every machine of the fleet holds: the standard system roots, and the fleet home,
+// where a node keeps a home of its own. A word under one is not proved to be missing on a node, so it passes. /tmp is
+// left out on purpose: every machine holds /tmp and none holds another one's files in it, so a plain file there is
+// this machine's alone.
+var machineDirs = []string{"/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib32", "/lib64", "/libx32", "/media",
+	"/mnt", "/opt", "/proc", "/root", "/run", "/sbin", "/srv", "/sys", "/usr", "/var"}
+
+// under reports whether p is dir itself or a path inside it.
+func under(p, dir string) bool {
+	rel, err := filepath.Rel(dir, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// hubOnlyPath is the refusal for a word of the command that names a plain file of this machine and nothing a node
+// holds, or "". It refuses only what it is sure of: a word that is not absolute, holds a shell word this does not
+// spell out, or names a directory, a link, a path a node may hold too, passes unchanged.
+func hubOnlyPath(repoDir, inputPath string, command []string) string {
+	root, err := filepath.Abs(repoDir)
+	if err != nil {
+		return ""
+	}
+	var sent string
+	if inputPath != "" {
+		if abs, err := filepath.Abs(inputPath); err == nil {
+			sent = abs
+		}
+	}
+	for _, text := range everyCommandWord(command) {
+		if !strings.HasPrefix(text, "/") || strings.ContainsAny(text, " \t$~*?[]{}!&;|<>()'\"\\") {
+			continue
+		}
+		st, err := os.Lstat(text)
+		if err != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		if under(text, root) || sent != "" && under(text, sent) {
+			continue
+		}
+		there := slices.ContainsFunc(machineDirs, func(dir string) bool { return under(text, dir) })
+		if there {
+			continue
+		}
+		return fmt.Sprintf("fab: REFUSED, nothing sent: %s is a file of this machine and no node holds it, so the job "+
+			"would end 127 on it; the working form is --input %s, and in the job the file is $FAB_INPUT_DIR/%s",
+			text, text, path.Base(text))
+	}
+	return ""
+}
+
+// scriptWrites is the text a script gives to a program that MAKES a file: what a redirect names, what tee or
+// --output, --out or -o names, and what cp, mv, ln, touch or install is given.
+func scriptWrites(words []shellWord) []string {
+	var written []string
+	for i, word := range words {
+		text := word.text
+		if word.redirect {
+			if k := strings.LastIndexByte(text, '>'); k >= 0 {
+				if rest := text[k+1:]; rest != "" {
+					written = append(written, rest)
+				}
+			}
+			if strings.HasSuffix(text, ">") && i+1 < len(words) {
+				written = append(written, words[i+1].text)
+			}
+		}
+		switch path.Base(text) {
+		case "tee", "cp", "mv", "ln", "touch", "install":
+			for _, next := range words[i+1:] {
+				if !strings.HasPrefix(next.text, "-") {
+					written = append(written, next.text)
+				}
+			}
+		default:
+			if strings.HasPrefix(text, "-") {
+				flag, value, joined := strings.Cut(text, "=")
+				if flag == "--output" || flag == "--out" || flag == "-o" {
+					if joined {
+						written = append(written, value)
+					} else if i+1 < len(words) {
+						written = append(written, words[i+1].text)
+					}
+				}
+			}
+		}
+	}
+	return written
+}
+
+// shellNames the shells a script may hand a nested script to.
+var shellNames = regexp.MustCompile(`^(?:/(?:usr/)?s?bin/)?(?:bash|sh|dash|zsh|ksh)(?:\d+(?:\.\d+)*)?$`)
+
+// shellFlag is the flag of a nested script: -c and its long and joined forms, nothing that takes a file of its own.
+var shellFlag = regexp.MustCompile(`^-[A-Za-z]*c$`)
+
+func nestedScript(words []shellWord) []shellWord {
+	var out []shellWord
+	for i, word := range words {
+		out = append(out, word)
+		if i+2 >= len(words) || word.redirect || words[i+1].redirect || words[i+2].redirect {
+			continue
+		}
+		if !shellNames.MatchString(path.Base(word.text)) || !shellFlag.MatchString(words[i+1].text) {
+			continue
+		}
+		if inner, ok := shellSegments(words[i+2].text); ok {
+			var flat []shellWord
+			for _, segment := range inner {
+				flat = append(flat, nestedScript(segment)...)
+			}
+			out = append(out, flat...)
+		}
+	}
+	return out
+}
+
+func everyCommandWord(command []string) []string {
+	words := slices.Clone(command)
+	if segments, ok := commandSegments(command); ok {
+		var flat []shellWord
+		for _, segment := range segments {
+			flat = append(flat, nestedScript(segment)...)
+		}
+		written := scriptWrites(flat)
+		for _, word := range flat {
+			if !slices.Contains(written, word.text) {
+				words = append(words, word.text)
+			}
+		}
+	}
+	return words
 }

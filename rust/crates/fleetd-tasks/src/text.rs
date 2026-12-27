@@ -376,8 +376,53 @@ fn bare_sha_at(lower: &str, at: usize, run: &str) -> bool {
         && lower[..at].chars().next_back().is_none_or(|c| !is_word(c))
 }
 
+fn strip_quoted_spans(note: &str) -> String {
+    let mut out = String::with_capacity(note.len());
+    let mut rest = note;
+    while let Some(open) = rest.find('"') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('"') {
+            out.push(' ');
+            rest = &after_open[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn seen_tail(note: &str) -> Option<&str> {
+    let bytes = note.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = note[from..].find("SEEN:") {
+        let at = from + rel;
+        let left_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric() && bytes[at - 1] != b'_';
+        if left_ok {
+            return Some(&note[at..]);
+        }
+        from = at + "SEEN:".len();
+    }
+    None
+}
+
+fn strip_after_seen(note: &str) -> &str {
+    match seen_tail(note) {
+        Some(tail) => &note[..note.len() - tail.len()],
+        None => note,
+    }
+}
+
+fn strip_for_citations(note: &str) -> String {
+    let unquoted = strip_quoted_spans(note);
+    let pre_seen = strip_after_seen(&unquoted);
+    strip_release_refs(&strip_chat_citations(&strip_driver_logs(pre_seen))).to_lowercase()
+}
+
 pub fn cited(note: &str) -> Vec<String> {
-    let lower = strip_release_refs(&strip_chat_citations(&strip_driver_logs(note))).to_lowercase();
+    let lower = strip_for_citations(note);
     let mut out: Vec<String> = Vec::new();
     for (at, run) in runs(&lower) {
         if !sha_run_ok(&lower, at, run) {
@@ -395,9 +440,9 @@ pub fn cited(note: &str) -> Vec<String> {
     out
 }
 
-/// Whether `note` cites a BARE commit-shaped sha — the shape a chat message id is mistaken for: a 7-to-64 hex run standing alone, not all digits, after the driver-log, typed-chat, and release/version strips.
+/// Whether `note` cites a BARE commit-shaped sha — the shape a chat message id is mistaken for: a 7-to-64 hex run standing alone, not all digits, after the quote, `SEEN`-tail, driver-log, typed-chat, and release/version strips.
 pub fn cites_bare_sha(note: &str) -> bool {
-    let lower = strip_release_refs(&strip_chat_citations(&strip_driver_logs(note))).to_lowercase();
+    let lower = strip_for_citations(note);
     runs(&lower).into_iter().any(|(at, run)| bare_sha_at(&lower, at, run))
 }
 
@@ -461,7 +506,12 @@ mod tests {
             assert!(!cites_bare_sha(rel), "{rel}");
         }
         assert_eq!(
-            cited("SEEN: live release 85b45e6e0207 (holds fa91f99863fbb2948531b43f46ccb8a74e543d06)"),
+            cited("live release 85b45e6e0207 (holds fa91f99863fbb2948531b43f46ccb8a74e543d06)"),
+            vec!["fa91f99863fbb2948531b43f46ccb8a74e543d06".to_owned()]
+        );
+        assert_eq!(cited("SEEN: live release 85b45e6e0207 (holds fa91f99863fbb2948531b43f46ccb8a74e543d06)"), Vec::<String>::new());
+        assert_eq!(
+            cited("fa91f99863fbb2948531b43f46ccb8a74e543d06 \"ref 799bf860ad4c\" SEEN: 1dfcd421fd19"),
             vec!["fa91f99863fbb2948531b43f46ccb8a74e543d06".to_owned()]
         );
     }

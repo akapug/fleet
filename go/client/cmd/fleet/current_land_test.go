@@ -108,6 +108,23 @@ func TestAnUndoWhoseFrontGoesAwayIsReadFromTheLogAndNeverSentAgain(t *testing.T)
 	if len(requests) != 1 {
 		t.Fatalf("the undo was sent %d times", len(requests))
 	}
+	// Match next_undo and plain_undo: only the words after the first -- are literal.
+	lostFor := landLostFor
+	landLostFor = 0
+	t.Cleanup(func() { landLostFor = lostFor })
+	if err := os.WriteFile(log, []byte(row("it broke it", "lane/a") + row("it --read-first --repo here -- broke", "lane/b")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"--read-first", "lane/a", "it", "broke", "it"},
+		{"lane/a", "--read-first", "it", "--repo", "here", "broke", "it"},
+		{"lane/a", "it", "broke", "it", "--read-first"},
+		{"--repo", "here", "lane/b", "it", "--", "--read-first", "--repo", "here", "--", "broke"},
+	} {
+		if got := landUndone(args, map[string]int64{log: 0}); got == "" {
+			t.Errorf("lost the logged undo for %q", args)
+		}
+	}
 }
 
 // Where no front comes back the answer is "no answer yet", with its own exit code, and never the old service's words.

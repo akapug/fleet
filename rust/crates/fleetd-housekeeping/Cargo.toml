@@ -15,6 +15,8 @@ fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 # ledger-verify rehashes the task and Follow ledgers through duty 8's one chain verifier (fleetd_tasks::chain::verify).
 fleetd-tasks = { path = "../fleetd-tasks" }
+# Unified rusqlite feature set across the workspace (backup + limits + hooks) for the devin-stores monthly clean.
+rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "=1.0.154"
 # vitals.devices is a TOML a person writes (vitals.rs declared_drives).
@@ -24,5 +26,3 @@ toml = "=0.8.23"
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # The land-record fixture reader the work-gc tests bind (fleetd_tasks::workgc::land_doc_file_reader).
 fleetd-tasks = { path = "../fleetd-tasks", features = ["test-support"] }
-# The devin-stores tests build a synthetic sessions.db (devin_stores_step.rs).
-rusqlite = { version = "0.32", features = ["bundled"] }

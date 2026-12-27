@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -79,7 +80,9 @@ func dial(sockPath string, timeout time.Duration, key *seatkey.Key) (*Client, er
 	}
 	conn, err := dialUnix(net.Dialer{Timeout: timeout}, sockPath)
 	if err != nil {
-		return nil, &DialError{Path: sockPath, Err: fmt.Errorf("dial %s: %w", sockPath, err)}
+		e := &DialError{Path: sockPath, Err: fmt.Errorf("dial %s: %w", sockPath, err)}
+		e.said = sync.OnceValue(e.words) // asked once, however often it is printed
+		return nil, e
 	}
 	c := &Client{conn: conn, path: sockPath, key: key}
 	if err := c.handshake(timeout); err != nil {
@@ -95,9 +98,15 @@ type DialError struct {
 	Path  string
 	Err   error
 	Hello bool // the socket accepted the connect, but the hello failed
+	said  func() string
 }
 
-func (e *DialError) Error() string { return e.Err.Error() }
+func (e *DialError) Error() string {
+	if e.said == nil {
+		return e.words()
+	}
+	return e.said()
+}
 func (e *DialError) Unwrap() error { return e.Err }
 
 // IsDialError recognizes the pre-request marker through error wrappers.

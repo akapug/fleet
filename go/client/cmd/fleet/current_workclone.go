@@ -406,16 +406,16 @@ func baseBranch(root string) string {
 // never replaced, and two keys are one declaration: a second write that fails takes the first back.
 func carryTrunk(src, source, dst string) string {
 	if source == "" {
-		return fmt.Sprintf("%s: no checkout answers for %s, so its trunk is not carried; `fleet land check` reads UNKNOWN until "+
-			"`fab trunk declare --ref refs/heads/<branch> --apply` runs there", dst, src)
+		return fmt.Sprintf("%s: no checkout answers for %s, so its trunk is not carried until "+
+			"`git -C %[1]s config --local fab.trunkRef refs/heads/<branch>` declares it", dst, src)
 	}
 	remote, branch, err := trunkDeclaration(source)
 	if err != nil {
 		return fmt.Sprintf("%s: the source's trunk declaration does not read (%v), so none is carried", dst, err)
 	}
 	if remote == "" {
-		return fmt.Sprintf("%s: its source %s declares no trunk, so none is carried; `fleet land check` judges the trunk origin/HEAD "+
-			"names, and refuses when it names none, until `fab trunk declare --ref refs/heads/<branch> --apply` runs there", dst, source)
+		return fmt.Sprintf("%s: its source %s declares no trunk, so none is carried; where "+
+			"the trunk needs naming, `git -C %[1]s config --local fab.trunkRef refs/heads/<branch>` declares it", dst, source)
 	}
 	if branch == "" {
 		branch = baseBranch(source)

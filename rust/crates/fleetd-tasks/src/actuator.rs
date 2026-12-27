@@ -2209,7 +2209,7 @@ pub(crate) fn offer_hold_in(row: &Value, global: Option<&Path>) -> Option<String
     }
 }
 
-fn row_hold_map_in(row: &Map<String, Value>, seat: Option<&str>, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
+pub(crate) fn row_hold_map_in(row: &Map<String, Value>, seat: Option<&str>, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
     let refs: Vec<&str> = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
         if let Some(holder) = r.strip_prefix("claimed:") {
@@ -2256,7 +2256,7 @@ pub(crate) fn row_block_at(row: &Value, global: Option<&Path>) -> Result<Option<
     }
 }
 
-fn row_block_map_at(row: &Map<String, Value>, global: Option<&Path>) -> Result<Option<(String, bool)>, ()> {
+pub(crate) fn row_block_map_at(row: &Map<String, Value>, global: Option<&Path>) -> Result<Option<(String, bool)>, ()> {
     row_block_map_in(row, global, crate::archive::home_dir)
 }
 
@@ -2435,6 +2435,10 @@ pub struct RowHold {
 /// What a row nothing takes a mark off leaves to who still wants its work.
 pub const NEW_ROW: &str = "work that is still wanted is a new row: `fab task add TITLE --act TEXT --due WHEN`.";
 
+pub fn way_on_for_a_second_seat(id: &str) -> String {
+    format!("A hold on {id} is that seat's work under way, not work nobody is doing and no block on yours: file your own row and claim a lane on it (`fab task add TITLE --act TEXT --due WHEN`, then `fab work claim <lane> --task {id}`).")
+}
+
 fn strip_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let b = s.as_bytes();
     let p = prefix.as_bytes();
@@ -2503,7 +2507,7 @@ fn unhold_line(line: &str) -> bool {
 }
 
 pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> Option<RowHold> {
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let text = mark_text;
     let id = row.get("id").and_then(Value::as_str).unwrap_or("ID");
     if let Some(placed) = row.get("placed").and_then(Value::as_object) {
         if placed.get("state").and_then(Value::as_str) == Some("held") {
@@ -2512,7 +2516,7 @@ pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> 
                 by: text(placed.get("by")).unwrap_or_else(|| "door".to_owned()),
                 at: placed.get("at").and_then(Value::as_f64),
                 why: text(placed.get("why")).unwrap_or_else(|| "held by door".to_owned()),
-                lift: format!("Once the hold is over, its holder ends it: `fab task place {id} --release WHY`."),
+                lift: format!("Once the hold is over, its holder ends it: `fab task place {id} --release WHY`. {}", way_on_for_a_second_seat(id)),
             });
         }
     }
@@ -2523,17 +2527,38 @@ pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> 
             by: sd.and_then(|s| text(s.get("by"))).unwrap_or_else(|| "unknown".to_owned()),
             at: sd.and_then(|s| s.get("ts").and_then(Value::as_f64)),
             why,
-            lift: format!("Once the hold is over, the row's owner or its project's lead ends it: `fab task standdown {id} --end WHY`."),
+            lift: format!("Once the hold is over, the row's owner or its project's lead ends it: `fab task standdown {id} --end WHY`. {}", way_on_for_a_second_seat(id)),
         });
     }
+    written_mark(row, false)
+}
+
+/// The DROP an open row carries, whatever hold stands beside it: [`row_hold_or_drop`] answers the first mark it finds, so
+/// its "hold" does not say that the row is not dropped too. A later HOLD comment takes no DROP off: nothing lifts a drop.
+pub fn row_drop(row: &Map<String, Value>) -> Option<RowHold> {
+    written_mark(row, true)
+}
+
+fn mark_text(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// The mark a row carries in words: its labels and refs, the first line of `next`, then its comments. With `drops_only`
+/// a HOLD is passed over.
+fn written_mark(row: &Map<String, Value>, drops_only: bool) -> Option<RowHold> {
+    let text = mark_text;
+    let counts = |kind: &str| !drops_only || kind == "drop";
+    let id = row.get("id").and_then(Value::as_str).unwrap_or("ID");
     for field in ["labels", "refs"] {
         for tag in row.get(field).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
             let t = tag.trim();
             let lift = match field {
                 "labels" => format!("Once that is over, the row's owner takes the label off: `fab task update {id} --remove-label {t}`."),
-                _ => format!("Nothing takes a ref off; {NEW_ROW}"),
+                // A ref-marked DROP already prints NEW_ROW, and a ref takes nothing off: the second seat's way on
+                // stands alone there rather than beside a sentence that tells it the same thing twice.
+                _ => format!("Nothing takes a ref off; {NEW_ROW} {}", way_on_for_a_second_seat(id)),
             };
-            if ["hold", "held", "on-hold"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+            if counts("hold") && ["hold", "held", "on-hold"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
                 return Some(RowHold {
                     kind: "hold",
                     by: text(row.get("by")).unwrap_or_else(|| "unknown".to_owned()),
@@ -2554,13 +2579,13 @@ pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> 
         }
     }
     if let Some(first) = row.get("next").and_then(Value::as_str).and_then(|n| n.lines().next()) {
-        if let Some((kind, why)) = hold_or_drop_line(first) {
+        if let Some((kind, why)) = hold_or_drop_line(first).filter(|(kind, _)| counts(kind)) {
             return Some(RowHold {
                 kind,
                 by: text(row.get("by")).unwrap_or_else(|| "unknown".to_owned()),
                 at: row.get("at").and_then(Value::as_f64),
                 why,
-                lift: format!("Its next step opens with that word; once that is over, the row's owner writes the step anew: `fleet step {id} --act TEXT --due WHEN`."),
+                lift: format!("Its next step opens with that word; once that is over, the row's owner writes the step anew: `fleet step {id} --act TEXT --due WHEN`. {}", way_on_for_a_second_seat(id)),
             });
         }
     }
@@ -2568,10 +2593,10 @@ pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> 
     for comment in row.get("comments").and_then(Value::as_array).into_iter().flatten() {
         let Some(body) = comment.get("text").and_then(Value::as_str) else { continue };
         for line in body.lines() {
-            if let Some((kind, why)) = hold_or_drop_line(line) {
+            if let Some((kind, why)) = hold_or_drop_line(line).filter(|(kind, _)| counts(kind)) {
                 let by = text(comment.get("by")).unwrap_or_else(|| "unknown".to_owned());
                 let lift = match kind {
-                    "hold" => format!("Once the hold is over, {by} or the row's owner lifts it: `fab task comment {id} \"HOLD LIFTED: WHY\"`."),
+                    "hold" => format!("Once the hold is over, {by} or the row's owner lifts it: `fab task comment {id} \"HOLD LIFTED: WHY\"`. {}", way_on_for_a_second_seat(id)),
                     _ => format!("Nothing lifts a drop; {NEW_ROW}"),
                 };
                 active = Some(RowHold {
@@ -2581,7 +2606,11 @@ pub fn row_hold_or_drop(row: &Map<String, Value>, now: f64, lift_max_s: f64) -> 
                     why,
                     lift,
                 });
-            } else if unhold_line(line) && active.as_ref().is_some_and(|h| h.kind == "hold") {
+                // Nothing lifts a drop, so no later line hides it: a HOLD over it, once lifted, left no mark at all.
+                if kind == "drop" {
+                    return active;
+                }
+            } else if unhold_line(line) {
                 active = None;
             }
         }

@@ -165,7 +165,7 @@ fn vendor_bot(low: &str, marks: &[String], models: &[String]) -> bool {
 }
 
 /// Whether a token of `low` is a seat-shaped id: parts joined by `-` or `+`, the last carrying a digit and an earlier one
-/// a family word (`fleet-demorb-claude-2`; `Jean-Claude` carries no version and stays a person).
+/// a family word (`fleet-demosb-claude-2`; `Jean-Claude` carries no version and stays a person).
 fn joined_id(low: &str, models: &[String]) -> bool {
     low.split(|c: char| is_py_space(c) || matches!(c, '<' | '>' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')).any(|token| {
         let parts: Vec<&str> = token.split(['-', '+']).filter(|p| !p.is_empty()).collect();
@@ -244,9 +244,159 @@ pub fn credit(message: &str, author: &str, committer: &str, marks: &[String], mo
     [author, committer].into_iter().find(|who| !who.is_empty() && names_a_model(who, marks, models)).map(str::to_string)
 }
 
+/// `s` past `prefix`, whatever case it stands in.
+pub fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len()).filter(|h| h.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
+}
+
+pub fn github_slug(url: &str) -> Option<String> {
+    // The scp and ssh forms' user is git's own (spelled in two halves, so no line here reads as an address).
+    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c));
+    let rest = if let Some((host, r)) = url.strip_prefix(concat!("git", "@")).and_then(|r| r.split_once(':')) {
+        if !host.eq_ignore_ascii_case("github.com") {
+            return None;
+        }
+        r
+    } else if let Some(r) = strip_prefix_ci(url, "ssh://").and_then(|r| r.strip_prefix(concat!("git", "@"))) {
+        let (hostport, r) = r.split_once('/')?;
+        if !(hostport.eq_ignore_ascii_case("github.com") || hostport.eq_ignore_ascii_case("github.com:22")) {
+            return None;
+        }
+        r
+    } else {
+        let r = strip_prefix_ci(url, "https://")?;
+        let (authority, r) = r.split_once('/')?;
+        if !authority.eq_ignore_ascii_case("github.com") {
+            let (user, host) = authority.split_once('@')?;
+            let (name, pass) = user.split_once(':').unwrap_or((user, ""));
+            if !word(name) || !(pass.is_empty() || word(pass)) || !host.eq_ignore_ascii_case("github.com") {
+                return None;
+            }
+        }
+        r
+    };
+    let rest = rest.strip_suffix('/').unwrap_or(rest);
+    let rest = rest.strip_suffix(".git").filter(|r| !r.ends_with('/')).unwrap_or(rest);
+    let (owner, repo) = rest.split_once('/')?;
+    let ok = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
+    (ok(owner, "-") && ok(repo, "_.-") && !repo.trim_matches('.').is_empty()).then(|| format!("{owner}/{repo}"))
+}
+
+/// A public proof cannot use the checkout, its transport, or the caller's login. Ask the
+/// system Git outside any working tree. Without it, no proof; never retry via the caller.
+fn public_git() -> std::process::Command {
+    let mut git = std::process::Command::new("/usr/bin/git");
+    git.current_dir("/").env_clear().envs([
+        ("PATH", "/usr/bin:/bin"), ("HOME", "/dev/null"), ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_TERMINAL_PROMPT", "0"), ("GIT_ALLOW_PROTOCOL", "https"),
+    ]);
+    git.args(["-c", "http.followRedirects=false", "-c", "credential.helper="]);
+    git
+}
+
+fn public_address(address: &str) -> Option<String> {
+    // Rebuild even an SSH or authenticated spelling. Only the approved owner and repository travel.
+    Some(format!("https://github.com/{}.git", github_slug(address)?))
+}
+
+/// Only live, anonymous heads and tags of a named GitHub upstream count. Never consult
+/// tracking refs or the destination cache here: this answer can exempt published history.
+pub fn public_github_tips(address: &str, timeout: std::time::Duration) -> Option<Vec<String>> {
+    const MAX_BYTES: usize = 16 << 20; // same bound as the author check's MAX_ATTR_STDOUT
+    let url = public_address(address)?;
+    let mut cmd = public_git();
+    cmd.args(["ls-remote", "--heads", "--tags", "--", &url]);
+    let out = crate::child::capped_and_ended(&mut cmd, None, timeout, MAX_BYTES).ok()?;
+    if !out.ok() || out.out.len() >= MAX_BYTES { return None; }
+    published_ids(std::str::from_utf8(&out.out).ok()?)
+}
+
+fn published_ids(text: &str) -> Option<Vec<String>> {
+    let mut ids = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let (oid, name) = line.split_once('\t')?;
+        if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/"))
+            || !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        ids.insert(oid.to_owned());
+    }
+    Some(ids.into_iter().collect())
+}
+
+/// The live tips of a fork's approved upstreams, which prove a commit under them is the upstream's own published work and not this push's.
+pub fn other_remote_tips(
+    approved: &[String],
+    target: Option<&str>,
+    destination: Option<&str>,
+    names: impl FnOnce() -> Option<Vec<String>>,
+    addresses: impl Fn(&str) -> Option<Vec<String>>,
+    live: impl Fn(&str, &str) -> Option<Vec<String>>,
+) -> Vec<String> {
+    if approved.is_empty() {
+        return Vec::new();
+    }
+    let slugs: Vec<String> = approved.iter().map(|w| py_casefold(w)).collect();
+    let mut tips = std::collections::BTreeSet::new();
+    for name in names().unwrap_or_default() {
+        if name.is_empty() || target == Some(name.as_str()) { continue; }
+        let Some([address]) = addresses(&name).and_then(|found| <[String; 1]>::try_from(found).ok()) else { continue };
+        if destination == Some(address.as_str()) { continue; }
+        let named = approved.contains(&address) || github_slug(&address).is_some_and(|slug| slugs.contains(&py_casefold(&slug)));
+        if named {
+            tips.extend(live(name.as_str(), &address).unwrap_or_default());
+        }
+    }
+    tips.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // danger: secret: the push checks may trust only a public branch or tag, not a local claim.
+    #[test]
+    fn publication_uses_only_public_github_and_complete_refs() {
+        let url = "https://github.com/demo-org/widget.git";
+        assert_eq!(public_address("https://github.com/demo-org/widget/").as_deref(), Some(url));
+        assert_eq!(public_address(concat!("git", "@github.com:demo-org/widget.git")).as_deref(), Some(url));
+        for bad in [".", "file:///repo", "https://example.invalid/demo-org/widget", "https://github.com/demo-org/../widget"] {
+            assert!(public_address(bad).is_none());
+        }
+        let oid = "a".repeat(40);
+        let rows = format!("{oid}\trefs/heads/main\n{oid}\trefs/tags/v1^{{}}\n");
+        assert_eq!(published_ids(&rows), Some(vec![oid.clone()]));
+        assert!(published_ids(&format!("{rows}{oid}\trefs/pull/1/head\n")).is_none());
+        assert!(published_ids(&format!("{rows}bad\trefs/heads/broken\n")).is_none());
+    }
+
+    // danger: secret: exercise Git's effective configuration, without making a network request.
+    #[test]
+    fn publication_ignores_both_checkout_and_caller_transport_config() {
+        use std::{env, fs, process::Command};
+        let key = "http.proxy";
+        if env::var_os("FLEET_TEST_PUBLIC_READ").is_some() {
+            let args = ["config", "--get-all", key];
+            let control = Command::new("/usr/bin/git").args(args).output().unwrap();
+            assert_eq!(control.stdout, b"checkout.invalid\ncaller.invalid\n");
+            let proof = public_git().args(args).output().unwrap();
+            assert_eq!(proof.status.code(), Some(1));
+            assert!(proof.stdout.is_empty());
+            return;
+        }
+        let dir = env::temp_dir().join(format!("public-read-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let mut git = public_git();
+        assert!(git.current_dir(&dir).args(["init", "-q"]).status().unwrap().success());
+        fs::write(dir.join(".git/config"), "[http]\nproxy = checkout.invalid\n").unwrap();
+        let out = Command::new(env::current_exe().unwrap()).current_dir(&dir).env_clear()
+            .env("FLEET_TEST_PUBLIC_READ", "1").env("HOME", &dir).env("GIT_CONFIG_NOSYSTEM", "1").env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", key).env("GIT_CONFIG_VALUE_0", "caller.invalid")
+            .args(["--exact", "attribution::tests::publication_ignores_both_checkout_and_caller_transport_config"]).output().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
 
     fn words(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| py_casefold(s)).collect()

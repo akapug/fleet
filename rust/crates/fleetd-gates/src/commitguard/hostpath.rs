@@ -21,7 +21,7 @@ fn hostpath_re() -> Regex {
     Regex::new(r"/(home|Users)/[a-zA-Z][a-zA-Z0-9._-]*/").expect("fixed pattern")
 }
 
-fn is_sha(s: &str) -> bool {
+pub(super) fn is_sha(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -48,42 +48,9 @@ pub fn ref_records(raw: &str) -> Result<Vec<[String; 4]>, String> {
     Ok(out)
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len()).filter(|h| h.eq_ignore_ascii_case(prefix)).map(|_| &s[prefix.len()..])
-}
-
-pub fn github_slug(url: &str) -> Option<String> {
-    // The scp and ssh forms' user is git's own (spelled in two halves, so no line here reads as an address).
-    let word = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_.~-".contains(c));
-    let rest = if let Some((host, r)) = url.strip_prefix(concat!("git", "@")).and_then(|r| r.split_once(':')) {
-        if !host.eq_ignore_ascii_case("github.com") {
-            return None;
-        }
-        r
-    } else if let Some(r) = strip_prefix_ci(url, "ssh://").and_then(|r| r.strip_prefix(concat!("git", "@"))) {
-        let (hostport, r) = r.split_once('/')?;
-        if !(hostport.eq_ignore_ascii_case("github.com") || hostport.eq_ignore_ascii_case("github.com:22")) {
-            return None;
-        }
-        r
-    } else {
-        let r = strip_prefix_ci(url, "https://")?;
-        let (authority, r) = r.split_once('/')?;
-        if !authority.eq_ignore_ascii_case("github.com") {
-            let (user, host) = authority.split_once('@')?;
-            let (name, pass) = user.split_once(':').unwrap_or((user, ""));
-            if !word(name) || !(pass.is_empty() || word(pass)) || !host.eq_ignore_ascii_case("github.com") {
-                return None;
-            }
-        }
-        r
-    };
-    let rest = rest.strip_suffix('/').unwrap_or(rest);
-    let rest = rest.strip_suffix(".git").filter(|r| !r.ends_with('/')).unwrap_or(rest);
-    let (owner, repo) = rest.split_once('/')?;
-    let ok = |s: &str, extra: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || extra.contains(c));
-    (ok(owner, "-") && ok(repo, "_.-") && !repo.trim_matches('.').is_empty()).then(|| format!("{owner}/{repo}"))
-}
+// Shared with the author check (fleetd-hooks facts git_attribution.rs).
+pub use fleetd_infra::attribution::github_slug;
+use fleetd_infra::attribution::strip_prefix_ci;
 
 pub const NOT_GITHUB: &str = "not a GitHub URL";
 pub const NOT_PLAIN: &str = "not a plain GitHub repository URL";
@@ -626,7 +593,7 @@ fn read_push_probe(path: &str, url: Option<&str>) -> Option<(BTreeSet<String>, b
     Some((shas, private_seen))
 }
 
-fn held_from_shas(repo: &Repo, shas: &BTreeSet<String>) -> Vec<String> {
+pub(super) fn held_from_shas(repo: &Repo, shas: &BTreeSet<String>) -> Vec<String> {
     if shas.is_empty() {
         return Vec::new();
     }
@@ -687,6 +654,30 @@ fn outgoing_blobs(repo: &Repo, new: &str, base: &[String]) -> Result<Vec<(String
         }
     }
     Ok(blobs)
+}
+
+/// (sha, path, 0) of each blob a commit reachable from `new` and not from `base` brings itself, a merge what differs from every
+/// parent. Unlike [`outgoing_blobs`], a copy of ours of what `base` holds is one of them.
+fn brought_blobs(repo: &Repo, new: &str, base: &[String]) -> Result<Vec<(String, String, usize)>, String> {
+    let feed: String = base.iter().map(|s| format!("^{s}\n")).collect();
+    let o = repo.git_in(&["log", "--raw", "-c", "--root", "--no-abbrev", "--no-renames", "--format=", "-z", "--stdin", new], Some(feed.as_bytes()));
+    if !o.ok() {
+        return Err(format!("commit walk failed (exited {})", o.rc.unwrap_or(-1)));
+    }
+    let (text, mut blobs) = (o.text(), BTreeSet::new());
+    let mut rows = text.split('\0').map(|row| row.trim_start_matches('\n')).filter(|row| !row.is_empty());
+    while let Some(row) = rows.next() {
+        // One colon a parent, then a mode for each and the result's, then their ids in the same order.
+        let parents = row.bytes().take_while(|b| *b == b':').count();
+        let fields: Vec<&str> = row[parents..].split(' ').collect();
+        let (true, Some(mode), Some(sha), Some(path)) = (parents > 0, fields.get(parents), fields.get(2 * parents + 1), rows.next()) else {
+            return Err("unreadable commit walk".into());
+        };
+        if is_sha(sha) && !matches!(*mode, "000000" | "160000") {
+            blobs.insert(((*sha).to_owned(), path.to_owned(), 0));
+        }
+    }
+    Ok(blobs.into_iter().collect())
 }
 
 fn count_matches(re: &Regex, blob: &[u8]) -> BTreeMap<String, usize> {
@@ -844,10 +835,14 @@ fn clip(s: &str) -> String {
     if s.chars().count() <= HIT_CLIP { s.to_owned() } else { format!("{}...", s.chars().take(HIT_CLIP).collect::<String>()) }
 }
 
+fn remote_of(rest: &[String], repo: &Repo) -> String {
+    rest.first().cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into())
+}
+
 /// The address a push goes to, and who can read it. The remote's name is not given back: in a push by address it is the
 /// address, which can hold a name or a login, and what this rung says is pasted into rooms.
 fn readers(rest: &[String], repo: &Repo, probe_path: &str) -> (Option<String>, &'static str, String, Option<BTreeSet<String>>) {
-    let remote = rest.first().cloned().or_else(|| repo.var("FAB_HOSTPATH_REMOTE")).unwrap_or_else(|| "origin".into());
+    let remote = remote_of(rest, repo);
     let url = rest.get(1).cloned().or_else(|| remote_push_url(repo, &remote));
     let probe = read_push_probe(probe_path, url.as_deref());
     if probe.as_ref().is_some_and(|(_, private_seen)| *private_seen) {
@@ -864,7 +859,7 @@ fn readers(rest: &[String], repo: &Repo, probe_path: &str) -> (Option<String>, &
 /// `fleetd commit-guard hostpath --pre-push [--push-probe=PATH] [remote [url]]`, the pre-push ref lines on stdin.
 /// `--readers [--push-probe=PATH] [remote [url]]` says this rung's answer alone, for the push's other scan (hooks.rs PUSH):
 /// PRIVATE, PUBLIC, or "UNKNOWN: why".
-pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
+pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut dyn Read, err: &mut dyn Write) -> i32 {
     let repo = &repo.original_objects();
     let Some((mode, rest)) = args.split_first() else {
         let _ = writeln!(err, "usage: fleetd commit-guard hostpath --pre-push|--readers [{PUSH_PROBE_FLAG}PATH] [remote [url]]  (run by the fab pre-push guard; stdin = git pre-push ref lines)");
@@ -932,32 +927,39 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
         let _ = writeln!(err, "{TAG} {evidence}");
         return 0;
     }
-    let (base, base_why) = advertised_base(repo, url.as_deref(), probe_shas.as_ref());
-    let mut hits: Vec<Hit> = Vec::new();
-    let mut from_tip = None;
-    let mut scanned = 0;
-    for tip in &tips {
-        let blobs = match outgoing_blobs(repo, tip, &base) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = writeln!(err, "{TAG} REFUSED: push scan failed — {e}");
-                return 2;
+    let (mut base, base_why) = advertised_base(repo, url.as_deref(), probe_shas.as_ref());
+    // What the push adds past `base`: the hits, the first tip with one, and how many blobs were read.
+    type Outgoing = fn(&Repo, &str, &[String]) -> Result<Vec<(String, String, usize)>, String>;
+    let scan = |base: &[String], outgoing: Outgoing| -> Result<(Vec<Hit>, Option<&String>, usize), String> {
+        let (mut hits, mut from_tip, mut scanned) = (Vec::new(), None, 0);
+        for tip in &tips {
+            let blobs = outgoing(repo, tip, base)?;
+            scanned += blobs.len();
+            let found = host_paths(repo, &blobs, base)?;
+            if !found.is_empty() {
+                from_tip.get_or_insert(tip);
             }
-        };
-        scanned += blobs.len();
-        match host_paths(repo, &blobs, &base) {
-            Ok(h) => {
-                if !h.is_empty() {
-                    from_tip.get_or_insert(tip);
-                }
-                hits.extend(h);
-            }
-            Err(e) => {
-                let _ = writeln!(err, "{TAG} REFUSED: push scan failed — {e}");
-                return 2;
-            }
+            hits.extend(found);
+        }
+        Ok((hits, from_tip, scanned))
+    };
+    let mut read = scan(&base, outgoing_blobs);
+    let mut behind = None;
+    if read.as_ref().is_ok_and(|(hits, ..)| !hits.is_empty()) {
+        let (theirs, unheld) = super::upstream::tips(repo, global, &remote_of(rest, repo), url.as_deref());
+        behind = unheld.filter(|(_, n)| *n > 0);
+        if !theirs.is_empty() {
+            base.extend(theirs);
+            read = scan(&base, brought_blobs);
         }
     }
+    let (hits, from_tip, scanned) = match read {
+        Ok(read) => read,
+        Err(e) => {
+            let _ = writeln!(err, "{TAG} REFUSED: push scan failed — {e}");
+            return 2;
+        }
+    };
     if let Some(w) = base_why {
         let _ = writeln!(err, "{TAG} note: full scan: {w} — every blob reachable from the pushed tips is read");
     }
@@ -981,6 +983,9 @@ pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Wr
     }
     let dest = if state == "PUBLIC" { "a PUBLIC remote".to_owned() } else { format!("the remote you named: visibility UNKNOWN ({why}), treated as public") };
     let _ = writeln!(err, "{TAG} these match a host filesystem-path pattern and must not be pushed to {dest}");
+    if let Some((name, n)) = behind {
+        let _ = writeln!(err, "{TAG} {}", super::upstream::fetch_line(&name, n));
+    }
     let _ = writeln!(err, "{TAG} false positive? {SKIP_ENV}=1 skips this scan for one push, honoured only under the bypass lease naming it (land.bnw_lease skips=)");
     1
 }
@@ -1339,7 +1344,7 @@ mod tests {
         let _ = std::fs::remove_file(&trace);
         let args: Vec<String> = ["--pre-push", "origin", &remote_url].iter().map(|s| (*s).to_owned()).collect();
         let mut err = Vec::new();
-        let rc = main(&args, &repo, &mut stdin_lines.as_bytes(), &mut err);
+        let rc = main(&args, &repo, std::path::Path::new("no-settings"), &mut stdin_lines.as_bytes(), &mut err);
         let err_text = String::from_utf8_lossy(&err);
 
         // 1. Last of 35+ files must still be refused with the exact finding.

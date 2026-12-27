@@ -314,6 +314,33 @@ pub(crate) fn carried_forward(store: &ChatStore, room: &str, dev: u64, ino: u64,
     (true, Some(cur_off))
 }
 
+/// Total bytes cut along a complete, untrimmed, cycle-free `.reborn` chain from `(dev, ino)` to
+/// `current`, or `None` when no proven chain connects them (fail-closed).
+pub(crate) fn carried_forward_cut(
+    store: &ChatStore,
+    room: &str,
+    dev: u64,
+    ino: u64,
+    current: (u64, u64),
+) -> Option<u64> {
+    let (steps, _trimmed) = reborn_steps(store, room);
+    let mut at = (dev, ino);
+    if at == current || !steps.contains_key(&at) {
+        return None;
+    }
+    let mut seen = BTreeSet::new();
+    let mut total_cut = 0u64;
+    while at != current {
+        if !seen.insert(at) {
+            return None;
+        }
+        let &(next_at, cut) = steps.get(&at)?;
+        total_cut = total_cut.checked_add(cut)?;
+        at = next_at;
+    }
+    Some(total_cut)
+}
+
 pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool, next: &Value) -> bool {
     let (Some(old), None) = cursor::checked(store, room, seat, session, beacon) else { return true };
     let (old_pos, new_pos) = (cursor::position(&old), cursor::position(next));

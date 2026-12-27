@@ -38,6 +38,10 @@ export const descriptor: RungDescriptor = {
     "setting:state_claim.hedge_words",
     "setting:state_claim.sentence_chars",
     "setting:state_claim.max_claims",
+    "setting:state_claim.unchecked_enabled",
+    "setting:state_claim.unchecked_phrases",
+    "payload:stop_hook_active",
+    "stop.turn_owner",
     "shell.parse",
     "state.read",
     "quote.key",
@@ -664,6 +668,37 @@ function actText(host: Host, facts: Facts): string | null {
   return null;
 }
 
+function uncheckedNote(host: Host, facts: Facts, text: string): Verdict {
+  if (facts.event !== "Stop") return { kind: "abstain" };
+  const said = uncheckedSaid(host, text);
+  return said === null ? { kind: "abstain" } : { kind: "note", text: said };
+}
+
+/*
+ *  Only where the turn was the owner's (`stop.turn_owner`, `owner_provenance::StopTurn`): between agents a label is
+ *  right as it is. `null` — a turn that does not read, or no provenance — stays silent rather than guessing whose
+ *  turn it is. `stop_hook_active` says a Stop chain is already running, so the re-stop is not a new turn. 
+*/
+function uncheckedSaid(host: Host, text: string): string | null {
+  if (!truthy(host.fact("setting", "state_claim.unchecked_enabled"))) return null;
+  if (truthy(host.fact("payload", "stop_hook_active"))) return null;
+  if (host.fact("stop.turn_owner") !== true) return null;
+  const phrases = settingWords(host, "state_claim.unchecked_phrases");
+  if (phrases.length === 0) return null;
+  const re = new RegExp(alternation(phrases), "giu");
+  for (const sentence of sentences(maskBlocks(text))) {
+    if (sentence.endsWith("?")) continue;
+    // A phrase inside a code span or double quotes is text to run, show or quote, never the agent's admission
+    // (the claim scan's maskQuoted).
+    if (!hasWordMatch(maskQuoted(sentence), re)) continue;
+    return [
+      TAG + " you told the owner something was not checked: " + clip(sentence, settingInt(host, "state_claim.sentence_chars")),
+      "  Can one command settle it now? Then check it and say what you saw — or say why you cannot.",
+    ].join("\n");
+  }
+  return null;
+}
+
 export function judge(facts: Facts, host: Host): Verdict {
   // The owner's own prompt is never checked (the row's spec.trigger).
   if (facts.event === "UserPromptSubmit") return { kind: "abstain" };
@@ -671,8 +706,8 @@ export function judge(facts: Facts, host: Host): Verdict {
   const text = actText(host, facts);
   if (text === null) return { kind: "abstain" };
   const { groups, anchors, allLower } = loadVerbGroups(host);
-  if (allLower.length === 0) return { kind: "abstain" };
-  if (!hasAnyAnchor(text.toLowerCase(), anchors)) return { kind: "abstain" };
+  if (allLower.length === 0) return uncheckedNote(host, facts, text);
+  if (!hasAnyAnchor(text.toLowerCase(), anchors)) return uncheckedNote(host, facts, text);
   let anyRe: RegExp | null = null;
   const getAnyRe = (): RegExp => {
     if (anyRe === null) anyRe = new RegExp(alternation(allLower));
@@ -810,7 +845,7 @@ export function judge(facts: Facts, host: Host): Verdict {
       noteScope(steer);
     }
   }
-  if (said.length === 0) return { kind: "abstain" };
+  if (said.length === 0) return uncheckedNote(host, facts, text);
   return effects.length > 0
     ? { kind: "note", text: said.join("\n"), effects }
     : { kind: "note", text: said.join("\n") };

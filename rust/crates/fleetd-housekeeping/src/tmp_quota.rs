@@ -726,13 +726,15 @@ fn fmt_ymdhm(secs: f64) -> String {
     format!("{}", secs as i64)
 }
 
-/// Move stale entries out of each RED path in `conf.remedy_paths` into `<trash_dir>/<YYYYMMDDTHHMMSSZ>/...`.
+/// Move stale entries out of each RED path in `conf.remedy_paths` into `<trash_dir>/<YYYYMMDDTHHMMSSZ>/...`; with no
+/// `apply` it names each and moves none.
 pub fn remedy_with_held(
     conf: &TmpQuotaConfig,
     reading: &Reading,
     now: f64,
     uid: u32,
     held: &[String],
+    apply: bool,
 ) -> String {
     let red: Vec<&String> = conf
         .remedy_paths
@@ -756,6 +758,12 @@ pub fn remedy_with_held(
         for (name, size) in stale_entries(path, conf, now, uid, held) {
             if size > budget {
                 over += 1;
+                continue;
+            }
+            if !apply {
+                budget -= size;
+                moved += size;
+                said.push(format!("would move {path}/{name} ({:.1} MiB)", size / MIB));
                 continue;
             }
             let sanitized = path.trim_matches('/').replace('/', "_");
@@ -851,6 +859,9 @@ pub fn run_pass_with(
     let reading = probe_with(conf, uid, fs_fn, quota_fn, write_fn);
     let mut lines = vec![format!("tmp quota: {}: {}", reading.status, reading.detail)];
     if !apply {
+        if reading.status == "RED" {
+            lines.push(format!("tmp quota: a run: {}", remedy_with_held(conf, &reading, now, uid, held, false)));
+        }
         return (if reading.status == "RED" { 1 } else { 0 }, lines);
     }
     let mut episode = match rec.get("episode") {
@@ -879,7 +890,7 @@ pub fn run_pass_with(
         m.insert("paged".into(), json!(false));
         m
     });
-    let did = remedy_with_held(conf, &reading, now, uid, held);
+    let did = remedy_with_held(conf, &reading, now, uid, held, true);
     let remedies = ep.get("remedies").and_then(Value::as_i64).unwrap_or(0) + 1;
     ep.insert("remedies".into(), json!(remedies));
     lines.push(format!("tmp quota: remedy {remedies}: {did}"));

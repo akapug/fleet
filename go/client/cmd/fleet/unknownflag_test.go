@@ -8,6 +8,8 @@ import (
 
 const madeUp = "--zz-made-up"
 
+const oneDash = "-z"
+
 func TestEveryClientParsedVerbRefusesAMadeUpFlag(t *testing.T) {
 	client := buildClient(t)
 	table := movedTable()
@@ -43,14 +45,19 @@ func TestEveryClientParsedVerbRefusesAMadeUpFlag(t *testing.T) {
 	_, entry := plantPair(t, client, table)
 	key := []string{"FLEETD_KEY_FILE=" + writeSeatKey(t)}
 	for _, c := range cases {
-		args := append(append([]string{}, c.words...), madeUp)
-		out, stderr, code := runEntry(t, t.TempDir(), entry, key, args...)
-		if c.old && !answeredNotYet(out, stderr, code, c.verb+" "+madeUp) {
-			t.Errorf("%q: want not-yet naming %s, got code=%d out=%q err=%q", args, madeUp, code, out, stderr)
-			continue
+		for _, flag := range []string{madeUp, oneDash} {
+			args := append(append([]string{}, c.words...), flag)
+			out, stderr, code := runEntry(t, t.TempDir(), entry, key, args...)
+			if c.old && !answeredNotYet(out, stderr, code, c.verb+" "+flag) {
+				t.Errorf("%q: want not-yet naming %s, got code=%d out=%q err=%q", args, flag, code, out, stderr)
+				continue
+			}
+			if code != 2 || !strings.Contains(stderr, strings.TrimLeft(flag, "-")) {
+				t.Errorf("%q: want exit 2 naming %s, got code=%d out=%q err=%q", args, flag, code, out, stderr)
+			}
 		}
-		if code != 2 || !strings.Contains(stderr, strings.TrimLeft(madeUp, "-")) {
-			t.Errorf("%q: want exit 2 naming %s, got code=%d out=%q err=%q", args, madeUp, code, out, stderr)
-		}
+	}
+	if line := chatUnknownFlagLine("fleet chat wait", "--followw", transportFlags().with(chatFlags{"follow": false, "once": false})); !strings.Contains(line, "unknown flag --followw") || !strings.Contains(line, "the nearest is --follow") {
+		t.Errorf("the refusal named no nearest flag: %q", line)
 	}
 }

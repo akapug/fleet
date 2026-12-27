@@ -3,7 +3,9 @@ package fabclient
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -156,11 +158,7 @@ func git(repo string, check bool, env map[string]string, args ...string) (string
 	var stdout, stderr strings.Builder
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil && check {
-		msg := strings.TrimSpace(stderr.String())
-		if r := []rune(msg); len(r) > 300 {
-			msg = string(r[:300])
-		}
-		return "", fmt.Errorf("fab: git %s failed: %s", args[0], msg)
+		return "", gitFailed(args[0], stderr.String())
 	}
 	// check=False ignores the exit status but still returns stdout, as
 	// _git does — the update-ref -d cleanup relies on reaching it.
@@ -194,11 +192,62 @@ func SnapshotSafe(repo string, held func(string) (bool, error), how ...Sending) 
 	if tip, tree, err = snapshotAt(repo, at, how...); err != nil || !at.shallow {
 		return tip, tree, err
 	}
-	if tip != at.commit {
-		held = nil // a dirty snapshot is a new commit whose parent the bundle cannot carry: fabd never holds it
+	parents, again := prevSnapshotOf(repo, tip, tree, held)
+	if again != "" {
+		return again, tree, nil // the box already holds this snapshot: a retry ships it as it is, and makes none
 	}
-	safe, err := heldOrSnapshot(repo, tip, tree, held)
+	safe, err := heldOrSnapshot(repo, tip, tree, held, parents...)
 	return safe, tree, err
+}
+
+const heldWalkCap = 8
+
+// lastSnapshotRef is the tip ShipSource last shipped from this checkout, kept: the next shallow snapshot hangs on it.
+const lastSnapshotRef = "refs/fabc/last"
+
+func prevSnapshotOf(repo string, tip, tree string, held func(string) (bool, error)) (parents []string, again string) {
+	out, _ := git(repo, false, nil, "for-each-ref", "--format=%(objectname)", "--sort=-committerdate", "refs/fabc/")
+	candidates := strings.Split(out, "\n")
+	if len(candidates) > heldWalkCap {
+		candidates = candidates[:heldWalkCap]
+	}
+	stamps := map[string][2]string{}
+	if out, err := git(repo, false, nil, append([]string{"log", "--no-walk", "--format=%H%x00%T%x00%s"}, candidates...)...); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			sha, rest, ok := strings.Cut(line, "\x00")
+			if !ok {
+				continue
+			}
+			if treeOf, subject, ok := strings.Cut(rest, "\x00"); ok {
+				stamps[sha] = [2]string{treeOf, subject}
+			}
+		}
+	}
+	asked := 0
+	for _, line := range candidates {
+		candidate := strings.TrimSpace(line)
+		if !haveShape.MatchString(candidate) || held == nil {
+			continue
+		}
+		if asked >= heldWalkCap {
+			break // past the newest few, no more questions to fabd
+		}
+		asked++
+		ok, err := held(candidate)
+		if err != nil || !ok {
+			continue
+		}
+		parents = append(parents, candidate)
+		if got, ok := stamps[candidate]; ok && got[0] == tree && got[1] == snapshotMessage(tip) {
+			return parents, candidate
+		}
+	}
+	return parents, ""
+}
+
+// snapshotMessage is the message shallowCommit stamps, so a held one can be told apart as the same snapshot.
+func snapshotMessage(tip string) string {
+	return "fab snapshot of " + shortSHA(tip) + " from a shallow checkout"
 }
 
 // head is what one `git rev-parse` says of a checkout before its snapshot.
@@ -235,9 +284,29 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 	return tip, tree, err
 }
 
-// snapshotDirty is the old snapshotAt: the index as it stands, every untracked file git does not ignore, and a commit
-// of the result when that tree is not HEAD's.
+// snapshotDirty is readFolder, once more when a file went away between git's list and its read.
 func snapshotDirty(repo string, at head, how ...Sending) (tip, tree string, err error) {
+	tip, tree, err = readFolder(repo, at, how...)
+	var gone goneError
+	if !errors.As(err, &gone) {
+		return tip, tree, err
+	}
+	var send Sending
+	if len(how) > 0 {
+		send = how[0]
+	}
+	// The list and the add are taken again together, so what is sent stood there at one moment.
+	send.say(fmt.Sprintf("%q went away while this folder was read: reading it once more, whole", gone.name))
+	if tip, tree, err = readFolder(repo, at, how...); err != nil {
+		return "", "", fmt.Errorf("%w. Files in this folder come and go while it is read; a room of one's own"+
+			" (fab work claim NAME) does not have this", err)
+	}
+	return tip, tree, nil
+}
+
+// readFolder is the old snapshotAt: the index as it stands, every untracked file git does not ignore, and a commit
+// of the result when that tree is not HEAD's.
+func readFolder(repo string, at head, how ...Sending) (tip, tree string, err error) {
 	headSHA, gitdir := at.commit, at.gitdir
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
@@ -268,7 +337,7 @@ func snapshotDirty(repo string, at head, how ...Sending) (tip, tree string, err 
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := git(repo, true, env, append([]string{"add", "-A", "--", ":/", SnapshotExclude}, out...)...); err != nil {
+	if err := addAll(repo, at.top, index, out); err != nil {
 		return "", "", err
 	}
 	tree, err = git(repo, true, env, "write-tree")
@@ -287,8 +356,32 @@ func snapshotDirty(repo string, at head, how ...Sending) (tip, tree string, err 
 	if err != nil {
 		return "", "", err
 	}
+	n := 0
+	if count, derr := diffCount(repo, at.tree, tree); derr == nil {
+		n = count
+	}
+	if send.Dirty != nil {
+		*send.Dirty = Ran{Files: n, Head: shortSHA(headSHA)}
+	}
+	if n > 0 {
+		send.say(fmt.Sprintf("this is not commit %s alone: it runs with %d uncommitted files", shortSHA(headSHA), n))
+	}
 	return tip, tree, nil
 }
+
+// diffCount counts paths whose content differs between two trees (git names one per line).
+func diffCount(repo, from, to string) (int, error) {
+	out, err := git(repo, false, nil, "diff-tree", "-r", "--name-only", from, to, "--")
+	if err != nil {
+		return 0, err
+	}
+	if out = strings.TrimSpace(out); out == "" {
+		return 0, nil
+	}
+	return len(strings.Split(out, "\n")), nil
+}
+
+
 
 // takesObjects says whether git can still write an object into this repository, so a snapshot that failed here is a
 // read-only checkout's, not a bug's: a new file in the objects folder is what asks, for an object git holds already
@@ -305,6 +398,47 @@ func takesObjects(repo string) bool {
 	probe.Close()
 	os.Remove(probe.Name())
 	return true
+}
+
+// addNamed finds the file git's add names when it cannot read one.
+var addNamed = regexp.MustCompile(`(?m)(?:unable to stat|unable to index file) '(.+)'|open\("(.+)"\):`)
+
+// goneError is an add that ended on a file which is not there any more: the folder changed while it was read.
+type goneError struct {
+	name string
+	err  error
+}
+
+func (e goneError) Error() string { return e.err.Error() }
+
+// addAll is the snapshot's one add, everything but what specs keep out. LC_ALL=C: the file is read out of git's words,
+// all of them, since warnings before the fatal line would push it past the part an error shows.
+func addAll(repo, top, index string, specs []string) error {
+	cmd := gitCmd(repo, map[string]string{"GIT_INDEX_FILE": index, "LC_ALL": "C"},
+		append([]string{"add", "-A", "--", ":/", SnapshotExclude}, specs...)...)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if cmd.Run() == nil {
+		return nil
+	}
+	words := stderr.String()
+	failed := gitFailed("add", words)
+	for _, hit := range addNamed.FindAllStringSubmatch(words, -1) {
+		name := hit[1] + hit[2]
+		if _, err := os.Lstat(filepath.Join(top, name)); errors.Is(err, fs.ErrNotExist) {
+			return goneError{name: name, err: failed}
+		}
+	}
+	return failed
+}
+
+// gitFailed is client.py's "fab: git <args0> failed: <stderr[:300]>".
+func gitFailed(verb, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	if r := []rune(msg); len(r) > 300 {
+		msg = string(r[:300])
+	}
+	return fmt.Errorf("fab: git %s failed: %s", verb, msg)
 }
 
 // stampOf is the author and committer of rev, as the environment commit-tree reads, so a commit made from rev's
@@ -328,12 +462,12 @@ func stampOf(repo, rev string) (map[string]string, error) {
 // as tip is. A shallow checkout's commits name parents it doesn't hold, and a bundle carries no shallow boundary,
 // so fabd's mirror took them as broken history and every ship to a node failed. A job needs the tree, never
 // history the checkout lacks.
-func ShallowSafe(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
+func ShallowSafe(repo, tip, tree string, held func(string) (bool, error), parent ...string) (string, error) {
 	shallow, err := git(repo, true, nil, "rev-parse", "--is-shallow-repository")
 	if err != nil || shallow != "true" {
 		return tip, err
 	}
-	return heldOrSnapshot(repo, tip, tree, held)
+	return heldOrSnapshot(repo, tip, tree, held, parent...)
 }
 
 func sourceCheck(b *Binding, project, repoID, tip string, objects []string) (map[string]any, error) {
@@ -352,18 +486,44 @@ func Held(b *Binding, project, repoID string) func(string) (bool, error) {
 	}
 }
 
-func heldOrSnapshot(repo, tip, tree string, held func(string) (bool, error)) (string, error) {
+func heldOrSnapshot(repo, tip, tree string, held func(string) (bool, error), parent ...string) (string, error) {
 	if held != nil {
 		// An unanswered question falls back to the snapshot: ShipSource asks fabd next and reports its transport error
 		// with the exit code a caller retries on.
 		if ok, err := held(tip); err == nil && ok {
 			return tip, nil
 		}
+		if env, err := stampOf(repo, tip); err == nil {
+			for _, p := range parent {
+				if haveShape.MatchString(p) && sameSnapshot(repo, p, tree, snapshotMessage(tip), env) {
+					return p, nil
+				}
+			}
+		}
 	}
-	return shallowCommit(repo, tip, tree)
+	return shallowCommit(repo, tip, tree, parent...)
 }
 
-func shallowCommit(repo, tip, tree string) (string, error) {
+// sameSnapshot tells whether commit is the snapshot commit-tree would make from tree under this stamp: the same tree,
+// the same message, the same author and committer, so shipping it is the payload a new one would carry.
+func sameSnapshot(repo, commit, tree, message string, env map[string]string) bool {
+	out, err := git(repo, false, nil, "log", "-1",
+		"--format=%T%x00%s%x00%an%x00%ae%x00%cn%x00%ce", "--end-of-options", commit, "--")
+	if err != nil {
+		return false
+	}
+	parts := strings.Split(out, "\x00")
+	if len(parts) != 6 {
+		return false
+	}
+	return parts[0] == tree && parts[1] == message &&
+		parts[2] == env["GIT_AUTHOR_NAME"] && parts[3] == env["GIT_AUTHOR_EMAIL"] &&
+		parts[4] == env["GIT_COMMITTER_NAME"] && parts[5] == env["GIT_COMMITTER_EMAIL"]
+}
+
+// shallowCommit makes the snapshot a shallow checkout ships. parent, when a caller has one, is a commit the box
+// already holds: the previous snapshot of this checkout, which ShipSource's `^have` leaves out of the upload.
+func shallowCommit(repo, tip, tree string, parent ...string) (string, error) {
 	if !haveShape.MatchString(tree) {
 		return "", fmt.Errorf("fab: invalid tree %q", tree)
 	}
@@ -371,7 +531,14 @@ func shallowCommit(repo, tip, tree string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return git(repo, true, env, "commit-tree", "-m", "fab snapshot of "+shortSHA(tip)+" from a shallow checkout", tree)
+	args := []string{"commit-tree", "-m", snapshotMessage(tip), tree}
+	for _, p := range parent {
+		if !haveShape.MatchString(p) {
+			return "", fmt.Errorf("fab: invalid parent %q", p)
+		}
+		args = append(args, "-p", p)
+	}
+	return git(repo, true, env, args...)
 }
 
 // ShipSource is client.py's ship_source: make fabd hold tip, by whatever the
@@ -490,6 +657,9 @@ func ShipSource(b *Binding, repo, project, repoID, tip string, say func(string))
 	_, bundleErr := git(repo, true, nil, bundleArgs...)
 	// update-ref -d runs even when the bundle failed, as client.py's finally.
 	git(repo, false, nil, "update-ref", "-d", "--", ref)
+	if bundleErr == nil {
+		git(repo, false, nil, "update-ref", "--", lastSnapshotRef, tip)
+	}
 	if bundleErr != nil {
 		if isEmptyBundleErr(bundleErr) {
 			return recheckHeld(b, project, repoID, tip, say, bundleErr)

@@ -292,6 +292,7 @@ struct Offerable {
     order: Option<Settings>,
     /// The offer's rules did not read.
     unread: bool,
+    global: Option<PathBuf>,
 }
 
 impl Offerable {
@@ -335,7 +336,7 @@ fn offerable_rows_by_project(global: &Path, cap: u64, cache: &mut UnclaimedCache
         ids.retain(|id| !held.contains(id));
     }
     by_project.retain(|_, ids| !ids.is_empty());
-    Offerable { by_project, rows, rules: Some(rules), order: Some(order), unread: false }
+    Offerable { by_project, rows, rules: Some(rules), order: Some(order), unread: false, global: Some(global.to_path_buf()) }
 }
 
 /// Native rows alone, on purpose: the unclaimed routed rows belong to projects the owner paused and restarts
@@ -719,6 +720,9 @@ impl IdleAlertState {
                     if unclaimed.unread || !spare || (*run as f64) >= share * (*eff as f64) || self.standing_said.contains(seat) {
                         return None;
                     }
+                    if unclaimed.global.as_deref().is_some_and(|g| crate::health::quiet(g, project, now)) {
+                        return None;
+                    }
                     let briefs = standing_for(settings, seat, self.roles.get(seat).map(String::as_str), project);
                     if briefs.is_empty() {
                         return None;
@@ -857,16 +861,16 @@ impl Body for Tick {
         let memo_s = num(v.get("stopguard.slots_memo_s").unwrap_or(&Value::Null), 300.0);
         let gone = num(v.get("bones.lanecap.gone_after_s").unwrap_or(&Value::Null), 0.0);
         let max_bytes = num(v.get("bones.lanecap.max_bytes").unwrap_or(&Value::Null), 16_777_216.0).max(1024.0) as u64;
-        let seats = match (self.seats)() {
+        let seats = match fleetd_bones::clock::note_spent("seat_facts", || (self.seats)()) {
             Ok(s) => s,
             Err(why) => return Outcome::Failed(format!("the seat register did not read: {why}")),
         };
-        let families = match (self.modes)(now) {
+        let families = match fleetd_bones::clock::note_spent("capacity_modes", || (self.modes)(now)) {
             Ok(f) => f,
             Err(why) => return Outcome::Failed(format!("the capacity modes did not read: {why}")),
         };
         let seat_names: Vec<String> = seats.keys().cloned().collect();
-        let mut places = match (self.places)(&seat_names) {
+        let mut places = match fleetd_bones::clock::note_spent("seat_places", || (self.places)(&seat_names)) {
             Ok(p) => p,
             Err(why) => return Outcome::Failed(format!("the seat places did not read: {why}")),
         };
@@ -892,10 +896,12 @@ impl Body for Tick {
             rows.push(SampleSeat { seat: seat.clone(), project, family, subs: Some(taken), effective: Some(effective), at });
         }
         drop(held);
-        let pace = (self.pace)();
-        let offerable = Rules::of(&v, (self.ask_pattern)().as_deref())
-            .and_then(|rules| Ok((rules.with_global(&self.global), Settings::from_values(&v)?)))
-            .map(|(rules, order)| offerable_rows_by_project(&self.global, FOLLOW_CAP_BYTES, &mut self.unclaimed, now, rules, order));
+        let pace = fleetd_bones::clock::note_spent("pace_read", || (self.pace)());
+        let offerable = fleetd_bones::clock::note_spent("offerable_rows", || {
+            Rules::of(&v, (self.ask_pattern)().as_deref())
+                .and_then(|rules| Ok((rules.with_global(&self.global), Settings::from_values(&v)?)))
+                .map(|(rules, order)| offerable_rows_by_project(&self.global, FOLLOW_CAP_BYTES, &mut self.unclaimed, now, rules, order))
+        });
         let waiting: Option<BTreeMap<String, i64>> = offerable
             .as_ref()
             .ok()
@@ -915,26 +921,28 @@ impl Body for Tick {
             let cache = &mut self.unclaimed;
             let (ask_pattern, mut unread) = (&self.ask_pattern, None);
             let mut cached_offerable = Some(offerable);
-            self.idle.evaluate_with_unclaimed(
-                row,
-                now,
-                &v,
-                || {
-                    let next = cached_offerable.take().unwrap_or_else(|| {
-                        Rules::of(&v, ask_pattern().as_deref())
-                            .and_then(|rules| Ok((rules.with_global(global), Settings::from_values(&v)?)))
-                            .map(|(rules, order)| offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order))
-                    });
-                    match next {
-                        Ok(got) => got,
-                        Err(why) => {
-                            unread = Some(why);
-                            Offerable { unread: true, ..Offerable::default() }
+            fleetd_bones::clock::note_spent("idle_alert", || {
+                self.idle.evaluate_with_unclaimed(
+                    row,
+                    now,
+                    &v,
+                    || {
+                        let next = cached_offerable.take().unwrap_or_else(|| {
+                            Rules::of(&v, ask_pattern().as_deref())
+                                .and_then(|rules| Ok((rules.with_global(global), Settings::from_values(&v)?)))
+                                .map(|(rules, order)| offerable_rows_by_project(global, FOLLOW_CAP_BYTES, cache, now, rules, order))
+                        });
+                        match next {
+                            Ok(got) => got,
+                            Err(why) => {
+                                unread = Some(why);
+                                Offerable { unread: true, ..Offerable::default() }
+                            }
                         }
-                    }
-                },
-                &self.deliver,
-            );
+                    },
+                    &self.deliver,
+                );
+            });
             unread.map_or(Outcome::Changed, |why| Outcome::Failed(format!("no row was offered: the offer's rules did not read ({why})")))
         } else {
             Outcome::Failed(format!("the lane-capacity row was not written ({LEDGER})"))

@@ -4,7 +4,8 @@
 //! those logins fell through the config's `Host *` to the default user, his own account. So every ssh fabd starts
 //! asks here first (`Dial`): a node the inventory no longer names is not dialed at all, and one whose row states a
 //! login is dialed only while the rendered ssh config carries it.
-use std::collections::BTreeMap;
+use crate::lent::Lent;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
 /// The first words of the ssh config the fabd-node pass renders from the inventory's `login` rows. A config that does not
@@ -21,12 +22,33 @@ pub struct NodeContact {
     /// Each host the inventory names for work, with the login its row states: none of them when its last box was taken out.
     /// None: no inventory names any box, so the records stand in.
     named: RwLock<Option<BTreeMap<String, Option<StatedLogin>>>>,
+    /// The machines lent for a time (crate::lent): in no inventory, and dialed by their own rows, each with the ssh words that do.
+    lent: RwLock<BTreeMap<String, (Lent, Vec<String>)>>,
+    /// Those of them whose folder is being taken away: nothing new is dialed there.
+    closed: RwLock<BTreeSet<String>>,
 }
 
 impl NodeContact {
     pub(crate) fn learn(&self, rows: Option<BTreeMap<String, Option<StatedLogin>>>) {
         *self.named.write().unwrap_or_else(|e| e.into_inner()) = rows;
     }
+
+    pub(crate) fn learn_lent(&self, rows: BTreeMap<String, (Lent, Vec<String>)>) {
+        self.closed.write().unwrap_or_else(|e| e.into_inner()).retain(|name| rows.contains_key(name));
+        *self.lent.write().unwrap_or_else(|e| e.into_inner()) = rows;
+    }
+
+    pub(crate) fn lent(&self, host: &str) -> Option<Lent> { self.lent.read().unwrap_or_else(|e| e.into_inner()).get(host).map(|(row, _)| row.clone()) }
+
+    /// The ssh words for a lent machine, and its node root.
+    pub(crate) fn lent_dial(&self, host: &str) -> Option<(Vec<String>, String)> {
+        self.lent.read().unwrap_or_else(|e| e.into_inner()).get(host).map(|(row, words)| (words.clone(), row.root.clone()))
+    }
+
+    pub(crate) fn any_lent(&self) -> bool { !self.lent.read().unwrap_or_else(|e| e.into_inner()).is_empty() }
+
+    pub(crate) fn is_closed(&self, host: &str) -> bool { self.closed.read().unwrap_or_else(|e| e.into_inner()).contains(host) }
+    pub(crate) fn close_lent(&self, host: &str) { self.closed.write().unwrap_or_else(|e| e.into_inner()).insert(host.to_owned()); }
 
     /// The inventory has a row for `host`.
     pub(crate) fn has_row(&self, host: &str) -> bool {
@@ -35,11 +57,15 @@ impl NodeContact {
 
     /// An inventory is read and has no row for `host`.
     pub(crate) fn left(&self, host: &str) -> bool {
-        self.named.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.contains_key(host))
+        self.lent(host).is_none() && self.named.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| !m.contains_key(host))
     }
 
     /// Why fabd opens no connection to `host` with this ssh argv, or None.
     pub(crate) fn refusal(&self, host: &str, ssh: &[String]) -> Option<String> {
+        if self.lent(host).is_some() {
+            return self.closed.read().unwrap_or_else(|e| e.into_inner()).contains(host)
+                .then(|| format!("{host} is leaving: fab takes its folder away there and dials it for nothing else"));
+        }
         if self.left(host) { return Some(left_words(host)); }
         let login = self.named.read().unwrap_or_else(|e| e.into_inner()).as_ref()?.get(host)?.clone()?;
         let whose = login.user.as_ref().map_or_else(String::new, |u| format!(" as {u}"));

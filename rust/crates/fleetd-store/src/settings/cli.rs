@@ -1,6 +1,6 @@
 
 use super::hostbinding;
-use super::products::Product;
+use super::products::{until_of, Product};
 use super::products_write::{RevertOpts, SetOpts, WordEdit, WriteResult};
 use super::scoped::{self, Scope};
 use super::val::{self, Value};
@@ -178,12 +178,53 @@ fn extract_project(product: &Product, tail: &mut Vec<String>) -> (Option<String>
     (found, None)
 }
 
+/// Take `--json` out of a `settings get` tail, wherever it stands: what is left is the key.
+fn take_json(tail: &mut Vec<String>) -> bool {
+    let mut asked = false;
+    tail.retain(|a| {
+        asked |= a == "--json";
+        a != "--json"
+    });
+    asked
+}
+
+/// One key as a program reads it: what it reads now, the shipped default, the instant an override ends at (`null` when
+/// none stands), and the engine's own sentence naming where the value came from.
+fn json_entry(product: &Product, key: &str, value: &Value, source: &str) -> Value {
+    val::map(vec![
+        ("key", Value::Str(key.to_string())),
+        ("value", value.clone()),
+        ("default", product.cat.default_of(key).cloned().unwrap_or(Value::Null)),
+        ("until", until_of(source).map_or(Value::Null, Value::Str)),
+        ("source", Value::Str(source.to_string())),
+    ])
+}
+
 fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, Vec<String>, Vec<String>) {
-    if let Some(junk) = unknown_arg_in(tail) {
+    let mut tail = tail.to_vec();
+    let json = take_json(&mut tail);
+    if let Some(junk) = unknown_arg_in(&tail) {
         return unknown_arg_err(product, "get", junk);
     }
     let at_start = |k: &str| if product.cat.read_at_start(k) { ", read at start" } else { "" };
     let Some(key) = tail.first() else {
+        if json {
+            // One object for all: every key this door reads, each as `json_entry` shapes it. A key only fabd reads has
+            // no value here to answer, so it says who holds it and how fabd reads it, and nothing more.
+            let entries: Vec<Value> = product
+                .entries(project)
+                .into_iter()
+                .map(|(k, v, src)| match product.cat.fabd_reads(&k) {
+                    Some(reads) => val::map(vec![("key", Value::Str(k)), ("fabd", Value::Str(reads.to_string()))]),
+                    None => json_entry(product, &k, &v, &src),
+                })
+                .collect();
+            let all = val::map(vec![
+                ("product", Value::Str(product.name.to_string())),
+                ("entries", Value::Array(entries)),
+            ]);
+            return (0, vec![val::dumps_compact(&all)], vec![]);
+        }
         let lines = product
             .entries(project)
             .into_iter()
@@ -199,9 +240,37 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
         return unknown_key_err(product, "get", key, project);
     };
     let canon = product.cat.resolve_key(key).unwrap_or(key);
+    if json {
+        // A key only fabd reads is not this host's to answer: a one-word tail rides to fabd (`fabd_ask`), and --json
+        // is a second word, so this side says so rather than answering the catalog default as if it were fabd's.
+        if let Some(reads) = product.cat.fabd_reads(canon) {
+            return tuple_err(
+                2,
+                format!(
+                    "{} settings get: --json cannot answer {canon}, which fabd reads {reads} on its own: {}",
+                    product.name,
+                    fabd_only(product.name, canon)
+                ),
+            );
+        }
+        let entry = json_entry(product, canon, &v, &src);
+        return (0, vec![val::dumps_compact(&entry)], vec![]);
+    }
     let mut lines = vec![format!("{canon} = {} ({}{})", val::repr_py(&v), product.source_said(canon, project, &src), at_start(canon))];
     lines.extend(product.row_lines(canon, &v));
     (0, lines, vec![])
+}
+
+/// The lines `settings get KEY` says for one key, as [`run_get`'s] single-key branch renders them: the canon key, the value's Python repr, where it reads from, and the shipped rows beneath.
+pub fn get_lines(product: &Product, key: &str, project: Option<&str>) -> Vec<String> {
+    let Some((v, src)) = product.lookup(key, project) else {
+        return vec![];
+    };
+    let canon = product.cat.resolve_key(key).unwrap_or(key);
+    let at_start = if product.cat.read_at_start(canon) { ", read at start" } else { "" };
+    let mut lines = vec![format!("{canon} = {} ({}{at_start})", val::repr_py(&v), product.source_said(canon, project, &src))];
+    lines.extend(product.row_lines(canon, &v));
+    lines
 }
 
 /// Why a key only fabd reads is not written here, and the call that reaches its reader.
@@ -296,17 +365,17 @@ fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
 }
 
 fn search_limits(product: &Product) -> (usize, usize) {
-    let int_setting = |key: &str, default: usize, min: usize, max: usize| -> usize {
+    let int_setting = |key: &str, min: usize, max: usize| -> usize {
         product
             .lookup(key, None)
             .and_then(|(v, _)| val::as_i64(&v))
             .and_then(|n| usize::try_from(n).ok())
             .map(|n| n.clamp(min, max))
-            .unwrap_or(default)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
     };
     (
-        int_setting("settings.search_doc_chars", 100, 20, 2000),
-        int_setting("settings.search_partial_keys", 8, 1, 200),
+        int_setting("settings.search_doc_chars", 20, 2000),
+        int_setting("settings.search_partial_keys", 1, 200),
     )
 }
 

@@ -647,6 +647,36 @@ fn measured_76_missing_measured_76_has_no_numeric_escape_across_ledger_reload() 
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// danger: stuck: a seat took the plan's count for its own, ran one helper of its ten and queued ready work for hours.
+#[test]
+fn a_seat_whose_own_word_stands_is_not_told_the_plans_lanes_as_its_own() {
+    let root = scratch("t15438-width");
+    lay_codex_room(&root, START, measured_codex_pool(START, 76.0, 1.0, None),
+                   json!({"subagent_cap.by_family": ["seat-c=10:valid_until=2026-12-27"]}));
+    let (mut prev, mut unread) = (None, BTreeMap::new());
+    let (m, _, _) = step_codex(&root, START, &mut prev, &mut unread);
+    let plan = m.lanes.expect("a lane count");
+    assert_ne!(plan, 10, "{m:?}");
+    let inputs = Inputs::load(&root, START);
+    let table = modes::table(inputs.settings.as_ref().unwrap());
+    let own = seat_text(&m, None, &table, &inputs, "seat-c", false);
+    eprintln!("{own}");
+    assert!(own.contains(&format!("{plan} child lanes for the family by the plan (")), "{own}");
+    assert!(own.contains(&format!("Act: your places: 10, by a word in force until 2026-12-27; the plan's {plan} for the family \
+                                   is not in force for you; keep working.")), "{own}");
+    let other = seat_text(&m, None, &table, &inputs, "seat-without-a-word", false);
+    assert_eq!(other, row_text(&m, None, &table, None));
+    assert!(other.contains(&format!("{plan} child lanes for the family (")) && other.contains(&format!(" {plan}; keep working.")), "{other}");
+
+    let sources = Sources::default();
+    let call = crate::Verb { state_root: &root, caller: crate::Caller::default(), stdin: None, now: START, sources: &sources, deadline: None };
+    let board = crate::capverbs::serve(&call, &["board".into(), "--all".into()]).lines.join("\n");
+    let line = board.lines().find(|l| l.trim_start().starts_with("mode codex")).unwrap_or_else(|| panic!("{board}"));
+    assert!(line.ends_with(", in force by a word: seat-c 10"), "{line}");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn legacy_synthetic_zero_hold_room_on_unknown_is_rejected_on_reload() {
     let root = scratch("t14077-legacy-unknown");

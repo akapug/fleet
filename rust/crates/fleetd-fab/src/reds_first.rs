@@ -1,7 +1,8 @@
 //! What a cargo test job of a seat is told before it runs, read from its own words and from its lane's runs before
-//! it: - A whole test target or crate asked again after a red run starts with the tests that were red then. Still
-//! red, the job ends there, FAILED; green, all that was asked follows. - A test name that stands nowhere in the
-//! tree's Rust sources ends the job before cargo builds for it.
+//! it:
+//! - A whole test target or crate asked again after a red run starts with the tests that were red then. Still red,
+//!   the job ends there, FAILED; green, all that was asked follows.
+//! - A test name that stands nowhere in the tree's Rust sources ends the job before cargo builds for it.
 //!
 //! failure_debug.sh runs both and says so in the log. Only a seat's own ask gets them (own_ask): a landing, a gate, a push's
 //! tests or any program's own pass runs what it asked, whole and at once.
@@ -139,9 +140,18 @@ fn read(argv: &[String]) -> Option<(Vec<CargoTest>, bool)> {
     walk(&commands_of(argv)?)
 }
 
-/// The commands of a script as word lists. A `bash -c` script is split into them; any other argv is one command.
+/// The script a job asked in a subfolder of the repo is rerouted through: the folder stands as `$1`, and the words after
+/// the `$0` are what runs. Read through it as programs.rs reads a script's own operands, or a rerouted ask is no command at all.
+const REROUTE: &str = r#"cd "$1" && shift && exec "$@""#;
+
+/// The commands of a script as word lists. A `bash -c` script is split into them, a reroute through its operands; any other
+/// argv is one command.
 fn commands_of(argv: &[String]) -> Option<Vec<Vec<String>>> {
     match argv {
+        [shell, flags, script, _zero, rest @ ..]
+            if matches!(shell.rsplit('/').next(), Some("sh" | "bash")) && flags.starts_with('-') && flags.ends_with('c') && script == REROUTE => {
+            Some(vec![vec!["cd".to_owned(), rest[0].clone()], rest[1..].to_vec()])
+        }
         [shell, flags, script] if matches!(shell.rsplit('/').next(), Some("sh" | "bash")) && flags.starts_with('-') && flags.ends_with('c') => {
             let script = PLAIN_REDIRECTS.iter().fold(script.clone(), |s, r| s.replace(r, " "));
             if script.contains(['<', '>', '`']) { return None; }
@@ -185,27 +195,12 @@ pub(crate) fn tests_of(family: Option<&str>, argv: &[String]) -> Option<String> 
         let (verb, rest) = call.split_first()?;
         if !["test", "nextest", "bench", "build", "check", "clippy", "run", "doc"].contains(&verb.as_str()) { continue; }
         let testing = matches!(verb.as_str(), "test" | "nextest" | "bench");
-        let (mut own, mut dir, mut names, mut ours) = (Vec::new(), None, false, true);
-        let mut words = rest.iter();
-        while let Some(word) = words.next() {
-            let (flag, held) = word.split_once('=').filter(|_| word.starts_with("--")).map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
-            let mut value = || held.or_else(|| words.next().map(String::as_str)).unwrap_or_default().to_owned();
-            match flag {
-                "--" => ours = false,
-                "-p" | "--package" if ours => own.push(value()),
-                "--workspace" | "--all" if ours => own.push("(all)".to_owned()),
-                "--manifest-path" if ours => dir = value().strip_suffix("/Cargo.toml").and_then(|d| d.rsplit('/').next()).map(str::to_owned),
-                "--test" | "--bin" | "--bench" | "--example" if ours => { targets.insert(format!("{flag} {}", value())); }
-                "--lib" | "--bins" | "--tests" | "--doc" | "--examples" | "--benches" | "--all-targets" if ours => { targets.insert(flag.to_owned()); }
-                "--features" | "-F" | "--profile" | "--target" | "--target-dir" | "--config" | "--color" | "-j" | "--jobs" | "--exclude" | "--message-format" | "-Z" if ours => { value(); }
-                "--test-threads" | "--skip" | "--format" | "--color" if !ours => { value(); }
-                _ => names |= testing && !word.starts_with('-'),
-            }
-        }
+        let CargoWords { mut own, dir, targets: more, names } = cargo_words(rest);
+        targets.extend(more);
         if own.is_empty() { own.push(dir.unwrap_or_else(|| "(here)".to_owned())); }
         if own.iter().any(|c| c != "(all)" && c != "(here)" && !plain_word(c)) { return None; }
         crates.extend(own);
-        any = true; tests |= testing; named &= !testing || names;
+        any = true; tests |= testing; named &= !testing || !names.is_empty();
     }
     // An interpreter says nothing of the work: its script's own runs do.
     if !any && crate::programs::is_interpreter(family) {
@@ -216,6 +211,47 @@ pub(crate) fn tests_of(family: Option<&str>, argv: &[String]) -> Option<String> 
         let of = format!("{family}{TESTS_MARK}{}{}", part(crates, TESTS_MARK), if tests && named { ", by name" } else { "" });
         if targets.is_empty() { of } else { format!("{of}{TARGETS_MARK}{}", part(targets, " ")) }
     })
+}
+
+/// What one cargo call's words after its verb name: its packages, its manifest's folder, its targets, and every other
+/// word that is no flag, which for a test are the names it filters by.
+struct CargoWords {
+    own: Vec<String>,
+    dir: Option<String>,
+    targets: Vec<String>,
+    names: Vec<String>,
+}
+
+fn cargo_words(rest: &[String]) -> CargoWords {
+    let (mut out, mut ours) = (CargoWords { own: Vec::new(), dir: None, targets: Vec::new(), names: Vec::new() }, true);
+    let mut words = rest.iter();
+    while let Some(word) = words.next() {
+        let (flag, held) = word.split_once('=').filter(|_| word.starts_with("--")).map_or((word.as_str(), None), |(f, v)| (f, Some(v)));
+        let mut value = || held.or_else(|| words.next().map(String::as_str)).unwrap_or_default().to_owned();
+        match flag {
+            "--" => ours = false,
+            "-p" | "--package" if ours => out.own.push(value()),
+            "--workspace" | "--all" if ours => out.own.push("(all)".to_owned()),
+            "--manifest-path" if ours => out.dir = value().strip_suffix("/Cargo.toml").and_then(|d| d.rsplit('/').next()).map(str::to_owned),
+            "--test" | "--bin" | "--bench" | "--example" if ours => out.targets.push(format!("{flag} {}", value())),
+            "--lib" | "--bins" | "--tests" | "--doc" | "--examples" | "--benches" | "--all-targets" if ours => out.targets.push(flag.to_owned()),
+            "--features" | "-F" | "--profile" | "--target" | "--target-dir" | "--config" | "--color" | "-j" | "--jobs" | "--exclude" | "--message-format" | "-Z" if ours => { value(); }
+            "--test-threads" | "--skip" | "--format" | "--color" if !ours => { value(); }
+            // A number alone is the descriptor of a redirect (`2>&1`), never a test's name.
+            _ if !word.starts_with('-') && !word.bytes().all(|b| b.is_ascii_digit()) => out.names.push(word.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The names each `cargo test` of a job's command filters by, one entry per call that runs tests, in order.
+pub(crate) fn test_filters(argv: &[String]) -> Vec<Vec<String>> {
+    crate::programs::Programs::of(argv).cargo.iter()
+        .filter_map(|call| call.split_first())
+        .filter(|(verb, rest)| *verb == "test" && !rest.iter().any(|w| w == "--no-run" || w == "--list"))
+        .map(|(_, rest)| cargo_words(rest).names)
+        .collect()
 }
 
 /// What stands between a family and the crates of `tests_of`, and between those and its targets.
@@ -259,10 +295,6 @@ fn lane(job: &JobRecord) -> Option<&str> {
     job.extra.get("serves")?.get("lane")?.as_str().filter(|l| !l.is_empty())
 }
 
-fn tree(job: &JobRecord) -> Option<&str> {
-    job.extra.get("tree")?.as_str().filter(|t| !t.is_empty())
-}
-
 /// What `job` is told before it runs. `jobs` holds the finished ones.
 pub(crate) fn before<'a>(rules: Rules, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>, now_ms: u64) -> Before {
     let mut out = Before::default();
@@ -281,7 +313,8 @@ pub(crate) fn before<'a>(rules: Rules, job: &JobRecord, jobs: impl Iterator<Item
 }
 
 /// The red tests of the lane's last run that `asked` would run among others, and that run's id. None after a green run of
-/// those crates, and on the tree of the last run: its red is known, so whoever asks again wants the rest too.
+/// those crates. A repeat on the same tree as the last run keeps the red tests first too: the red is known, so the author
+/// asking the same command again wants those red tests first, and all of them only once they are green.
 fn still_owed<'a>(asked: &[CargoTest], max_age_ms: u64, job: &JobRecord, jobs: impl Iterator<Item = &'a JobRecord>, now_ms: u64) -> Option<(String, String)> {
     let mine = lane(job)?;
     let packages: Vec<&str> = asked.iter().filter(|r| r.names.is_empty()).flat_map(CargoTest::packages).collect();
@@ -291,12 +324,10 @@ fn still_owed<'a>(asked: &[CargoTest], max_age_ms: u64, job: &JobRecord, jobs: i
         .filter(|j| matches!(j.state, JobState::Succeeded | JobState::Failed) && j.finished_ms.is_some_and(|t| t.saturating_add(max_age_ms) > now_ms))
         .collect();
     ended.sort_by_key(|j| std::cmp::Reverse(j.finished_ms));
-    let mut last = true;
     for j in ended {
         let red = j.extra.get(ONLY_RED_KEY).and_then(Value::as_str).and_then(reds);
         let ran = read(&j.command).map(|(runs, _)| runs).or_else(|| red.clone()).unwrap_or_default();
         if !ran.iter().flat_map(CargoTest::packages).any(|p| packages.contains(&p)) { continue; }
-        if std::mem::take(&mut last) && tree(j).is_some() && tree(j) == tree(job) { return None; }
         let Some(red) = red else {
             // A red without the line (nothing built, or only the red ones ran) leaves the longer list before it standing.
             if j.state == JobState::Succeeded && !j.extra.contains_key("reason") { return None; }
@@ -327,6 +358,15 @@ mod tests {
         before(rules(None).unwrap(), &job("new", ask, "ACCEPTED", "t9", more), jobs.iter(), 60_000)
     }
 
+    /// A job whose argv is not a `sh -c` script but the reroute a subfolder ask is submitted through: `sh -c '<REROUTE>' _ <dir> <words>`.
+    fn told_argv(argv: &[&str], more: Value, jobs: &[JobRecord]) -> Before {
+        let mut doc = serde_json::to_value(crate::incremental::tests::job("new", argv, "ACCEPTED", false)).unwrap();
+        doc["finished_ms"] = json!(9);
+        (doc["kind"], doc["tree"], doc["serves"]) = (json!("TEST"), json!("t9"), json!({ "seat": "s", "lane": "lane/x" }));
+        for (k, v) in more.as_object().unwrap() { doc[k] = v.clone(); }
+        before(rules(None).unwrap(), &serde_json::from_value(doc).expect("a job record"), jobs.iter(), 60_000)
+    }
+
     // danger: false-green: a landing's or a program's run that ends at the red ones answers for tests it never ran.
     #[test]
     fn a_whole_run_after_a_red_one_gets_the_red_tests_first_and_nothing_else_does() {
@@ -342,8 +382,9 @@ mod tests {
         let narrow = job("j2", RED, "FAILED", "t2", json!({}));
         assert_eq!(told(whole, json!({}), &[red("j1"), narrow]).from, "j1");
         assert_eq!(told(whole, json!({}), &[red("j1"), job("j2", RED, "SUCCEEDED", "t2", json!({}))]), Before::default());
-        // Asked again with nothing changed: the whole run.
-        assert_eq!(told(whole, json!({ "tree": "t1" }), &[red("j1")]), Before::default());
+        // Asked again on the same tree: the red tests run first (the red is known, so the author wants them first).
+        let same_tree = told(whole, json!({ "tree": "t1" }), &[red("j1")]);
+        assert_eq!((same_tree.reds.as_str(), same_tree.from.as_str()), (RED, "j1"));
         for more in [json!({ "serves": { "seat": "s", "lane": "lane/x", "pass": "keeper" } }), json!({ "serves": { "seat": "s", "lane": "lane/x", "blocks": "land" } }),
             json!({ "serves": { "seat": "s", "lane": "lane/x", "sha": "aa" } }), json!({ "serves": { "seat": "s", "lane": "lane/x", "land": { "head": "aa" } } }),
             json!({ "serves": null }), json!({ "land_priority": true }), json!({ "gate": { "class": "ordinary" } }), json!({ "kind": "LAND" }),
@@ -357,6 +398,34 @@ mod tests {
         }
         for ask in ["cargo test -p app --test suite", "cargo test -p other -p app --tests --no-fail-fast", "cargo test --manifest-path rust/crates/app/Cargo.toml"] {
             assert_eq!(told(ask, json!({}), &[red("j1")]).reds, RED, "{ask}");
+        }
+        // danger: the reroute a subfolder ask is submitted through is read through, or the red tests never run first for it.
+        // These argv are the ones live jobs carried: job_40b64d483d786ef0b4fda531 ran 411 tests three times on one lane,
+        // each ending with the line that names the red ones, and never once heard it.
+        fn rerouted(words: &[&'static str]) -> Vec<String> {
+            let mut argv: Vec<String> = vec!["sh", "-c", REROUTE, "_", "rust"].into_iter().map(str::to_owned).collect();
+            argv.extend(words.iter().map(|w| (*w).to_owned()));
+            argv
+        }
+        let ask = rerouted(&["cargo", "test", "-p", "app", "--test", "suite"]);
+        let words = ask.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(told_argv(&words, json!({}), &[red("j1")]).reds, RED, "a rerouted whole run");
+        // The folder stands over the run: its rerun line carries the cd, and the manifest fits the folder.
+        let here = "cd rust && cargo test -p app --test suite -- --exact a::b c";
+        let cd_job = job("j4", "cd rust && cargo test -p app --test suite", "FAILED", "t4", json!({ "only_red": here }));
+        let again = rerouted(&["cargo", "test", "-p", "app", "--test", "suite"]);
+        let again_words = again.iter().map(String::as_str).collect::<Vec<_>>();
+        assert_eq!(told_argv(&again_words, json!({}), &[cd_job]).reds, here);
+        // danger: false-green: a rerouted run that does not hold the red tests, or that runs a word of its own, says nothing.
+        // The last is the other reroute a live job wore: a script of its own whose operands end in this one.
+        let bad: Vec<Vec<String>> = vec![rerouted(&["cargo", "test", "-p", "other"]), rerouted(&["cargo", "test", "-p", "app", "--", "a::b"]),
+            rerouted(&["rm", "-r", "x", "&&", "cargo", "test", "-p", "app"]),
+            vec!["sh".to_owned(), "-c".to_owned(), r#"exec "$@" $FAB_INPUT_DIR/names.json"#.to_owned(), "tests".to_owned(),
+                "sh".to_owned(), "-c".to_owned(), REROUTE.to_owned(), "_".to_owned(), "rust".to_owned(),
+                "cargo".to_owned(), "test".to_owned(), "-p".to_owned(), "app".to_owned(), "--test".to_owned(), "suite".to_owned()]];
+        for argv in &bad {
+            let words = argv.iter().map(String::as_str).collect::<Vec<_>>();
+            assert_eq!(told_argv(&words, json!({}), &[red("j1")]).reds, "", "{argv:?}");
         }
     }
 

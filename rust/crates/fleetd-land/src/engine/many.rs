@@ -44,6 +44,11 @@ impl Engine<'_> {
             }
         }
         if !any_answered {
+            // A head whose open reds were already answered green (for example by `main_first` before the round behind
+            // main ran) leaves zero due tests in this round; once no listed test is red, the prior line has cleared.
+            if before.listed().next().is_some() && before.listed().all(|t| before.red(t).is_none()) {
+                held(&board.many_said).clear();
+            }
             return Ok(());
         }
         let mut all_failing: Vec<&Proof> = Vec::new();
@@ -66,13 +71,13 @@ impl Engine<'_> {
         }
         if new_reds.len() < MANY_REDS {
             if !held(&board.many_said).is_empty() {
-                let logs = self.read_logs(&all_failing);
+                let (logs, _) = self.read_logs(&all_failing);
                 let present = folded_counts(&logs);
                 forget_cleared(&mut held(&board.many_said), &head.place.commit, &present, None);
             }
             return Ok(());
         }
-        let new_logs = self.read_logs(&new_failing);
+        let (new_logs, new_diffs) = self.read_logs(&new_failing);
         let new_counts = folded_counts(&new_logs);
         if !held(&board.many_said).is_empty() {
             let new_jobs: HashSet<&str> = new_failing.iter().filter(|p| !p.job.is_empty()).map(|p| p.job.as_str()).collect();
@@ -84,7 +89,7 @@ impl Engine<'_> {
                     !new_reds.contains(t) && (p.job.is_empty() || !new_jobs.contains(p.job.as_str()))
                 })
                 .collect();
-            let extra_counts = (!extra_failing.is_empty()).then(|| folded_counts(&self.read_logs(&extra_failing)));
+            let extra_counts = (!extra_failing.is_empty()).then(|| folded_counts(&self.read_logs(&extra_failing).0));
             forget_cleared(&mut held(&board.many_said), &head.place.commit, &new_counts, extra_counts.as_ref());
         }
         let cause = commonest_from(&new_counts);
@@ -100,7 +105,9 @@ impl Engine<'_> {
         let commit = &head.place.commit;
         let row = match cause {
             Cause::Common { line, count } => {
-                let who = self.matching_since_green(before, head, &new_reds, &line)?;
+                let empty = BTreeSet::new();
+                let diff = new_diffs.get(&line).unwrap_or(&empty);
+                let who = self.matching_since_green(before, head, &new_reds, &line, diff)?;
                 let changes = if who.is_empty() {
                     "no change since last green matches its files or words".to_owned()
                 } else {
@@ -120,7 +127,7 @@ impl Engine<'_> {
         Ok(())
     }
 
-    fn read_logs(&self, failing: &[&Proof]) -> Vec<(usize, String)> {
+    fn read_logs(&self, failing: &[&Proof]) -> ReadLogs {
         let mut by_job: BTreeMap<&str, Vec<&Proof>> = BTreeMap::new();
         let mut unnamed: Vec<&Proof> = Vec::new();
         for &p in failing {
@@ -131,6 +138,7 @@ impl Engine<'_> {
             }
         }
         let mut logs: Vec<(usize, String)> = Vec::new();
+        let mut diffs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for proofs in by_job.into_values().chain(unnamed.into_iter().map(|p| vec![p])) {
             let Some(words) = proofs.first().and_then(|p| self.shop.words(p)) else { continue };
             let words = plain(&words);
@@ -139,10 +147,18 @@ impl Engine<'_> {
             if crate::said::scoped(&words) {
                 let tests = proofs.iter().filter_map(|p| if let Check::Test(t) = &p.check { Some(t.clone()) } else { None }).collect();
                 let (green, none) = (self.green_words(&tests), Green::default());
-                let own: Vec<String> = proofs.iter().filter_map(|p| match &p.check {
-                    Check::Test(t) => crate::heads::red_says(&words, green.get(t).map_or(&none, |g| &**g), t),
-                    _ => None,
-                }).collect();
+                let own: Vec<String> = proofs
+                    .iter()
+                    .filter_map(|p| match &p.check {
+                        Check::Test(t) => crate::heads::red_says(&words, green.get(t).map_or(&none, |g| &**g), t).map(|said| {
+                            if !said.diff.is_empty() {
+                                diffs.entry(said.line.clone()).or_default().extend(said.diff);
+                            }
+                            said.line
+                        }),
+                        _ => None,
+                    })
+                    .collect();
                 if !own.is_empty() {
                     logs.push((proofs.len(), own.join("\n")));
                 }
@@ -150,13 +166,13 @@ impl Engine<'_> {
                 logs.push((proofs.len(), words.into_owned()));
             }
         }
-        logs
+        (logs, diffs)
     }
 
     /// Changes still on main landed after the last green head of `new_reds` up to `head` whose files or words `line` names.
-    fn matching_since_green(&self, before: &Clocks, head: &Landed, new_reds: &BTreeSet<&TestId>, line: &str) -> Result<Vec<String>, Fault> {
+    fn matching_since_green(&self, before: &Clocks, head: &Landed, new_reds: &BTreeSet<&TestId>, line: &str, diff: &BTreeSet<String>) -> Result<Vec<String>, Fault> {
         Ok(self
-            .matching_landed(before, head, new_reds, line)?
+            .matching_landed(before, head, new_reds, line, diff)?
             .iter()
             .map(|l| {
                 if l.author.is_empty() { l.change.0.clone() } else { format!("{} of {}", l.change.0, l.author) }
@@ -165,7 +181,7 @@ impl Engine<'_> {
     }
 
     /// The landings `matching_since_green` names, for a tell that wants their authors rather than their words.
-    pub(super) fn matching_landed(&self, before: &Clocks, head: &Landed, new_reds: &BTreeSet<&TestId>, line: &str) -> Result<Vec<Landed>, Fault> {
+    pub(super) fn matching_landed(&self, before: &Clocks, head: &Landed, new_reds: &BTreeSet<&TestId>, line: &str, diff: &BTreeSet<String>) -> Result<Vec<Landed>, Fault> {
         let rows = self.log.after(0, usize::MAX)?;
         let from_seq = new_reds.iter().filter_map(|t| before.of(t)?.last_green.as_ref().map(|g| g.head)).min();
         let head_seq = before
@@ -199,7 +215,7 @@ impl Engine<'_> {
         if suspects.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(crate::heads::named_by(line, &suspects, self.trees, MOST_NAMED)
+        Ok(crate::heads::named_by(line, diff, &suspects, self.trees, MOST_NAMED)
             .into_iter()
             .map(|n| (*suspects[n]).clone())
             .collect())
@@ -207,6 +223,7 @@ impl Engine<'_> {
 }
 
 type Counts = BTreeMap<String, (usize, usize, usize)>;
+type ReadLogs = (Vec<(usize, String)>, BTreeMap<String, BTreeSet<String>>);
 
 /// Drops previously reported lines that are no longer failing in the current round.
 fn forget_cleared(said: &mut HashSet<String>, commit: &Oid, present: &Counts, extra: Option<&Counts>) {

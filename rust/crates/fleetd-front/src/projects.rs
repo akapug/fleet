@@ -7,7 +7,7 @@ use fleetd_infra::time::now_epoch as now;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
+const USAGE: &str = "usage: fleet projects [--all] | list | move | add | state | residency | credhome | forget | restore | forgotten | repoint | remove-clone | onboard\n  fleet projects [--all]                 the activity board, newest first: light, last seen, sessions, folder\n  fleet projects list                    every registered project: its name and its folder\n  fleet projects add PATH [--name NAME] [--reason TEXT] [--apply]       register one owned Git checkout, and find, try and set what `fleet land enter` asks of a change there\n  fleet projects state [NAME (green|yellow|orange|red|clear) --reason TEXT [--apply]]   the authored light\n  fleet projects residency [NAME (lan-only|may-leave-lan|clear) --reason TEXT [--apply]] may turn text leave the LAN\n  fleet projects credhome [NAME (HOME|PROVIDER:HOME|clear) --reason TEXT [--apply]]     the home a project's lead spends\n  fleet projects forget NAME [--keep-log] [--apply] | restore NAME [--apply] | forgotten             registry membership\n  fleet projects repoint NAME --from PATH (--to PATH | --undo) [--apply]               a folder someone else moved\n  fleet projects remove-clone PATH [--apply [--losing CODE]]                                    delete a second copy of a repository whose commits its remote holds now; the preview names all else it would lose\n  fleet projects onboard NAME [--apply]  the first fab test of a registered project asks this: a member of its team adds it at the build machines\n  fleet projects publish                 rebuild the projection and every per-project mirror; writes no authority\n  fleet projects gate                    still the old release's (routes.json keeps_old)\n  fleet projects move NAME TO            a preview: every record naming NAME's folder and what it becomes; changes nothing\n  fleet projects move NAME TO --apply    moves the folder and every one of those records, journaled (needs seats.manage)\n  fleet projects move --rollback RUN     a preview of undoing run RUN; add --apply to undo it (newest run first)\n  fleet projects move --records          who records a project path, and why each record moves or is kept\nLeaving off --apply is always a preview. TO is an absolute path that doesn't exist yet.";
 
 /// The folders `fleet projects move --apply` may write under: the example line names a project inside one of them.
 const WRITE_ROOTS: &str = "project_move.write_roots";
@@ -27,8 +27,8 @@ impl Layers {
     }
 }
 
-const SUBVERBS: [&str; 12] = [
-    "state", "residency", "credhome", "add", "forget", "restore", "forgotten", "repoint", "publish", "gate", "list", "move",
+const SUBVERBS: [&str; 14] = [
+    "state", "residency", "credhome", "add", "forget", "restore", "forgotten", "repoint", "remove-clone", "publish", "gate", "list", "move", "onboard",
 ];
 
 /// `cli.run`'s data for `words` (`projects ...`): the router hands duty 1 every word of the noun, and this answers the
@@ -47,6 +47,8 @@ pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Op
         Some("add") => Ok(set_up(&layers, global, &args[1..], cwd).unwrap_or_else(|| add(&layers, global, &args[1..], cwd, caller).to_value())),
         Some("state") => Ok(state(&layers, global, &args[1..], by)),
         Some("repoint") => Ok(repoint(&layers, global, args)),
+        Some("remove-clone") => Ok(remove_clone(&layers, global, &args[1..], cwd, by)),
+        Some("onboard") => Ok(onboard(state_root, global, &args[1..], caller)),
         Some("forget") => Ok(forget(&layers, global, args)),
         Some("restore") => Ok(membership_by_name("restore", &layers, global, args, fleetd_store::registry_write::restore)),
         Some("credhome") if args.len() == 1 => Ok(credhomes(&layers)),
@@ -57,12 +59,113 @@ pub(crate) fn answer(state_root: &Path, global: &Path, words: &[String], cwd: Op
         Some(word) => {
             let hint = fleetd_infra::argv::suggest(word, &SUBVERBS);
             let note = format!(
-                "fleet projects: unknown subverb {}{hint} (projects [--all]|list|move|add|state|residency|credhome|gate|forget|restore|forgotten|repoint|publish)",
+                "fleet projects: unknown subverb {}{hint} (projects [--all]|list|move|add|state|residency|credhome|gate|forget|restore|forgotten|repoint|remove-clone|publish|onboard)",
                 crate::settings::py_str(word),
             );
             Ok(json!({"lines": [], "notes": [note], "rc": 2}))
         }
     }
+}
+
+fn onboard(state_root: &Path, global: &Path, args: &[String], caller: Option<&Value>) -> Value {
+    let answer = |rc: i32, lines: &[String], notes: &[String]| json!({"lines": lines, "notes": notes, "rc": rc});
+    let (name, apply) = match args {
+        [name] if !name.starts_with('-') => (name.as_str(), false),
+        [name, flag] if !name.starts_with('-') && flag == "--apply" => (name.as_str(), true),
+        _ => return answer(2, &[], &["usage: fleet projects onboard NAME [--apply]".to_owned()]),
+    };
+    let text = |key: &str| caller.and_then(|c| c.get(key)).and_then(Value::as_str);
+    let seat = text("name").unwrap_or("");
+    // A key of the fleet's own project and repository is a seat's; every other was issued for one repository.
+    let own = crate::identity_scope(state_root).ok().flatten();
+    let teams = matches!((&own, text("project_id"), text("repo_id")), (Some((p, r)), Some(project), Some(repo)) if p == project && r == repo)
+        && !fleetd_seats::guest::is_guest(global, seat);
+    let (fleet_home, fab_home) = fleetd_gates::land::duty::homes(global);
+    let who = fleetd_land::right::Caller { name: seat, own: None, teams };
+    let done = fleetd_land::right::member_of(&who, name, global, &fab_home).and_then(|()| {
+        let (box_root, prefix) = member_onboard_root(&fab_home, name).map_err(|why| format!(
+            "{why}. Next: ask a fabd admin to verify the box's project mapping and enroll the project by hand if needed"
+        ))?;
+        if !apply {
+            return Ok(format!("{seat} is on the team of {name}, so its first fab test may add it at the build machines; --apply asks for it now"));
+        }
+        Ok(if fleetd_fab::fabd_node::onboard_member_project(&fleet_home, &box_root, name, seat, &prefix)? {
+            format!("{name} is added at the build machines for its first test, asked by {seat}")
+        } else {
+            format!("{name} stands at the build machines already")
+        })
+    });
+    match done {
+        Ok(line) => answer(0, &[line], &[]),
+        Err(why) => answer(1, &[], &[format!("fleet projects onboard: {why}")]),
+    }
+}
+
+/// The identity-only subset of Go's `fabdName`/`boxName`. Records can veto, never select the name to grant.
+fn member_onboard_root(fab_home: &Path, name: &str) -> Result<(PathBuf, String), String> {
+    use fleetd_fab::route_read::{is_fabd_atom, literal_project};
+    use fleetd_store::settings::catalog::Catalog;
+    use fleetd_store::settings::products::{read_file_shared, Product, CONFIG};
+    use std::{fs, io::ErrorKind, path::Component};
+
+    const PREFIX: &str = "fabd.reserved_project_prefix";
+    const BOX_ROOT: &str = "fabd.box_client_root";
+    let catalog = Catalog::shipped_fab();
+    let settings = fab_home.join("_global").join(CONFIG);
+    let (doc, fault) = read_file_shared(&settings);
+    if let Some(why) = fault {
+        return Err(format!("{} {why}", settings.display()));
+    }
+    let now = Product::now_secs();
+    let host_text = |key: &str| -> Result<String, String> {
+        let seen = doc.as_deref().map(|d| fleetd_store::settings::timed::view(d, key, now));
+        if seen.as_ref().is_some_and(|s| s.malformed) {
+            return Err(format!("{key} has a malformed timed override"));
+        }
+        seen.and_then(|s| s.value).as_ref().or_else(|| catalog.default_of(key)).and_then(PyJson::as_str).map(str::to_owned)
+            .ok_or_else(|| format!("{key} must be text in {}", settings.display()))
+    };
+    let prefix = host_text(PREFIX)?;
+    if !literal_project(name, &prefix) {
+        return Err(format!("routing must preserve {name:?}: use a raw fabd atom outside the reserved prefix {prefix:?}, and set {PREFIX} to a valid fabd atom of at most 12 bytes"));
+    }
+    let configured = host_text(BOX_ROOT)?;
+    let box_root = if configured.is_empty() {
+        fab_home.join("_global/fabd-client")
+    } else {
+        fleetd_infra::fs::configwrite::expand_path(&configured, None)
+    };
+    if !box_root.is_absolute() || box_root.components().any(|c| c == Component::ParentDir) || configured.starts_with("~//") {
+        return Err(format!("{BOX_ROOT} must name an absolute path without '..' for member onboarding"));
+    }
+    let box_root = match fs::canonicalize(&box_root) {
+        Ok(real) => real,
+        Err(e) if e.kind() == ErrorKind::NotFound => box_root,
+        Err(e) => return Err(format!("{} does not resolve ({e})", box_root.display())),
+    };
+    let root = box_root.to_str().ok_or("the box root is not UTF-8")?;
+
+    for entry in fs::read_dir(fab_home).map_err(|e| format!("{} does not list ({e})", fab_home.display()))? {
+        let entry = entry.map_err(|e| format!("{} does not list ({e})", fab_home.display()))?;
+        let record = entry.path().join("fabd-onboarded.json");
+        let bytes = match fleetd_infra::fs::read_no_follow(&record, 1 << 20, false) {
+            Ok((bytes, false)) => bytes,
+            Ok((_, true)) => return Err(format!("{} is too large to verify", record.display())),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => continue,
+            Err(e) => return Err(format!("{} does not read ({e})", record.display())),
+        };
+        let held: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} does not read ({e})", record.display()))?;
+        if held.get("root").and_then(Value::as_str) != Some(root) {
+            continue;
+        }
+        let target = held.get("project").and_then(Value::as_str).filter(|s| is_fabd_atom(s))
+            .ok_or_else(|| format!("{} holds no valid fabd project", record.display()))?;
+        if (entry.file_name() == std::ffi::OsStr::new(name)) != (target == name) {
+            return Err(format!("{} records a conflicting mapping to {target:?} for this box", record.display()));
+        }
+    }
+    Ok((box_root, prefix))
 }
 
 fn list(layers: &Layers, global: &Path, args: &[String]) -> Value {
@@ -359,11 +462,29 @@ fn set_up(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>) ->
     let only: Vec<String> = args.iter().filter(|a| *a != "--apply").cloned().collect();
     let preview = add_inner(layers, global, &only, cwd, None, true);
     let (path, name) = placed(args, cwd).ok()?; // fail-open-allow: add refuses it in its own words
-    if preview.rc != 0 || trunk_git(Path::new(&path), &["for-each-ref", "--count=1", "refs/heads", "refs/remotes"], false).out.trim().is_empty() {
+    if preview.rc != 0 {
         return None;
+    }
+    let root = Path::new(&path);
+    // Any commit at all, on a branch or a detached HEAD. A git that does not answer proves nothing.
+    let any = trunk_git(root, &["rev-list", "-n1", "--all"], false);
+    if any.ok() && any.out.trim().is_empty() {
+        return Some(no_commit_yet(root).to_value());
     }
     let words = ["add".to_owned(), path, name].into_iter().chain(args[1..].iter().cloned()).collect::<Vec<_>>();
     Some(crate::project_setup::exec(global, &words))
+}
+
+/// A repository without a commit has nothing to test or to land on: the one line that makes the first, and sends it where
+/// there is a remote to send it to.
+fn no_commit_yet(root: &Path) -> fleetd_infra::duty::CliAnswer {
+    let remotes = trunk_git(root, &["remote"], false).out;
+    let remote = remotes.split_whitespace().find(|r| *r == "origin").or_else(|| remotes.split_whitespace().next());
+    let push = remote.map_or_else(String::new, |r| format!(" && git push -u {r} HEAD"));
+    let root = fleetd_infra::shell::quote(&root.display().to_string());
+    fleetd_infra::duty::CliAnswer::refuse(1, format!(
+        "fleet projects add: {root} has no commit yet. Nothing changed. Paste this, then run this command again:\n  cd {root} && git commit --allow-empty -m start{push}"
+    ))
 }
 
 /// The checkout `add` names, as `os.path.expanduser`, then against the caller's folder, then `os.path.normpath`; and its name.
@@ -496,7 +617,7 @@ fn add_inner(
             ),
             Err(why) => return CliAnswer::refuse(1, format!("fleet projects add: {why}")),
         },
-        None => declare_trunk_line(Path::new(&rec_path), apply),
+        None => declare_trunk_line(Path::new(&rec_path), &field("name"), apply),
     };
     let project_name = field("name");
     let mut lines = vec![
@@ -703,8 +824,8 @@ fn declare_trunk_config(root: &Path, reference: &str, remote: Option<&str>, appl
     declare_trunk_with(root, reference, remote, apply, |args, raw| trunk_git(root, args, raw))
 }
 
-fn declare_trunk_line(root: &Path, apply: bool) -> String {
-    let cure = format!("cd {} && fab trunk declare --ref refs/heads/<branch> --apply", root.display());
+fn declare_trunk_line(root: &Path, name: &str, apply: bool) -> String {
+    let cure = format!("fleet projects add {} --name {name} --trunk refs/heads/<branch> --apply", root.display());
     let mut git = |args: &[&str], raw: bool| trunk_git(root, args, raw);
     let existing = (|| -> Result<Option<(String, Option<String>)>, String> {
         let fab_ref = read_trunk_key(root, "fab.trunkref", &mut git)?;
@@ -968,6 +1089,23 @@ fn forget(layers: &Layers, global: &Path, args: &[String]) -> Value {
     }
     let words = ["forget".to_owned(), path, name.to_owned()].into_iter().chain(args[2..].iter().cloned()).collect::<Vec<_>>();
     crate::project_setup::exec(global, &words)
+}
+
+/// `fleet projects remove-clone PATH [--dry-run] [--apply [--losing CODE]]`: delegates to the one whole-clone removal door
+/// (`fleetd_gates::commitguard::remove_clone`) so callers can remove clean standalone clones whose `.git/hooks`
+/// were frozen read-only by the leak guard.
+fn remove_clone(layers: &Layers, global: &Path, args: &[String], cwd: Option<&str>, by: &str) -> Value {
+    let estate = fleetd_release::release_follower::estate_root(global);
+    let ctx = fleetd_gates::commitguard::remove_clone::Context {
+        estate: &estate,
+        global,
+        projection: &layers.projection,
+        authored: &layers.authored,
+        cwd: cwd.map(Path::new),
+        by,
+    };
+    let (rc, lines, notes) = fleetd_gates::commitguard::remove_clone::run_for_projects(&ctx, args);
+    json!({"lines": lines, "notes": notes, "rc": rc})
 }
 
 fn repoint(layers: &Layers, global: &Path, args: &[String]) -> Value {

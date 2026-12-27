@@ -724,7 +724,7 @@ type ModesRead = Result<(ModeMap, Option<f64>), String>;
 /// The planning modes at `now` with what the offboard records and the never-drawn rule took out of the same Room's pool list:
 /// the pools dropped and the accounts seen, for the surfaces that print the pools from another read (`fleet creds`).
 pub fn modes_with_notes_at(root: &Path, now: f64) -> (Result<ModeMap, String>, Vec<crate::offboard::Dropped>, Vec<String>) {
-    let (modes, room) = read_modes_room(root, now, false);
+    let (modes, room, _) = read_modes_room(root, now, false);
     (modes.map(|(modes, _)| modes), room.offboarded, room.unused_accounts)
 }
 
@@ -748,6 +748,40 @@ pub fn modes_sample_from_held(
     now: f64,
 ) -> Result<(BTreeMap<String, modes::Mode>, Option<f64>), String> {
     modes_sample_from_parts(inputs, room, publication_fresh_until, now, false)
+}
+
+/// Each seat the mode picture puts on a meter -> (percent left there, when that was read): what `fleet seat availability`
+/// prints as the meter's `seats:`. A stale or unread meter (mode UNKNOWN) and a planning estimate name nobody. The wall
+/// door ends a hand's rest early by it. The time is the vendor reading's own, never the record's publish time: one
+/// reading published again is not a second one.
+pub fn seat_meters(root: &Path, now: f64) -> BTreeMap<String, (f64, f64)> {
+    let mut out: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let (read, room, inputs) = read_modes_room(root, now, true);
+    let observed = |name: &str| room.pools.as_deref().ok()?.iter().find(|p| p.name == name)?.age_s.map(|age| now - age);
+    let take = |out: &mut BTreeMap<String, (f64, f64)>, seat: &str, left: f64, at: f64| {
+        let held = out.entry(seat.to_owned()).or_insert((left, at));
+        if left < held.0 {
+            *held = (left, at);
+        }
+    };
+    let modes = read.map(|(modes, _)| modes).unwrap_or_default();
+    for view in modes.values().flat_map(|mode| mode.by_pool.values()) {
+        let (Some(left), Some(at)) = (view.read_pct.filter(|_| view.mode != "UNKNOWN"), observed(&view.pool)) else { continue };
+        for seat in &view.seats {
+            take(&mut out, seat, left, at);
+        }
+    }
+    let (Ok(s), Ok(pools)) = (inputs.settings.as_ref(), room.pools.as_ref()) else { return out };
+    let Some(roster) = spend_roster(&inputs, &room, s) else { return out };
+    let accounts = modes::pool_accounts(s);
+    for mode in modes.values().filter(|m| m.by_pool.is_empty() && m.pools.len() == 1) {
+        let (Some(left), Some(at)) = (mode.read_pct.filter(|_| mode.mode != "UNKNOWN"), observed(&mode.pool)) else { continue };
+        let Some(pool) = pools.iter().find(|p| p.name == mode.pool) else { continue };
+        for seat in roster.iter().filter(|x| !x.name.is_empty() && modes::draws(x, pool, &accounts) == Some(true)) {
+            take(&mut out, &seat.name, left, at);
+        }
+    }
+    out
 }
 
 /// A planning estimate is not evidence for resting or lifting a seat.
@@ -776,14 +810,14 @@ fn modes_sample_from_parts(
     }
 }
 
-fn read_modes_room(root: &Path, now: f64, switching: bool) -> (ModesRead, Room) {
+fn read_modes_room(root: &Path, now: f64, switching: bool) -> (ModesRead, Room, Inputs) {
     let (inputs, shared) = Inputs::load_with_shared(root, now);
     // A surviving external meter can still supply modes when the published
     // record failed. It cannot vouch for the missing families or their promises.
     let until = shared.as_ref().filter(|r| r.agy_doc.is_ok()).and_then(|r| r.publication_fresh_until.as_ref().ok().copied());
     let room = Room::load_with_shared(root, &inputs.settings, now, shared);
     let read = modes_sample_from_parts(&inputs, &room, until, now, switching);
-    (read, room)
+    (read, room, inputs)
 }
 
 struct Look<'a> {
@@ -1321,8 +1355,8 @@ pub(crate) fn wall(reading: &Value) -> Option<String> {
     (!spent.is_empty()).then(|| format!("your pool is at its wall: {}", spent.join("; ")))
 }
 
-pub fn line(reading: &Value) -> String {
-    line_with_wall(reading, wall(reading).as_deref())
+pub fn line(reading: &Value, px: Option<f64>) -> String {
+    line_with_wall(reading, wall(reading).as_deref(), px)
 }
 
 /// The homed project's own pool as the reading carries it: `capacity.homed_pools` words
@@ -1367,8 +1401,10 @@ pub fn waste_lanes(points: f64, at: f64, now: f64, capacity_pct: Option<f64>, ra
     Some((points / to_refill / rate).ceil().max(1.0) as i64)
 }
 
-/// The same line for the hosted fact, which carries the wall text instead of the underlying pools.
-pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
+/// The same line for the hosted fact, which carries the wall text instead of the underlying pools. `px` is the seat's
+/// `subagent_cap.waiting_ceiling_x` (ceilings::parked_x), the same factor rules/subagent_cap.ts `over` judges by; None
+/// where the seat's family did not read, so no place count is said and the line stays as it was.
+pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>, px: Option<f64>) -> String {
     let r = &reading["running"];
     let limit = match (&reading["limit_why"], reading["limit"].as_i64()) {
         (Value::String(why), _) => format!(", limit UNKNOWN ({why})"),
@@ -1382,12 +1418,20 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>) -> String {
         None => format!("fleet capacity: running UNKNOWN ({}){limit}", r["why"].as_str().unwrap_or("None")),
         Some(n) => {
             let waiting = r["waiting"].as_i64().unwrap_or_default();
+            let places = px.and_then(|px| reading["limit"].as_i64().map(|cap| crate::ceilings::places_taken(Some(cap), n, r["waiting"].as_i64(), px)));
             let split = if waiting > 0 {
-                format!(" ({} working, {waiting} waiting on their own background work)", n - waiting)
+                format!(" ({} burning, {waiting} waiting on their own background work)", n - waiting)
             } else {
                 String::new()
             };
-            format!("fleet capacity: {n} running{split}{limit}; this spawn makes {}", n + 1)
+            match places {
+                Some(taken) if taken != n => {
+                    let cap = reading["limit"].as_i64().unwrap_or(n);
+                    let left = (cap - taken).max(0);
+                    format!("fleet capacity: {taken} of {cap} places taken{split}{limit}; {left} left; this spawn takes the {}", taken + 1)
+                }
+                _ => format!("fleet capacity: {n} running{split}{limit}; this spawn makes {}", n + 1),
+            }
         }
     };
     let wall = wall.map_or_else(String::new, |w| format!("; {w}"));
@@ -1511,6 +1555,10 @@ pub fn headroom_at(root: &Path, now: f64) -> Result<std::collections::BTreeMap<S
 
 /// THE FREE-LANES READER: the fresh slots memos (each seat's running helpers by the spawn door's own count, written by crate::seatlive) and each seat's headroom over them, API-credit gated, as [`headroom_at`] answers it.
 pub fn fresh_headroom(root: &Path, now: f64) -> Result<(Vec<Memo>, std::collections::BTreeMap<String, SeatHeadroom>), String> {
+    fleetd_bones::clock::note_spent("headroom", || fresh_headroom_read(root, now))
+}
+
+fn fresh_headroom_read(root: &Path, now: f64) -> Result<(Vec<Memo>, std::collections::BTreeMap<String, SeatHeadroom>), String> {
     let Ok(s) = Settings::load(root) else {
         return Err("the seats' room did not read".to_owned());
     };
@@ -1755,7 +1803,7 @@ mod v1_tests {
             }
         });
         assert_eq!(wall(&live_neon), None, "stale detail acct1 must not falsely wall demo-gemini");
-        assert!(!line(&live_neon).contains("at its wall"), "{}", line(&live_neon));
+        assert!(!line(&live_neon, None).contains("at its wall"), "{}", line(&live_neon, None));
 
         // Exact live codex shape: unselected detail free account at 0% beside shared codex pool at 108.67%.
         let live_codex = json!({
@@ -1918,7 +1966,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demorb-claude", json!({"seat": "fleet-demorb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demosb-claude", json!({"seat": "fleet-demosb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -1964,7 +2012,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demorb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demosb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();

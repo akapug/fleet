@@ -3,6 +3,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -41,9 +42,21 @@ func unrunnable(repo, tip string, command []string) string {
 	if strings.HasPrefix(first, "-") {
 		return fmt.Sprintf("fab test: REFUSED, nothing sent: the first word after --, %q, is a flag, not a program, so the node could only answer command not found. %s", first, readyLine(command))
 	}
-	// A path (./run.sh, /usr/bin/x) or a head with a space in it is a command this does not read: it passes.
-	if strings.ContainsAny(first, "/ \t") {
+	// A path (./run.sh, /usr/bin/x) is a command this does not read: it passes. So does own-kernel, the node's (probe=own-kernel).
+	if first == "own-kernel" || strings.Contains(first, "/") && !strings.ContainsAny(first, " \t") {
 		return ""
+	}
+	if strings.ContainsAny(first, " \t") {
+		if _, err := exec.LookPath(first); err == nil {
+			return ""
+		}
+		if out, err := exec.Command("git", "-C", repo, "ls-tree", "--name-only", "--full-tree", tip, "--", first).Output(); err == nil && len(out) > 0 {
+			return ""
+		}
+		if st, err := os.Stat(first); err == nil && st.Mode().IsRegular() {
+			return ""
+		}
+		return fmt.Sprintf("fab test: REFUSED, nothing sent: the first word after --, %q, holds a blank and is no file in the tree this job ships, so the node could only answer command not found. %s", first, byName)
 	}
 	if _, err := exec.LookPath(first); err == nil {
 		return ""

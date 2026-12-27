@@ -257,11 +257,32 @@ pub(super) fn check(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let row = &doc["row"];
     let away: Vec<String> = [row["machine"].as_str().map(|m| format!("on {m}")), row["asleep"].as_str().map(str::to_owned)].into_iter().flatten().collect();
     let seat_said = if away.is_empty() { seat.to_owned() } else { format!("{seat} ({})", away.join(", ")) };
-    lines.push(format!("{seat_said}: {}", if green {
+    let dots = doc.get("dots").and_then(Value::as_array);
+    let not_ok: Vec<(&str, &str)> = dots.map(|ds| ds.iter().filter_map(|d| {
+        let key = d.get("key").and_then(Value::as_str).unwrap_or("");
+        let color = d.get("dot").and_then(Value::as_str).unwrap_or("unknown");
+        (color != "ok").then_some((key, color))
+    }).collect()).unwrap_or_default();
+    let head = if !green {
+        format!("NOT ready - {bad_n} dot(s) not green")
+    } else if not_ok.is_empty() {
         "green - every dot is ok".to_owned()
     } else {
-        format!("NOT ready - {bad_n} dot(s) not green")
-    }));
+        // The seat's own state, lowercased, is the reason a dot went uncounted: asleep, paused, walled.
+        let reason = row.get("state").and_then(Value::as_str).map(|s| s.to_lowercase()).unwrap_or_else(|| "away".to_owned());
+        let mut said = "green - nothing to do now".to_owned();
+        let not_counted: Vec<&str> = not_ok.iter().filter(|(_, c)| *c != "unknown").map(|(k, _)| *k).collect();
+        if !not_counted.is_empty() {
+            let list = not_counted.iter().map(|k| format!("{k} ({reason})")).collect::<Vec<_>>().join(", ");
+            said.push_str(&format!("; not counted: {list}"));
+        }
+        let not_known: Vec<&str> = not_ok.iter().filter(|(_, c)| *c == "unknown").map(|(k, _)| *k).collect();
+        if !not_known.is_empty() {
+            said.push_str(&format!("; not known: {}", not_known.join(", ")));
+        }
+        said
+    };
+    lines.push(format!("{seat_said}: {head}"));
     if let Some(dots) = doc.get("dots").and_then(Value::as_array) {
         for d in dots {
             lines.push(format!("  {:<14} {:<7} {}",
@@ -583,6 +604,35 @@ mod tests {
         duty.bind_seat_check(Arc::new(move |_| green_doc.clone()));
         let got = check(&duty, &["seat-a".to_owned()]);
         assert_eq!((got.rc, got.lines[0].as_str()), (0, "seat-a: green - every dot is ok"), "{got:?}");
+
+        let asleep_doc = json!({
+            "state": "ok", "seat": "seat-a",
+            "row": {"seat": "seat-a", "state": "Asleep"},
+            "dots": [{"key": "beacon", "dot": "bad", "reading": "no attendance row"}],
+            "green": true, "bad": [],
+        });
+        let duty = SeatsDuty::new(&root, &root, None);
+        duty.bind_seat_check(Arc::new(move |_| asleep_doc.clone()));
+        let got = check(&duty, &["seat-a".to_owned()]);
+        assert_eq!(got.rc, 0, "{got:?}");
+        assert_eq!(got.lines[0], "seat-a: green - nothing to do now; not counted: beacon (asleep)", "{got:?}");
+
+        let elsewhere_doc = json!({
+            "state": "ok", "seat": "seat-a",
+            "row": {"seat": "seat-a", "state": "On another computer", "machine": "avocado"},
+            "dots": [
+                {"key": "hooks", "dot": "unknown", "reading": "on another computer, and it does not say"},
+                {"key": "rules", "dot": "unknown", "reading": "on another computer, and it does not say"},
+                {"key": "skills", "dot": "unknown", "reading": "on another computer, and it does not say"},
+                {"key": "lanes", "dot": "unknown", "reading": "on another computer, and it does not say"}
+            ],
+            "green": true, "bad": [],
+        });
+        let duty = SeatsDuty::new(&root, &root, None);
+        duty.bind_seat_check(Arc::new(move |_| elsewhere_doc.clone()));
+        let got = check(&duty, &["seat-a".to_owned()]);
+        assert_eq!(got.rc, 0, "{got:?}");
+        assert_eq!(got.lines[0], "seat-a (on avocado): green - nothing to do now; not known: hooks, rules, skills, lanes", "{got:?}");
 
         std::fs::write(root.join("settings.json"), r#"{"seats.pane_project_folders": ["p=/p/own"]}"#).unwrap();
         let mut duty = SeatsDuty::new(&root, &root, None);

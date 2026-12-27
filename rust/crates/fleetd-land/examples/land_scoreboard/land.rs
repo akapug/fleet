@@ -72,7 +72,7 @@ impl Engine for Land {
                 for o in orders {
                     let o = match o {
                         Order::Enter(c) => engine::Order::Enter(Box::new(c)),
-                        Order::Alarm(change, seen) => engine::Order::Out { change, by: "an alarm".to_string().try_into().expect("an alarm is no name of the machine"), why: seen.to_string() },
+                        Order::Alarm(change, seen) => engine::Order::Out { change, by: "an alarm".to_string().try_into().expect("an alarm is no name of the machine"), why: seen.to_string(), read_first: false },
                     };
                     if tell.send(o).is_err() {
                         break;

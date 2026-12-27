@@ -28,9 +28,21 @@ pub enum ControlSignal {
 #[must_use = "keep the receiver to consume the blocked control signals"]
 pub struct ControlSignals {
     set: libc::sigset_t,
+    /// The last signal consumed; 0 before the first.
+    last: libc::c_int,
 }
 
 impl ControlSignals {
+    /// The last signal consumed, when it was one that asks for an end: `interrupt` (Ctrl-C) or `terminate` (kill, a
+    /// service manager's stop).
+    pub fn asked(&self) -> Option<&'static str> {
+        match self.last {
+            libc::SIGINT => Some("interrupt"),
+            libc::SIGTERM => Some("terminate"),
+            _ => None,
+        }
+    }
+
     /// Block the control signals on this thread, preserving all other mask bits.
     #[allow(unsafe_code)]
     pub fn block_before_threads() -> io::Result<Self> {
@@ -48,7 +60,7 @@ impl ControlSignals {
         // SAFETY: set is initialized; null opts out of reading the previous mask.
         let rc = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, ptr::null_mut()) };
         pthread_result(rc)?;
-        Ok(Self { set })
+        Ok(Self { set, last: 0 })
     }
 
     /// Block until one pending control signal is consumed. Returns an error if
@@ -84,6 +96,7 @@ impl ControlSignals {
                 continue;
             }
             pthread_result(rc)?;
+            self.last = signal;
             return match signal {
                 libc::SIGTERM | libc::SIGINT => Ok(ControlSignal::Terminate),
                 libc::SIGHUP => Ok(ControlSignal::Reload),
@@ -136,6 +149,7 @@ impl ControlSignals {
                     _ => return Err(err),
                 }
             }
+            self.last = signal;
             return match signal {
                 libc::SIGTERM | libc::SIGINT => Ok(ControlSignal::Terminate),
                 libc::SIGHUP => Ok(ControlSignal::Reload),

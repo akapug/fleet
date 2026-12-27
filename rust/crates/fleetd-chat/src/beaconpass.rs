@@ -9,6 +9,8 @@
 //!
 //! The DEAF wake (one line and one lead row per DEAF episode) is [`crate::deafwake`]'s; fleetd's clock runs it over this
 //! pass's own census rows.
+//!
+//! NOT PORTED, NAMED: the pass's give-way to hook bodies in flight (`loopfirst.yielding`).
 
 use crate::attendance::{edge, field, repair_due, truthy, Attendance, Attended, Transition, NO_BEACON};
 use crate::beaconcensus::{age, arm_recipes, cardinality_line, own_arm, remedy_for_seat, render_with, summary, Beacons, SeatSide, SENDER};
@@ -66,23 +68,18 @@ impl Offer {
 pub trait PaneSide {
     /// The seat's register record, None when it has none.
     fn record(&self, seat: &str) -> Option<Map<String, Value>>;
-    fn mid_turn(&self, seat: &str, record: &Map<String, Value>) -> Option<String>;
+    /// Why no agent of the seat runs in its pane, or None: a line typed there would go to a bare shell.
+    fn no_agent(&self, seat: &str) -> Option<String>;
     /// One line through the `fleet seat type` door, marked `[from beacons]` (the hold gate, the empty-box proof, the
     /// presence box): the one typer every fleetd pass shares.
     fn type_line(&self, seat: &str, line: &str) -> TypeAs;
-    /// One line into the seat's RUNNING turn, only into an input box proven empty (`fleetd_seats::duty::seat_type_in_turn`).
-    /// A side that binds none types nothing there.
-    fn type_in_turn(&self, seat: &str, _line: &str) -> TypeAs {
-        TypeAs::Refused(format!("nothing was sent to {seat}: no typer into a running turn is bound"))
-    }
-    /// A setting as the front's catalog resolves it, read at each use (`seats.pane_busy_s`, `chat.wake_beaconless`).
+    /// A setting as the front's catalog resolves it, read at each use (`chat.wake_beaconless`, `seats.box_stuck_s`).
     fn setting(&self, key: &str) -> Value;
 }
 
 #[derive(Debug)]
 pub struct PaneHeld {
     seen: BTreeMap<String, f64>,
-    last_wake: BTreeMap<String, f64>,
     last_attention: BTreeMap<String, f64>,
     box_since: BTreeMap<String, f64>,
     box_told: BTreeSet<String>,
@@ -93,7 +90,6 @@ impl Default for PaneHeld {
     fn default() -> Self {
         PaneHeld {
             seen: BTreeMap::new(),
-            last_wake: BTreeMap::new(),
             last_attention: BTreeMap::new(),
             box_since: BTreeMap::new(),
             box_told: BTreeSet::new(),
@@ -109,8 +105,6 @@ pub struct NagAsk<'a> {
     pub room: Option<&'a str>,
     pub line: String,
     pub still_owed: &'a dyn Fn() -> bool,
-    /// The line may go into the seat's running turn ([`Beacons::in_turn_line`]).
-    pub in_turn: bool,
 }
 
 /// One `put`: who, what, and what is recorded once it lands.
@@ -123,7 +117,6 @@ struct Put<'a> {
     what: &'a str,
     beaconless: bool,
     respect_attention: bool,
-    in_turn: bool,
 }
 
 fn row_of(offer: &Offer) -> Row {
@@ -147,7 +140,11 @@ pub fn alarm_line(seat: &str, att: &Value, now: f64, recipes: &[String], seats: 
     match field(att, "state") {
         "DEAF-IN-EFFECT" => format!("DEAF-IN-EFFECT SEAT {seat} — {}. Every liveness surface reads healthy and the delivery still did not become a turn, so re-arming the beacon fixes nothing: the pane itself has to take a turn.", why("?")),
         "DEAF" if truthy(att.get("pane")) => format!("UNREACHABLE THROUGH ITS PANE: SEAT {seat} — {}. Only its pane wakes it, so no wait is a remedy: look at the pane itself (`fleet seat where {seat}`).", why("a typed wake went unanswered")),
-        "DEAF" => format!("DEAF SEAT {seat} — {how_long}: {}. It must re-arm {} to be reachable here.", why("no live beacon, so fleet cannot wake it"), remedy_for_seat(seat, None, recipes, seats)),
+        "DEAF" => {
+            let typed = att.get("repair").filter(|e| field(e, "outcome") == "typed").and_then(|e| num(e.get("closed_at")))
+                .map_or_else(String::new, |at| format!(" Fleet typed it its re-arm {} ago, and it has not armed.", age(now - at)));
+            format!("DEAF SEAT {seat} — {how_long}: {}. It must re-arm {} to be reachable here.{typed}", why("no live beacon, so fleet cannot wake it"), remedy_for_seat(seat, None, recipes, seats))
+        }
         _ => format!("UNREACHABLE SEAT {seat} — {how_long}: {}. No beacon could be PROVEN live and the seat could not be classified, so this is a POSSIBLE outage, not a clean bill.", why("?")),
     }
 }
@@ -430,13 +427,7 @@ impl Beacons {
         let window = setting_num(side, "chat.wake_beaconless_window_s");
         if let Some(prev) = held.last_attention.get(p.seat).filter(|_| p.beaconless || p.respect_attention) {
             if at - prev < window {
-                return Some(("cooldown", format!("idle pane wake naming the inbox already sent {}s ago", (at - prev).max(0.0) as i64)));
-            }
-        }
-        if let Some(prev) = held.last_wake.get(p.seat) {
-            if at - prev < setting_num(side, "seats.pane_busy_s") {
-                let word = if p.beaconless { "deferred" } else { "cooldown" };
-                return Some((word, format!("idle pane send cooldown ({}s since last write)", (at - prev).max(0.0) as i64)));
+                return Some(("cooldown", format!("a line naming its inbox went in {}s ago", (at - prev).max(0.0) as i64)));
             }
         }
         if let Some(reserve) = p.reserve {
@@ -446,7 +437,7 @@ impl Beacons {
         }
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
-        let receipt = match if p.in_turn { side.type_in_turn(p.seat, line) } else { side.type_line(p.seat, line) } {
+        let receipt = match side.type_line(p.seat, line) {
             TypeAs::Sent(receipt) => {
                 held.box_since.remove(p.seat);
                 held.box_told.remove(p.seat);
@@ -463,11 +454,10 @@ impl Beacons {
                 }
                 return Some(("held", why));
             }
-            TypeAs::Refused(why) if why.contains(fleetd_seats::duty::HOLDS_TEXT) || why.contains("present") => return Some(("held", why)),
+            TypeAs::Refused(why) if [fleetd_seats::duty::HOLDS_TEXT, "present", fleetd_seats::host::BOX_UNKNOWN].iter().any(|word| why.contains(word)) => return Some(("held", why)),
             TypeAs::Refused(why) => return Some(("skipped", why)),
             TypeAs::Usage => return Some(("skipped", "the line was empty".to_owned())),
         };
-        held.last_wake.insert(p.seat.to_owned(), at);
         if p.beaconless {
             held.last_attention.insert(p.seat.to_owned(), at);
         }
@@ -493,10 +483,10 @@ impl Beacons {
         if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
             return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
-        if let Some(why) = side.mid_turn(seat, &record) {
-            return Some(("busy", why));
+        if let Some(why) = side.no_agent(seat) {
+            return Some(("skipped", why));
         }
-        self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false, in_turn: false })
+        self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false })
     }
 
     /// A person's line has stood in `seat`'s input box for `stood_s`, past `seats.box_stuck_s`, and every line fleet owes
@@ -521,23 +511,13 @@ impl Beacons {
         let arm = own_arm(&self.settings, &record, seat).said();
         let from_row = ask.row.and_then(|row| offer_wake_line(seat, row, ask.room, Some(&arm), !row.dm).map(|l| (l, Some(row.id.as_str()))));
         let (line, row_id) = from_row.unwrap_or_else(|| (ask.line.clone(), None));
-        if let Some(why) = (!ask.in_turn).then(|| side.mid_turn(seat, &record)).flatten() {
-            return Some(("busy", why));
+        if let Some(why) = side.no_agent(seat) {
+            return Some(("skipped", why));
         }
         if !(ask.still_owed)() {
             return Some(("skipped", "its beacon is live again".to_owned()));
         }
-        self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true, in_turn: ask.in_turn })
-    }
-
-    /// The re-arm for a seat whose turn is still open `beacons.rearm_grace_s` after it was first read BUSY, or None: its own
-    /// arm must be a follower, the class whose program takes a typed line between two calls. It names the whole tool call,
-    /// because a seat told the command alone ran it in a shell that ended seconds later.
-    fn in_turn_line(&self, verdict: &str, since: Option<f64>, arm: &fleetd_seats::wake::waiters::Arm, now: f64) -> Option<String> {
-        let long = since.is_some_and(|at| now - at >= self.settings.number("beacons.rearm_grace_s"));
-        (verdict == "BUSY" && arm.warm && long).then(|| {
-            format!("[fleet] no live beacon reaches you: with your next call arm it, as this tool call and not in a shell: {}. Then go on with your work", arm.call)
-        })
+        self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true })
     }
 
     fn seen(&self, seat: &str) -> Option<f64> {
@@ -774,12 +754,10 @@ impl Beacons {
 
     /// One more session for a row whose first gave no answer. -> it started, and the row's ledger holds both starts.
     fn guest_again(&self, side: &dyn PaneSide, seat: &str, id: &str) -> bool {
-        let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !matches!(side.type_line(seat, "read your inbox"), TypeAs::Sent(_)) {
             return false;
         }
-        let at = held.origin.elapsed().as_secs_f64();
-        held.last_wake.insert(seat.to_owned(), at);
         self.record_typed(seat, id);
         self.record_typed(seat, &format!("{}{id}", crate::beaconcensus::GUEST_AGAIN));
         true
@@ -845,36 +823,34 @@ impl Beacons {
             if pane {
                 if let Some(((o, room), newest)) = self.inbox_offer(seat) {
                     let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
-                    let covered = matches!(status, Some("sent" | "queued" | "already"))
-                        || (status == Some("cooldown") && !self.seats.guest(seat) && o.owner_line.is_none());
-                    if covered {
+                    if matches!(status, Some("sent" | "already")) {
                         self.mark_seen(seat, newest);
                     }
-                    if matches!(status, Some("sent" | "queued")) {
+                    if status == Some("sent") {
                         typed.push(seat.to_owned());
                     }
                 }
                 continue;
             }
-            let mut offer = self.owed_offer(seat, row);
+            // A BUSY seat reads its rows at its next hook, so none is typed to it a second time: it is typed its re-arm alone.
+            let mut offer = None;
             if verdict == "DEAF" {
+                offer = self.owed_offer(seat, row);
                 if let Some(((o, room), newest)) = offer.clone() {
                     let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
-                    // "already" is this row in the waker's ledger; "cooldown" a line typed inside the busy window, which
-                    // covers peer read pointers (not an untyped proven console owner row). Anything else is retried, and
-                    // the nag below may carry it.
-                    let covered = matches!(status, Some("sent" | "queued" | "already"))
+                    // "already" is this row in the waker's ledger; "cooldown" a line that sent it to its inbox inside
+                    // chat.wake_beaconless_window_s, which covers peer read pointers (not an untyped proven console owner
+                    // row). Anything else is offered again, and the nag below may carry it.
+                    let covered = matches!(status, Some("sent" | "already"))
                         || (status == Some("cooldown") && o.owner_line.is_none());
                     if covered {
                         self.mark_seen(seat, newest);
                         offer = None;
                     }
-                    if matches!(status, Some("sent" | "queued")) {
-                        if status == Some("sent") {
-                            if let Some(img) = image {
-                                if let Some(attempt) = attendance.install(seat, Some(img), now, Some("rearm"), Some(&NO_BEACON)) {
-                                    attendance.settle(seat, "typed", &attempt, "", now_epoch());
-                                }
+                    if status == Some("sent") {
+                        if let Some(img) = image {
+                            if let Some(attempt) = attendance.install(seat, Some(img), now, Some("rearm"), Some(&NO_BEACON)) {
+                                attendance.settle(seat, "typed", &attempt, "", now_epoch());
                             }
                         }
                         typed.push(seat.to_owned());
@@ -901,23 +877,27 @@ impl Beacons {
             // running and no wake path of its, on a DEAF seat: the nag is then the registry's reconcile, keyed to those waits.
             let registered = verdict == "DEAF" && (truthy(row.get("ghosts")) || truthy(row.get("nonwaking")));
             let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
-            let in_turn = self.in_turn_line(verdict, num(img.get("since")), &arm, now);
-            let into_turn = in_turn.is_some();
-            let line = in_turn.unwrap_or_else(|| {
-                if registered {
-                    format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.said()))
-                } else {
-                    nag_line(seat, false, false, &arm.said())
-                }
-            });
+            // What a working seat lacks: a follower lives through its turns, so one gone for beacons.rearm_grace_s is owed its
+            // re-arm. A one-shot's wait ended by ringing it into this turn, and its turn end arms the next: nothing is owed.
+            let grace = self.settings.number("beacons.rearm_grace_s");
+            if verdict == "BUSY" && !(arm.warm && num(img.get("since")).is_some_and(|at| now - at >= grace)) {
+                continue;
+            }
+            let line = if registered {
+                format!("[fleet] {}", reconcile_line(seat, &judged_waits(row), &arm.said()))
+            } else {
+                // A follower is named by its whole tool call: a seat told the command alone ran it in a shell that ended seconds
+                // later.
+                nag_line(seat, false, false, &if arm.warm { format!("{}, as this tool call and not in a shell,", arm.call) } else { arm.said() })
+            };
             let still_owed = || !self.armed(seat);
-            let (row_offer, room) = match offer.as_ref().filter(|_| !into_turn) {
+            let (row_offer, room) = match offer.as_ref() {
                 Some(((o, room), _)) => (Some(o), room.as_deref()),
                 None => (None, None),
             };
-            let ask = NagAsk { reserve: &reserve, typed: &landed, row: row_offer, room, line, still_owed: &still_owed, in_turn: into_turn };
+            let ask = NagAsk { reserve: &reserve, typed: &landed, row: row_offer, room, line, still_owed: &still_owed };
             *heard = self.nag(side, seat, &ask);
-            if matches!(heard, Some(("sent" | "queued", _))) {
+            if matches!(heard, Some(("sent", _))) {
                 typed.push(seat.to_owned());
             }
         }
@@ -925,20 +905,20 @@ impl Beacons {
     }
 
     /// THE KEEPER ASKED FOR ONE SEAT, off its clock (fleetd-seats seatdots.rs, at its first look at a dead beacon): the
-    /// same census, attendance and `rearm_pass`, so the same reservation, cooldown, in-turn rule and spell bound, over that
+    /// same census, attendance and `rearm_pass`, so the same reservation and spell bound, over that
     /// seat's row alone. -> (whether that was a try: false while it only waits; what it did, and the command by hand).
     pub fn rearm_one(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
         let arm = own_arm(&self.settings, &side.record(seat).unwrap_or_default(), seat);
-        let (counts, what) = self.rearm_asked(seat, side);
+        let (counts, what) = self.rearm_asked(seat, side, arm.warm);
         (counts, format!("{what}; by hand: fleet seat type {seat} --text 'arm your inbox beacon now: {}'", arm.call))
     }
 
-    fn rearm_asked(&self, seat: &str, side: &dyn PaneSide) -> (bool, String) {
+    fn rearm_asked(&self, seat: &str, side: &dyn PaneSide, warm: bool) -> (bool, String) {
         if side.setting("beacons.pass_enabled").as_bool() != Some(true) {
             return (true, "the beacon keeper is off (beacons.pass_enabled), so nothing was typed".into());
         }
         let mut rep = self.census(Some(&[seat.to_owned()]));
-        let attendance = Attendance::new(self.store.clone(), self.settings.clone());
+        let attendance = Attendance::new(self.store.clone(), self.settings.clone()).off_clock();
         let attended = attendance.attend(&mut rep, now_epoch(), false);
         if let Some(why) = attended.error {
             return (true, format!("the beacon keeper could not record its reading: {why}"));
@@ -948,13 +928,15 @@ impl Beacons {
             return (true, "the beacon keeper typed it its way back".into());
         }
         let verdict = rep.get("seats").and_then(Value::as_array).and_then(|rows| rows.first()).map_or("", |row| field(row, "verdict"));
+        let typed = attended.images.values().any(|img| img["repair"]["outcome"] == "typed");
         match heard {
-            Some(("busy", why)) if verdict == "BUSY" => (false, format!("it is in a turn ({why}), and the beacon keeper types it when its rule for a turn allows")),
             Some((_, why)) => (true, format!("the beacon keeper did not type it: {why}")),
             None if verdict == "WAKING" => (false, "it is arming itself (WAKING), so the beacon keeper waits".into()),
-            None if attended.images.values().any(|img| img["repair"]["outcome"] == "typed") => {
+            None if verdict == "BUSY" && !warm => (typed, "the beacon keeper does not re-arm a one-shot beacon while the seat is BUSY".into()),
+            None if typed => {
                 (true, "the beacon keeper had typed its re-arm already, and types it again after beacons.rearm_verify_s, at most beacons.rearm_typed_bound times".into())
             }
+            None if verdict == "BUSY" => (false, "it reads its rows at its next hook, and the beacon keeper types its re-arm once its beacon is gone for beacons.rearm_grace_s".into()),
             None => (true, format!("the beacon keeper typed nothing: its census reads it {verdict}")),
         }
     }
@@ -974,6 +956,13 @@ impl Beacons {
         let attended = parts.time("attend", || attendance.attend(&mut rep, now_epoch(), selected.is_none()));
         if attended.error.is_some() {
             return Posted { rep, attended, sent, parts };
+        }
+        // Typed before the edges are told: a seat typed its way back in this pass is one its alarm waits for.
+        if let Some(side) = side {
+            let woke = parts.time("rearm", || self.rearm_pass(side, &rep, &attendance, &attended.images, &mut None));
+            if !woke.is_empty() {
+                sent.insert("panewake".into(), json!(woke));
+            }
         }
         let from = Mark::now();
         // A lead page owed for a seat with no lead to name is spent without a row: it would only repeat the edge.
@@ -1007,12 +996,6 @@ impl Beacons {
             Ok(_) => {}
             Err(e) => {
                 sent.insert("pane_unread_error".into(), json!(e));
-            }
-        }
-        if let Some(side) = side {
-            let woke = parts.time("rearm", || self.rearm_pass(side, &rep, &attendance, &attended.images, &mut None));
-            if !woke.is_empty() {
-                sent.insert("panewake".into(), json!(woke));
             }
         }
         Posted { rep, attended, sent, parts }

@@ -16,6 +16,7 @@ use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
 const STALE_TURN_S: u64 = 3600;
 const NO_PROJECT: &str = "no project";
@@ -27,7 +28,7 @@ const TRACE_NOW_ROWS: usize = 10;
 pub(crate) const TRACE_TABS: [(&str, &str); 2] = [("now", "Now"), ("rows", "Rows")];
 
 const CAPABILITIES: &[(&str, &str)] = &[
-    ("beacon", "beacon liveness"), ("health", "seat health"), ("hooks", "hooks answering"),
+    ("beacon", "hears messages"), ("health", "seat health"), ("hooks", "hooks answering"),
     ("hookpaths", "hook programs"), ("rules", "rules injected"), ("skills", "skills"),
     ("mcps", "MCPs"), ("lanes", "lanes"), ("mood", "mood"), ("code_mode", "Code Mode"),
 ];
@@ -73,7 +74,7 @@ pub(crate) fn page_age_s(data: &PageData) -> u64 {
 pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     if matches!(page_key, "seats" | "roster" | "team") {
         let zone = fleetd_infra::time::Zone::local();
-        let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false };
+        let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), starting: &|_| false };
         return draw_seats_page(data, Hand { door, can_dm: false, can_picture: false, signed_in: false, missing: None }, query, &zone, &reads);
     }
     let title = match page_key { "trace" => "Trace", _ => page_key };
@@ -100,6 +101,7 @@ pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &
 /// owner's private lane with one agent.
 pub(crate) struct SeatsReads<'a> {
     pub tasks: &'a dyn Fn() -> Result<Vec<Value>, String>,
+    pub open_rows: &'a dyn Fn() -> Option<Result<Vec<Value>, String>>,
     pub lane: &'a dyn Fn(&str) -> Value,
     /// Each agent's free helper places as the board that shares out helpers has them ([`crate::live::free_places`]), or why
     /// that board did not read. Never a reading a draw waits for.
@@ -153,6 +155,7 @@ pub(crate) fn draw_seats_page(
         }
     } else {
         draw_agents(data, &all_rows, (hand, query), now_s, &mut body);
+        draw_mood_day(data, reads, now_s, &mut body);
         draw_daily_check(data, zone, now_s, &mut body);
     }
     if !hand.signed_in {
@@ -254,10 +257,12 @@ const FAULTS: &[(&str, &str, &str)] = &[
     ("face", "", "has no picture of its own yet"),
 ];
 
+const COMPLETE_SIGNS: &[&str] = &["face"];
+
 /// The one list of an agent's faults, worst first: the count over the table, its last column, its opened part and its own
 /// page all read this. One that does not run is only told down or out of allowance: its sensors say nothing of now. One on
 /// another computer is judged by what it told of itself ([`fleetd_seats::told`]); nothing told, nothing judged.
-fn faults_of(state: &str, reason: &str, (can, until): (&str, String), dots: (&[DotReading], &[DotReading]), unanswered: Option<u64>, silent: Option<&str>) -> Vec<Fault> {
+fn faults_of(state: &str, reason: &str, (can, until): (&str, String), dots: (&[DotReading], &[DotReading]), unanswered: Option<u64>, silent: Option<&str>, test: bool) -> Vec<Fault> {
     let mut out: Vec<Fault> = Vec::new();
     if is_unread(state) { return out; }
     let (eleven, caps) = dots;
@@ -276,7 +281,8 @@ fn faults_of(state: &str, reason: &str, (can, until): (&str, String), dots: (&[D
         }
         return out;
     }
-    let calm = is_inactive(state);
+    // [`fleetd_seats::state`] says Restarting only inside the restart's time, and it comes before every sensor of the old process.
+    let calm = is_inactive(state) || state == fleetd_seats::state::RESTARTING;
     if is_proven_down(state) { out.push(Fault { key: "down", tone: "bad", words: if st_in(state, &["crashed"]) { "its program crashed" } else { "was cut off" }.into(), why: reason.to_owned(), advice: remedy("down") }); }
     if matches!(can, "walled" | "refused") {
         out.push(Fault { key: "wall", tone: if calm { "warn" } else { "bad" }, words: format!("{}{until}", if can == "walled" { "out of allowance" } else { "its account is refused" }), why: String::new(), advice: remedy("wall") });
@@ -287,6 +293,9 @@ fn faults_of(state: &str, reason: &str, (can, until): (&str, String), dots: (&[D
     if let Some(d) = signin { out.insert(0, Fault { key: "signin", tone: "bad", words: "needs to sign in".into(), why: d.reading.clone(), advice: remedy("signin") }); }
     for &(key, red, amber) in FAULTS {
         if signin.is_some() && matches!(key, "health" | "cred_home") { continue; }
+        // A test seat owes no face, no standing room, no mood: the signs that ask it to complete itself are skipped (item 66).
+        // A real fault — stuck, down, no waiter, a lost hook — is not in this list, so it stays whatever the mark says.
+        if test && COMPLETE_SIGNS.contains(&key) { continue; }
         let Some(d) = eleven.iter().chain(caps.iter().filter(|d| d.key != "hooks")).filter(|d| d.key == key && matches!(d.dot, "bad" | "warn") && (key != "harness" || d.dot == "bad")).min_by_key(|d| dot_order(d.dot)) else { continue };
         let (tone, words) = if d.dot == "bad" && !red.is_empty() { ("bad", red) } else { ("warn", amber) };
         let key = if key == "health" { "stuck" } else { key };
@@ -314,11 +323,17 @@ impl AgentRow<'_> {
         if is_unread(&self.state) { return "Not read"; }
         let stuck = self.faults.iter().any(|f| matches!(f.key, "stuck" | "signin" | "wall") && f.tone == "bad");
         if let Some(asleep) = self.raw["asleep"].as_str() { return asleep; }
-        if stuck && !is_proven_down(&self.state) { "Stuck" } else if self.held || self.answers || self.can == "resting" { "Resting" } else { &self.state }
+        let walled = matches!(self.can.as_str(), "walled" | "refused") && !self.faults.iter().any(|f| f.key == "signin");
+        if stuck && !is_proven_down(&self.state) { if walled { "Walled" } else { "Stuck" } } else if self.held || self.answers || self.can == "resting" { "At rest" } else { fleetd_seats::state::shown(&self.state) }
     }
-    /// At work: a turn under way, or one that listens and had its last turn within the hour.
+    /// Active: a turn under way, or one that listens, here or on another computer (and not asleep there), heard from within the hour.
     fn active_now(&self) -> bool {
-        says_working(&self.state) || (st_in(&self.state, &["listening"]) && !self.held && self.raw.get("last_turn_age").or_else(|| self.raw.get("age_s")).and_then(as_u64).is_some_and(|a| a <= STALE_TURN_S))
+        let up = st_in(&self.state, &["listening"]) || (self.state == fleetd_seats::state::ELSEWHERE && !self.raw["asleep"].is_string());
+        says_working(&self.state) || (up && !self.held && self.raw.get("last_turn_age").or_else(|| self.raw.get("age_s")).and_then(as_u64).is_some_and(|a| a <= STALE_TURN_S))
+    }
+    /// A restart under way, or one that did not come back: its agent is not to drop out of the list the page opens with.
+    fn restarts(&self) -> bool {
+        st_in(&self.state, &[fleetd_seats::state::RESTARTING]) || (st_in(&self.state, &["crashed"]) && self.reason.contains(fleetd_seats::state::NOT_BACK))
     }
     /// A red fault, or a guest gone silent: its sign is amber, yet only a person or its keeper finds out why.
     fn needs_help(&self) -> bool { self.faults.iter().any(|f| f.tone == "bad" || f.key == fleetd_seats::told::SILENT_SIGN) }
@@ -341,7 +356,8 @@ impl AgentRow<'_> {
     }
     /// "Not all right": its worst faults, two where they fit, and how many more, or that there is none.
     fn wrong_cell(&self) -> String {
-        if self.faults.is_empty() {
+        let faults: Vec<&Fault> = self.faults.iter().filter(|f| f.key != "face").collect();
+        if faults.is_empty() {
             return match self.state.as_str() {
                 s if is_unread(s) => "not read".into(),
                 s if s == fleetd_seats::state::ELSEWHERE => match &self.raw["told"] {
@@ -355,12 +371,12 @@ impl AgentRow<'_> {
             };
         }
         let said = |f: &Fault| format!(r#"<span class="{}">{}</span>"#, f.tone, esc(&f.words));
-        let more = |from: usize, class: &str| self.faults.get(from..).filter(|rest| !rest.is_empty()).map_or_else(String::new, |rest| format!(
+        let more = |from: usize, class: &str| faults.get(from..).filter(|rest| !rest.is_empty()).map_or_else(String::new, |rest| format!(
             r#" <span class="mo{class}" title="{}">+{}</span>"#, esc(&rest.iter().map(|f| f.words.as_str()).collect::<Vec<_>>().join(", ")), rest.len()));
         // A fault is never cut: the second stands only where both fit, and a narrow screen (console_seats.css) counts it instead.
-        match self.faults.get(1).filter(|second| self.faults[0].words.chars().count() + second.words.chars().count() <= TWO_FAULTS) {
-            Some(second) => format!(r#"{}<span class="w2"> · {}{}</span>{}"#, said(&self.faults[0]), said(second), more(2, ""), more(1, " w1")),
-            None => format!("{}{}", said(&self.faults[0]), more(1, "")),
+        match faults.get(1).filter(|second| faults[0].words.chars().count() + second.words.chars().count() <= TWO_FAULTS) {
+            Some(second) => format!(r#"{}<span class="w2"> · {}{}</span>{}"#, said(faults[0]), said(second), more(2, ""), more(1, " w1")),
+            None => format!("{}{}", said(faults[0]), more(1, "")),
         }
     }
 }
@@ -587,8 +603,10 @@ fn parse_agent_row<'a>(data: &PageData, r: &'a Value, now_s: f64, zone: &fleetd_
 
     let unanswered = unanswered_lately(r);
     let until = can_end.map_or_else(String::new, |t| format!(" until {}", local_clock(t, zone)));
+    // A test seat owes no face, no standing room, no mood: the signs that ask it to complete itself are skipped (item 66).
+    let test = match r.as_object() { Some(o) => fleetd_seats::record::is_test_seat(o), None => false };
     // A guest asleep has nothing for anybody to do.
-    let faults = if r["asleep"].is_string() { Vec::new() } else { faults_of(&state, &reason, (&can, until), (&eleven, &caps), unanswered, r["silent"].as_str()) };
+    let faults = if r["asleep"].is_string() { Vec::new() } else { faults_of(&state, &reason, (&can, until), (&eleven, &caps), unanswered, r["silent"].as_str(), test) };
 
     AgentRow {
         raw: r,
@@ -647,13 +665,20 @@ fn process_li(node: &Value, out: &mut String, depth: usize) {
 }
 
 /// Why an agent that should be up needs the owner, when it does.
+/// A stuck agent's line: one whose account is out, or that is down, says that word and no "Stuck".
+pub(crate) fn stuck_said(why: &str) -> String {
+    if let Some(rest) = why.strip_prefix("walled") { return format!("Walled{rest}"); }
+    match why.strip_prefix("down") { Some(rest) => format!("Down{rest}"), None => format!("Stuck: {why}") }
+}
+
 fn stuck_why(r: &AgentRow<'_>, zone: &fleetd_infra::time::Zone) -> Option<String> {
     // What this box cannot see of a seat on another computer is no trouble of the seat's.
     if r.state == fleetd_seats::state::ELSEWHERE {
         return None;
     }
     if is_proven_down(&r.state) {
-        return Some(if r.reason.is_empty() { r.state.to_ascii_lowercase() } else { format!("{}: {}", r.state.to_ascii_lowercase(), clip(&r.reason, 80)) });
+        let word = fleetd_seats::state::shown(&r.state).to_ascii_lowercase();
+        return Some(if r.reason.is_empty() { word } else { format!("{word}: {}", clip(&r.reason, 80)) });
     }
     if let Some(health) = r.caps.iter().find(|c| c.key == "health" && c.dot == "bad") {
         return Some(clip(&health.reading, 100));
@@ -692,8 +717,8 @@ fn doing_now(r: &AgentRow<'_>, tasks: &Result<Vec<Value>, String>) -> (String, b
     }
     let helpers = match r.ordinary.len() + r.swarms.values().map(Vec::len).sum::<usize>() {
         0 => None,
-        1 => Some("a helper at work, its task not named".to_owned()),
-        n => Some(format!("{n} helpers at work, their tasks not named")),
+        1 => Some("a helper running, its task not named".to_owned()),
+        n => Some(format!("{n} helpers running, their tasks not named")),
     };
     match tasks {
         Ok(rows) => match tasks_of(rows, &r.seat).first() {
@@ -783,17 +808,18 @@ pub(crate) fn doing_of(data: &PageData, seats: &BTreeSet<String>, tasks: &Result
     rows.iter().map(|r| {
         let line = agent_line(r, doing_now(r, tasks), zone);
         let (tone, stuck) = match &line.stuck {
-            Some(why) => ("bad", format!("Stuck: {why}")),
+            Some(why) => ("bad", stuck_said(why)),
             None => (if st_in(&r.state, &["working"]) { "ok" } else { "" }, String::new()),
         };
         let (said, age, own) = look_seats::words(line.said, line.face, now_s, 140);
         let said = if own { format!("\u{201c}{said}\u{201d} {age}") } else { String::new() };
         // A turn that has written nothing for ten minutes is still work, and says so.
+        let said_state = fleetd_seats::state::shown(line.state);
         let state = match (tone, r.raw.get("last_turn_age").and_then(as_u64)) {
-            ("ok", Some(age)) if age >= 600 => format!("{}, nothing written for {}", line.state, line.last.trim_end_matches(" ago")),
-            ("ok", _) => line.state.to_owned(),
-            _ if !line.heard.is_empty() => format!("{}, {}", line.state, line.heard),
-            _ => format!("{}, last turn {}", line.state, line.last),
+            ("ok", Some(age)) if age >= 600 => format!("{said_state}, nothing written for {}", line.last.trim_end_matches(" ago")),
+            ("ok", _) => said_state.to_owned(),
+            _ if !line.heard.is_empty() => format!("{said_state}, {}", line.heard),
+            _ => format!("{said_state}, last turn {}", line.last),
         };
         (r.seat.clone(), serde_json::json!({"state": state, "tone": tone, "stuck": stuck, "doing": line.doing.0, "said": said}))
     }).collect::<Map<String, Value>>().into()
@@ -828,7 +854,7 @@ const SHOWS: [(&str, &str); 3] = [("active", "Active this hour"), ("help", "Need
 
 /// The table's columns: key, name, what the press on it sorts by.
 const COLUMNS: [(&str, &str, &str); 7] = [
-    ("mood", "Mood", "unhappiest first"), ("agent", "Agent", "by name"), ("state", "State", "stuck first, then working"),
+    ("mood", "Mood", "unhappiest first"), ("agent", "Agent", "by name"), ("state", "State", "stuck first, then burning"),
     ("helpers", "Helpers", "most first"), ("project", "Project", "by name"), ("last", "Last turn", "newest first"),
     ("wrong", "Not all right", "worst first"),
 ];
@@ -871,7 +897,7 @@ fn is_shown(r: &AgentRow<'_>, show: &str) -> bool {
     match show {
         "archived" => is_left_out(&r.state),
         _ if is_left_out(&r.state) => false,
-        "active" => r.active_now(),
+        "active" => r.active_now() || r.restarts(),
         "help" => r.needs_help(),
         _ => true,
     }
@@ -889,7 +915,7 @@ fn sort_key(r: &AgentRow<'_>, sort: &str) -> Option<(u64, String)> {
         "last" => age.map(|a| (a, String::new())),
         "wrong" => r.faults.first().map(|f| (if f.tone == "bad" { 1000 } else { 2000 } - r.faults.iter().filter(|g| g.tone == f.tone).count() as u64, String::new()))
             .or_else(|| (!is_unread(&r.state)).then(|| (3000 + u64::from(is_inactive(&r.state)), String::new()))),
-        _ => (!is_unread(&r.state)).then(|| (if r.word() == "Stuck" { 0 } else { 1 + seat_order(&r.state) as u64 }, String::new())),
+        _ => (!is_unread(&r.state)).then(|| (if matches!(r.word(), "Stuck" | "Walled") { 0 } else { 1 + seat_order(&r.state) as u64 }, String::new())),
     }
 }
 
@@ -916,7 +942,7 @@ fn draw_agents(data: &PageData, all: &[AgentRow<'_>], (hand, query): (Hand<'_>, 
         );
     }
     if !on.state.is_empty() {
-        let _ = write!(out, r#"<a class="pill" title="Show every state" href="{}">only {} &times;</a>"#, esc(&Choice { state: String::new(), project: on.project.clone(), q: on.q.clone(), show: String::new(), sort: String::new(), turned: false }.href(&on.show, &on.sort, on.turned)), esc(&on.state));
+        let _ = write!(out, r#"<a class="pill" title="Show every state" href="{}">only {} &times;</a>"#, esc(&Choice { state: String::new(), project: on.project.clone(), q: on.q.clone(), show: String::new(), sort: String::new(), turned: false }.href(&on.show, &on.sort, on.turned)), esc(fleetd_seats::state::shown(&on.state)));
     }
     let _ = write!(out, r#"</div><form class="ag-find" method="get" action="/seats"><input type="hidden" name="show" value="{}">"#, esc(&on.show));
     if on.turned { out.push_str(r#"<input type="hidden" name="turn" value="1">"#); }
@@ -975,6 +1001,9 @@ fn mood_face_cell(r: &Value) -> String {
     let m = &r["mood"];
     let face = m["face"].as_str().unwrap_or("");
     if m["level"].is_null() || face.is_empty() {
+        if m["mood"] == "did not read" || m.get("unread").is_some() {
+            return r#"<span class="mf u" title="did not read">?</span>"#.to_owned();
+        }
         return r#"<span class="mf u" title="no reading: the seat has not checked in"></span>"#.to_owned();
     }
     let (word, said) = (m["mood"].as_str().unwrap_or(""), m["said"].as_str().unwrap_or(""));
@@ -996,18 +1025,40 @@ fn old_mood(m: &Value) -> bool { m["age_s"].as_u64().map_or(m["old"] == true || 
 /// Past this a mood is drawn pale.
 const MOOD_OLD_S: u64 = 4 * 3600;
 
-/// Home's rows for `seats`, from the read the Agents page holds: each agent's mood, what it last said has changed
-/// (`statuses` reads that), and why it cannot go on where that is so.
-pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<String, Value>, statuses: impl FnOnce(&[(&str, &str, &str)]) -> Vec<Value>, zone: &fleetd_infra::time::Zone) -> Vec<look_home::Going> {
+/// One agent as its row on this page reads it, for the voice line.
+pub(crate) struct Seen { pub seat: String, pub word: String, pub project: String, pub machine: String, pub role: String, pub program: String, pub face: String, pub turn_s: Option<u64> }
+pub(crate) fn seen(data: &PageData) -> Vec<Seen> {
+    let (now_s, zone) = (now_unix_s(), fleetd_infra::time::Zone::local());
+    agents_of(rows_of(data, "records")).map(|r| parse_agent_row(data, r, now_s, &zone)).map(|r| Seen {
+        word: r.word().to_owned(), machine: r.raw["machine"].as_str().unwrap_or("").to_owned(), seat: r.seat, project: r.project, role: r.role, program: r.program, face: r.face,
+        turn_s: r.raw.get("last_turn_age").and_then(as_u64),
+    }).collect()
+}
+
+pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<String, Value>, statuses: impl FnOnce(&[(&str, &str, &str)]) -> Vec<Value>, zone: &fleetd_infra::time::Zone, global: &Path) -> Vec<look_home::Going> {
     let now_s = now_unix_s();
     let rows: Vec<Option<AgentRow<'_>>> = seats.iter().map(|(seat, _)| {
         rows_of(data, "records").iter().find(|r| pick(r, &["seat"]) == *seat).map(|r| parse_agent_row(data, r, now_s, zone))
     }).collect();
     let asked: Vec<(&str, &str, &str)> = seats.iter().zip(&rows).map(|((seat, _), r)| r.as_ref().map_or((seat.as_str(), "its program", ""), |r| (seat.as_str(), r.program.as_str(), r.face.as_str()))).collect();
     let said = statuses(&asked);
+    let open_promises = crate::backing::read_cached_append_tail_bytes(
+        &fleetd_infra::stepins::said_done_path(global),
+        fleetd_infra::stepins::SAID_DONE_MAX_BYTES as usize,
+    )
+    .map(|(bytes, start)| fleetd_infra::stepins::fold_owner_promises_tail(&bytes, start, None, now_s))
+    .unwrap_or_default();
     seats.iter().zip(&rows).zip(said).map(|(((seat, lane), row), said)| {
         let at = said["at"].as_f64();
         let words = said["status"].as_str().map(str::to_owned).or_else(|| crate::chat::answer_line(&serde_json::json!({"said": said})).map(|(line, _)| line));
+        let promises = open_promises
+            .get(seat)
+            .map(|list| {
+                list.iter()
+                    .map(|p| (fleetd_infra::stepins::format_promise_age(p.age_s), p.sentence.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         look_home::Going {
             seat: seat.clone(),
             lane: *lane,
@@ -1016,6 +1067,7 @@ pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<S
             words: words.unwrap_or_else(|| said["why"].as_str().unwrap_or("its words were not read").to_owned()),
             trouble: row.as_ref().and_then(|r| trouble_of(r, now_s, zone)),
             idle: row.as_ref().and_then(|r| look_seats::places(places.get(&r.seat)?, r.running, now_s, zone)).filter(|p| p.warn).map(|p| p.said),
+            promises,
         }
     }).collect()
 }
@@ -1029,6 +1081,7 @@ fn trouble_of(r: &AgentRow<'_>, now_s: f64, zone: &fleetd_infra::time::Zone) -> 
         let down = is_proven_down(&r.state);
         // The reason of one that is down stands without its state's word, which the line opens with.
         let why = if down && !r.reason.is_empty() { &r.reason } else { &why };
+        if why.starts_with("walled") { return Some(stuck_said(why)); }
         return Some(format!("{}{}: {}", if down { "Down" } else { "Stuck" }, esc(&since), reason_html(why, 200)));
     }
     let m = &r.raw["mood"];
@@ -1038,8 +1091,8 @@ fn trouble_of(r: &AgentRow<'_>, now_s: f64, zone: &fleetd_infra::time::Zone) -> 
     (low && !old_mood(m) && m["old"] != true).then(|| format!("{} since {}: {}", if m["blocked"] == true { "Stuck" } else { "Unhappy" }, m["at"].as_f64().map_or_else(|| "a time not read".to_owned(), clock), esc(said)))
 }
 
-/// One agent's row, which carries only what it shows closed. A press on it asks the agent's own page for [`draw_about`] and
-/// puts that under the row (assets/console_parts.js); without script its name, and the line it opens, lead to that page.
+/// One agent's row, which carries only what it shows closed. Opened, assets/console_parts.js asks the agent's own page for
+/// [`draw_about`] and puts that under the row; without script its name leads to that page.
 fn draw_agent_item(r: &AgentRow<'_>, out: &mut String) {
     let face = if r.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(&r.face)) };
     let word = r.word();
@@ -1048,9 +1101,9 @@ fn draw_agent_item(r: &AgentRow<'_>, out: &mut String) {
     let on = r.raw["machine"].as_str().map_or_else(String::new, |m| format!(" <small>on {}</small>", esc(m)));
     let _ = write!(
         out,
-        r#"<details data-seat="{0}"><summary>{1}<span class="n">{face}<a href="?seat={8}" tabindex="-1"><b>{0}</b></a>{on}</span><span class="s{2}">{word}</span><span class="hp{3}">{4}</span><span class="pj">{5}</span><span class="lt">{6}</span><span class="wr">{7}</span></summary><div id="at-{0}" data-opens><p data-part-wait><a href="?seat={8}">Open its page</a></p></div></details>"#,
+        r#"<details data-seat="{0}"><summary>{1}<span class="n">{face}<a href="?seat={8}"><b>{0}</b></a>{on}</span><span class="s{2}">{word}</span><span class="hp{3}">{4}</span><span class="pj">{5}</span><span class="lt">{6}</span><span class="wr">{7}</span></summary></details>"#,
         esc(&r.seat), mood_row_cell(&r.raw["mood"]),
-        if word == "Working" { " on" } else { "" },
+        if word == "Burning" { " on" } else { "" },
         if over { " warn" } else { "" }, esc(&r.helpers()), esc(&r.project), esc(r.last_str.trim_end_matches(" ago")), r.wrong_cell(), qenc(&r.seat),
     );
 }
@@ -1088,6 +1141,7 @@ fn draw_about(r: &AgentRow<'_>, hand: Hand<'_>, zone: &fleetd_infra::time::Zone,
         let told = [Some(word.to_owned()).filter(|w| !w.is_empty()), level, m["age_s"].as_u64().map(|a| format!("{} ago", ago_words(a))), old_mood(m).then(|| "not its mood of now".into())];
         let _ = write!(out, "<p>Mood: {}{}</p>", esc(&told.into_iter().flatten().collect::<Vec<_>>().join(", ")), if said.is_empty() || said == word { String::new() } else { format!(". {}", esc(said)) });
     }
+    draw_mood_series_24h(m, !is_left_out(&r.state), zone, out);
     let mut who: Vec<String> = Vec::new();
     if !r.project.is_empty() { who.push(format!(r#"<a href="/projects?q={}">{}</a>"#, qenc(&r.project), esc(&r.project))); }
     if is_known(&r.role) { who.push(esc(&r.role)); }
@@ -1117,10 +1171,119 @@ fn is_known(word: &str) -> bool { !word.is_empty() && !word.eq_ignore_ascii_case
 /// The table's mood: its face and age in one line. Pale once it was asked ([`old_mood`]) and gave no answer, as the title says.
 fn mood_row_cell(m: &Value) -> String {
     let face = m["face"].as_str().unwrap_or("");
-    if m["level"].is_null() || face.is_empty() { return r#"<span class="mf"></span>"#.to_owned(); }
+    if m["level"].is_null() || face.is_empty() {
+        if m["mood"] == "did not read" || m.get("unread").is_some() {
+            return r#"<span class="mf u" title="did not read">?</span>"#.to_owned();
+        }
+        return r#"<span class="mf"></span>"#.to_owned();
+    }
     let ago = m["age_s"].as_u64().map(ago_words).unwrap_or_default();
     let (class, title) = if old_mood(m) { ("mf old", format!("Asked again and gave no answer. {ago} ago: {}", m["mood"].as_str().unwrap_or("")))} else { ("mf", format!("{}, {ago} ago", m["mood"].as_str().unwrap_or(""))) };
     format!(r#"<span class="{class}" title="{}">{} <small>{}</small></span>"#, esc(&title), esc(face), esc(&ago))
+}
+
+fn draw_mood_series_24h(m: &Value, present: bool, zone: &fleetd_infra::time::Zone, out: &mut String) {
+    let unread = m.get("unread").is_some() || m["mood"] == "did not read";
+    let Some(all) = m.get("series_24h").and_then(Value::as_array).filter(|a| !a.is_empty()) else {
+        if unread {
+            out.push_str(r#"<p class="sub mood-24h">Mood, last 24 h: did not read</p>"#);
+        } else if present {
+            out.push_str(r#"<p class="sub mood-24h">Mood, last 24 h: no check-in</p>"#);
+        }
+        return;
+    };
+    const CAP: usize = 24;
+    let total = all.len();
+    let shown = &all[total.saturating_sub(CAP)..];
+    let count_label = if total > CAP { format!("last {CAP} of {total}") } else { total.to_string() };
+    let items: Vec<String> = shown.iter().map(|e| {
+        let face = e["face"].as_str().unwrap_or("");
+        let word = e["word"].as_str().or_else(|| e["mood"].as_str()).unwrap_or("");
+        let rating = e["rating"].as_u64().or_else(|| e["level"].as_u64());
+        let said = e["said"].as_str().unwrap_or("");
+        let clock = e["at"].as_f64().map(|at| local_clock(at as i64, zone))
+            .or_else(|| e["age_s"].as_u64().map(|a| format!("{} ago", ago_words(a))))
+            .unwrap_or_default();
+        let mut title_bits = Vec::new();
+        if !word.is_empty() { title_bits.push(word.to_owned()); }
+        if let Some(r) = rating { title_bits.push(format!("{r}/5")); }
+        if !clock.is_empty() { title_bits.push(clock.clone()); }
+        let mut title = title_bits.join(", ");
+        if !said.is_empty() && said != word {
+            if !title.is_empty() { title.push_str(": "); }
+            title.push_str(said);
+        }
+        let rate = rating.map_or_else(String::new, |r| format!(" {r}/5"));
+        let when = if clock.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&clock)) };
+        format!(r#"<span title="{}">{}{rate}{when}</span>"#, esc(&title), esc(face))
+    }).collect();
+    let tail = if unread { " · check-in file did not read" } else { "" };
+    let _ = write!(out, r#"<p class="sub mood-24h">Mood, last 24 h ({count_label}): {}{tail}</p>"#, items.join(" · "));
+}
+
+fn draw_mood_day(data: &PageData, reads: &SeatsReads<'_>, now_s: f64, out: &mut String) {
+    let Some(day) = data.facts.get("mood_day").and_then(Value::as_object) else { return };
+    let (rated, fives, checkins, unhappy, seats, no_checkin, unread) = (
+        day.get("rated").and_then(as_u64).unwrap_or(0),
+        day.get("fives").and_then(as_u64).unwrap_or(0),
+        day.get("checkins").and_then(as_u64).unwrap_or(0),
+        day.get("unhappy").and_then(as_u64).unwrap_or(0),
+        day.get("seats").and_then(as_u64).unwrap_or(0),
+        day.get("no_checkin").and_then(as_u64).unwrap_or(0),
+        day.get("unread").and_then(as_u64).unwrap_or(0),
+    );
+    if seats == 0 && checkins == 0 && unhappy == 0 { return; }
+    let ratings = if checkins == 0 {
+        if unread > 0 { "did not read".to_owned() } else { "no check-in".to_owned() }
+    } else if rated > 0 {
+        let pct = ((fives as f64 / rated as f64) * 100.0).round() as u64;
+        format!("{fives} of {rated} ratings were 5 ({pct}%)")
+    } else {
+        format!("{checkins} check-in{}, none rated", if checkins == 1 { "" } else { "s" })
+    };
+    let mut parts = vec![ratings];
+    if seats > 0 {
+        if unread > 0 {
+            if no_checkin > 0 {
+                parts.push(format!("{no_checkin} of {seats} gave none, {unread} did not read"));
+            } else {
+                parts.push(format!("{unread} of {seats} did not read"));
+            }
+        } else {
+            parts.push(format!("{no_checkin} of {seats} gave none"));
+        }
+    }
+    let sad = if unhappy > 0 {
+        let fallback = day.get("longest_unhappy_s").and_then(as_u64);
+        let tail = match day.get("unhappy_seats").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+            Some(list) => match (reads.open_rows)() {
+                Some(Ok(rows)) => {
+                    let by_id: std::collections::BTreeMap<String, &Map<String, Value>> = rows.iter()
+                        .filter_map(|v| v.as_object().and_then(|o| o.get("id").and_then(Value::as_str).map(|id| (id.to_owned(), o))))
+                        .collect();
+                    let longest_unhelped = list.iter().filter_map(|entry| {
+                        let seat = entry.get("seat").and_then(Value::as_str)?;
+                        let since = entry.get("since").and_then(Value::as_f64)?;
+                        fleetd_seats::moodsub::owned_for_seat(&by_id, seat)
+                            .is_none()
+                            .then(|| (now_s - since).max(0.0) as u64)
+                    }).max();
+                    match longest_unhelped {
+                        Some(s) => format!(" (longest {} without help)", ago_words(s)),
+                        None => " (all helped)".to_owned(),
+                    }
+                }
+                Some(Err(_)) => fallback.map_or_else(|| " (help unread)".to_owned(), |s| format!(" (longest {} · help unread)", ago_words(s))),
+                None => fallback.map_or_else(String::new, |s| format!(" (longest {} without help)", ago_words(s))),
+            },
+            None => fallback.map_or_else(String::new, |s| format!(" (longest {} without help)", ago_words(s))),
+        };
+        format!(r#"<b class="bad">{unhappy} unhappy now</b>{tail}"#)
+    } else {
+        "0 unhappy now".to_owned()
+    };
+    parts.push(sad);
+    let _ = write!(out, r#"<p class="sub">Mood, last 24 h: {}</p>"#, parts.join(" · "));
 }
 
 /// An agent's reason cut to `cap`; a rest in plain words, its times drawn as every other time of the page is.
@@ -1416,12 +1579,8 @@ pub(crate) fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64
         esc(&since), esc(&until), esc(&seat),
     );
 
-    let _ = write!(out, r#"<div class="stats"><b>{}</b> rows"#, filtered.len());
-    for (k, n) in &by_kind { let _ = write!(out, " <b>{n}</b> {}", esc(k)); }
-    if let Some(edges) = data.facts.get("edges").and_then(Value::as_object) {
-        for (k, v) in edges { if let Some(n) = as_u64(v) { let _ = write!(out, " <b>{n}</b> {} edge", esc(k)); } }
-    }
-    out.push_str("</div>");
+    let agents = filtered.iter().filter(|r| !r.seat.is_empty() && r.seat != "bones").map(|r| r.seat).collect::<BTreeSet<_>>().len();
+    let _ = write!(out, r#"<div class="stats"><b>{}</b> events from <b>{agents}</b> agent{}</div>"#, filtered.len(), if agents == 1 { "" } else { "s" });
 
     if !all_seats.is_empty() {
         let mut seats = chip(seat.is_empty(), &trace_href(&since, &until, "", &cat, on, None), "All seats");
@@ -1484,6 +1643,12 @@ pub(crate) fn draw_trace(data: &PageData, query: &Map<String, Value>, age_s: u64
     };
     // Not the bare tab name: console.js takes "#rows" for a chat's messages and scrolls to their end.
     out.push_str(&look::sheet(&format!("trace-{on}"), &body));
+    out.push_str(r#"<details class="sub"><summary>Technical counts</summary><div class="stats">"#);
+    for (k, n) in &by_kind { let _ = write!(out, " <b>{n}</b> {}", esc(k)); }
+    if let Some(edges) = data.facts.get("edges").and_then(Value::as_object) {
+        for (k, v) in edges { if let Some(n) = as_u64(v) { let _ = write!(out, " <b>{n}</b> {} edge", esc(k)); } }
+    }
+    out.push_str("</div></details>");
     if let Some(notes) = data.facts.get("notes").and_then(Value::as_array).filter(|n| !n.is_empty()) {
         let lis: String = notes.iter().map(|n| format!("<li>{}</li>", esc(&val_str(n)))).collect();
         let _ = write!(out, r#"<details class="sub"><summary>Trace notes ({})</summary><ul>{lis}</ul></details>"#, notes.len());
@@ -1626,7 +1791,7 @@ mod tests {
             let mut d = PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
             d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": state, "reason": reason}]));
             let hand = super::Hand { door: Some("/owner/"), can_dm: true, can_picture: false, signed_in: true, missing: None };
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), starting: &|_| started };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), starting: &|_| started };
             super::draw_seats_page(&d, hand, json!({"seat": "seat-a"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };
         for state in ["Asleep", "Unknown"] {
@@ -1639,7 +1804,7 @@ mod tests {
         }
         let rest = page("Paused", r#"RESTING (owner pause since 2026-12-23T13:56:00Z: "Rested from the console"; recorded by sam; until 2026-12-23T15:00:00Z)"#, false);
         let time = |t: &str| format!(r#"<time datetime="{t}">{t}</time>"#);
-        assert!(rest.contains(&format!("resting since {}, by you, until {}", time("2026-12-23T13:56:00Z"), time("2026-12-23T15:00:00Z"))), "{rest}");
+        assert!(rest.contains(&format!("at rest since {}, by you, until {}", time("2026-12-23T13:56:00Z"), time("2026-12-23T15:00:00Z"))), "{rest}");
         assert!(!rest.contains("RESTING") && !rest.contains("recorded by"), "{rest}");
     }
 
@@ -1713,7 +1878,7 @@ mod tests {
             assert!(own.contains(&format!(r#"<b class="{tone}">{words}.</b>"#)), "{seat}: {own}");
         }
         assert!(row("kitchen-timer").contains(r#"<span class="wr"></span>"#) && !row("library-loans").contains("older"), "{}", row("kitchen-timer"));
-        assert!(row("kitchen-scale").contains(">+3<") && !row("kitchen-scale").contains(r#"class="bad""#));
+        assert!(row("kitchen-scale").contains(">+2<") && !row("kitchen-scale").contains(r#"class="bad""#));
     }
 
     #[test]
@@ -1725,6 +1890,37 @@ mod tests {
         let opened = draw("seats", &data, None, json!({"seat": "kitchen-timer"}).as_object().unwrap());
         assert!(row.contains(r#"<span class="wr"></span>"#) && opened.contains("Set so by choice, name"), "{html}");
         assert!(html.contains("Needs help <b>0</b>"));
+    }
+
+    #[test]
+    fn a_test_seat_owes_no_face_and_a_real_seat_keeps_it() {
+        let mk = |test: Option<Value>| json!({
+            "seat": "garden-water", "face": "", "state": "Working", "last_turn_age": 3, "running": 4, "cap": 13, "project": "garden",
+            "family": "claude", "program": "claude-native", "window": "orca",
+            "test": test,
+            "dots": {}, "traits": {
+                "face": {"color": "yellow", "detail": "none"},
+                "harness": {"color": "red", "detail": "behind 4 releases"},
+                "hooks": {"color": "green", "detail": "ok"}, "rules": {"color": "green", "detail": "ok"},
+                "skills": {"color": "green", "detail": "ok"}, "mcps": {"color": "green", "detail": "ok"},
+                "carry": {"color": "green", "detail": "ok"}, "project": {"color": "green", "detail": "ok"},
+                "name": {"color": "green", "detail": "ok"}, "cred_home": {"color": "green", "detail": "ok"},
+                "waiter": {"color": "green", "detail": "ok"},
+            },
+        });
+        let faults_of_row = |row: &Value| {
+            let data = PageData { state: "ok".into(), sources: Vec::new(), facts: json!({"records": [row.clone()]}).as_object().unwrap().clone() };
+            let r = parse_agent_row(&data, row, now_unix_s(), &fleetd_infra::time::Zone::local());
+            r.faults.iter().map(|f| (f.key, f.tone)).collect::<Vec<_>>()
+        };
+        // A test seat: the face sign is skipped, the real fault (harness behind) stays.
+        let test = faults_of_row(&mk(Some(json!({"for": "a test", "until": now_unix_s() + 3600.0}))));
+        assert!(!test.iter().any(|(k, _)| *k == "face"), "a test seat owes no face sign: {test:?}");
+        assert!(test.iter().any(|(k, _)| *k == "harness"), "a real fault stays on a test seat: {test:?}");
+        // A seat with no test mark: both the face sign and the real fault stay.
+        let plain = faults_of_row(&mk(None));
+        assert!(plain.iter().any(|(k, _)| *k == "face"), "a seat with no test mark keeps its face sign: {plain:?}");
+        assert!(plain.iter().any(|(k, _)| *k == "harness"), "a real fault stays: {plain:?}");
     }
 
     #[test]

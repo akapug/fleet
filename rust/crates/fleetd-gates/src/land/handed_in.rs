@@ -123,6 +123,23 @@ pub(super) fn ask_request(global: &Path, entry: &Entry, branch: &str, because: O
     Ok(notes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowSource {
+    LaneName,
+    Claim,
+    Both,
+}
+
+impl RowSource {
+    fn place(self) -> &'static str {
+        match self {
+            Self::LaneName => "from the lane name",
+            Self::Claim => "the row this lane was claimed for",
+            Self::Both => "from the lane name and the row this lane was claimed for",
+        }
+    }
+}
+
 fn closed_task_rows(
     global: &Path,
     lane_dir: Option<&Path>,
@@ -130,20 +147,29 @@ fn closed_task_rows(
     because: Option<&str>,
     tasks: Option<&dyn super::ports::TaskDoor>,
 ) -> Result<Vec<String>, Fault> {
-    let mut ids = task_ids_from_lane(branch);
-    if let Some(dir) = lane_dir {
-        if let Some(recorded) = lanetask::lane_task(dir, branch).recorded {
-            if !ids.contains(&recorded) {
-                ids.push(recorded);
-            }
+    let mut ids: Vec<(String, RowSource)> = task_ids_from_lane(branch)
+        .into_iter()
+        .map(|id| (id, RowSource::LaneName))
+        .collect();
+    if let Some(recorded) = lane_dir.and_then(|dir| lanetask::lane_task(dir, branch).recorded) {
+        match ids.iter_mut().find(|(id, _)| *id == recorded) {
+            Some((_, source)) => *source = RowSource::Both,
+            None => ids.push((recorded, RowSource::Claim)),
         }
     }
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let lane = branch.strip_prefix("lane/").unwrap_or(branch);
+    let rebind = |id: &str, source: RowSource| match source {
+        RowSource::LaneName => String::new(),
+        RowSource::Claim => format!("; or bind another row with `fab work claim {lane} --task <row>`"),
+        RowSource::Both => format!("; `fab work claim {lane} --task <row>` changes the claim, though the lane name still cites {id}"),
+    };
     let mut fallback: Option<fleetd_tasks::Tasks> = None;
     let mut notes = Vec::new();
-    for id in ids {
+    for (id, source) in ids {
+        let place = source.place();
         let reading = match tasks.and_then(|t| t.row_state(global, &id)) {
             Some(res) => res,
             None => {
@@ -157,12 +183,13 @@ fn closed_task_rows(
                 match because {
                     None => {
                         return Err(Fault(format!(
-                            "{id} is marked {kind} at {time} by {by}: {why}; enter again with --because 'REASON' (the hold lifted or a row that asks for it)"
+                            "{id}, {place}, is marked {kind} at {time} by {by}: {why}; enter again with --because 'REASON' (the hold lifted or a row that asks for it){}",
+                            rebind(&id, source)
                         )));
                     }
                     Some(reason) => {
                         notes.push(format!(
-                            "{id} is marked {kind} at {time} by {by}; entering with reason: {}",
+                            "{id}, {place}, is marked {kind} at {time} by {by}; entering with reason: {}",
                             never_ship::one_line(reason.trim())
                         ));
                     }
@@ -173,22 +200,23 @@ fn closed_task_rows(
                 match because {
                     None => {
                         return Err(Fault(format!(
-                            "{id} was {verb} at {time} by {by}: {why}; enter again with --because 'REASON' (its reopening or a row that asks for it)"
+                            "{id}, {place}, was {verb} at {time} by {by}: {why}; enter again with --because 'REASON' (its reopening or a row that asks for it){}",
+                            rebind(&id, source)
                         )));
                     }
                     Some(reason) => {
                         notes.push(format!(
-                            "{id} was {verb} at {time} by {by}; entering with reason: {}",
+                            "{id}, {place}, was {verb} at {time} by {by}; entering with reason: {}",
                             never_ship::one_line(reason.trim())
                         ));
                     }
                 }
             }
             Ok(TaskRowState::Absent) => {
-                notes.push(format!("{id} did not read (no such row in task record); letting lane enter"));
+                notes.push(format!("{id}, {place}, did not read (no such row in task record); letting lane enter"));
             }
             Err(why) => {
-                notes.push(format!("{id} did not read ({}); letting lane enter", never_ship::one_line(&why)));
+                notes.push(format!("{id}, {place}, did not read ({}); letting lane enter", never_ship::one_line(&why)));
             }
         }
     }

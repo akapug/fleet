@@ -174,6 +174,48 @@ func TestLaneDFabTestPatchParity(t *testing.T) {
 	}
 }
 
+func TestFabTestPatchRunsCargoInTheFolderThatHoldsItsManifest(t *testing.T) {
+	t.Setenv("FAB_HOME", t.TempDir())
+	repo, _, _ := patchLaunchRepo(t)
+	if err := os.Mkdir(filepath.Join(repo, "rust"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "rust", "Cargo.toml"), []byte("[workspace]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "rust"}, {"-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "rust"}} {
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	var mu sync.Mutex
+	var sent []string
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req["op"] {
+		case "source.check":
+			tree, _ := exec.Command("git", "-C", repo, "rev-parse", fabclient.Str(req["tip"])+"^{tree}").Output()
+			return map[string]any{"ok": true, "held": true, "tree": strings.TrimSpace(string(tree))}, true
+		case "job.submit":
+			sent = anyStrings(req["argv"])
+			return map[string]any{"ok": true, "job": "job_folder", "project_id": "demo", "state": "ACCEPTED"}, true
+		}
+		return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION"}, true
+	})
+	path := filepath.Join(t.TempDir(), "p.diff")
+	if err := os.WriteFile(path, patchBytes("a2", "patched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repo, "--detach", "--patch", path, "--", "cargo", "test", "-p", "a", "one name"})
+	if got, want := strings.Join(sent, "|"), "sh|-c|cd rust && cargo test -p a 'one name'"; code != 0 || got != want || !strings.Contains(stderr, "runs in rust/") {
+		t.Fatalf("exit=%d sent %q, want %q; stderr=%q", code, got, want, stderr)
+	}
+}
+
 func anyStrings(v any) []string {
 	list, _ := v.([]any)
 	out := make([]string, 0, len(list))

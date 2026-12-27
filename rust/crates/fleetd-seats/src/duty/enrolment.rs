@@ -1,7 +1,7 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-const ADD_USAGE: &str = "usage: fleet seat add <seat> [--cli CLI] [--harness claude-native|claude-proxy|vendor-cli] [--family F] [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only\n  what you leave out is taken from the seat name's ending, the programs on PATH and your git folder, and said; --harness then --family name it yourself";
+const ADD_USAGE: &str = "usage: fleet seat add <seat> [--cli CLI] [--harness claude-native|claude-proxy|vendor-cli] [--family F] [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R [--with-rights]] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository and accept bypass-permissions in that home; without it a named home is seeded with preferences only\n  --role R records the role and names the rights it would bring (seats.role_grants); --with-rights gives them to the seat's key\n  what you leave out is taken from the seat name's ending, the programs on PATH and your git folder, and said; --harness then --family name it yourself";
 
 const ADD_VALUED: [&str; 36] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
@@ -95,15 +95,27 @@ pub(super) fn role_refusal(duty: &SeatsDuty, call: &Call<'_>, role: Option<&str>
     }
 }
 
-/// `fleet seat set --role` grants the seat's key what its new role gives in the same act, through `fleet seat
-/// grant`'s own door ([`super::identity_admin::seat_promote`], the call the seat-key pass makes for a role change),
-/// scoped to this seat and run as the caller, whom [`role_refusal`] already held to the promote rule. Before, the
-/// key gained them only at the next 15-minute pass. None when the role gives nothing; a refusal is named and the
-/// record write stands.
-pub(super) fn role_grant_now(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> Option<String> {
-    let gives = start_settings_map(&duty.global_dir).ok()
+/// What `role` would bring a seat's key (`seats.role_grants`); nothing where the settings do not read ([`role_refusal`] has
+/// refused that call already).
+pub(super) fn role_gives(duty: &SeatsDuty, role: &str) -> Vec<&'static str> {
+    start_settings_map(&duty.global_dir).ok()
         .and_then(|map| identity::role_grants(map.get(identity::ROLE_GRANTS), role).ok())
-        .filter(|g| !g.is_empty())?;
+        .unwrap_or_default()
+}
+
+/// The line that says what a role's rights came to: what it would bring and the one command that gives it.
+pub(super) fn would_bring(seat: &str, role: &str, rights: &str) -> String {
+    format!("role {role} would bring {rights} ({}), and nothing was given; {} gives them", identity::ROLE_GRANTS, crate::keycheck::with_rights_command(seat, role))
+}
+
+/// `fleet seat set --role R --with-rights` grants the seat's key what its role gives in the same act, through
+/// `fleet seat grant`'s own door ([`super::identity_admin::seat_promote`], the call the seat-key pass makes for a
+/// role change), scoped to this seat and run as the caller, whom [`role_refusal`] already held to the promote rule.
+/// Before, the key gained them only at the next 15-minute pass. None when the role gives nothing; a refusal is
+/// named and the record write stands.
+pub(super) fn role_grant_now(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> Option<String> {
+    let gives = role_gives(duty, role);
+    if gives.is_empty() { return None; }
     let caps = gives.join(", ");
     let words = [seat.to_owned(), gives.join(","), "--json".to_owned()];
     let answer = super::identity_admin::seat_promote(duty, call, &words, "grant");
@@ -112,6 +124,23 @@ pub(super) fn role_grant_now(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role
     } else {
         format!("fleet seat set: {seat}'s key was not granted {caps} ({}): {}; the next seat_keys pass grants them",
             identity::ROLE_GRANTS, answer.lines.iter().chain(&answer.notes).map(String::as_str).collect::<Vec<_>>().join(" "))
+    })
+}
+
+/// `fleet seat set --role R` without `--with-rights`: the rights the role would bring that `seat`'s key lacks, read by
+/// `fleet seat grant`'s own preview, and the command that gives them; what the key holds already stands and is named so.
+/// None when the role gives nothing.
+pub(super) fn role_rights_named(duty: &SeatsDuty, call: &Call<'_>, seat: &str, role: &str) -> Option<String> {
+    let gives = role_gives(duty, role);
+    if gives.is_empty() { return None; }
+    let words = [seat.to_owned(), gives.join(","), "--dry-run".to_owned(), "--json".to_owned()];
+    let plan = super::identity_admin::seat_promote(duty, call, &words, "grant");
+    let lacks: Option<Vec<String>> = (plan.rc == 0).then(|| serde_json::from_str::<Value>(&plan.lines.join("\n")).ok()).flatten()
+        .and_then(|plan| serde_json::from_value(plan["added"].clone()).ok());
+    Some(match lacks {
+        Some(lacks) if lacks.is_empty() => format!("fleet seat set: {seat}'s key already holds {}, which its role {role} would bring; they stand, and `fleet seat set {seat} --drop-right RIGHT --why TEXT` takes one",
+            gives.join(", ")),
+        lacks => format!("fleet seat set: {}", would_bring(seat, role, &lacks.map_or_else(|| gives.join(", "), |l| l.join(", ")))),
     })
 }
 
@@ -154,7 +183,18 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         return CliAnswer::refuse(2, "fleet seat add: --mint-proxy and --upstream-key-file are not served: store the provider key with `fleet secrets put REF --from-file PATH (--json-path A.B | --env-key NAME)`, then write the seat folder's proxy config with `fleet secrets render-proxy <global>/seats/<seat> --provider P --model M --upstream-key-ref REF`; the folder is read as the seat's record on its first read".into());
     }
     if let Some(denied) = role_refusal(duty, call, flags.get("--role").map(String::as_str), "fleet seat add") { return denied; }
+    let with_rights = flags.contains_key("--with-rights");
     let mut record = Map::new();
+    match flags.get("--role").map(|role| (role.trim().to_lowercase(), role_gives(duty, role))) {
+        None if with_rights => return CliAnswer::refuse(2, "fleet seat add: --with-rights gives the rights of the role --role names; name one. Nothing was recorded".into()),
+        // The seat_keys pass after the add gives the key what the record says was given with the role, and nothing else.
+        Some((role, gives)) if !gives.is_empty() => {
+            record.insert(crate::keycheck::ROLE_RIGHTS.into(), if with_rights { json!(gives) } else { json!([]) });
+            took.push(if with_rights { format!("role {role} gives its key {} (--with-rights)", gives.join(", ")) } else { would_bring(seat, &role, &gives.join(", ")) });
+        }
+        Some((role, _)) if with_rights => took.push(format!("role {role} brings no rights ({}), so --with-rights gave none", identity::ROLE_GRANTS)),
+        _ => {}
+    }
     for flag in ADD_RECORD_FLAGS {
         if let Some(value) = flags.get(flag) { record.insert(flag[2..].replace('-', "_"), json!(value)); }
     }
@@ -262,16 +302,23 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         Ok(slot) => slot,
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat add: {err}")),
     };
-    // A CLAUDE SEAT STARTS ON A HOME OF ITS OWN, so an add that names none takes the seat's own folder under fleet's
-    // global one. A folder that already names the seat's home (a proxy's, whose home is `<folder>/claude`) supplies
-    // it, as the add below writes the folder's facts under its own words.
+    // A CLAUDE SEAT'S RECORD NAMES A HOME, so an add that names none takes the fleet home where that is signed in and
+    // open to the seat, else the seat's own folder under fleet's global one. A folder that already names the seat's
+    // home (a proxy's, whose home is `<folder>/claude`) supplies it, as the add below writes the folder's facts under
+    // its own words.
     let folder_home = matches!(&slot, record::AddSlot::Folder(base) if base.get("config_home").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()));
     if homeless_claude(&record).is_some() && !folder_home {
         let own = duty.global_dir.join("seats").join(seat).join("claude");
         let fresh = !own.exists();
-        let shown = own.to_string_lossy().into_owned();
-        took.push(format!("--config-home {shown}: the seat's own folder (--config-home)"));
-        if fresh && !record.contains_key("endpoint") && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_NATIVE) {
+        // A seat's own folder that holds a login stays its home, as a --replace finds it.
+        let shared = if crate::rehome::account_of(&own).is_some() { Err(None) } else { super::rehome::shared_home(duty, seat, &record) };
+        let shown = shared.as_ref().unwrap_or(&own).to_string_lossy().into_owned();
+        took.push(match &shared {
+            Ok(_) => format!("--config-home {shown}: the fleet home, signed in (accounts.fleet_home_path); --config-home DIR names another"),
+            Err(None) => format!("--config-home {shown}: the seat's own folder (--config-home)"),
+            Err(Some(why)) => format!("--config-home {shown}: the seat's own folder, not the fleet home: {why} (--config-home)"),
+        });
+        if shared.is_err() && fresh && !record.contains_key("endpoint") && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_NATIVE) {
             took.push(format!("sign in: that home has no login yet; after `fleet seat spawn {seat}`, type /login in the seat's window"));
         }
         record.insert("config_home".into(), json!(shown));
@@ -299,7 +346,13 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     if record.get("model").and_then(Value::as_str).is_some_and(|m| !m.is_empty()) {
         record.insert("model_source".into(), json!(start_args::ENROLLED_MODEL));
     }
+    let not_admitted = |err| match err {
+        crate::Error::Refused(why) => CliAnswer::refuse(1, why),
+        err => CliAnswer::refuse(1, format!("fleet seat add: {err}")),
+    };
     if flags.contains_key("--dry-run") {
+        // The door the add itself passes, writing nothing: a name it refuses gets the same refusal, not a plan.
+        if let Err(err) = record::admit_new_seat_mode(&duty.global_dir, &register, seat, &mut record.clone(), true, replace) { return not_admitted(err); }
         // The plan names every piece the add makes beside the record, each from the gate the add itself reads.
         let mut lines = vec![format!(
             "fleet seat add {seat} - plan (nothing recorded): harness {} on {}",
@@ -348,8 +401,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             agentmint_on_add(duty, &register, seat, &record, &mut answer);
             answer
         }
-        Err(crate::Error::Refused(why)) => CliAnswer::refuse(1, why),
-        Err(err) => CliAnswer::refuse(1, format!("fleet seat add: {err}")),
+        Err(err) => not_admitted(err),
     }
 }
 
@@ -407,7 +459,7 @@ fn scan_add(rest: &[String]) -> Result<AddScan, String> {
             if seen.contains_key(word) { return Err(format!("{word} wants one value")); }
             seen.insert(word.to_owned(), value.clone());
             i += 2;
-        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" || word == "--approve-start" {
+        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" || word == "--approve-start" || word == "--with-rights" {
             seen.insert(word.to_owned(), String::new());
             i += 1;
         } else if word.starts_with("--") {

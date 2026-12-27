@@ -195,6 +195,51 @@ impl Rules {
             .or_else(|| date_why(map, now))
     }
 
+    pub fn standing(&self, row: &Map<String, Value>, now: f64) -> Standing {
+        use crate::actuator as holds;
+        if is_upkeep(row) {
+            return Standing::Upkeep;
+        }
+        let global = self.global.as_deref();
+        let id = row.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let at = if now > 1_000_000_000.0 { now } else { crate::clock::now() };
+        let blocked = match (self.blocking_lanes_at(id, None, at), holds::row_block_map_at(row, global)) {
+            (Err(_), _) | (_, Err(()) | Ok(Some((_, true)))) => return Standing::Unread,
+            (Ok(lanes), _) if !lanes.is_empty() => return Standing::InWork,
+            (Ok(_), Ok(block)) => block.is_some(),
+        };
+        let goal = row.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task");
+        match holds::row_hold_map_in(row, None, global) {
+            Err(_) => return Standing::Unread,
+            Ok(Some(_)) if !blocked => return Standing::InWork,
+            Ok(_) => {}
+        }
+        // Its criterion met or its close proposed: an agent still owes the answer.
+        if !goal && (crate::record::work_status(row) != Some("open") || fleetd_bones::seat_passes::lifecycle::close_proposal_stands(row, now)) {
+            return Standing::InWork;
+        }
+        let read = judged(row);
+        let refs = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        if needs_person(refs.clone()) || refs.into_iter().any(fleetd_infra::owner_wait::is_wait_marker)
+            || fleetd_infra::owner_wait::waits_on_owner(&read, &self.owner, &self.owner_phrases) || asks_owner(&read, self.ask.as_ref()).is_some() {
+            return Standing::Person;
+        }
+        // A goal is no work of its own: its next round is, and that is a row.
+        let event = goal || blocked || is_waiting(row, now).is_some() || date_why(row, now).is_some() || waits_on_event(&read, now).is_some()
+            || read.pointer("/placed/state").and_then(Value::as_str) == Some("held")
+            || holds::standdown_hold(&read, now, self.lift_s).is_some() || holds::row_hold_or_drop(row, now, self.lift_s).is_some();
+        if event {
+            return Standing::Event;
+        }
+        let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let helpers_unread = || self.blocking_lanes_at(id, owner, at).is_ok_and(|held| held.iter().any(|(lane, _)| lane == super::lanefill::HELPERS_UNREAD));
+        match self.why_not_offer(&Value::Object(row.clone()), now) {
+            Some(_) if owner.is_some() && helpers_unread() => Standing::Unread,
+            Some(_) => Standing::InWork,
+            None => Standing::Ready,
+        }
+    }
+
     /// Why fleet may start no work of its own on the open row, though nothing holds it: it says no done criterion, or waits
     /// for a date. Lane-fill asks it beside [`Rules::held_why`], the mover beside [`Rules::why_not_offer`].
     pub fn not_ready_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
@@ -236,6 +281,9 @@ impl Rules {
         }
         if refs.into_iter().any(fleetd_infra::owner_wait::is_wait_marker) {
             return Some("it waits on the owner".to_owned());
+        }
+        if is_upkeep(row) && self.global.as_deref().is_some_and(|g| crate::health::quiet(g, crate::verbs::tagged_project(row).unwrap_or(""), now)) {
+            return Some("it is upkeep, and nothing else is left of its project".to_owned());
         }
         held_out_why(&read, now, self.lift_s, self.ask.as_ref(), self.global.as_deref())
             .or_else(|| fleetd_infra::owner_wait::waits_on_owner(&read, &self.owner, &self.owner_phrases).then(|| "it waits on the owner".to_owned()))
@@ -279,6 +327,29 @@ pub(crate) fn shape_refusal_of(seat: &str, id: &str, refs: &[String], strong_fam
     strong.dedup();
     let named = if strong.is_empty() { "none".to_owned() } else { strong.join(", ") };
     Some(format!("{id} needs a strong seat (places.strong_families: {named}); {seat}'s family is UNKNOWN"))
+}
+
+/// The label of upkeep: work that comes back for ever, so an open row of it is no work left to do.
+pub const UPKEEP: &str = "upkeep";
+
+pub(crate) fn is_upkeep(row: &Map<String, Value>) -> bool {
+    row.get("labels").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).any(|l| l.trim().eq_ignore_ascii_case(UPKEEP))
+}
+
+/// What an open row waits for ([`Rules::standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// A seat could begin it now.
+    Ready,
+    /// A seat is at it, or owes its close an answer.
+    InWork,
+    /// A person's word or hand.
+    Person,
+    /// A date, an event, another row, or the end of a hold.
+    Event,
+    Upkeep,
+    /// Its lanes or its blocker did not read.
+    Unread,
 }
 
 /// Whether a row's refs keep it for a person: no seat is offered it.
@@ -420,6 +491,29 @@ pub fn waits_on_event(row: &Value, now: f64) -> Option<String> {
     rx.find(because).map(|m| format!("its moved clock names an external wait: {}", cut(m.as_str().trim())))
 }
 
+pub fn waits_until_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
+    let waits = row.get("waits_for").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let at = row.get("due").and_then(Value::as_f64).or_else(|| {
+        let recheck = row.get("recheck_s").and_then(Value::as_f64)?;
+        let touched = row.get("touched").and_then(Value::as_f64)?;
+        Some(touched + recheck)
+    })?;
+    (at > now).then(|| {
+        let cut: String = waits.chars().take(120).collect();
+        format!("waits for {cut} until {}", fleetd_infra::time::epoch_ts_f64(at))
+    })
+}
+
+pub fn is_waiting(row: &Map<String, Value>, now: f64) -> Option<String> {
+    if let Some(wait) = crate::resident::after::waiting(row).then(|| {
+        let items = crate::resident::after::items_of(row).join(", ");
+        format!("waits for {items}")
+    }) {
+        return Some(wait);
+    }
+    waits_until_ahead(row, now)
+}
+
 pub fn seat_held_out_why(records_dir: &Path, seat: &str, now: f64, bound_h: f64) -> Option<String> {
     if let Ok(Some(rec)) = fleetd_seats::record::record_read_in_dir(records_dir, seat) {
         if fleetd_seats::record::is_test_seat(&rec) {
@@ -457,10 +551,15 @@ pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Re
     if let Some(why) = waits_on_event(row, now) {
         return Some(why);
     }
-    let rx = owner_ask_re?;
-    [text("/note"), text("/next"), text("/observed/evidence")].into_iter().flatten().find(|t| rx.is_match(t)).map(|t| {
+    asks_owner(row, owner_ask_re)
+}
+
+/// The words of its own in which the row asks the owner.
+fn asks_owner(row: &Value, rx: Option<&Regex>) -> Option<String> {
+    let rx = rx?;
+    ["/note", "/next", "/observed/evidence"].into_iter().filter_map(|p| row.pointer(p).and_then(Value::as_str)).find(|t| rx.is_match(t)).map(|t| {
         let line = t.lines().find(|l| rx.is_match(l)).unwrap_or(t).trim();
-        format!("its own words ask the owner: {}", cut(line, 140))
+        format!("its own words ask the owner: {}", line.chars().take(140).collect::<String>())
     })
 }
 
@@ -573,13 +672,13 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demodc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demofc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -603,7 +702,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demodc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demofc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -613,8 +712,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demodc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demofc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);
@@ -713,6 +812,129 @@ mod tests {
             rchar < 512 * 1024,
             "200x Rules::why_not_offer over 5 seats and ~48 KiB .claims.json must read < 512 KiB (once per pass), read {rchar} B in {wall_ms} ms"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: StandingLaneCache::living passes claude_census=None so Rules::why_not_offer in plan-lead-tick
+    /// cold-reads every ended Claude subagent transcript without finished:true (~705 MiB/pass on live hub).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn standing_lane_why_reuses_warm_claude_census_for_ended_subagents() {
+        use fleetd_seats::atrest::HelperVerdict;
+        use fleetd_seats::helperdoor::SubagentCensus;
+
+        let nanos = fleetd_infra::time::unix_now_ns().unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("g5-offer-bound-census-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::create_dir_all(dir.join("fleetd-front/panes")).unwrap();
+        let now = 1_798_100_000.0f64;
+        std::fs::write(dir.join("chat/.claims.json"), json!({"_fence": 1}).to_string()).unwrap();
+
+        let sess = dir.join("sessions/seat-0");
+        let transcript = sess.join("parent.jsonl");
+        let sub = sess.join("parent/subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let parent_line = json!({"type": "assistant", "timestamp": "2026-12-26T12:00:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "p".repeat(16 * 1024)}]}}).to_string();
+        std::fs::write(&transcript, format!("{parent_line}\n").repeat(64)).unwrap();
+        let mut verdicts = Vec::new();
+        let pad = "z".repeat(130 * 1024);
+        for c in 0..20usize {
+            let id = format!("ended{c:02}");
+            let meta = sub.join(format!("agent-{id}.meta.json"));
+            let log = sub.join(format!("agent-{id}.jsonl"));
+            // Real Claude Code metas omit `"finished": true`.
+            std::fs::write(&meta, json!({"agentType": "general-purpose", "description": "done helper"}).to_string()).unwrap();
+            let line1 = json!({"type": "user", "message": {"role": "user", "content": pad}}).to_string();
+            let line2 = json!({"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "done"}]}}).to_string();
+            std::fs::write(&log, format!("{line1}\n{line2}\n")).unwrap();
+            verdicts.push((id, log, HelperVerdict::Ended));
+        }
+        std::fs::write(
+            dir.join(".state/stopguard-slots-seat-0.json"),
+            json!({
+                "v": 1,
+                "seat": "seat-0",
+                "at": now - 5.0,
+                "free": 2,
+                "running": 0,
+                "effective": 2,
+                "subagents": {"transcript_path": transcript.to_string_lossy()}
+            }).to_string(),
+        ).unwrap();
+        let row = json!({
+            "id": "task/55555",
+            "owner": "seat-0",
+            "status": "open",
+            "refs": [],
+            "criteria": ["done"],
+        });
+
+        let verdicts_arc = Arc::new(verdicts);
+        let census_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let census_calls_c = Arc::clone(&census_calls);
+        let census: SubagentCensus = Arc::new(move |_dir: &Path| {
+            census_calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((*verdicts_arc).clone())
+        });
+
+        // Warm process-wide shipped defaults before measuring.
+        let _ = Rules::of_root(&dir);
+
+        // Inside plan-lead-tick's with_pass_scope, carried_map calls seat_living_helper_rows with the shared census,
+        // and Clear::why_not_offer / Finished::of calls Rules::why_not_offer -> StandingLaneCache::living.
+        let rchar = crate::resident::lanefill::with_pass_scope(|| {
+            let carried = crate::resident::lanefill::seat_living_helper_rows(
+                &dir,
+                &dir.join("fleetd-front"),
+                "seat-0",
+                now,
+                Some(&census),
+            ).expect("carried read");
+            assert!(carried.is_empty());
+            let r = Rules::of_root(&dir);
+            let r0 = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar");
+            assert_eq!(r.why_not_offer(&row, now), None);
+            fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar").saturating_sub(r0)
+        });
+        assert!(
+            rchar < 256 * 1024,
+            "Rules::why_not_offer inside pass scope must not cold-read 20x130KiB ended subagents when census is available, read {rchar} B"
+        );
+
+        // Outside pass scope, binding the resident Claude census lets standalone Rules::of_root reuse it too.
+        let calls_before = census_calls.load(std::sync::atomic::Ordering::Relaxed);
+        crate::lane_census::bind_claude_census(&dir, Arc::clone(&census));
+        let r_bound = Rules::of_root(&dir);
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar");
+        assert_eq!(r_bound.why_not_offer(&row, now), None);
+        let bound_rchar = fleetd_infra::proc::thread_read_bytes().expect("linux thread rchar").saturating_sub(r0);
+        assert!(
+            census_calls.load(std::sync::atomic::Ordering::Relaxed) > calls_before,
+            "standalone Rules::why_not_offer must consult bound resident Claude census"
+        );
+        assert!(
+            bound_rchar < 256 * 1024,
+            "standalone Rules::why_not_offer with bound census must read < 256 KiB, read {bound_rchar} B"
+        );
+
+        // Control: when the bound census reports a living helper working task/55555, why_not_offer still holds it out.
+        let active_id = "active01".to_owned();
+        let active_meta = sub.join(format!("agent-{active_id}.meta.json"));
+        let active_log = sub.join(format!("agent-{active_id}.jsonl"));
+        std::fs::write(&active_meta, json!({"agentType": "general-purpose", "description": "Work task/55555"}).to_string()).unwrap();
+        std::fs::write(&active_log, format!("{}\n", json!({"type": "user", "message": {"role": "user", "content": "Work task/55555"}}))).unwrap();
+        let active_census: SubagentCensus = Arc::new(move |_dir: &Path| {
+            Ok(vec![(active_id.clone(), active_log.clone(), HelperVerdict::Runs(fleetd_seats::helperdoor::Runs::Working))])
+        });
+        crate::lane_census::bind_claude_census(&dir, active_census);
+        let r_active = Rules::of_root(&dir);
+        assert!(
+            r_active.why_not_offer(&row, now).is_some(),
+            "control: bound census reporting a working helper on task/55555 must still hold the row out"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

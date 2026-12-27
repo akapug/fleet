@@ -792,6 +792,40 @@ impl FleetEffectSink {
         seam.0.spend(&moves).map_err(SinkError::Transient)
     }
 
+    fn apply_helper_row_comments_seen(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
+        let at = self.estate("helper_row_comments_seen")?;
+        let session = req_str(&effect.args, "session")?;
+        let helper_agent = req_str(&effect.args, "helper_agent")?;
+        let row_id = req_str(&effect.args, "row_id")?;
+        if session.is_empty() || helper_agent.is_empty() || row_id.is_empty() {
+            return Err(SinkError::Conflict(
+                "helper_row_comments_seen: session, helper_agent, and row_id must be non-empty".into(),
+            ));
+        }
+        let watermark = effect
+            .args
+            .get("watermark")
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite())
+            .ok_or_else(|| SinkError::Conflict("helper_row_comments_seen: watermark must be a finite number".into()))?;
+        let seen: Vec<String> = effect
+            .args
+            .get("seen")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let only_if_absent = effect.args.get("only_if_absent").and_then(Value::as_bool).unwrap_or(false);
+        crate::chatdelivery::commit_helper_row_seen(
+            &at.global_dir,
+            crate::chatdelivery::HelperRowKey { session, helper_agent, row_id },
+            watermark,
+            seen,
+            only_if_absent,
+            self.config.file_mode,
+        )
+        .map_err(SinkError::Transient)
+    }
+
     fn apply_memory_stamp_write(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
         use std::os::unix::fs::MetadataExt;
         let path = Path::new(req_str(&effect.args, "path")?);
@@ -1131,6 +1165,7 @@ impl FleetEffectSink {
             "touch_seen" => self.apply_touch_seen(effect)?,
             "chat_delivery_publish" => self.apply_chat_delivery_publish(effect)?,
             "chat_delivery_spend" => self.apply_chat_delivery_spend(effect)?,
+            "helper_row_comments_seen" => self.apply_helper_row_comments_seen(effect)?,
             "saecho_sweep" => self.apply_saecho_sweep(effect)?,
             "subagent_tombstone" => crate::settle::lifecycle::subagent_tombstone(Path::new(req_str(&effect.args, "chat_dir")?), req_str(&effect.args, "session")?, req_str(&effect.args, "agent")?).map_err(SinkError::Transient)?,
             "sessionstart_join" => self.apply_sessionstart_join(effect)?,
@@ -1151,6 +1186,7 @@ impl FleetEffectSink {
                     &at.global_dir,
                     req_str(&effect.args, "session")?,
                     req_str(&effect.args, "offset")?,
+                    effect.args.get("held").unwrap_or(&Value::Null),
                 );
             }
             "editcheck_hint_spend" => {

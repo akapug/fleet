@@ -32,13 +32,13 @@ impl super::MapIndex {
         region: Option<&str>,
     ) -> QueryResult {
         let t0 = Instant::now();
-        let budget = budget.unwrap_or_else(|| self.int_setting("map.budget_lines", 30));
+        let budget = budget.unwrap_or_else(|| self.int_setting("map.budget_lines"));
         let key_name = if deadline_s.is_none() {
             "map.wall_budget_s"
         } else {
             "the caller's deadline_s"
         };
-        let deadline_s = deadline_s.unwrap_or_else(|| self.float_setting("map.wall_budget_s", 3.0));
+        let deadline_s = deadline_s.unwrap_or_else(|| self.float_setting("map.wall_budget_s"));
         let want: Vec<String> = match sources {
             Some(s) if !s.is_empty() => s.to_vec(),
             _ => SOURCES.iter().map(|s| s.to_string()).collect(),
@@ -511,10 +511,10 @@ impl super::MapIndex {
         {
             let b = Instant::now();
             let policy = boxmap::Policy {
-                url: self.str_setting("map.box_map.url", ""),
-                timeout_s: self.float_setting("map.box_map.timeout_s", 2.0),
-                max_bytes: self.int_setting("map.box_map.max_bytes", 1_048_576),
-                stale_after_s: self.float_setting("map.box_map.stale_after_s", 2100.0),
+                url: self.str_setting("map.box_map.url"),
+                timeout_s: self.float_setting("map.box_map.timeout_s"),
+                max_bytes: self.int_setting("map.box_map.max_bytes"),
+                stale_after_s: self.float_setting("map.box_map.stale_after_s"),
             };
             match boxmap::read(&policy) {
                 Err(_) if policy.url.is_empty() => avail.push(SourceRecord::unknown("boxes", STATE_NOT_SET_UP, "map.box_map.url names no box map".into(), 0)),
@@ -545,8 +545,8 @@ impl super::MapIndex {
 
     pub fn trailhead(self: &Arc<Self>, project: &str) -> TrailheadResult {
         let t0 = Instant::now();
-        let budget = self.int_setting("map.trailhead_lines", 24);
-        let each = self.int_setting("map.trailhead_each", 3);
+        let budget = self.int_setting("map.trailhead_lines");
+        let each = self.int_setting("map.trailhead_each");
         let rec = self.projects().get(project).cloned();
         let proj_path = rec
             .as_ref()

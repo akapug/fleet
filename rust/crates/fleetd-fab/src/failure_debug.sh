@@ -41,6 +41,12 @@ summary=$(
         }
         /^error: could not compile / { unbuilt=1 }
         name == "" && refused == "" && /^error: could not find `Cargo\.toml` in / { refused="Cargo.toml" }
+        # The go tool die() prints one of these two (GOROOT src/cmd/go/internal/modload/init.go:663 and :668); the first
+        # only when an alt config (.git, .hg, .svn) sits above, the second when none does. No apostrophe here: the awk
+        # program stands in a single quoted shell word.
+        name == "" && refused == "" && /^go: (cannot find main module|go\.mod file not found in current directory)/ { refused="go.mod" }
+        # A pattern that matched no package: go warns and ends 0 with no test of it (search.go:349 WarnUnmatched).
+        name == "" && /^go: warning: .* matched no packages$/ { empty=1 }
         # Go names the package after all its failures. Keep the first test
         # through the standalone FAIL; EOF before the summary leaves it bare.
         name != "" {
@@ -102,8 +108,12 @@ summary=$(
             if (name == "" && refused != "") print "refused:" refused
             if (green) print "green:1"
             if (unbuilt) print "unbuilt:1"
+            if (empty) print "empty:1"
             if (told) print "ran:" (started > ended ? started : ended)
-            if (passed && length(again) <= 65536) printf "%s", again
+            # danger: a run where NOTHING passed (a planted red, one test, no others) had passed=0, and awk reads 0 as
+            # false, so the whole rerun line was dropped. The line is what the next run owes; a red with no green beside
+            # it owes it most. Keep it whenever the parser gathered it, and only the size bound stands.
+            if (length(again) <= 65536) printf "%s", again
             if (length(name) <= 512 && name !~ /\.\.\// && (name == title && name !~ /[[:cntrl:]]/ && name ~ /^[A-Za-z0-9_]/ || name ~ /^[a-zA-Z0-9_][a-zA-Z0-9_:.\/-]*(\[[a-zA-Z0-9_:. =,\/-]+\])?$/ && name !~ /\.\./)) {
                 print "id:" name
                 if (red || !green) print "red:1"
@@ -115,9 +125,9 @@ summary=$(
 )
 exec 3>&-
 # The parser and the command may finish in either order. Never evaluate log text.
-id='' exe='' red='' green='' refused='' ran='' unbuilt='' targets=()
+id='' exe='' red='' green='' refused='' ran='' unbuilt='' empty='' targets=()
 while IFS= read -r item; do
-    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; green:*) green=1;; ran:*) ran=${item#ran:};; unbuilt:*) unbuilt=1;; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
+    case $item in rc:*) rc=${item#rc:};; id:*) id=${item#id:};; exe:*) exe=${item#exe:};; red:*) red=1;; green:*) green=1;; ran:*) ran=${item#ran:};; unbuilt:*) unbuilt=1;; empty:*) empty=1;; refused:*) refused=${item#refused:};; target:*) targets+=("${item#target:}");; esac
 done <<< "$summary"
 }
 # The test names that stand nowhere in this tree's Rust sources, neither in a file's text nor in its path: cargo would build and
@@ -279,6 +289,9 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
     [[ -z $bin ]] || red_again "$@"
 elif [[ $rc == 0 && $ran == 0 && -n $asked && -n $counted ]]; then
     printf '\n[fab.test.command] green, but NO test ran: none of what was asked has %s in its name\n' "${asked// / or }"
+elif [[ $rc == 0 && -n $empty ]]; then
+    # Go ended 0 having matched no package: the exit is a verdict on the job, not on any test.
+    printf '\n[fab.test.command] go ran no test: the pattern matched no packages, so no test ran and exit 0 proves nothing\n'
 elif [[ $rc == 0 && -n $bin ]]; then
     exact_names_ran "$@"
 elif [[ ( $rc != 0 || -z $green ) && $refused == Cargo.toml ]]; then
@@ -287,6 +300,18 @@ elif [[ ( $rc != 0 || -z $green ) && $refused == Cargo.toml ]]; then
         printf '\n[fab.test.command] cargo ran no test: the manifest here is %s. Add: --manifest-path %s\n' "$at" "$at"
         break
     done
+elif [[ ( $rc != 0 || -z $green ) && $refused == go.mod ]]; then
+    found=''
+    for at in */go.mod; do
+        [[ -f $at ]] || continue
+        found=$at
+        break
+    done
+    if [[ -n $found ]]; then
+        printf '\n[fab.test.command] go ran no test: no go.mod here; run it from the folder that has one: %s\n' "${found%/go.mod}"
+    else
+        printf '\n[fab.test.command] go ran no test: no go.mod here; run it from the folder that has one\n'
+    fi
 elif [[ ( $rc != 0 || -z $green ) && -n $refused ]]; then
     # A test file taken into a suite is a module there and no target: say which target holds it now.
     read -r target package <<< "$refused"
@@ -309,5 +334,5 @@ elif [[ ( $rc != 0 || -z $green ) && -n $refused ]]; then
     done
 fi
 [[ -z $ended ]] ||
-    printf '\n[fab.test.reds_first] ended here, FAILED: the tests that were red before are %s, so the rest of what was asked did not run. To run all of it anyway, ask the same again with nothing changed\n' "$ended"
+    printf '\n[fab.test.reds_first] ended here, FAILED: the tests that were red before are %s, so the rest of what was asked did not run. Those run first while red; once they pass, the same ask runs all of it in one job\n' "$ended"
 exit "$rc"

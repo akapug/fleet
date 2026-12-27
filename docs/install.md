@@ -4,7 +4,7 @@ Start with the [Quickstart](../README.md#quickstart). This page has the rest: ot
 
 ## 1. Install
 
-You need Linux x86-64 or an Apple silicon Mac, with Git, curl, tar, gzip, `sha256sum` (`shasum` on macOS) and OpenSSH (`ssh-keygen`), but no compiler. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), the installer stops with `no prebuilt archive` and changes nothing: [build from source](build-from-source.md) there. `uname -sm` names yours.
+You need Linux x86-64 or an Apple silicon Mac, with Git 2.41 or newer (Fleet installs with an older one, but landing a change may not work), curl, tar, gzip, `sha256sum` (`shasum` on macOS) and OpenSSH (`ssh-keygen`), but no compiler. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), the installer stops with `no prebuilt archive` and changes nothing: [build from source](build-from-source.md) there. `uname -sm` names yours.
 
 Install, set the three variables and start the server:
 
@@ -12,7 +12,7 @@ Install, set the three variables and start the server:
 curl --proto '=https' --tlsv1.2 -fsSL https://github.com/akapug/fleet/releases/latest/download/install | sh
 export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"
 export PATH="$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$PATH"
-export FLEETD_KEY_FILE="$HOME/.fleet/_global/fleetd-front/admin-key.json"
+export FLEETD_KEY_FILE="${FLEETD_KEY_FILE:-$HOME/.fleet/_global/fleetd-front/admin-key.json}"
 fleetd
 ```
 
@@ -40,14 +40,15 @@ Put the three `export` lines into the startup file that the installer names too.
 
 `fleet projects add` asks what to keep; with `--apply` it doesn't. [More](landing.md#set-it-up-once).
 
-`fleet seat add app-claude` takes the project, folder and chat room from the folder you are in. It prints [what it chose](which-agent-runs-best-where.md#what-fleet-chooses-for-you) and the flag that changes it; with `--dry-run` it only prints. A seat is a named agent; its name ends in the program. A second Claude is `app-claude-2`. With Codex signed in (`codex login`), `fleet seat add app-codex` uses your own Codex login with no key or proxy needed, and `fleet seat spawn app-codex` starts it. Fleet looks for the program on your own `PATH` first, then on the server's, then in `~/.local/bin` and the usual install folders, so one you install after `fleetd` started is found without restarting it. Our own release checks ran this wiring against a stand-in agent rather than a real Codex sign-in, so the first `codex login` run is the real test. Look at two things:
+`fleet seat add app-claude --approve-start` takes the project, folder and chat room from the folder you are in. It prints [what it chose](which-agent-runs-best-where.md#what-fleet-chooses-for-you) and the flag that changes it; with `--dry-run` it only prints. A seat is a named agent; its name is the project and the maker of its model: `app-claude`, or `app-qwen` for a Qwen model in any program. A second Claude is `app-claude-2`. With Codex signed in (`codex login`), `fleet seat add app-codex` uses your own Codex login with no key or proxy needed, and `fleet seat spawn app-codex` starts it. Fleet looks for the program on your own `PATH` first, then on the server's, then in `~/.local/bin` and the usual install folders, so one you install after `fleetd` started is found without restarting it. Our own release checks ran this wiring against a stand-in agent rather than a real Codex sign-in, so the first `codex login` run is the real test. Look at two things:
 
 - **Its key**, which proves to Fleet who it is. `ENROLLED`: it has one. If the key **is owed** (not made yet), run the command that `add` names. With more than one project, also run the `fleet team set` command it names: it lets the agent land here.
 - **Its model.** Claude agents start on Opus; `fleet seat add` says which version. For another, add `--model MODEL`, a full name in that form. For all agents: `fleet settings set seat.start_model MODEL --because "my plan"`.
 
 ### Look at the agent
 
-- **It sits idle?** Trust the folder if it asks and type `/login`: it has settings of its own, without your sign-in. Then paste its first message, the one after `--first-turn`.
+- **`spawn` refuses because of folder trust?** `fleet seat add` had no `--approve-start`. Give the same line again with `--approve-start --replace`.
+- **It sits idle?** Type `/login`: it has settings of its own, without your sign-in. Then paste its first message, the one after `--first-turn`.
 - **In Orca**, `fleet seat where app-claude` prints a handle. Put it in place of `HANDLE` in `orca-ide terminal switch --terminal HANDLE`.
 - **Without a browser:** `fleet chat read --room app`.
 
@@ -62,7 +63,7 @@ cv index
 
 ## 4. Optional: run tests as jobs
 
-On one machine you can skip this: lanes and landing work without it. Fab runs builds and tests as jobs, here or on [other machines](more-machines.md). In your project:
+On one machine you can skip this: lanes and landing work without it. Fab runs builds and tests as jobs, here or on [other machines](more-machines.md). In your project, after `fleet projects add` (before it, Fab names the project `scratch`; if you did that, run `fab init-local` again):
 
 ```sh
 fab init-local
@@ -79,10 +80,10 @@ Next: [two agents](two-agents.md), [other agent programs](which-agent-runs-best-
 
 ## macOS notes
 
-On one Apple silicon Mac we ran 0.1.7 with a stand-in for the agent, without a model. Install, console, chat, one local Fab job, the update from 0.1.6 and landing worked, and `fleet seat stop` ended the agent and what it had started. With earlier versions we ran OpenCode in tmux and a single Claude Code seat. We have run no release on an Intel Mac, and no Fab network with a Mac in it.
+What we ran on a Mac, and what not, is on [What we tested](what-we-tested.md#on-a-mac). With an earlier version we also ran a single Claude Code seat there.
 
 - **Services:** the login service and Fleet's own proxy service are systemd user units, for Linux only. Leave `fleetd` in terminal 1 and run any proxy yourself.
-- **Fab jobs** run without memory or CPU limits and without a sandbox. Fleet can't read how loaded a Mac is.
+- **Fab jobs** that this Mac runs for itself run without memory or CPU limits and without a sandbox. Fleet can't read how loaded a Mac is.
 - **`brew install tmux coreutils`:** macOS has no window program, and Fleet needs `timeout` to check the sign-in of `agy`, `codex`, `devin`, `grok` or `opencode`. If `command -v timeout` then prints nothing, put `$(brew --prefix coreutils)/libexec/gnubin` in your `PATH`.
 - **Claude Code's own installer** puts `claude` in `~/.local/bin`, which is not in the default `PATH`. Add it, or point `seats.claude_exe` at the program.
 - **Short, real paths:** the path of Fleet's socket file can have at most 103 bytes. For `FLEET_HOME` and `--config-home` use folders without links, such as `/private/tmp`, not `/tmp`.

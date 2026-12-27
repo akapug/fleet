@@ -93,6 +93,7 @@ const PLAN = "plan";
 const DELEGATE = "delegate";
 const DO = "do";
 const HOUR = 3600.0;
+const OWNER_WINDOW_S = 3 * 24 * HOUR;
 const REMINDED_MAX = 500;
 const RESULT_CHARS = 4000;
 
@@ -523,6 +524,7 @@ interface Turn {
   readonly parts: readonly Part[];
   readonly results: { readonly [id: string]: string };
   readonly final: string;
+  readonly to_owner?: boolean;
 }
 interface Act {
   readonly kind: string;
@@ -793,7 +795,7 @@ function acts(parts: readonly Part[], results: { readonly [id: string]: string }
   return out;
 }
 
-function link(sentence: string, context: string, act: Act, w: World): string[] | null {
+function link(sentence: string, context: string, act: Act, w: World, toOwner = false): string[] | null {
   const t = sentence + " " + context;
   const hit: Set<string> = new Set();
   for (const m of findall(TASK, t)) if (act.tasks.has(m[0])) hit.add(m[0]);
@@ -801,14 +803,48 @@ function link(sentence: string, context: string, act: Act, w: World): string[] |
     const n = m[0].toLowerCase().replace(/^@+/, "");
     if (act.to.has(n)) hit.add(n);
   }
-  for (const seat of namedSeats(t, act.to, w)) hit.add(seat);
+  if (!toOwner) {
+    for (const seat of namedSeats(t, act.to, w)) hit.add(seat);
+  }
   return hit.size ? sorted(hit) : null;
 }
 
-function match(promiseWords: Set<string>, act: Act, w: World, sentence: string | null, context = ""): string[] | null {
+const BACKTICKED = new RegExp("`([^`\\n]{3,80})`", "g");
+const NAMED_TOKEN = new RegExp("[A-Za-z0-9]+(?:[/_.-]+[A-Za-z0-9]+)+", "g");
+const DONE_WORD = pyRe(String.raw`(?i)\bdone\b`);
+const NOT_DONE = pyRe(
+  String.raw`(?i)\b(?:not|never|no|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|haven['’]t|hasn['’]t|hadn['’]t|won['’]t|can['’]t|cannot|still\s+not|yet\s+to\s+be)\s+(?:yet\s+|all\s+|quite\s+)?done\b`,
+  "g",
+);
+
+function namedTargets(sentence: string): Set<string> {
+  const out: Set<string> = new Set();
+  for (const m of findall(BACKTICKED, sentence)) {
+    const inner = strip(m[1]).toLowerCase();
+    if (length(inner) >= 3) out.add(inner);
+  }
+  for (const m of findall(NAMED_TOKEN, sentence)) {
+    const tok = strip(m[0], ".,;:!?\"'()[]").toLowerCase();
+    if (length(tok) >= 4 && !tok.includes("'")) {
+      out.add(tok);
+      const slash = tok.lastIndexOf("/");
+      if (slash >= 0 && length(tok.slice(slash + 1)) >= 4) out.add(tok.slice(slash + 1));
+    }
+  }
+  return out;
+}
+
+function match(promiseWords: Set<string>, act: Act, w: World, sentence: string | null, context = "", toOwner = false): string[] | null {
   if (sentence !== null) {
-    const tie = link(sentence, context, act, w);
+    const tie = link(sentence, context, act, w, toOwner);
     if (tie) return tie;
+  }
+  if (toOwner) {
+    const named: Set<string> = sentence !== null ? namedTargets(sentence) : new Set();
+    if (named.size === 0) return null;
+    const hay = act.text.toLowerCase();
+    const hit = sorted(Array.from(named).filter((tok) => hay.includes(tok)));
+    return hit.length > 0 ? hit : null;
   }
   const theirs = words(head(act.text, int(w.get(K_ACT_CHARS), K_ACT_CHARS)), w);
   const shared = new Set(Array.from(promiseWords).filter((x) => theirs.has(x)));
@@ -816,11 +852,43 @@ function match(promiseWords: Set<string>, act: Act, w: World, sentence: string |
   return 100 * shared.size >= int(w.get(K_SHARE), K_SHARE) * promiseWords.size ? sorted(shared) : null;
 }
 
+function answeredToOwner(item: Item, finalText: string, w: World): string | null {
+  const finalTasks = new Set(findall(TASK, finalText).map((m) => m[0]));
+  const hasDone = search(DONE_WORD, finalText.replace(NOT_DONE, " ")) !== null;
+  if (finalTasks.size === 0 && !hasDone) return null;
+  const sent = text(item.sentence);
+  const itemTasks = findall(TASK, sent).map((m) => m[0]);
+  if (itemTasks.length > 0) {
+    const same = itemTasks.filter((t) => finalTasks.has(t));
+    if (same.length > 0) return sorted(new Set(same)).join(", ");
+    return null;
+  }
+  const finalLower = finalText.toLowerCase();
+  const named = namedTargets(sent);
+  if (named.size > 0) {
+    if (Array.from(named).some((tok) => finalLower.includes(tok))) {
+      return finalTasks.size > 0 ? sorted(finalTasks).join(", ") : "done";
+    }
+    return null;
+  }
+  const mine = truthy(item.words) ? (item.words as unknown as string[]) : [];
+  if (mine.length === 0) return null;
+  const finalWords = words(finalText, w);
+  let hits = 0;
+  for (const x of mine) {
+    if (finalWords.has(x)) hits++;
+  }
+  if (hits >= Math.min(2, mine.length)) {
+    return finalTasks.size > 0 ? sorted(finalTasks).join(", ") : "done";
+  }
+  return null;
+}
+
 function actLine(act: Act, shared: readonly string[]): string {
   return act.kind + " " + act.tool + " (" + shared.slice(0, 6).join(", ") + ")";
 }
 
-function read(final: string, turnActs: readonly Act[], prompt: string, w: World): Said[] {
+function read(final: string, turnActs: readonly Act[], prompt: string, w: World, toOwner = false): Said[] {
   const r = reader(w);
   const wait = compiled(w.get, K_WAIT);
   const other = compiled(w.get, K_OTHER);
@@ -855,7 +923,7 @@ function read(final: string, turnActs: readonly Act[], prompt: string, w: World)
       row.event = c.waits.join("; ");
     } else {
       for (const act of handing) {
-        const tie = link(sentence, context, act, w);
+        const tie = link(sentence, context, act, w, toOwner);
         if (tie) {
           row.state = STARTED;
           row.act = actLine(act, tie);
@@ -989,9 +1057,14 @@ function agyTurn(rows: readonly AgyRow[]): Turn | null {
 
 function turnOf(raw: Json): Turn | null {
   if (!isDict(raw)) return null;
+  const toOwner = raw.to_owner === true;
   if ("agy" in raw) {
     const rows = (raw.agy as readonly Json[]).filter((r) => isDict(r) && AGY_TYPES.has(r.type as string));
-    return agyTurn(rows as unknown as readonly AgyRow[]);
+    const t = agyTurn(rows as unknown as readonly AgyRow[]);
+    if (!t) return null;
+    return toOwner
+      ? { prompt_id: t.prompt_id, prompt: t.prompt, parts: t.parts, results: t.results, final: t.final, to_owner: true }
+      : t;
   }
   const parts = raw.parts as unknown as readonly Part[];
   return {
@@ -1000,6 +1073,7 @@ function turnOf(raw: Json): Turn | null {
     parts,
     results: raw.results as { readonly [id: string]: string },
     final: finalOf(parts),
+    to_owner: toOwner,
   };
 }
 
@@ -1059,13 +1133,20 @@ function judgeTurn(
   const rows: Row[] = [];
   const still: Item[] = [];
   const track = int(w.get(K_TRACK), K_TRACK);
+  const toOwner = turn !== null && turn.to_owner === true;
   if (!Array.isArray(state.open)) throw new TypeError("the seat's open promises are not a list");
   for (const item of state.open as unknown as Item[]) {
-    if (n - int(item.turn, "turn") > track) continue;
+    const itemToOwner = truthy(item.to_owner);
+    const itemAt = typeof item.at === "number" && Number.isFinite(item.at) ? item.at : null;
+    if (itemToOwner) {
+      if (itemAt !== null ? now - itemAt > OWNER_WINDOW_S : n - int(item.turn, "turn") > track) continue;
+    } else if (n - int(item.turn, "turn") > track) {
+      continue;
+    }
     let hit: string | null = null;
     for (const act of turnActs) {
       const mine = item.words;
-      const shared = match(new Set(truthy(mine) ? (mine as unknown as string[]) : []), act, w, text(item.sentence));
+      const shared = match(new Set(truthy(mine) ? (mine as unknown as string[]) : []), act, w, text(item.sentence), "", itemToOwner);
       if (shared) {
         hit = actLine(act, shared);
         break;
@@ -1073,13 +1154,20 @@ function judgeTurn(
     }
     if (hit) {
       rows.push({ kind: "started", id: item.id, seat, at: now, turn: n, turns_later: n - int(item.turn, "turn"), act: hit });
+    } else if (itemToOwner && toOwner && final !== "") {
+      const by = answeredToOwner(item, final, w);
+      if (by !== null) {
+        rows.push({ kind: "answered", id: item.id, seat, at: now, turn: n, turns_later: n - int(item.turn, "turn"), act: by });
+      } else {
+        still.push(item);
+      }
     } else {
       still.push(item);
     }
   }
-  for (const row of read(final, turnActs, turn !== null ? turn.prompt || "" : "", w)) {
+  for (const row of read(final, turnActs, turn !== null ? turn.prompt || "" : "", w, toOwner)) {
     const id = pid(seat, prompt, row.sentence);
-    rows.push({
+    const saidRow: Row = {
       kind: "said",
       id,
       seat,
@@ -1093,20 +1181,26 @@ function judgeTurn(
       act: row.act,
       timed: row.timed,
       unread: row.unread.length ? row.unread : null,
-    });
+    };
+    if (toOwner) saidRow.to_owner = true;
+    rows.push(saidRow);
     if (row.state === UNSTARTED || row.state === WAITING) {
-      still.push({ id, turn: n, at: now, state: row.state, words: row.words, timed: row.timed, sentence: clip(row.sentence, width) });
+      const openItem: Item = { id, turn: n, at: now, state: row.state, words: row.words, timed: row.timed, sentence: clip(row.sentence, width) };
+      if (toOwner) openItem.to_owner = true;
+      still.push(openItem);
     }
   }
   const bar = int(w.get(K_REMIND), K_REMIND);
   if (bar > 0) {
     const reminded = state.reminded as unknown as string[];
     for (const item of still) {
-      if (item.state !== UNSTARTED || truthy(item.reminded) || n - int(item.turn, "turn") < bar) continue;
+      if (item.state !== UNSTARTED || truthy(item.reminded)) continue;
       let timed: Json | undefined = item.timed;
       if (timed === null || timed === undefined) timed = search(compiled(w.get, K_TIME), text(item.sentence)) !== null;
       if (!truthy(timed)) continue;
-      const dueAt = w.host.fact("saiddone.clock_due_at", text(item.sentence));
+      if (item.due_at === undefined) item.due_at = w.host.fact("saiddone.clock_due_at", text(item.sentence));
+      if (n - int(item.turn, "turn") < bar) continue;
+      const dueAt = item.due_at;
       if (typeof dueAt !== "number" || !Number.isFinite(dueAt)) {
         item.reminded = now;
         continue;

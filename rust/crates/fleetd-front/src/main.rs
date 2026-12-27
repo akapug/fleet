@@ -48,7 +48,7 @@ fn main() {
         Invocation::Verb("desktop-wake") => fleetd_bones::desktop_wake::child_main(&args[1..]),
         Invocation::Verb("row-moves-dry") => {
             let dry = fleetd_front::tick::global_dir(&args[1..]).ok_or_else(|| "no state root".to_owned())
-                .and_then(|root| fleetd_planner::planlead::dry_moves(&root, fleetd_infra::time::now_epoch()));
+                .and_then(|root| fleetd_planner::planlead::dry_moves(&root, fleetd_infra::time::now_epoch(), fleetd_front::dry_fill(&root)));
             match dry {
                 Ok(lines) => {
                     println!("{}", lines.join("\n"));

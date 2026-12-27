@@ -10,8 +10,10 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,11 +33,14 @@ const (
 		"  --cores N[:M], --cores-max N, --memory-gb N, --scratch-gb N, --wall-min N\n" +
 		"  --host H, --strict WHY, --executor E, --fallback, --require K=V, --quiet-node, --work-kind KIND\n" +
 		"  --hub-port PORT, --serves K=V, --input PATH, --artifact GLOB, --priority P, --p0, --research, --key K\n" +
+		"      --input PATH is files beside the checkout, read at $FAB_INPUT_DIR; the job still builds --repo, never PATH\n" +
+		"  --send FILE, --send-loose     untracked files go with the folder; --send names one kept back for its secret's name,\n" +
+		"      --send-loose sends them also past fab.loose_files_max_mb\n" +
 		"  --suite NAME, --exact WHY, --slots N, --independent-of-key\n" +
 		"  --isolated-home, --open-home, --isolated-network N\n" +
 		"  --docker                      the node's docker socket for this job; needs the grant job.docker\n" +
 		"      a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs user namespaces, which a job does not get;\n" +
-		"      run it from a docker image under --docker\n" +
+		"      --require probe=own-kernel runs the command in a small machine of its own, which has them\n" +
 		"  --snapshot, --no-snapshot, --detach, --json, --quiet, --cancel-on-exit, --client-root DIR\n" +
 		"      the job's output prints whole when it ends, not as it runs: fab job log JOB --offset 0 --follow streams it\n" +
 		"      --json prints one JSON object as stdout's last line: the finished job, or with --detach the submit's receipt\n" +
@@ -55,6 +60,7 @@ const (
 		"  fab job log JOB [--offset N] --follow   its log from byte N on as it grows, to the job's end; exits with its result\n" +
 		"  fab job list --waiting        this project's waiting jobs, one line each with why it waits\n" +
 		"  fab job list --failed [--json]   failed jobs with id, lane, seat, and ready log_cmd\n" +
+		"  fab job artifacts JOB [--file PATH [--to FILE]]   its result files, or only that one, into FILE or .fab-artifacts/JOB.files/PATH\n" +
 		"  fab job priority JOB CLASS    put your own waiting job in another class: p0, normal or background"
 	resizeUsage = "usage: fab job resize JOB [--cores N] [--wall-min M]  (cores between 1 and the cores the job asked; " +
 		"the wall in minutes from its start, raised only)"
@@ -120,6 +126,17 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "fabclient: unknown command %q\n", args[0])
 		return 1
 	}
+}
+
+// notYourJob says what fabd's bare DENIED means for a verb that names a job: it answers so for a job of another project
+// and for one this login holds no grant on, and never which.
+func notYourJob(err error, project, job string) error {
+	var refused *fabclient.Refused
+	if job == "" || !errors.As(err, &refused) || refused.Code != "FORBIDDEN" || refused.Detail != "DENIED" {
+		return err
+	}
+	return &fabclient.Refused{Code: refused.Code, Reply: refused.Reply,
+		Detail: fmt.Sprintf("%s is not in project %s, or your login may not read it; --project P names the job's own", job, project)}
 }
 
 func exitForErr(err error) int {
@@ -352,6 +369,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		minSpeed       string
 		excludeAsked   []string // --exclude-host, beside FAB_EXCLUDE_HOSTS
 		sendNamed      []string // --send, untracked files that go whatever their name
+		sendLoose      bool     // --send-loose, untracked files that go whatever their size
 		speedNamed     bool
 		compilerUse    string
 		patchSource    string
@@ -610,6 +628,11 @@ func cmdTestRouted(args []string, onboard func() string) int {
 				return 1
 			}
 			isolatedHome = true
+		case "--send-loose":
+			if !needBool() {
+				return 1
+			}
+			sendLoose = true
 		case "--open-home":
 			if !needBool() {
 				return 1
@@ -1062,6 +1085,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 	}
 	var tip, tree string
+	ran := fabclient.Ran{}
 	if patchNamed {
 		base := ref
 		if base == "" {
@@ -1109,7 +1133,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 	} else {
 		tip, tree, err = fabclient.SnapshotSafe(repoDir, fabclient.Held(b, project, repoID),
-			fabclient.Sending{Named: sendNamed, Quiet: quiet})
+			fabclient.Sending{Dirty: &ran, Named: sendNamed, Quiet: quiet, Loose: sendLoose, Limits: fabclient.LooseLimits})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			return 1
@@ -1126,6 +1150,14 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 		fmt.Fprintf(os.Stderr, "fab: key %s%s\n", key, note)
 	}
+	// A rerun keeps its source job's command, and --control runs the trunk, not this tree.
+	if !lane.againNamed && lane.control == "" {
+		var folder string
+		if command, folder = fabclient.CargoFolder(repoDir, tip, command); folder != "" {
+			say(fmt.Sprintf("test: the checkout's root has no Cargo.toml: runs in %s/", folder))
+		}
+	}
+	say(buildsWords(tip, repoDir, inputPath))
 	if shippedTree, err := fabclient.ShipSource(b, repoDir, project, repoID, tip, say); err != nil {
 		return classifyTestErr(err, key)
 	} else if shippedTree != "" {
@@ -1409,7 +1441,7 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		fmt.Fprintf(os.Stderr, "fab: job %s %s (receipt %s, commit %d)%s\n", jobID, fabclient.Str(receipt["outcome"]),
 			fabclient.Str(receipt["receipt_id"]), commit, suffix)
 		if reply["fabtest_reuse"] == nil {
-			fmt.Fprintf(os.Stderr, "fab: job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow\n", jobID, jobID)
+			fmt.Fprintf(os.Stderr, "fab: job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow (if a tool cuts this output, the failed tests stand at the end of that log)\n", jobID, jobID)
 		}
 	}
 	held := fabclient.HoldJob(b, projectID, jobID, key, os.Stdout, cancelOnExit)
@@ -1441,6 +1473,9 @@ func cmdTestRouted(args []string, onboard func() string) int {
 		}
 		fmt.Println(landingGreen(final))
 		logged.Open = false
+	}
+	if ran.Files > 0 {
+		fmt.Fprintf(os.Stderr, "fab: this is not commit %s alone: it runs with %d uncommitted files\n", ran.Head, ran.Files)
 	}
 	if line := testSummaryLine(final); line != "" {
 		if logged.Open {
@@ -1503,7 +1538,7 @@ func cmdJob(args []string) int {
 	}
 	rest := args[1:]
 	switch verb {
-	case "get", "show", "state", "list", "log", "cancel", "kill", "wait", "top", "artifacts", "resize", "priority":
+	case "get", "show", "status", "state", "list", "log", "cancel", "kill", "wait", "top", "artifacts", "resize", "priority":
 	case "reconcile":
 		const detail = "fab job reconcile is unavailable: fabd's job.reconcile runs a queue-wide placement pass and ignores the job and decision, so no per-job reconcile is served yet"
 		if len(rest) == 1 && isHelpWord(rest[0]) {
@@ -1530,6 +1565,8 @@ func cmdJob(args []string) int {
 	var deadline time.Time
 	var timeout string
 	var positional []string
+	var file, to string
+	var hasFile, hasTo bool
 
 	for i := 0; i < len(rest); i++ {
 		a := rest[i]
@@ -1617,6 +1654,16 @@ func cmdJob(args []string) int {
 				return 1
 			}
 			timeout, deadline = v, time.Now().Add(time.Duration(secs*float64(time.Second)))
+		case "--file", "--to":
+			v, ok := needVal(flagName)
+			if !ok {
+				return 1
+			}
+			if flagName == "--file" {
+				file, hasFile = v, true
+			} else {
+				to, hasTo = v, true
+			}
 		case "--running":
 			running = true
 		case "--waiting":
@@ -1698,6 +1745,10 @@ func cmdJob(args []string) int {
 		fmt.Fprintf(os.Stderr, "fab job %s: --cores and --wall-min are fab job resize's (%s)\n", verb, resizeUsage)
 		return 1
 	}
+	if (hasFile || hasTo) && (verb != "artifacts" || file == "" || (hasTo && to == "")) {
+		fmt.Fprintln(os.Stderr, "fab: --file PATH [--to FILE] is fab job artifacts JOB's: PATH names one file of its artifacts")
+		return 1
+	}
 	var resize map[string]any
 	if verb == "resize" {
 		if len(positional) != 1 {
@@ -1739,9 +1790,10 @@ func cmdJob(args []string) int {
 	if project == "" {
 		project = b.Project
 	}
+	exitForErr := func(err error) int { return exitForErr(notYourJob(err, project, targetJobID)) }
 
 	switch verb {
-	case "get", "show", "state", "wait", "log": // never a verb that writes
+	case "get", "show", "status", "state", "wait", "log": // never a verb that writes
 		if len(positional) == 1 {
 			if positional[0], err = wholeJobID(b, project, positional[0]); err != nil {
 				return exitForErr(err)
@@ -1766,6 +1818,7 @@ func cmdJob(args []string) int {
 		} else {
 			stampJobListIDs(reply["jobs"])
 		}
+		jobs, _ := reply["jobs"].([]any)
 		if asJSON {
 			doc := map[string]any{"jobs": reply["jobs"], "next_before": reply["next_before"]}
 			if held, cut := reply["held_since"]; cut {
@@ -1773,11 +1826,10 @@ func cmdJob(args []string) int {
 			}
 			out, _ := json.Marshal(doc)
 			fmt.Println(string(out))
-			return 0
+		} else {
+			out, _ := json.Marshal(reply["jobs"])
+			fmt.Println(string(out))
 		}
-		out, _ := json.Marshal(reply["jobs"])
-		fmt.Println(string(out))
-		jobs, _ := reply["jobs"].([]any)
 		if row, more := fabclient.NumIntOK(reply["next_before"]); more {
 			// Said of the asked --limit too: 200 rows with nothing said read as all there are.
 			why := "the most one answer holds (read.page_rows)"
@@ -1789,7 +1841,7 @@ func cmdJob(args []string) int {
 			fmt.Fprintf(os.Stderr, "fab job list: fabd lists finished jobs submitted since %s; an older one reads by its id (fab job get JOB)\n", dayClockZ(held+1))
 		}
 		return 0
-	case "get", "show":
+	case "get", "show", "status": // status is what a caller types for it first: the same read
 		if len(positional) != 1 {
 			fmt.Fprintln(os.Stderr, "fab job "+verb+": name a job")
 			return 1
@@ -1966,7 +2018,13 @@ func cmdJob(args []string) int {
 		say := func(msg string) {
 			fmt.Fprintf(os.Stderr, "fab: %s\n", msg)
 		}
-		if !fabclient.FetchArtifacts(b, project, positional[0], say) {
+		var delivered bool
+		if hasFile {
+			delivered = fabclient.FetchArtifact(b, project, positional[0], file, to, say)
+		} else {
+			delivered = fabclient.FetchArtifacts(b, project, positional[0], say)
+		}
+		if !delivered {
 			return fabclient.ExitArtifact
 		}
 		return 0
@@ -2064,7 +2122,18 @@ func printWaiting(b *fabclient.Binding, project string, asJSON bool) int {
 	if len(queued) == 0 {
 		fmt.Println("no job of this project waits")
 	}
+	// A job that may run on one box alone, while that box is off on purpose, is no wait of fab's: it stands apart, last.
+	boxOff := func(rowAny any) bool {
+		row, _ := rowAny.(map[string]any)
+		return strings.Contains(fabclient.QueueReason(row), "; waits for its box: ")
+	}
+	sort.SliceStable(queued, func(i, j int) bool { return !boxOff(queued[i]) && boxOff(queued[j]) })
+	apart := false
 	for _, rowAny := range queued {
+		if !apart && boxOff(rowAny) {
+			apart = true
+			fmt.Println("waiting for a box that is off on purpose:")
+		}
 		row, _ := rowAny.(map[string]any)
 		fmt.Printf("%s %s %d cores waited %ds %s: %s\n", fabclient.PyStr(row["job_id"]), fabclient.PyStr(row["priority"]),
 			fabclient.NumInt(row["cpu_millicores"])/1000, fabclient.NumInt(row["waited_s"]), fabclient.ServedBy(row),
@@ -2230,4 +2299,15 @@ func cmdTail(args []string) int {
 
 func cmdLogs(args []string) int {
 	return cmdTail(args)
+}
+
+func buildsWords(tip, repoDir, inputPath string) string {
+	if abs, err := filepath.Abs(repoDir); err == nil {
+		repoDir = abs
+	}
+	words := fmt.Sprintf("builds commit %.12s of %s", tip, repoDir)
+	if inputPath != "" {
+		words += fmt.Sprintf("; --input %s is data beside it at $FAB_INPUT_DIR, not what is built", inputPath)
+	}
+	return words
 }

@@ -260,10 +260,23 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
     if !held.is_null() && held["until"].as_f64().unwrap_or_default() + held["window_s"].as_f64().unwrap_or_default() <= p.now {
         p.set_pace(seat, Value::Null); // back for a whole burn window: its own draw speaks for it
     }
+    // The seat's lanes as authorized with no pace cut applied (its own word or share): the burn is judged against that width,
+    // never against the cut this pass wrote last, so one burn judged twice cuts to the same count. A seat with no cap is
+    // judged at the lanes it runs.
+    let authorized = match p.pass_inputs().cap_before_ceilings(seat) {
+        Ok(crate::capacity::Limit::Lanes(n)) => i64::try_from(n).ok(),
+        Ok(crate::capacity::Limit::Uncapped) => mp.running.get(seat).copied(),
+        _ => None,
+    };
     let trim = p.get(TRIM_KEY)[seat].clone();
     if trim["until"].as_f64().is_some_and(|u| u > p.now) {
         let (lanes, until) = (trim["lanes"].as_i64().unwrap_or_default(), rule::short(trim["until"].as_f64()));
-        let Some(why) = mp.released(seat, &p.s, p.now) else {
+        // A cut written before the long window was asked ends on the first pass that judges the seat within or trimmed.
+        let old = || match (trim["day_judged"] != true).then(|| mp.verdict(seat, &p.s, p.now, authorized)) {
+            Some(Verdict::Within(why) | Verdict::Trim { why, .. }) => Some(why),
+            _ => None,
+        };
+        let Some(why) = mp.released(seat, &p.s, p.now).or_else(old) else {
             return vec![format!("{word} {seat} pace: its lanes stand cut to {lanes} until {until} (recorded: {})", trim["why"].as_str().unwrap_or_default())];
         };
         if p.dry {
@@ -276,14 +289,6 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
     if !trim.is_null() && !p.dry {
         p.set_trim(seat, Value::Null);
     }
-    // The seat's lanes as authorized with no pace cut applied (its own word or share): the burn is judged against that width,
-    // never against the cut this pass wrote last, so one burn judged twice cuts to the same count. A seat with no cap is
-    // judged at the lanes it runs.
-    let authorized = match p.pass_inputs().cap_before_ceilings(seat) {
-        Ok(crate::capacity::Limit::Lanes(n)) => i64::try_from(n).ok(),
-        Ok(crate::capacity::Limit::Uncapped) => mp.running.get(seat).copied(),
-        _ => None,
-    };
     match mp.verdict(seat, &p.s, p.now, authorized) {
         Verdict::Trim { lanes, why } => {
             let (window, _, w) = mp.burn.clone().unwrap_or_default();
@@ -292,7 +297,7 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
             if p.dry {
                 return vec![format!("{word} {seat} pace: {why}: WOULD trim it to {n} until {}", rule::short(Some(until)))];
             }
-            p.set_trim(seat, json!({"lanes": lanes, "until": until, "at": p.now, "burn": b, "window": window, "pool": mp.pool, "why": why}));
+            p.set_trim(seat, json!({"lanes": lanes, "until": until, "at": p.now, "burn": b, "window": window, "pool": mp.pool, "why": why, "day_judged": true}));
             let told = p.notify(word, seat, &format!("fleet-autoswitch: {why}; it keeps working, trimmed to {n} until {}.", rule::short(Some(until))), "trim");
             vec![format!("{word} {seat} pace: {why}: trimmed to {n} until {} ({told})", rule::short(Some(until)))]
         }

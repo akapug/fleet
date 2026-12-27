@@ -472,11 +472,14 @@ impl Reader {
         }
         doc.nowork = if doc.bursts { None } else { nowork(&doc, &held, seat, &holds) };
         let claimed = lane_claims(&self.root, now);
-        // One answer for the deficit's count, the owed row and `ready_rows`: the board's `may_begin`, and on top of it the two
-        // things only this reader reads, an umbrella and a lane claim.
+        let lived = lived_on(&self.root, seat);
+        // One answer for the deficit's count, the owed row and `ready_rows`: the board's `may_begin`, and on top of it
+        // the three things only this reader reads, an umbrella, a lane claim and a living helper's row.
         let may_begin = |pass: &mut crate::board::StartablePass<'_>, id: &String, row: &Row| {
+            let worked = fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| id.clone());
             !holds.umbrellas.contains(id)
-                && !claimed.contains(&fleetd_tasks::record::normalize_id(id).unwrap_or_else(|| id.clone()))
+                && !claimed.contains(&worked)
+                && !lived.contains(&worked)
                 && pass.may_begin(row, seat, &project, family, s, now)
         };
         let startable: Vec<(&String, &Row)> = held.iter().copied().filter(|(id, row)| may_begin(pass, id, row)).collect();
@@ -695,6 +698,24 @@ fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
         }
         let Some(lane) = fleetd_tasks::custody::worktree_lane(&resource) else { continue };
         for id in fleetd_tasks::custody::grant_task_ids(lane, grant.get("task").and_then(Value::as_str)) {
+            ids.insert(id);
+        }
+    }
+    ids
+}
+
+/// The rows (`task/N`) a LIVING headless helper of `seat` works right now, read from the headless pane host's own
+/// records — the same reader this file's `helpers` list already prints, and the one the row guard refuses on
+/// (`fleetd_seats::duty::headless_helpers`; the pane host keeps its panes under the state root its settings name).
+/// A host that did not read, or a record that names no row, holds nothing: the owed set is then exactly what the
+/// claims book said, never less. Every id a title names is taken (`fleetd_infra::taskid::extract_task_ids`), so a
+/// helper brief that names two rows is not owed either one.
+fn lived_on(root: &Path, seat: &str) -> BTreeSet<String> {
+    let state = root.join("fleetd-front");
+    let Ok(found) = fleetd_seats::duty::headless_helpers(root, &state, Some(seat)) else { return BTreeSet::new() };
+    let mut ids = BTreeSet::new();
+    for helper in found {
+        for id in fleetd_infra::taskid::extract_task_ids(&helper.row, true) {
             ids.insert(id);
         }
     }
@@ -955,12 +976,15 @@ impl Width {
     }
 
     /// One seat's helper places, its ready rows, its newest open asks and its living headless helpers now
-    /// `{width, running, free, ready, asks, helpers}`, from the reading `notes` says its clause of; asks that did not read
+    /// `{width, running, waiting, free, ready, asks, helpers}`, from the reading `notes` says its clause of; asks that did not read
     /// are none, and the rows still speak. `helpers` is [`WIDTH_HELPERS`] of the seat's own LIVING headless helpers, oldest
     /// last output first, `{row, age}` each: what a seat that says "nobody of mine is on that one" cannot otherwise check.
     /// A seat with none carries an empty list, so a telling that names no helper says nothing new. it posts nothing and
     /// moves no stretch, so a rule may ask inside a turn. Null where the settings, the slots memo or the rows did not read,
     /// or the seat rests: an unread room is never a free one. Helpers that did not read are none, never a refusal of the room.
+    /// `waiting` of `running` only wait for a job and take no place, as the spawn door counts them. A seat that takes no
+    /// offers, told a plain OK by the board's load word ([`crate::board::load_verdict_ready`], "it takes no offers"), is
+    /// offered no row here either; an ask sent to it still stands.
     pub fn room(&self, seat: &str, now: f64) -> Value {
         if seat.is_empty() {
             return Value::Null;
@@ -970,7 +994,8 @@ impl Width {
         let (Some(width), Some(running), Some(free), Some(_)) = (doc.effective, doc.running, doc.available, doc.ready) else { return Value::Null };
         let mut asks = self.asks.as_ref().filter(|_| free > 0).and_then(|read| read(seat, now).ok()).unwrap_or_default();
         asks.truncate(ROOM_ROWS - 1);
-        json!({"width": width, "running": running, "free": free, "ready": doc.ready_rows, "urgent": doc.ready_urgent, "asks": asks, "helpers": self.helpers(seat)})
+        let ready = if !doc.posture.offers && doc.load.as_deref() == Some("OK") { Vec::new() } else { doc.ready_rows };
+        json!({"width": width, "running": running, "waiting": doc.helpers_waiting.unwrap_or(0), "free": free, "ready": ready, "urgent": doc.ready_urgent, "asks": asks, "helpers": self.helpers(seat)})
     }
 
     /// The seat's own LIVING headless helpers as `room` names them: at most [`ROOM_HELPERS`], oldest last output first, each `{row, age}` where `age` is its last output in whole minutes and is absent when the pane host stamped none.

@@ -51,6 +51,46 @@ pub(crate) enum ItemState {
     Changed,
 }
 
+/// Which way his words came in. It goes with them to every row they become: what he said on the phone is never his typed word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnSource {
+    #[default]
+    Page,
+    Phone,
+}
+
+impl TurnSource {
+    /// Not written on a sheet: a sheet of the page, and one from before there was a phone, says nothing.
+    fn is_page(&self) -> bool {
+        *self == Self::Page
+    }
+
+    /// The origin of a row the voice writes in its own name about words from here: of a call it is on none of his rails.
+    pub(crate) fn seat_origin(self) -> &'static str {
+        match self {
+            Self::Page => "web",
+            Self::Phone => "voice-front",
+        }
+    }
+
+    /// The origin of a row that carries his words from here.
+    pub(crate) fn origin(self) -> &'static str {
+        match self {
+            Self::Page => "web",
+            Self::Phone => fleetd_chat::needs_act::PHONE_ORIGIN,
+        }
+    }
+
+    /// How the voice's own rows quote him.
+    pub(crate) fn he_said(self) -> &'static str {
+        match self {
+            Self::Page => "He said",
+            Self::Phone => "He said by phone",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CallTurn {
     pub role: String,
@@ -59,6 +99,9 @@ pub(crate) struct CallTurn {
     pub text: String,
     pub at_ms: u64,
     pub heard: HeardState,
+    /// Which way these words of his came in.
+    #[serde(default, skip_serializing_if = "TurnSource::is_page")]
+    pub via: TurnSource,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,6 +116,9 @@ pub(crate) struct CallItem {
     pub source: String,
     pub turn_id: String,
     pub row_id: Option<String>,
+    /// The answer was read to him by code with nothing held back.
+    #[serde(default)]
+    pub read_whole: bool,
 }
 
 /// A question that was out when the console stopped.
@@ -80,6 +126,8 @@ pub(crate) struct OpenQuestion {
     pub item: usize,
     pub row_id: String,
     pub about: String,
+    /// The Call window it was asked with.
+    pub window: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,11 +140,16 @@ pub(crate) struct SentOrder {
 }
 
 /// The words two orders are compared by. "Tell him to stop" names nobody, so said twice it may mean two: it has none.
-pub(crate) fn order_key(utterance: &str) -> String {
+/// By phone the same words are another order: neither stands for the other.
+pub(crate) fn order_key(utterance: &str, via: TurnSource) -> String {
     let norm = normalize_sentence(utterance);
     let words: Vec<&str> = norm.split(' ').collect();
     let nobody = words.windows(2).any(|w| matches!(w[0], "tell" | "ask" | "let" | "have" | "to") && matches!(w[1], "him" | "her" | "them" | "it"));
-    if nobody { String::new() } else { norm }
+    match via {
+        _ if nobody || norm.is_empty() => String::new(),
+        TurnSource::Page => norm,
+        TurnSource::Phone => format!("phone|{norm}"),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -116,6 +169,10 @@ pub(crate) struct CallRecord {
     /// What was withheld of the answers since his last words, for "go on". It was not said, so it is no turn.
     #[serde(default)]
     pub rest: String,
+    /// His words that came by a phone call: the row of each, and the Call window it came with. Without that window nothing more
+    /// is posted for them, also not by the server after this one.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub by_call: std::collections::BTreeMap<String, String>,
 }
 
 impl CallRecord {
@@ -132,6 +189,7 @@ impl CallRecord {
             quiet_turns: Vec::new(),
             recent_orders: Vec::new(),
             rest: String::new(),
+            by_call: Default::default(),
         }
     }
 }
@@ -147,6 +205,8 @@ pub(crate) struct CallSheetStore {
     /// In-flight `(call_id, item.num)` lookups started by THIS process (never failed as cut off by restart).
     lookups_here: HashSet<(String, usize)>,
     earlier_cache: String,
+    /// The rows of his that came by a phone call and wait for their place on the sheet ([`CallRecord::by_call`]).
+    coming: std::collections::HashMap<String, String>,
     /// How many calls this process has closed before the open one.
     calls_before: usize,
 }
@@ -163,6 +223,7 @@ impl CallSheetStore {
             asked_here: HashSet::new(),
             lookups_here: HashSet::new(),
             earlier_cache: String::new(),
+            coming: Default::default(),
             calls_before: 0,
         };
         store.restore_recent(now_ms);
@@ -189,7 +250,7 @@ impl CallSheetStore {
             if let Some(mut rec) = read_call_file(newest) {
                 // The server stopped before these were posted: nothing is on its way.
                 rec.recent_orders.retain(|o| o.row_id.is_some());
-                if !rec.ended && now_ms.saturating_sub(rec.updated_ms) <= RESUME_IDLE_MS {
+                if now_ms.saturating_sub(rec.updated_ms) <= if rec.ended { SAME_CALL_MS } else { RESUME_IDLE_MS } {
                     for t in &rec.turns {
                         if t.role == "assistant" && t.heard != HeardState::Unheard {
                             for s in split_sentences_for_dedup(&t.text) {
@@ -233,6 +294,35 @@ impl CallSheetStore {
             self.earlier_cache = self.build_earlier_calls_text(now_ms);
         }
         self.current.as_mut().expect("active call record")
+    }
+
+    /// A call that ended less than [`SAME_CALL_MS`] ago, and was not yet told to the lead, is still this conversation.
+    fn just_ended(&self) -> bool {
+        self.current.as_ref().is_some_and(|rec| {
+            rec.ended && now_epoch_ms().saturating_sub(rec.updated_ms) < SAME_CALL_MS && !told_marker(&self.dir, &rec.id).exists()
+        })
+    }
+
+    /// He speaks again in such a call: it goes on, from the warm-up on, which comes before his words. Only what he heard to
+    /// the end counts as said.
+    pub(crate) fn go_on(&mut self) {
+        if !self.just_ended() {
+            return;
+        }
+        let Some(rec) = self.current.as_mut() else { return };
+        rec.ended = false;
+        rec.updated_ms = now_epoch_ms();
+        let heard = rec.turns.iter().filter(|t| t.role == "assistant" && t.heard == HeardState::Heard);
+        self.spoken_norm = heard.flat_map(|t| split_sentences_for_dedup(&t.text)).map(|s| normalize_sentence(&s)).filter(|norm| norm.len() >= 12).collect();
+        self.save();
+    }
+
+    /// Where the voice's own words are written: an answer that lands after he hung up opens no new call.
+    fn own_sheet(&mut self) -> &mut CallRecord {
+        if self.just_ended() {
+            return self.current.as_mut().expect("the call just ended");
+        }
+        self.ensure_active(false)
     }
 
     pub(crate) fn end_call(&mut self) {
@@ -288,9 +378,14 @@ impl CallSheetStore {
         }
     }
 
-    pub(crate) fn record_owner_turn(&mut self, row_id: &str, text: &str) {
+    pub(crate) fn record_owner_turn(&mut self, row_id: &str, text: &str, via: TurnSource) {
         let now_ms = now_epoch_ms();
+        self.go_on();
+        let window = self.coming.remove(row_id);
         let rec = self.ensure_active(false);
+        rec.by_call.extend(window.map(|window| (row_id.to_owned(), window)));
+        // Half a sentence that was nudged and is then answered stands once.
+        rec.turns.retain(|t| t.role != "user" || row_id.is_empty() || t.row_id != row_id);
         rec.turns.push(CallTurn {
             role: "user".to_owned(),
             row_id: row_id.to_owned(),
@@ -298,9 +393,20 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Heard,
+            via,
         });
         rec.updated_ms = now_ms;
         self.save();
+    }
+
+    /// The row `row_id` of his came with the Call window `window`.
+    pub(crate) fn came_by_call(&mut self, row_id: &str, window: &str) {
+        self.coming.insert(row_id.to_owned(), window.to_owned());
+    }
+
+    /// The Call window his row `row_id` came with.
+    pub(crate) fn window_of(&self, row_id: &str) -> Option<&String> {
+        self.coming.get(row_id).or_else(|| self.current.as_ref()?.by_call.get(row_id))
     }
 
     pub(crate) fn record_front_row(&mut self, row_id: &str, turn_id: &str, text: &str) {
@@ -311,7 +417,7 @@ impl CallSheetStore {
                 self.spoken_norm.insert(norm);
             }
         }
-        let rec = self.ensure_active(false);
+        let rec = self.own_sheet();
         rec.turns.push(CallTurn {
             role: "assistant".to_owned(),
             row_id: row_id.to_owned(),
@@ -319,6 +425,7 @@ impl CallSheetStore {
             text: text.to_owned(),
             at_ms: now_ms,
             heard: HeardState::Pending,
+            via: TurnSource::Page,
         });
         rec.updated_ms = now_ms;
         self.save();
@@ -328,7 +435,7 @@ impl CallSheetStore {
         if rest.is_empty() {
             return;
         }
-        let kept = &mut self.ensure_active(false).rest;
+        let kept = &mut self.own_sheet().rest;
         if !kept.is_empty() {
             kept.push(' ');
         }
@@ -457,6 +564,7 @@ impl CallSheetStore {
             rec.next_item += 1;
             let call_id = rec.id.clone();
             rec.items.push(CallItem {
+                read_whole: false,
                 num,
                 about: clip_words(about, 6),
                 what: clip_text(what, 120),
@@ -536,7 +644,10 @@ impl CallSheetStore {
             let base = if current.as_ref() == Some(&rec.id) { self.calls_before * CALL_STEP } else { NO_ITEM };
             for item in rec.items.into_iter().filter(|i| i.state == ItemState::Out && now_ms.saturating_sub(i.when_ms) <= RESUME_IDLE_MS) {
                 if let Some(row_id) = item.row_id.filter(|id| !id.is_empty()) {
-                    open.push(OpenQuestion { item: base + item.num, row_id, about: item.about });
+                    // By phone and with no window known, none stands.
+                    let by_phone = rec.turns.iter().any(|t| t.row_id == item.turn_id && t.via == TurnSource::Phone);
+                    let window = rec.by_call.get(&item.turn_id).cloned().or_else(|| by_phone.then(String::new));
+                    open.push(OpenQuestion { item: base + item.num, row_id, about: item.about, window });
                 }
             }
         }
@@ -703,6 +814,16 @@ impl CallSheetStore {
         }
     }
 
+    /// Told by code, word for word: with no rest kept, he has had all of it.
+    pub(crate) fn mark_item_read(&mut self, item: usize) {
+        let whole = !self.has_rest();
+        self.mark_item_told(item);
+        if let Some(item) = self.item_mut(item).filter(|i| i.state == ItemState::Told) {
+            item.read_whole = whole;
+            self.touch();
+        }
+    }
+
     fn touch(&mut self) {
         if let Some(rec) = self.current.as_mut() {
             rec.updated_ms = now_epoch_ms();
@@ -758,15 +879,15 @@ impl CallSheetStore {
     }
 
     /// What he said before the turn `turn_id`, newest first, word for word.
-    pub(crate) fn he_said_before(&self, turn_id: &str) -> Vec<String> {
+    pub(crate) fn he_said_before(&self, turn_id: &str, via: TurnSource) -> Vec<String> {
         let turns = self.current.as_ref().map(|c| c.turns.as_slice()).unwrap_or_default();
-        turns.iter().rev().filter(|t| t.role == "user" && t.row_id != turn_id).take(6).map(|t| t.text.clone()).collect()
+        turns.iter().rev().filter(|t| t.role == "user" && t.via == via && t.row_id != turn_id).take(6).map(|t| t.text.clone()).collect()
     }
 
     /// What he wanted in the turn before this one, when an agent has it and he was asked back on it: that row, and his words.
-    pub(crate) fn asked_back_on(&self, turn_id: &str) -> Option<(String, String)> {
+    pub(crate) fn asked_back_on(&self, turn_id: &str, via: TurnSource) -> Option<(String, String)> {
         let call = self.current.as_ref()?;
-        let last = call.turns.iter().rfind(|t| t.role == "user" && t.row_id != turn_id)?;
+        let last = call.turns.iter().rfind(|t| t.role == "user" && t.row_id != turn_id).filter(|t| t.via == via)?;
         call.turns.iter().rfind(|t| t.role == "assistant" && t.turn_id == last.row_id).filter(|t| t.text.ends_with('?'))?;
         let row = call.items.iter().rev().filter(|i| i.turn_id == last.row_id).find_map(|i| i.row_id.clone().filter(|id| !id.is_empty()))?;
         Some((row, last.text.clone()))
@@ -848,7 +969,10 @@ impl CallSheetStore {
             } else {
                 format!(" [from {}]", item.source)
             };
-            let body = item.result.as_deref().unwrap_or("");
+            let mut body = item.result.clone().unwrap_or_default();
+            if item.read_whole && body.ends_with(['.', '!', '?']) {
+                body.push_str(" (all of it was read to him)");
+            }
             if body.is_empty() {
                 lines.push(format!("{}. {tag}: {} ({}){src}", item.num, item.what, item.about));
             } else {
@@ -1036,10 +1160,16 @@ fn clip_words(s: &str, max_words: usize) -> String {
 fn clip_text(s: &str, max_chars: usize) -> String {
     let clean = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if clean.chars().count() <= max_chars {
-        clean
-    } else {
-        let kept: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{kept}…")
+        return clean;
+    }
+    let head: String = clean.chars().take(max_chars).collect();
+    let sentence = head.match_indices(['.', '!', '?']).rfind(|(at, _)| head[at + 1..].starts_with(' '));
+    match sentence {
+        Some((at, _)) => head[..=at].to_owned(),
+        None => {
+            let words = head.rsplit_once(' ').map_or(head.as_str(), |(words, _)| words);
+            format!("{}.", words.trim_end_matches([' ', '.', ',', ':', ';', '-', '—']))
+        }
     }
 }
 
@@ -1064,7 +1194,7 @@ mod tests {
         let root = temp_root("persist");
         {
             let mut store = CallSheetStore::open(&root);
-            store.record_owner_turn("u1", "How many things landed in the last hour?");
+            store.record_owner_turn("u1", "How many things landed in the last hour?", TurnSource::Page);
             let n1 = store.add_item("landings last hour", "looked landed all", "landed:all", "u1", None);
             store.record_front_row("a1", "u1", "Let me check the landings.");
             store.mark_row_heard("a1");
@@ -1093,7 +1223,7 @@ mod tests {
         // Of more calls than are kept the newest stay; one in which nothing was said leaves none.
         for _ in 0..MAX_CALL_FILES + 2 {
             reopened.ensure_active(true);
-            reopened.record_owner_turn("u", "Hello.");
+            reopened.record_owner_turn("u", "Hello.", TurnSource::Page);
         }
         assert_eq!(list_call_files(&root.join("voice-calls")).len(), MAX_CALL_FILES);
         reopened.end_call();
@@ -1171,11 +1301,18 @@ mod tests {
     fn call_so_far_lists_out_items_first_and_marks_unheard_on_cut_in() {
         let root = temp_root("cutin");
         let mut store = CallSheetStore::open(&root);
-        store.record_owner_turn("u1", "Check lands");
+        store.record_owner_turn("u1", "Check lands", TurnSource::Page);
         let n1 = store.add_item("lands", "looked landed all", "landed:all", "u1", None);
         store.finish_item(n1, ItemState::Told, Some("51 landed"), "lands");
         let _n2 = store.add_item("lander tasks", "looked tasks lander", "tasks:lander", "u2", None);
+        // An answer of an agent read to him whole, too long for its line: the line must not read as broken off.
+        let long = format!("The kettle stops by itself. The gate shuts. {}The end.", "Forty small things changed in the shed. ".repeat(8));
+        let n3 = store.add_item("report", "asked the lead", "", "u3", None);
+        store.finish_item(n3, ItemState::Back, Some(&long), "lead");
+        store.mark_item_read(n3);
         let sheet = store.format_call_so_far();
+        let line = sheet.lines().find(|l| l.starts_with("3. TOLD:")).expect("the long line");
+        assert!(!line.contains('…') && line.contains("in the shed. (all of it was read to him)"), "{line}");
         let pos_out = sheet.find("2. OUT since").expect("OUT item present");
         let pos_told = sheet.find("1. TOLD:").expect("TOLD item present");
         assert!(pos_out < pos_told, "OUT items must appear before completed items:\n{sheet}");

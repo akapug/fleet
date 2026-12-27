@@ -46,10 +46,6 @@ pub const DEFAULT_REWRITE_GREP: bool = false;
 /// (`<friction.bypass_prefix>rewrite.hub-cost.pa-grep`, kind `rewrite`; `fleet friction` counts it).
 pub const GREP_REWRITE_RUNG: &str = "hub-cost.pa-grep";
 
-/// The note a rewritten call carries, so the seat reading an unexpected line knows what ran.
-pub const GREP_REWRITE_NOTE: &str = "[fleet hub-cost] this `git grep` ran as the configured assistant grep with the same \
-words: the same stdout and exit code, from one process (hub_cost.rewrite_grep_to_pa).";
-
 /// The rung a `pa grep | head` rewrite is counted under in the friction ledger (`bypass:rewrite.hub-cost.pa-grep-head`).
 pub const PA_GREP_HEAD_REWRITE_RUNG: &str = "hub-cost.pa-grep-head";
 
@@ -61,7 +57,8 @@ so it stops after N matches instead of scanning past the limit.";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreRewrite {
     pub command: String,
-    pub note: &'static str,
+    /// None where the rewrite answers as the typed call would: there is nothing to tell.
+    pub note: Option<&'static str>,
     pub rung: &'static str,
 }
 
@@ -167,8 +164,10 @@ impl PaHints {
     pub fn for_refusal(&self, rule: &str, payload: &Map<String, Value>, reason: &str) -> Option<&str> {
         let own = format!("{} ", self.assistant.join(" "));
         let refused = !self.assistant.is_empty() && reason.contains(&own);
+        let dir_blocked = reason.contains(PROTECTED_ROOT)
+            || (reason.contains(OUTSIDE_GIT) && !refused_targets_repo_folder(payload));
         self.equivalent(rule, payload)
-            .filter(|row| !(row.contains("<dir>") && (reason.contains(OUTSIDE_GIT) || reason.contains(PROTECTED_ROOT))))
+            .filter(|row| !(row.contains("<dir>") && dir_blocked))
             .filter(|row| !(refused && row.contains(&own)))
     }
 
@@ -246,14 +245,14 @@ impl PaHints {
         if let Some(command) = self.pa_grep_head_rewrite(payload) {
             return Some(PreRewrite {
                 command,
-                note: PA_GREP_HEAD_REWRITE_RUNG_NOTE.0,
+                note: Some(PA_GREP_HEAD_REWRITE_RUNG_NOTE.0),
                 rung: PA_GREP_HEAD_REWRITE_RUNG_NOTE.1,
             });
         }
         if let Some(command) = self.git_grep_wc_rewrite(payload, path) {
             return Some(PreRewrite {
                 command,
-                note: GREP_REWRITE_NOTE,
+                note: None,
                 rung: GREP_REWRITE_RUNG,
             });
         }
@@ -1069,6 +1068,8 @@ struct Search<'a> {
     pattern: Option<&'a str>,
     /// The words after the pattern operand (the paths searched), `--` aside.
     operands: usize,
+    /// Index into `words` where path operands begin (right after the pattern).
+    operand_start: usize,
     /// `-r`, `-R` or `--recursive`: a grep given no path walks the cwd rather than reading its stdin.
     recursive: bool,
     /// Whether the configured assistant grep answers the whole shape ([`answered_shape`]).
@@ -1090,7 +1091,7 @@ fn read_search(words: &[fleetd_infra::shell::Word]) -> Search<'_> {
     ];
     let digits = |t: &str| !t.is_empty() && t.len() <= 9 && t.bytes().all(|b| b.is_ascii_digit());
     let literal = |w: &fleetd_infra::shell::Word| !w.dynamic && !w.glob;
-    let mut out = Search { pattern: None, operands: 0, recursive: false, answered: true };
+    let mut out = Search { pattern: None, operands: 0, operand_start: words.len(), recursive: false, answered: true };
     let mut shaped = false;
     let mut patterns: Vec<&str> = Vec::new();
     let mut i = 0;
@@ -1190,8 +1191,64 @@ fn read_search(words: &[fleetd_infra::shell::Word]) -> Search<'_> {
     }
     let rest = &words[i.min(words.len())..];
     out.operands = rest.iter().filter(|w| w.text != "--").count();
+    out.operand_start = i.min(words.len());
     out.answered &= shaped || rest.iter().any(|w| literal(w) && w.text == "--");
     out
+}
+
+fn refused_targets_repo_folder(payload: &Map<String, Value>) -> bool {
+    let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+    let cwd = payload.get("cwd").and_then(Value::as_str);
+    let resolve = |raw: &str, base: Option<&str>| -> Option<String> {
+        if raw.starts_with('/') {
+            Some(raw.to_string())
+        } else {
+            base.map(|b| std::path::Path::new(b).join(raw).to_string_lossy().into_owned())
+        }
+    };
+    if tool == "Grep" {
+        let Some(raw) = payload.get("tool_input").and_then(|v| v.get("path")).and_then(Value::as_str) else {
+            return false;
+        };
+        return resolve(raw, cwd).is_some_and(|p| crate::facts::capacity_hubcost::is_repo_folder(&p));
+    }
+    if !matches!(tool, "Bash" | "Monitor") {
+        return false;
+    }
+    let Some(command) = payload.get("tool_input").and_then(|v| v.get("command")).and_then(Value::as_str) else {
+        return false;
+    };
+    let read = fleetd_infra::shell::read(command, cwd, &std::collections::BTreeMap::new(), 4);
+    let mut found_any = false;
+    for cmd in &read.commands {
+        let prog = cmd.program();
+        if !matches!(prog, "grep" | "egrep" | "fgrep" | "rg") {
+            continue;
+        }
+        let args = cmd.args();
+        let parsed = read_search(args);
+        let base = cmd.cwd.as_deref().or(cwd);
+        let mut ops = 0usize;
+        for w in &args[parsed.operand_start..] {
+            if w.text == "--" {
+                continue;
+            }
+            if w.dynamic || w.glob {
+                return false;
+            }
+            ops += 1;
+            let Some(path) = resolve(&w.text, base) else {
+                return false;
+            };
+            if !crate::facts::capacity_hubcost::is_repo_folder(&path) {
+                return false;
+            }
+        }
+        if ops > 0 {
+            found_any = true;
+        }
+    }
+    found_any
 }
 
 /// Whether a command's words (program first) open with `shape`: the program by its basename, then each shape word,
@@ -1310,6 +1367,38 @@ mod tests {
         ] {
             assert_eq!(hints.for_refusal("hub-cost", &beside, reason).is_some(), named, "{reason}");
         }
+
+        let base = std::env::temp_dir().join(format!("pa-hint-repos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repos = base.join("repos");
+        for i in 0..5 {
+            std::fs::create_dir_all(repos.join(format!("r{i}/.git"))).unwrap();
+        }
+        let plain = base.join("plain");
+        std::fs::create_dir_all(plain.join("sub")).unwrap();
+        let outside = "Refused before traversal: `grep` walks the tree from a root outside any git checkout.";
+        let protected = "Refused before traversal: `grep` has unknown recursive work at a protected/unresolved root.";
+        assert!(
+            hints.for_refusal("hub-cost", &bash(&format!("grep -rn needle {}", repos.display())), outside)
+                .is_some_and(|l| l.contains("--path <dir>")),
+            "folder of repositories refused outside git should name pa grep --path <dir>"
+        );
+        let grep_tool = payload(json!({"tool_name": "Grep", "tool_input": {"pattern": "needle", "path": repos.display().to_string()}}));
+        assert!(
+            hints.for_refusal("hub-cost", &grep_tool, outside).is_some_and(|l| l.contains("--path <dir>")),
+            "Grep tool over folder of repositories should name pa grep --path <dir>"
+        );
+        assert_eq!(
+            hints.for_refusal("hub-cost", &bash(&format!("grep -rn needle {}", plain.display())), outside),
+            None,
+            "plain folder refused outside git must not name pa grep --path <dir>"
+        );
+        assert_eq!(
+            hints.for_refusal("hub-cost", &bash(&format!("grep -rn needle {}", repos.display())), protected),
+            None,
+            "protected root refusal must still suppress pa grep --path <dir>"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

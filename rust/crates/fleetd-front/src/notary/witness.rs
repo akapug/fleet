@@ -39,6 +39,10 @@ const COLD_TAIL_PROBE_BYTES: u64 = 64 * 1024;
 /// Periodic cadence for automatic witnessing of hook-recorded non-proxy seats (`< 2 min` witnessed head target).
 pub const NOTARY_WITNESS_EVERY_S: u64 = 60;
 const MAX_AUTO_WITNESS_TIMEOUT_S: f64 = 30.0;
+/// A standing refusal is said once when it is found, then at most once a day with its count, never
+/// once a minute: the same refusal stays the same until the witness moves or the file changes, and
+/// one journal line every 60 s for a day is 1,440 lines that say nothing new.
+const REFUSED_REPEAT_S: f64 = 86_400.0;
 
 /// Logical refusal codes defined by the standalone `notary-witness` SSH protocol.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2141,11 +2145,20 @@ enum RefusedKind {
 
 /// Permanent refusal on a rotated `notary.jsonl` or closed segment: subsequent passes probe
 /// `witness.heads` (zero local file bytes) until either the witness moves or the file changes.
+///
+/// A standing refusal is said once when found, then at most once a day with its count (`REFUSED_REPEAT_S`):
+/// the same refusal stays the same until the witness moves or the file changes, so one line a minute for a
+/// day is 1,440 lines that say nothing new. The gap itself is recorded here (gap, not rewritten entry): a
+/// kept entry is never replaced, and a refusal of the witness stands until proved otherwise.
 #[derive(Clone)]
 struct RefusedGap {
     log_id: String,
     why: String,
     kind: RefusedKind,
+    /// Wall-clock seconds of the last line this gap said on the journal (first sight: said at once).
+    last_said: f64,
+    /// How many passes have stood on this same refusal since the last said line.
+    count: u64,
 }
 
 /// Stateful periodic watcher that countersigns hook-recorded non-proxy seats listed in `notary.seats`
@@ -2286,6 +2299,25 @@ impl SeatWitnessLoop {
         }
     }
 
+    /// The standing refusal of a seat, said once when found, then at most once a day with its count.
+    /// `None` stands for a pass in between: the gap stays recorded (a gap is recorded as a gap; no kept
+    /// entry is ever replaced, and the refusal stands until proved otherwise), and the journal stays quiet.
+    fn standing_refusal_line(&mut self, seat: &str, gap: &RefusedGap, now: f64) -> Option<String> {
+        let entry = self.refused.get_mut(seat)?;
+        if gap.last_said <= 0.0 || now >= gap.last_said + REFUSED_REPEAT_S {
+            let count = std::mem::replace(&mut entry.count, 0);
+            entry.last_said = now;
+            let text = gap.why.clone();
+            return Some(if count > 0 {
+                format!("{text} (said again after {count} passes)")
+            } else {
+                text
+            });
+        }
+        entry.count = entry.count.saturating_add(1);
+        None
+    }
+
     fn process_seat_cold(
         &mut self,
         seats_dir: &Path,
@@ -2402,6 +2434,8 @@ impl SeatWitnessLoop {
                                 log_id: open_log_id,
                                 why: why.clone(),
                                 kind: RefusedKind::ClosedSegment(seg),
+                                last_said: now_epoch_f64(),
+                                count: 0,
                             },
                         );
                     }
@@ -2489,6 +2523,8 @@ impl SeatWitnessLoop {
                                         scanned_end: scan.scanned_end,
                                         first_entry_seq,
                                     },
+                                    last_said: now_epoch_f64(),
+                                    count: 0,
                                 },
                             );
                         }
@@ -2508,6 +2544,19 @@ impl SeatWitnessLoop {
         seats: &[String],
         fabd: &dyn Fabd,
         timeout: Duration,
+    ) -> WitnessPassReport {
+        self.run_pass_with_at(seats_dir, seats, fabd, timeout, now_epoch_f64())
+    }
+
+    /// One pass at a given wall clock. `now` is the only clock read, so a test can stand a refusal in
+    /// the past and see the once-a-day line without waiting a day.
+    pub fn run_pass_with_at(
+        &mut self,
+        seats_dir: &Path,
+        seats: &[String],
+        fabd: &dyn Fabd,
+        timeout: Duration,
+        now: f64,
     ) -> WitnessPassReport {
         let mut report = WitnessPassReport::default();
         if seats.is_empty() {
@@ -2567,7 +2616,9 @@ impl SeatWitnessLoop {
                         if gap_ino == ino && len >= scanned_end {
                             match query_witness_latest(fabd, &gap.log_id, first_entry_seq, timeout) {
                                 Ok(Some(k)) if k.saturating_add(1) < first_entry_seq => {
-                                    report.errors.push((seat.clone(), gap.why));
+                                    if let Some(line) = self.standing_refusal_line(seat, &gap, now) {
+                                        report.errors.push((seat.clone(), line));
+                                    }
                                     continue;
                                 }
                                 Err(why) => {
@@ -2578,7 +2629,7 @@ impl SeatWitnessLoop {
                             }
                         }
                     }
-                    RefusedKind::ClosedSegment(seg) => {
+                    RefusedKind::ClosedSegment(ref seg) => {
                         let same_file = std::fs::symlink_metadata(&seg.seg_path)
                             .ok()
                             .filter(|m| m.file_type().is_file())
@@ -2598,7 +2649,9 @@ impl SeatWitnessLoop {
                         if still_first_pending {
                             match query_witness_latest(fabd, &gap.log_id, seg.seg_last, timeout) {
                                 Ok(k) if k == seg.refused_kept => {
-                                    report.errors.push((seat.clone(), gap.why));
+                                    if let Some(line) = self.standing_refusal_line(seat, &gap, now) {
+                                        report.errors.push((seat.clone(), line));
+                                    }
                                     continue;
                                 }
                                 Err(why) => {
@@ -3499,15 +3552,23 @@ mod hardening_tests {
         assert_eq!(w.puts.load(Ordering::SeqCst), 1);
 
         let b0 = fleetd_infra::proc::thread_read_bytes().unwrap();
-        let r2 = loop_w.run_pass_with(&seats_dir, &seats, &w, dt);
-        let r3 = loop_w.run_pass_with(&seats_dir, &seats, &w, dt);
-        assert!(r2.errors[0].1.starts_with("WITNESS_REFUSED:") && r3.errors.len() == 1);
+        let t0 = fleetd_infra::time::now_epoch();
+        let r2 = loop_w.run_pass_with_at(&seats_dir, &seats, &w, dt, t0 + 60.0);
+        let r3 = loop_w.run_pass_with_at(&seats_dir, &seats, &w, dt, t0 + 120.0);
+        // The same refusal stays the same: said once when found (the first pass above), then once a day.
+        assert!(r2.errors.is_empty() && r3.errors.is_empty(), "{r2:?} {r3:?}");
         assert_eq!(w.puts.load(Ordering::SeqCst), 1);
         assert!(fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b0) < 64 * 1024);
 
+        // A day later the same refusal is said once again, with its count.
+        let rd = loop_w.run_pass_with_at(&seats_dir, &seats, &w, dt, t0 + 86_460.0);
+        assert_eq!(rd.errors.len(), 1);
+        assert!(rd.errors[0].1.starts_with("WITNESS_REFUSED:") && rd.errors[0].1.contains("passes)"));
+        assert_eq!(w.puts.load(Ordering::SeqCst), 1);
+
         w.mode.store(1, Ordering::SeqCst);
         let b1 = fleetd_infra::proc::thread_read_bytes().unwrap();
-        assert_eq!(loop_w.run_pass_with(&seats_dir, &seats, &w, dt).errors.len(), 1);
+        assert_eq!(loop_w.run_pass_with_at(&seats_dir, &seats, &w, dt, t0 + 86_520.0).errors.len(), 1);
         assert!(fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(b1) < 64 * 1024);
 
         w.mode.store(2, Ordering::SeqCst);

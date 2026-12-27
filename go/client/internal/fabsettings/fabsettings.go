@@ -151,8 +151,82 @@ func (r *Reader) file(path string) settingsFile {
 	return got
 }
 
+func resolveWordsDelta(base, raw any) ([]any, bool) {
+	obj, ok := raw.(map[string]any)
+	if !ok || len(obj) == 0 {
+		return nil, false
+	}
+	for k := range obj {
+		if k != "add" && k != "drop" {
+			return nil, false
+		}
+	}
+	parseList := func(key string) ([]string, bool) {
+		v, exists := obj[key]
+		if !exists {
+			return nil, true
+		}
+		arr, ok := v.([]any)
+		if !ok {
+			return nil, false
+		}
+		out := make([]string, 0, len(arr))
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				return nil, false
+			}
+			out = append(out, s)
+		}
+		return out, true
+	}
+	add, ok := parseList("add")
+	if !ok {
+		return nil, false
+	}
+	drop, ok := parseList("drop")
+	if !ok {
+		return nil, false
+	}
+	var baseWords []string
+	if base != nil {
+		arr, ok := base.([]any)
+		if !ok {
+			return nil, false
+		}
+		for _, item := range arr {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			baseWords = append(baseWords, s)
+		}
+	}
+	out := make([]any, 0, len(baseWords)+len(add))
+	seen := make(map[string]struct{}, len(baseWords)+len(add))
+	for _, w := range baseWords {
+		if slices.Contains(drop, w) {
+			continue
+		}
+		if _, dup := seen[w]; !dup {
+			seen[w] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	for _, w := range add {
+		if slices.Contains(drop, w) {
+			continue
+		}
+		if _, dup := seen[w]; !dup {
+			seen[w] = struct{}{}
+			out = append(out, w)
+		}
+	}
+	return out, true
+}
+
 // pick is settings_products.py _pick for one layer: (value, the layer names it, refusal).
-func (r *Reader) pick(key, path string, law *settingLaw) (any, bool, error) {
+func (r *Reader) pick(key, path string, law *settingLaw, base any) (any, bool, error) {
 	got := r.file(path)
 	if got.why != "" {
 		return nil, false, fmt.Errorf("fab setting %s: %s %s", key, path, got.why)
@@ -189,6 +263,11 @@ func (r *Reader) pick(key, path string, law *settingLaw) (any, bool, error) {
 	if !named {
 		return nil, false, nil
 	}
+	if law.Type == "words" {
+		if merged, ok := resolveWordsDelta(base, value); ok {
+			value = merged
+		}
+	}
 	if bad := law.valueError(key, value); bad != "" {
 		return nil, false, fmt.Errorf("fab setting %s: %s refused: %s", key, path, bad)
 	}
@@ -200,12 +279,16 @@ func (r *Reader) Setting(key, project string) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	host, named, err := r.pick(key, filepath.Join(r.fabHome, envhome.Global, "settings.json"), law)
+	host, named, err := r.pick(key, filepath.Join(r.fabHome, envhome.Global, "settings.json"), law, law.Default)
 	if err != nil {
 		return nil, err
 	}
 	if project != "" && law.Scope == "project" {
-		value, own, err := r.pick(key, filepath.Join(r.fabHome, project, "settings.json"), law)
+		base := law.Default
+		if named {
+			base = host
+		}
+		value, own, err := r.pick(key, filepath.Join(r.fabHome, project, "settings.json"), law, base)
 		if err != nil {
 			return nil, err
 		}

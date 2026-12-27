@@ -97,7 +97,10 @@ fn is_fleet_project(project: &str, st: &Settings) -> bool {
 }
 
 pub fn eligible(row: &Row, st: &Settings) -> bool {
-    if !st.auto_meld.enabled || crate::record::closed(row) || existing(row).is_some() || has_opt_out(row) {
+    if !st.auto_meld.enabled || crate::record::closed(row) || existing(row).is_some() || has_opt_out(row)
+        // A row somebody stood down waits on purpose: no work begins on it.
+        || crate::actuator::stood_down(row, now(), 0.0).is_some()
+    {
         return false;
     }
     PRIORITIES.contains(&s(row, "priority"))
@@ -890,7 +893,8 @@ fn should_reconcile(current: &Row, event: &str, st: &Settings) -> bool {
     let pending = current.get(PENDING).is_some_and(Value::is_object);
     let trigger = is_trigger(event, st);
     let elig = eligible(current, st);
-    if (!trigger && !pending) || (!elig && !pending) {
+    // An update opens one only when [`prepare`] marked it: a change of a label or of the project's name marks nothing.
+    if (!trigger && !pending) || (!elig && !pending) || (event == "update" && !pending) {
         return false;
     }
     st.auto_meld.enabled && !has_opt_out(current)

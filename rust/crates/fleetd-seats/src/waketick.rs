@@ -483,8 +483,7 @@ fn read_record(global: &Path) -> Result<Arc<Map<String, Value>>, String> {
 }
 
 pub fn boot_ready(duty: &SeatsDuty, seat: &str) -> bool {
-    matches!(duty.verdict(seat), Ok((_, facts))
-        if facts.program.as_word() == Some(crate::state::RUNNING) && facts.turn.as_word() == Some(crate::state::TURN_BETWEEN))
+    matches!(duty.verdict(seat), Ok((_, facts)) if facts.program.as_word() == Some(crate::state::RUNNING))
 }
 
 /// Whether this boot's pass has already run for THIS Orca start.
@@ -862,8 +861,8 @@ impl Tick {
 
     fn observe_action(&self, row: &PassRow, boot: &str, now: f64) {
         use crate::duty::{seat_type_as, TypeAs};
-        use crate::panewake_watches::{boot_watch, nag_watch, StartedWatch, WatchOutcome};
-        let started: StartedWatch = match row.action {
+        use crate::panewake_watches::boot_watch;
+        match row.action {
             Action::Resumed => {
                 let duty = Arc::clone(&self.duty);
                 let seat = row.seat.clone();
@@ -882,34 +881,14 @@ impl Tick {
                         TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),
                         TypeAs::Usage => Err("empty boot line".into()),
                     },
-                )
+                );
             }
             Action::Unproven => {
-                let duty = Arc::clone(&self.duty);
-                let seat = row.seat.clone();
                 let record = self.duty.register().get_map(&row.seat).ok().flatten();
                 let arm = crate::wake::waiters::seat_arm_said(&self.duty.register().global_dir(), record.as_ref(), &row.seat);
-                nag_watch(
-                    Arc::clone(&self.watches),
-                    &row.seat,
-                    None,
-                    false,
-                    &arm,
-                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_timeout_s),
-                    fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_poll_s),
-                    || Ok(()),
-                    || true,
-                    move |line, _rid| match seat_type_as(&duty, &seat, "panewake", line) {
-                        TypeAs::Sent(_) => Ok(()),
-                        TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),
-                        TypeAs::Usage => Err("empty nag line".into()),
-                    },
-                )
+                seat_type_as(&self.duty, &row.seat, "panewake", &crate::wake::panewake::nag_line(&row.seat, false, false, &arm));
             }
-            _ => return,
-        };
-        if let Some(WatchOutcome::Refused(_) | WatchOutcome::Unknown(_) | WatchOutcome::Busy(_)) = started.immediate {
-            let _ = started.worker;
+            _ => {}
         }
     }
 

@@ -232,7 +232,8 @@ fn a_vendor_seat_walled_until_t_is_started_at_t_on_its_record_recipe() {
 /// RED-FIRST TOOTH (review/api-error-continue-1214-neon): a crashed CLI whose pane is left at a shell prompt still has
 /// `turn-ended-error` in its hooks `counters.json` (`facts.turn == TURN_ERRORED`), while `facts.program == NOT_RUNNING`.
 /// `DutyWaker::resume` (bound by `healthtick::mount` as `SeatsDuty::resume_wall_turn`) must NEVER type a continue line
-/// into a seat whose CLI process is not running, nor into a pane whose composer draft state is not `DraftState::String`.
+/// into a seat whose CLI process is not running, nor into a pane of a host that reads the composer itself (Orca) whose draft
+/// state is not `DraftState::String`. A host that reads the screen knows less: a look that shows it no box holds nothing back.
 #[test]
 fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -269,8 +270,8 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     assert_eq!(dead_res, None, "a dead CLI (NOT_RUNNING) returns None so wall-door falls through to resume and nothing types: {dead_res:?}");
     assert_eq!(host.sends.get(), 0, "zero sends into a dead CLI's pane: {dead_res:?}");
 
-    // Case 2: live CLI process, but host.draft returns DraftState::Unknown (unrendered screen / unproved empty box).
-    struct UnknownDraftHost { sends: Cell<usize> }
+    // Case 2: live CLI process, but host.draft returns DraftState::Unknown (unrendered screen / unproved empty box) or fails.
+    struct UnknownDraftHost { composer: bool, draft: fn() -> Draft, sends: Cell<usize> }
     impl PaneHost for UnknownDraftHost {
         fn name(&self) -> &str { "orca" }
         fn present(&self) -> bool { true }
@@ -278,7 +279,8 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
         fn start(&self, _: &Start) -> Result<String, HostError> { panic!("no launch") }
         fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(String::new()) }
         fn stop(&self, _: &str) -> Result<(), HostError> { panic!("no stop") }
-        fn draft(&self, _: &str) -> Option<Draft> { Some(Ok((String::new(), DraftState::Unknown))) }
+        fn draft(&self, _: &str) -> Option<Draft> { Some((self.draft)()) }
+        fn reads_composer(&self) -> bool { self.composer }
         fn send(&self, _: &str, _: &str, _: bool) -> Result<(), HostError> {
             self.sends.set(self.sends.get() + 1);
             Ok(())
@@ -295,11 +297,19 @@ fn continue_waker_refuses_dead_cli_and_unproved_draft_box() {
     let live_duty = SeatsDuty::new(&global, &state, Some(chat))
         .with_runtime(root.join("proc"), Arc::new(move |_| live_census.clone()), Arc::new(|| Ok(vec![])));
     let live_register = live_duty.register();
-    let unknown_host = UnknownDraftHost { sends: Cell::new(0) };
-    let live_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &unknown_host, settings: &settings, now: NOW, asking: None };
-    let (status, why) = live_waker.resume(SEAT, "[fleet seat-health] continue", "seat-health-continue/unknown@1").unwrap().unwrap();
-    assert_eq!(status, "held", "must refuse DraftState::Unknown: {status}: {why}");
-    assert_eq!(unknown_host.sends.get(), 0, "zero sends when input box is unproved: {status}: {why}");
+    let unknown: fn() -> Draft = || Ok((String::new(), DraftState::Unknown));
+    let unread: fn() -> Draft = || Err(HostError::unreadable("no screen came"));
+    // Held for good by a screen that shows no box, nobody wakes the seat once its wall ended (tmux, herdr).
+    for (tag, composer, draft, sent) in [
+        ("unknown", true, unknown, 0), ("unread", true, unread, 0), ("screen-unknown", false, unknown, 1), ("screen-unread", false, unread, 1),
+        ("screen-half-line", false, || Ok(("half a line".into(), DraftState::String)), 0),
+    ] {
+        let unknown_host = UnknownDraftHost { composer, draft, sends: Cell::new(0) };
+        let live_waker = DutyWaker { duty: &live_duty, register: &live_register, host_name: "orca", host: &unknown_host, settings: &settings, now: NOW, asking: None };
+        let (status, why) = live_waker.resume(SEAT, "[fleet seat-health] continue", &format!("seat-health-continue/{tag}@1")).unwrap().unwrap();
+        assert_eq!(status, if sent == 0 { "held" } else { "sent" }, "{tag}: {status}: {why}");
+        assert_eq!(unknown_host.sends.get(), sent, "{tag}: {status}: {why}");
+    }
 
     struct EmptyOrcaHost { box_text: RefCell<String>, sends: Cell<usize> }
     impl PaneHost for EmptyOrcaHost {

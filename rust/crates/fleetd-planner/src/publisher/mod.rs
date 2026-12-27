@@ -1095,7 +1095,7 @@ impl Pass {
         self.held_why = None;
         let num = |k: &str| s.number(k).unwrap_or_default().max(0.0);
         let (slack, gap) = (num("evenpace.refresh_slack_s"), num("paceloop.min_gap_s"));
-        let (mut held, mut held_doc) = self.held_meta.load(&path, &s, now);
+        let (mut held, mut held_doc) = fleetd_bones::clock::note_spent("held_pace", || self.held_meta.load(&path, &s, now));
         let due = match held {
             None => true,
             Some((ts, until, fresh)) => until.is_some_and(|u| u > ts && now >= u + slack) || fresh.is_some_and(|f| now >= f)
@@ -1105,10 +1105,10 @@ impl Pass {
         if due {
             let prior_doc = match held_doc.take() {
                 Some(doc) => prior_from_doc((*doc).clone(), &s, now),
-                None => prior(&path, &s, now),
+                None => fleetd_bones::clock::note_spent("prior_pace", || prior(&path, &s, now)),
             };
             let histories = self.histories.as_mut().expect("made above");
-            match write_with_prior(&self.root, &self.user, &s, &path, now, prior_doc, histories) {
+            match fleetd_bones::clock::note_spent("produce", || write_with_prior(&self.root, &self.user, &s, &path, now, prior_doc, histories)) {
                 Ok(record) => {
                     self.moved = false;
                     let meta = (n(&record["ts"]).unwrap_or(now), n(&record["valid_until"]), n(&record["fresh_until"]));

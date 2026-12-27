@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -124,6 +124,8 @@ pub enum Pass {
     In(Box<Merged>),
     /// Nothing was asked: it is merged onto the head once more.
     Again,
+    /// It passed as this merge, checked with others, and goes on main by itself.
+    On(Box<Merged>),
     Red(String),
     Unknown(String),
 }
@@ -153,6 +155,14 @@ pub trait Before: Send + Sync {
     fn first(&self) -> bool {
         false
     }
+
+    /// Whether it is not to be pushed yet, however far it is.
+    fn held_back(&self) -> bool {
+        false
+    }
+
+    /// Returns when [Self::held_back] no longer says so. It holds no turn and is not on its way meanwhile.
+    fn wait_out(&self) {}
     /// Whether this change waits for one that has a turn and changes `theirs`.
     fn stands_back(&self, merged: &Merged, theirs: &BTreeSet<String>) -> bool {
         !theirs.is_disjoint(&merged.paths) || !self.apart(merged, theirs)
@@ -196,6 +206,11 @@ pub trait Before: Send + Sync {
     }
     /// A time-limited pass may expire even without a move of main. Recheck outside the line lock.
     fn expired(&self, _merged: &Merged) -> Result<bool, String> {
+        Ok(false)
+    }
+    /// Whether this change has been superseded (e.g., an innocent put-back whose author entered a newer commit)
+    /// and must not be pushed to main. Checked under the line lock right before merging/pushing onto `head`.
+    fn superseded(&self, _head: &Oid) -> Result<bool, String> {
         Ok(false)
     }
     /// Called right before each try to make it main.
@@ -270,6 +285,10 @@ fn rehearse(repo: &Path, tip: &str) -> Said<Vec<String>> {
     }])
 }
 
+/// Set to 1 for the hooks when they are only asked, by a dry run from the author's folder ([Merger::hook_says]). The installed
+/// pre-push reads it: it turns away a push by hand to the landing system's own folder, and this is none.
+pub const ONLY_ASKS: &str = "FLEET_LAND_ONLY_ASKS";
+
 pub struct Merger {
     repo: Repo,
     /// A git that says nothing for so long is ended and the answer is `Unknown`: every other change waits behind it. The
@@ -286,6 +305,8 @@ pub struct Merger {
     temp: AtomicU64,
     /// Whether `git merge-tree --stdin` was found to answer only when its input ends: then each merge is a process of its own.
     merge_eof: AtomicBool,
+    /// `git merge-tree --attr-source`, which Git 2.41 added: 0 unasked, 1 it knows it, 2 it does not.
+    attr_git: AtomicU8,
     lines: line::Lines,
     turns: Mutex<Turns>,
     gone: Condvar,
@@ -405,6 +426,17 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Open {
     merge: Talk,
     attributes: Option<String>,
+    /// The folder of attributes an old git reads instead of `--attr-source`; outlives the process.
+    _attrs: Option<AttrDir>,
+}
+
+/// A folder holding one head's `.gitattributes` files, removed when the merge that reads them ends.
+struct AttrDir(PathBuf);
+
+impl Drop for AttrDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// The open processes that read the store: what an object is and holds, and which paths two trees differ in.
@@ -505,6 +537,7 @@ impl Merger {
             history: Mutex::default(),
             temp: AtomicU64::new(0),
             merge_eof: AtomicBool::new(false),
+            attr_git: AtomicU8::new(0),
             lines: line::Lines::default(),
             turns: Mutex::default(),
             gone: Condvar::new(),
@@ -546,7 +579,7 @@ impl Merger {
         let mut passed = false;
         // The merges of it that were looked at, and whether this one brings what none of them had.
         let (mut looked, mut fresh) = (Vec::new(), false);
-        if !first && self.road_after > 0 && again >= keeps {
+        if !first && self.road_after > 0 && again >= keeps && !before.held_back() {
             if let Some(end) = self.line_up(take, before, &mut turn, &mut merged, passed, &mut behind)? {
                 return Ok(end);
             }
@@ -554,7 +587,7 @@ impl Merger {
         loop {
             if !passed {
                 let (mut chained, mut under) = (None, None);
-                if !first && self.road_after > 0 && (again >= keeps || before.exact(&merged)) {
+                if !first && self.road_after > 0 && (again >= keeps || before.exact(&merged)) && !before.held_back() {
                     let mine = turn.get_or_insert_with(|| self.take_turn(&merged.paths, false, before)).1;
                     self.chain(mine);
                     under = self.under(mine);
@@ -569,7 +602,7 @@ impl Merger {
                 }
                 let end = if chained.is_some() || first { before.pass(&merged) } else { before.pass_with_others(&merged) };
                 // A new pass: what was waited before it is not in the time since it.
-                if matches!(end, Pass::Yes) {
+                if matches!(end, Pass::Yes | Pass::On(_)) {
                     behind.after_pass_ms = 0;
                 }
                 if chained.is_some() && !matches!(end, Pass::Unknown(_)) {
@@ -579,11 +612,19 @@ impl Merger {
                         behind.after_pass_ms += ms;
                     }
                 }
+                let end = match end {
+                    Pass::On(made) => {
+                        merged = *made;
+                        Pass::Yes
+                    }
+                    end => end,
+                };
                 match end {
                     Pass::Yes => {
                         passed = true;
                         (looked, fresh) = (vec![merged.place.clone()], false);
                     }
+                    Pass::On(_) => return Ok(Went::Unknown("a pass is one merge".into())),
                     Pass::In(merged) => return Ok(Went::In { merged: *merged, lost, behind }),
                     Pass::Again => {
                         merged = match self.merge(&self.head()?, take) {
@@ -624,8 +665,15 @@ impl Merger {
                     }
                     Pass::Red(why) => return Ok(Went::Red(why)),
                     Pass::Unknown(why) => return Ok(Went::Unknown(why)),
-                    Pass::In(_) | Pass::Again => return Ok(Went::Unknown("a scan says yes or no".into())),
+                    Pass::In(_) | Pass::Again | Pass::On(_) => return Ok(Went::Unknown("a scan says yes or no".into())),
                 }
+            }
+            // It waits before it comes to the push: nobody stands behind it, and main is merged again after.
+            if before.held_back() {
+                turn = None;
+                drop(before.way());
+                before.wait_out();
+                continue;
             }
             // One of ours at a time merges onto the end of the line. No check runs under this lock, and no push.
             {
@@ -639,6 +687,9 @@ impl Merger {
                     if let Some(load) = on_its_way.as_ref().filter(|_| line.full() || before.call().is_some()) {
                         line = self.settled(line, &me, load).0;
                         continue;
+                    }
+                    if before.superseded(&head)? {
+                        return Ok(Went::Red(String::new()));
                     }
                     let mut goes = true;
                     if head != merged.place.parent {
@@ -728,6 +779,8 @@ impl Merger {
         let mut lost = 0;
         // For each the merges of it that were looked at, and None when that look did not end well.
         let mut looked: Vec<Option<Vec<Place>>> = all.iter().map(|(_, was, _)| Some(vec![was.place.clone()])).collect();
+        // The merges made so far, by the member's place in the group. One onto the same commit again is that one.
+        let mut made: BTreeMap<usize, Merged> = BTreeMap::new();
         'again: loop {
             for &(_, was, before) in all {
                 if blocked(was, before) {
@@ -747,6 +800,7 @@ impl Merger {
             let mut out: Vec<Option<Stood>> = all.iter().map(|_| None).collect();
             'chain: loop {
                 going.clear();
+                self.make_ahead(all, &looked, &out, &below, &mut made);
                 let mut top = below.clone();
                 for (n, (&(take, was, before), stood)) in all.iter().zip(&mut out).enumerate() {
                     if stood.is_some() {
@@ -760,7 +814,7 @@ impl Merger {
                         _ if on_one => Err(Stood::OnOne),
                         None => Err(Stood::Clashes),
                         _ if was.place.parent == top => Ok((was.clone(), false)),
-                        Some(looked) => match self.merge(&top, take) {
+                        Some(looked) => match made.get(&n).filter(|made| made.place.parent == top).cloned().map_or_else(|| self.merge(&top, take), Merge::Clean) {
                             Merge::Clean(next) => {
                                 let theirs = self.between(&was.place.parent, &top)?;
                                 let unseen = self.unseen(looked, was, &next, &theirs, before)?;
@@ -846,6 +900,40 @@ impl Merger {
             *gone = missing;
             let mut going = going.into_iter();
             return Ok(Some(out.into_iter().filter_map(|stood| stood.or_else(|| going.next().map(|(_, next, _)| Stood::In(next)))).collect()));
+        }
+    }
+
+    /// What [join_all](Self::join_all) will merge, each onto the one before it, made before it judges them one after the other: what
+    /// the project says of each new commit (its parts, above all) takes longer than all the rest of that, and main waits, so it is
+    /// asked of all of them side by side. What the answers say is judged there, not here; this only has them asked.
+    fn make_ahead(&self, all: &[(&Take, &Merged, &dyn Before)], looked: &[Option<Vec<Place>>], out: &[Option<Stood>], below: &Oid, made: &mut BTreeMap<usize, Merged>) {
+        let mut top = below.clone();
+        let mut new = Vec::new();
+        for (n, &(take, was, _)) in all.iter().enumerate().filter(|(n, _)| out[*n].is_none()) {
+            // What is on top of one that drops out is made again, onto what is there then.
+            if looked[n].is_none() {
+                break;
+            }
+            top = if was.place.parent == top {
+                was.place.commit.clone()
+            } else if let Some(next) = made.get(&n).filter(|made| made.place.parent == top) {
+                next.place.commit.clone()
+            } else {
+                let Merge::Clean(next) = self.merge(&top, take) else { break };
+                let commit = next.place.commit.clone();
+                made.insert(n, next);
+                new.push(n);
+                commit
+            };
+        }
+        // Eight at a time: each starts a shell and git, on the machine that lands for every project.
+        for some in new.chunks(8) {
+            std::thread::scope(|s| {
+                for n in some {
+                    let (before, next) = (all[*n].2, &made[n]);
+                    s.spawn(move || before.apart(next, &BTreeSet::new()));
+                }
+            });
         }
     }
 
@@ -1474,6 +1562,21 @@ impl Merger {
         oid(&self.known(&format!("{of}^{{tree}}"))?.ok_or_else(|| format!("{of} is not in the store"))?.0)
     }
 
+    /// Two commits, `a`'s tree and `b`'s tree each over `base`: what a merge over a named base asks of
+    /// merge-tree (`--merge-base`, Git 2.40), for every git that reads two names a line. The one merge
+    /// base of these two is `base`, so they merge as `base -- a b` does.
+    pub(crate) fn over_sides(&self, a: &Oid, b: &Oid, base: &Oid) -> Said<(Oid, Oid)> {
+        let side = |of: &Oid| -> Said<Oid> {
+            let tree = self.tree(of)?;
+            let mut make = self.command(&["commit-tree", tree.as_str(), "-p", base.as_str(), "-m", "land merge over"]);
+            for who in ["AUTHOR", "COMMITTER"] {
+                make.env(format!("GIT_{who}_NAME"), "land").env(format!("GIT_{who}_EMAIL"), "land@localhost");
+            }
+            oid(String::from_utf8_lossy(&self.run(make, None)?).trim())
+        };
+        Ok((side(a)?, side(b)?))
+    }
+
     pub(crate) fn contents(&self, name: &str) -> Said<Vec<u8>> {
         if name.contains('\n') {
             return self.run(self.command(&["cat-file", "blob", name]), None);
@@ -1526,17 +1629,25 @@ impl Merger {
         if attributes.is_none() && !self.git(&["ls-tree", head.as_str(), ".gitattributes"])?.is_empty() {
             return Err(format!("the .gitattributes of {head} do not read"));
         }
-        let over = take.over.as_ref().map(|o| format!("{o} -- ")).unwrap_or_default();
-        let line = format!("{over}{head} {}\n", take.tip);
+        // An old git's open merge is keyed by the head: the attributes it reads are the head's whole tree of them.
+        let key = if self.attr_git() { attributes } else { Some(head.to_string()) };
+        // `over` names the merge's base. A line of two names has no room for it before Git 2.40, so the
+        // sides go as commits over it: their one merge base is `over`, and every git merges them alike.
+        let (left, right) = match &take.over {
+            Some(over) => self.over_sides(head, &take.tip, over)?,
+            None => (head.clone(), take.tip.clone()),
+        };
+        let line = format!("{left} {right}\n");
         // A git whose merge-tree answers `--stdin` only when its input ends gets a process per merge.
         if self.merge_eof.load(Ordering::SeqCst) {
             return self.raw_each(head, &line);
         }
-        let mut open = match held.take().filter(|open| open.attributes == attributes) {
+        let mut open = match held.take().filter(|open| open.attributes == key) {
             Some(open) => open,
             None => {
                 let mut merge = self.command(&[]);
-                merge.arg(format!("--attr-source={head}")).args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
+                let attrs = self.attr_source(head, &mut merge)?;
+                merge.args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
                 let mut talk = Talk::open(merge, 0, self.merge_probe, "land-merge-tree-read")?;
                 // Asked once, briefly: a git that answers a line at a time answers a merge of a commit with itself;
                 // one that waits for its input to end does not, and every merge then gets a process of its own.
@@ -1545,7 +1656,7 @@ impl Merger {
                     Ok(first) => {
                         read_merge_from(&mut talk, first)?;
                         talk.limit = self.limit;
-                        Open { merge: talk, attributes }
+                        Open { merge: talk, attributes: key, _attrs: attrs }
                     }
                     Err(_) => {
                         eprintln!("git merge-tree --stdin answers only when its input ends: one merge-tree per merge");
@@ -1565,11 +1676,85 @@ impl Merger {
     /// then. Slower than the one that stays open, and it answers the same.
     fn raw_each(&self, head: &Oid, line: &str) -> Said<Raw> {
         let mut merge = self.command(&[]);
-        merge.arg(format!("--attr-source={head}")).args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
+        let attrs = self.attr_source(head, &mut merge)?;
+        merge.args(["merge-tree", "--write-tree", "--stdin", "--no-messages", "-z"]);
         let mut talk = Talk::open(merge, 0, self.limit, "land-merge-tree-read")?;
         talk.ask(line)?;
         talk.close_input();
-        read_merge(&mut talk)
+        let raw = read_merge(&mut talk);
+        drop(talk);
+        drop(attrs);
+        raw
+    }
+
+    /// Whether `git merge-tree` knows `--attr-source` (Git 2.41), asked once of `git --version`. An answer
+    /// that does not parse is taken as yes: the flag's own error says what is wrong.
+    fn attr_git(&self) -> bool {
+        match self.attr_git.load(Ordering::Relaxed) {
+            0 => {}
+            n => return n == 1,
+        }
+        let has = self
+            .git(&["--version"])
+            .ok()
+            .and_then(|v| {
+                let v = v.strip_prefix("git version ")?;
+                let v: String = v.chars().take_while(|c| c.is_ascii_digit() || *c == '.').collect();
+                let mut it = v.split('.');
+                let (major, minor) = (it.next()?.parse::<u32>().ok()?, it.next()?.parse::<u32>().ok()?);
+                Some(major > 2 || (major == 2 && minor >= 41))
+            })
+            .unwrap_or(true);
+        self.attr_git.store(if has { 1 } else { 2 }, Ordering::Relaxed);
+        has
+    }
+
+    /// Gives `merge` the attributes of `head`'s tree and answers the folder holding them when the git is
+    /// too old for `--attr-source`: it reads `.gitattributes` from the folder it runs in, so they are
+    /// written there, and `core.bare=false` has a bare store read them too.
+    fn attr_source(&self, head: &Oid, merge: &mut Command) -> Said<Option<AttrDir>> {
+        if self.attr_git() {
+            merge.arg(format!("--attr-source={head}"));
+            return Ok(None);
+        }
+        let dir = self.attr_dir(head)?;
+        merge.arg("-c").arg("core.bare=false").current_dir(&dir.0);
+        Ok(Some(dir))
+    }
+
+    /// The `.gitattributes` files of `head`'s tree under a fresh folder in the store, removed when the
+    /// merge process that reads them ends.
+    fn attr_dir(&self, head: &Oid) -> Said<AttrDir> {
+        let n = self.temp.fetch_add(1, Ordering::Relaxed);
+        let dir = self.repo.store.join(format!("land-attrs-{}-{n}", std::process::id()));
+        std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        // Only once the folder is ours: its Drop removes it, and a folder that was already there is not ours.
+        let dir = AttrDir(dir);
+        let out = self.run(self.command(&["ls-tree", "-r", "-z", "--format=%(objectmode) %(objectname) %(path)", head.as_str()]), None)?;
+        for record in out.split(|b| *b == 0) {
+            let Some(first) = record.iter().position(|b| *b == b' ') else { continue };
+            let Some(second) = record[first + 1..].iter().position(|b| *b == b' ').map(|p| first + 1 + p) else { continue };
+            let (mode, path) = (&record[..first], &record[second + 1..]);
+            if !(mode.starts_with(b"100") || mode == b"120000") {
+                continue;
+            }
+            let Ok(path) = std::str::from_utf8(path) else { continue };
+            if path.starts_with('/') || path.split('/').any(|p| p.is_empty() || p == "..") {
+                continue;
+            }
+            // An old git reads attribute files by name: the head's other files are not written here.
+            if path.rsplit('/').next() != Some(".gitattributes") {
+                continue;
+            }
+            let blob = std::str::from_utf8(&record[first + 1..second]).map_err(|_| "ls-tree gave a non-utf8 blob")?;
+            let text = self.contents(blob)?;
+            let at = dir.0.join(path);
+            if let Some(parent) = at.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::write(&at, text).map_err(|e| format!("{}: {e}", at.display()))?;
+        }
+        Ok(dir)
     }
 
     /// Asks the processes that read the store. After an error they are started again, once.
@@ -1661,6 +1846,7 @@ impl Merger {
         let trunk = format!("refs/heads/{}", self.repo.trunk);
         let mut push = self.command(&["push", "--quiet", "--dry-run", remote, &format!("{new}:{trunk}")]);
         push.current_dir(from).env_remove("GIT_CONFIG_PARAMETERS").env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.hooksPath").env("GIT_CONFIG_VALUE_0", guard);
+        push.env(ONLY_ASKS, "1");
         let what = command_label(&push);
         let ran = child::bounded(&mut push, None, self.limit).map_err(|e| format!("{what} does not start: {e}"))?;
         match ran.status {
@@ -2227,6 +2413,92 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert_eq!(calls.lines().count(), 3, "one probe and one process per merge, got: {calls:?}");
         assert!(at.merger.merge_eof.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&at.dir);
+    }
+
+    /// A git before `--attr-source` (2.41) merges with the head's `.gitattributes` all the same: they are
+    /// written to the folder the merge runs in. The store here is bare, as a clone's is.
+    /// danger: refusal: without the head's attributes where an old git reads them, its merge-tree dies on
+    /// `--attr-source` and nothing lands
+    #[test]
+    fn a_git_before_attr_source_merges_with_the_heads_attributes() {
+        let mut at = Stage::new("attrsrc");
+        let work = at.work.clone();
+        let store = at.store.clone();
+        git_in(&work, &["checkout", "-q", "--detach", at.start.as_str()]);
+        std::fs::write(work.join(".gitattributes"), "data.txt merge=pick\n").unwrap();
+        std::fs::write(work.join("data.txt"), "base\n").unwrap();
+        git_in(&work, &["add", ".gitattributes", "data.txt"]);
+        git_in(&work, &["commit", "-q", "-m", "attrs"]);
+        let base = oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap();
+        std::fs::write(work.join("data.txt"), "head\n").unwrap();
+        git_in(&work, &["commit", "-q", "-am", "head"]);
+        let head = oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap();
+        git_in(&work, &["checkout", "-q", "--detach", base.as_str()]);
+        std::fs::write(work.join("data.txt"), "tip\n").unwrap();
+        git_in(&work, &["commit", "-q", "-am", "tip"]);
+        let tip = oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap();
+        git_in(&work, &["push", "-q", "-f", store.to_str().unwrap(), &format!("{head}:refs/heads/tips/head"), &format!("{tip}:refs/heads/tips/tip")]);
+        git_in(&store, &["config", "merge.pick.driver", "echo resolved > %A"]);
+        // A git that is 2.39.5: it answers --version so and refuses --attr-source, as the real one does.
+        let bin = at.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        program(&bin.join("git"), "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = --version ] && { echo 'git version 2.39.5'; exit 0; }\n  case \"$a\" in --attr-source=*) echo \"error: unknown option: $a\" >&2; exit 129;; esac\ndone\nexec git \"$@\"\n");
+        at.merger.git_bin = Some(bin.join("git"));
+        let take = Take { tip, over: None, joins_history: true, message: "merge tip".into() };
+        let Merge::Clean(merged) = at.merger.merge(&head, &take) else { panic!("the merge did not run the driver") };
+        assert_eq!(at.merger.contents(&format!("{}:data.txt", merged.place.tree.as_str())).unwrap(), b"resolved\n");
+        assert_eq!(at.merger.attr_git.load(Ordering::Relaxed), 2);
+        // The folder the old git reads holds the head's `.gitattributes` files alone, not its other files.
+        let attrs = std::fs::read_dir(&store).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_string_lossy().starts_with("land-attrs-")).expect("no folder of attributes");
+        let laid = std::fs::read_dir(&attrs).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(laid, BTreeSet::from([".gitattributes".to_string()]));
+        let _ = std::fs::remove_dir_all(&at.dir);
+    }
+
+    /// A merge over a named base (`Take::over`) goes to merge-tree as two commits over it, whose one
+    /// merge base is it: the `--merge-base` of Git 2.40, asked of every git as two names a line. The
+    /// tree is the one `--merge-base` itself gives, and no line merge-tree reads holds a ` -- `.
+    /// danger: refusal: a line of `base -- a b` is malformed input to a git before 2.40, and the merge dies
+    #[test]
+    fn a_merge_over_a_named_base_gives_the_tree_merge_base_gives() {
+        let mut at = Stage::new("over");
+        let work = at.work.clone();
+        let mut sides = Vec::new();
+        for file in ["over.txt", "head.txt", "tip.txt"] {
+            git_in(&work, &["checkout", "-q", "--detach", at.start.as_str()]);
+            std::fs::write(work.join(file), file).unwrap();
+            git_in(&work, &["add", file]);
+            git_in(&work, &["commit", "-q", "-m", file]);
+            sides.push(oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap());
+        }
+        let [over, head, tip] = sides.try_into().unwrap();
+        git_in(&work, &["push", "-q", "-f", at.store.to_str().unwrap(),
+            &format!("{over}:refs/heads/tips/over"), &format!("{head}:refs/heads/tips/head"), &format!("{tip}:refs/heads/tips/tip")]);
+        // The tree Git 2.40's own `--merge-base` gives for the same merge.
+        let expected = git_in(&at.store, &["merge-tree", "--write-tree", &format!("--merge-base={over}"), head.as_str(), tip.as_str()]);
+        let expected = expected.lines().next().unwrap();
+        // A git that is 2.39.5, its merge-tree --stdin input written down as it is read.
+        let log = at.dir.join("merge-tree-stdin");
+        let bin = at.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        program(&bin.join("git"), &format!(
+            "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = --version ] && {{ echo 'git version 2.39.5'; exit 0; }}\n  case \"$a\" in --attr-source=*) echo \"error: unknown option: $a\" >&2; exit 129;; esac\ndone\nmt=; sd=\nfor a in \"$@\"; do [ \"$a\" = merge-tree ] && mt=1; [ \"$a\" = --stdin ] && sd=1; done\nif [ -n \"$mt\" ] && [ -n \"$sd\" ]; then\n  tee -a '{}' | git \"$@\"\n  exit $?\nfi\nexec git \"$@\"\n",
+            log.display()
+        ));
+        at.merger.git_bin = Some(bin.join("git"));
+        let take = Take { tip, over: Some(over), joins_history: true, message: "merge tip".into() };
+        let Merge::Clean(merged) = at.merger.merge(&head, &take) else { panic!("the merge over a named base did not run") };
+        assert_eq!(merged.place.tree.as_str(), expected);
+        assert_eq!(at.merger.attr_git.load(Ordering::Relaxed), 2);
+        // Every line merge-tree was asked is two names: the probe's `head head` and the merge's two commits.
+        let asked = std::fs::read_to_string(&log).unwrap();
+        assert!(asked.lines().count() >= 2, "the probe and the merge were not both asked: {asked:?}");
+        for line in asked.lines() {
+            let mut names = line.split(' ');
+            assert!(names.next().is_some_and(|n| !n.is_empty() && n != "--") && names.next().is_some_and(|n| !n.is_empty()) && names.next().is_none(), "merge-tree was asked {line:?}");
+        }
+        assert!(asked.lines().any(|l| { let mut n = l.split(' '); n.next() != n.next() }), "no merge of two different commits was asked: {asked:?}");
         let _ = std::fs::remove_dir_all(&at.dir);
     }
 }

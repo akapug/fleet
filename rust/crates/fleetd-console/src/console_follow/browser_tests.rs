@@ -828,7 +828,7 @@ fn a_reader_who_is_not_signed_in_gets_one_plain_line_and_no_box() {
     let Some(mut p) = Page::launch("a_reader_who_is_not_signed_in_gets_one_plain_line_and_no_box") else { return };
     let s = estate("reader");
     // The line that offers approval is one line and its button; how it works is there, folded.
-    for (w, most) in [(1440, 60), (650, 110), (390, 160)] {
+    for (w, most) in [(1440, 60), (650, 60), (390, 60)] {
         p.size(w, 900);
         p.open(&s.url("/chat/alpha"));
         let tall = p.js("document.querySelector('.signin').getBoundingClientRect().height").as_f64().unwrap();
@@ -905,7 +905,7 @@ fn the_signing_page_answers_on_one_screen() {
             seat("seat-with-a-rather-long-name-three", 3, "UNKNOWN: the log could not be proved within the status byte budget (notary.prefix_hash_bytes); use --audit", 0)]},
         "lands": {"state": "ok", "capped": true, "oldest": now - 18_000.0, "rows": lands},
         "identity": {"mode": "report", "seats_enrolled": 14, "proved": 44, "refused": {}}, "transport": {"lines": ["census"], "notes": []}, "chat": {"rows": 128},
-        "chain": {"state": "ok", "verified": true, "count": 0, "newest": now - 41.0 * 86_400.0, "records": []}, "events": {"state": "ok", "rows": []}});
+        "chain": {"state": "ok", "verified": true, "count": 0, "newest": now - 20.0 * 86_400.0, "records": []}, "events": {"state": "ok", "rows": []}});
     std::fs::create_dir_all(s.root.join("_global/.state")).unwrap();
     std::fs::write(s.root.join("_global/.state/attest-chain.jsonl"), format!("{facts}\n")).unwrap();
     s.sign_in(&mut p);
@@ -1102,6 +1102,59 @@ fn an_open_lane_follows_its_agent_and_keeps_what_he_has_in_hand() {
     assert_eq!(p.js(PLACE), place, "his place stays");
     picture(&mut p, "conv-after-390-scrolled.png");
     assert!(p.mouse(".jump", true) && p.within(STEP, FOOT) && p.within(STEP, "document.querySelector('.jump').hidden"));
+}
+
+/// A sentence of the agent's, in a line it wrote while working or in its answer, is answered by a tap: it reaches the lane
+/// as a quote above the new words.
+#[test]
+fn a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote() {
+    // skip-vacuity-allow: as above, the land gate's node has the browser
+    let Some(mut p) = Page::launch("a_tapped_sentence_of_the_agents_arrives_in_its_lane_as_a_quote") else { return };
+    let s = estate("tapped");
+    agent(&s, "seat-one", "First of all.");
+    let at = fleetd_infra::time::UtcTimestamp::now().unwrap().format_utc_seconds();
+    let said = |text: &str, stop: &str| json!({"type": "assistant", "timestamp": at, "message": {"role": "assistant", "stop_reason": stop, "content": [{"type": "text", "text": text}]}});
+    let asked = json!({"type": "user", "timestamp": at, "origin": {"kind": "human"}, "message": {"role": "user", "content": "Copy the photos to the second disk."}});
+    let working = said("The second disk has room. The copy runs now.", "tool_use");
+    std::fs::write(s.root.join("homes/seat-one/projects/-srv-x/sess-seat-one.jsonl"), format!("{asked}\n{working}\n")).unwrap();
+    s.sign_in(&mut p);
+    let lane = s.url(&format!("/chat/{}", fleetd_chat::store::dm_room("seat-one")));
+    // A tap in the middle of the words `from`.
+    let tap = |p: &mut Page, from: &str| {
+        let at = p.js(&format!("(() => {{ const t = [...document.querySelectorAll('.exchanges .turn:not(.asked) .txt')].find(e => e.textContent.includes({from})).firstChild, r = document.createRange(), i = t.data.indexOf({from}); r.setStart(t, i); r.setEnd(t, i + {from}.length); const b = r.getClientRects()[0]; return [b.x + b.width / 2, b.y + b.height / 2]; }})()", from = json!(from)));
+        for kind in ["mousePressed", "mouseReleased"] {
+            p.call("Input.dispatchMouseEvent", json!({"type": kind, "x": at[0], "y": at[1], "button": "left", "clickCount": 1}));
+        }
+    };
+    const BAR: &str = "document.querySelector('.quoted span')?.textContent";
+    const PLACE: &str = "JSON.stringify([document.querySelector('#rows').scrollTop, document.querySelector('#rows .turn').getBoundingClientRect().top])";
+    for (w, h) in [(1440, 900), (390, 844)] {
+        let picture = |p: &mut Page, name: &str| if let Some(dir) = std::env::var_os("CONV_PICTURES") { p.picture(&PathBuf::from(dir).join(format!("{name}-{w}.png"))); };
+        p.size(w, h);
+        p.open(&lane);
+        assert!(p.within(STEP, "performance.getEntriesByType('resource').some(e => e.name.endsWith('/console_box.js'))"));
+        picture(&mut p, "1-before-tap");
+        let place = p.js(PLACE);
+        tap(&mut p, "copy runs");
+        assert_eq!(p.js(BAR), json!("The copy runs now."), "{w} px");
+        assert_eq!(p.js(PLACE), place, "{w} px: nothing moved");
+        assert!(p.is("document.activeElement.matches('form.post textarea') && document.querySelector('form.post textarea').value === ''"), "{w} px: the cursor is in the empty box");
+        picture(&mut p, "2-after-tap");
+        tap(&mut p, "copy runs");
+        assert!(p.is("!document.querySelector('.quoted')"), "{w} px: a second tap takes it away");
+    }
+    tap(&mut p, "has room");
+    p.type_text("How much is left?");
+    p.press("Enter", 13);
+    let room = format!("dm/{}", fleetd_chat::store::dm_room("seat-one").trim_start_matches("dm-"));
+    let rows = || s.rows(&room).iter().map(|r| r["text"].as_str().unwrap_or("").to_owned()).collect::<Vec<_>>();
+    assert!(p.within(STEP, "!document.querySelector('#rows article.pending')"));
+    assert_eq!(rows().last().map(String::as_str), Some("> The second disk has room.\nHow much is left?"), "{:?}", rows());
+    assert!(p.is("!document.querySelector('.quoted') && document.querySelector('#rows').textContent.includes('> The second disk has room.')"));
+    // Words he marks by hand are what a tap on them quotes.
+    p.js("(() => { const t = document.querySelector('.exchanges .turn:not(.asked) .txt').firstChild, i = t.data.indexOf('second disk'); getSelection().setBaseAndExtent(t, i, t, i + 11); })()");
+    tap(&mut p, "second disk");
+    assert_eq!(p.js(BAR), json!("second disk"));
 }
 
 /// 442 of his 1,759 prompts of two weeks quoted a line of the agent's own words, and the chat's Reply took only the first
@@ -1307,6 +1360,14 @@ fn the_first_agent_is_on_the_first_screen_of_a_phone_and_a_tablet() {
             p.press("Enter", 13);
             assert!(p.within(STEP, &format!("{faulty}.open === {open}")), "{w} px: Enter turns the row");
         }
+        // With script the row is the one stop; the address of its opened part opens it, on the page and as it loads.
+        assert!(p.is("[...document.querySelectorAll('.ag-list summary a')].every(a => a.tabIndex === -1)"), "{w} px: a second stop in a row");
+        let named = format!("{faulty}.open && {faulty}.querySelector('#at-kitchen-water.at') !== null");
+        p.js(&format!("{faulty}.open = false; location.hash = 'at-kitchen-water'"));
+        assert!(p.within(STEP, &named), "{w} px: #at-NAME opens its row: {}", p.js(&format!("{faulty}.outerHTML")));
+        p.open(&s.url("/seats?seat=kitchen-water"));
+        p.open(&s.url("/seats?show=all&sort=wrong#at-kitchen-water"));
+        assert!(p.within(STEP, &named), "{w} px: #at-NAME opens its row as the page loads");
 
         // What he chose, by a press and in the list, stands after a reload of the bare address.
         assert!(p.mouse(".ag-bar .chips a[href*='show=active']", true) && p.within(STEP, "document.readyState === 'complete' && document.documentElement.dataset.tables && location.search.includes('show=active')"));
@@ -1549,7 +1610,7 @@ fn he_changes_a_setting_and_an_agent_where_they_stand() {
     p.size(390, 844);
     assert!(p.mouse("form.ask button", true) && p.within(STEP, &answered("form.ask output")));
     let said = p.js("document.querySelector('form.ask output').textContent + ' ' + location.search");
-    assert!(said.as_str().unwrap().contains("it is resting") && said.as_str().unwrap().ends_with("?seat=worker-two"), "{said}");
+    assert!(said.as_str().unwrap().contains("it is at rest") && said.as_str().unwrap().ends_with("?seat=worker-two"), "{said}");
     assert!(!said.as_str().unwrap().contains("/srv"), "{said}");
     both_ways(&mut p, "agent-refused");
 
@@ -1643,9 +1704,17 @@ fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
         by = o?.previousElementSibling; return o && r.height > 0 && r.top >= document.querySelector('.bar').getBoundingClientRect().bottom - 1 && r.bottom <= innerHeight + 1 \
         && (by?.dataset.seat === '{seat}' || by?.closest('details[data-seat],.pane')?.dataset.seat === '{seat}'); }})()");
     let answer = "[...document.querySelectorAll('main [role=status]')].map(o => o.textContent.trim()).filter(Boolean).join('|')";
+    // Said when the answer is not at its place: where it stood, and how often the list was drawn anew since the page opened.
+    let facts = "(() => { const o = [...document.querySelectorAll('main [role=status]')].find(o => o.textContent.trim()), r = o?.getBoundingClientRect(), by = o?.previousElementSibling; \
+        return JSON.stringify({top: r?.top, bottom: r?.bottom, height: r?.height, innerHeight, bar: document.querySelector('.bar').getBoundingClientRect().bottom, scrollY, page: document.documentElement.scrollHeight, \
+        before: by && by.tagName + '.' + by.className + ' of ' + (by.dataset.seat || by.closest('[data-seat]')?.dataset.seat), drawn: window.drawn}); })()";
+    let count = "window.drawn = []; new MutationObserver(all => { for (const m of all) for (const n of m.addedNodes) if (n.id || n.matches?.('main>*,.ag-list,.press-said')) window.drawn.push((n.id || n.className || n.tagName) + ' ' + Math.round(performance.now()) + ' y' + Math.round(scrollY)); }).observe(document.querySelector('main'), {childList: true, subtree: true})";
+    // The opened row's part comes anew after the answer is said; only then is its place settled.
+    let settled = "window.drawn.slice(window.drawn.findIndex(d => d.startsWith('press-said')) + 1).some(d => d.startsWith('at-'))";
     for page in ["/seats", "/seats?show=all&sort=agent"] {
         p.size(390, 844);
         p.open(&s.url(page));
+        p.js(count);
         assert!(p.mouse("details[data-seat=worker-31]>summary", true), "a press on its row opens it");
         assert!(p.within(STEP, "document.querySelector('[data-act=relaunch][data-seat=worker-31]')") && p.mouse("[data-act=relaunch][data-seat=worker-31]", true) && p.within(STEP, "document.querySelector('form.ask button')"), "{page}");
         // His coming back to the tab draws the list anew (console.js refresh), and the opened row's part is asked again.
@@ -1655,22 +1724,27 @@ fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
         assert!(p.is("/new process/.test(document.querySelector('form.ask').textContent) && /same conversation/.test(document.querySelector('form.ask').textContent)"),
             "{page}: a relaunch keeps the conversation, and says so before the press: {}", p.js("document.querySelector('form.ask').textContent"));
         assert!(p.mouse("form.ask button", true) && p.within(STEP, "!document.querySelector('form.ask')"), "{page}");
-        assert!(p.within(STEP, &at("worker-31")), "{page}: the answer stands at the agent, in sight: {}", p.js(answer));
+        assert!(p.within(STEP, &at("worker-31")), "{page}: the answer stands at the agent, in sight: {} {}", p.js(answer), p.js(facts));
+        assert!(p.within(STEP, settled) && p.is(&at("worker-31")), "{page}: the answer is still there when the row's part has come anew: {} {}", p.js(answer), p.js(facts));
         assert!(p.js(answer).as_str().unwrap().contains("same conversation"), "{page}: {}", p.js(answer));
         p.js(redraw);
         assert!(p.within(STEP, "document.querySelector('details[data-seat=worker-31]') !== window.was && document.querySelector('details[data-seat=worker-31] p.ag-act')"), "{page}: the opened row is drawn anew");
-        assert!(p.is(&at("worker-31")) && p.js(answer).as_str().unwrap().contains("same conversation"), "{page}: the answer stays at the agent over a redraw: {}", p.js(answer));
+        assert!(p.is(&at("worker-31")) && p.js(answer).as_str().unwrap().contains("same conversation"), "{page}: the answer stays at the agent over a redraw: {} {}", p.js(answer), p.js(facts));
         both_ways(&mut p, if page == "/seats" { "relaunch-answer-now" } else { "relaunch-answer-all" });
     }
 
     // Pressed on the second row, the answer stands under that row, not under the list.
     p.size(1280, 800);
+    // The sort kept from above would draw /seats anew after it loads, under the press (console_table.js).
+    p.js("localStorage.clear()");
     p.open(&s.url("/seats"));
+    p.js(count);
     let second = p.js("document.querySelectorAll('.ag-list>details')[1].dataset.seat").as_str().unwrap().to_owned();
-    assert!(p.mouse(&format!("details[data-seat={second}]>summary"), true) && p.within(STEP, &format!("document.querySelector('[data-act=relaunch][data-seat={second}]')")), "the second row opens");
+    assert!(p.mouse(&format!("details[data-seat={second}]>summary"), true) && p.within(STEP, &format!("document.querySelector('[data-act=relaunch][data-seat={second}]')")), "the second row opens: {}", p.js(&format!("[location.href, document.readyState, document.querySelector('details[data-seat={second}]')?.outerHTML.slice(0, 600)].join(' ')")));
     assert!(p.mouse(&format!("[data-act=relaunch][data-seat={second}]"), true) && p.within(STEP, "document.querySelector('form.ask button')"));
     assert!(p.mouse("form.ask button", true) && p.within(STEP, "!document.querySelector('form.ask')"));
-    assert!(p.within(STEP, &at(&second)), "the answer stands at the second row: {}", p.js(answer));
+    assert!(p.within(STEP, &at(&second)), "the answer stands at the second row: {} {}", p.js(answer), p.js(facts));
+    assert!(p.within(STEP, settled) && p.is(&at(&second)), "still at the second row once its part has come anew: {} {}", p.js(answer), p.js(facts));
     assert!(p.is("[...document.querySelectorAll('main [role=status]')].find(o => o.textContent.trim()).closest('.ag-list>details').nextElementSibling?.matches('details[data-seat]')"), "the other rows follow it");
     both_ways(&mut p, "relaunch-answer-second");
     p.size(390, 844);
@@ -1690,7 +1764,7 @@ fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
     assert_eq!(p.js(&format!("{field}.value")), json!("worker-99"), "a look keeps the name he typed");
     both_ways(&mut p, "rename-preview");
     p.size(390, 844);
-    assert!(p.mouse("form[data-write^='rename:'] button[value=true]", true) && p.within(STEP, &at("worker-99")), "the answer stands at the agent under its new name: {}", p.js(answer));
+    assert!(p.mouse("form[data-write^='rename:'] button[value=true]", true) && p.within(STEP, &at("worker-99")), "the answer stands at the agent under its new name: {} {}", p.js(answer), p.js(facts));
     let said = p.js("(() => { const o = document.querySelector('main .press-said'), d = o.querySelector('details'); return [o.firstChild.textContent, d && !d.open, d?.textContent.includes('/srv/x/keys')]; })()");
     assert_eq!(said, json!(["worker-31 is now worker-99. 2 open tasks, its key and its rooms moved.", true, true]));
     both_ways(&mut p, "rename-answer");
@@ -1927,6 +2001,7 @@ fn why_places_stand_free_is_read_beside_the_helpers() {
 /// Pictures for a person's eyes, over the fixture or a copied estate.
 #[test]
 fn pictures_of_the_pages_when_asked() {
+    // skip-vacuity-allow: draws pictures for a person who names a folder; it judges nothing, so a run without one loses nothing
     let Some(out) = std::env::var_os("CONSOLE_PICTURES").map(PathBuf::from) else { return };
     let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
     let mut p = Page::launch_with("pictures_of_the_pages_when_asked", &[&rule]).expect("pictures need a browser");

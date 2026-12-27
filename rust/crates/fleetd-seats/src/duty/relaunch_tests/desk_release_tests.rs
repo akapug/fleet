@@ -738,6 +738,17 @@ fn expert_seats_are_skipped_and_repeat_unfetched_clean_home_waits_the_full_windo
     assert!(expert_env.duty.desk_waits_at(now + 100_000.0).is_empty());
     assert!(told_e.lock().unwrap().is_empty(), "expert seat must never be told to refresh");
 
+    let (said, _) = pass(&expert_env);
+    assert!(said.ends_with("not judged: me (an expert in a folder that is not its own tree)"), "{said}");
+    let own = expert_env.root.join("repo-wt/seats/me");
+    fs::create_dir_all(own.parent().unwrap()).unwrap();
+    fs::remove_file(expert_home.join("note")).unwrap();
+    git(&expert_env.root.join("repo"), &["worktree", "move", expert_home.to_str().unwrap(), own.to_str().unwrap()]);
+    rec.insert("worktree".to_owned(), json!(own));
+    fs::write(&rec_path, serde_json::to_string(&rec).unwrap()).unwrap();
+    let (said, _) = pass(&expert_env);
+    assert!(said.starts_with("1 moved to main") && !said.contains("not judged"), "{said}");
+
     // 2. Clean home > limit whose remote cannot be fetched: after the first tell on a release, a repeat unfetched
     // look in the next telling window must advance `judged` by the full window rather than spinning every 15 min.
     let mut env = Env::new("desk-unfetched-spin", "", false, false, json!({"seats.launch_stale_behind_max": 2, "seats.desk_wait_tell_s": 86_400}));

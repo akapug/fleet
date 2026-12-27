@@ -24,7 +24,7 @@ pub const ROWS: &[Row] = &[
     Row { label: "On you", page: "on-you", views: &crate::decisions::TABS, tabs: &[] },
     Row { label: "Chat", page: "chat", views: &[], tabs: &[] },
     Row { label: "Activity", page: "activity", views: &crate::activity_page::TABS, tabs: &[("landed", "Land record"), ("signing", "Signing")] },
-    Row { label: "Work", page: "work", views: crate::work_page::TABS, tabs: &[("projects", "Projects"), ("lanes", "Lanes"), ("burndown", "Burndown"), ("rainbow-compact", "Rainbow Compact")] },
+    Row { label: "Work", page: "work", views: crate::work_page::TABS, tabs: &[("projects", "Projects"), ("lanes", "Branches"), ("burndown", "Burndown"), ("rainbow-compact", "Rainbow Compact")] },
     Row { label: "Agents", page: "seats", views: &crate::pages_people_trace::TABS, tabs: &[("sessions", "Sessions"), ("experts", "Experts")] },
     Row { label: "Machines", page: "nodes", views: &crate::nodes_page::TABS, tabs: &[("drives", "Disks")] },
     Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, tabs: &[] },

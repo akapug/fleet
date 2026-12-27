@@ -23,7 +23,8 @@ the next reader. Style preference alone is out of scope.
    matches, and a census over a few hundred modules is exactly where that happens (parallel
    audits can peg cores for minutes in `re.findall`). If you need structure, `rg -l` to a file list and parse only those
    files. Wrap any ad-hoc scan in `timeout 60`; a scan that has not finished in a minute has a
-   bug, not a slow machine. Heavy scans go to `fab`, not a foreground heredoc.
+   bug, not a slow machine. Heavy scans go to `fab` with Fleet, or a detached
+   background shell without it — never a foreground heredoc.
    **A killed scan is not evidence of no finding.** A scan that never finished says nothing about
    the code; re-run it bounded and discard any verdict derived from a partial result.
 4. **Record** each finding as one line: `path:line | smell | fix`. Same smell in many places is

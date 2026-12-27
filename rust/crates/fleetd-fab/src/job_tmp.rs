@@ -8,12 +8,14 @@
 //!
 //! The pages of a RAM tmp are charged to the job's own cgroup, whose limits are raised by its size (`node_runner::memory_props`).
 //! A RAM tmp is a comfort and a job's own memory a need: a job is admitted on its own memory alone, and its tmp gets what is
-//! left over past every claim, the floor and what the other RAM tmps have yet to write (`NodeRunnerClaims::tmp_room_bytes`),
-//! a job that has run a while counting there by the memory it has shown (`Shown`),
-//! NODE_PCT of the node at most. If a node's jobs and tmps all fill together, the compute slice's MemoryMax holds them
+//! left of the memory read free on the node past the floor, that job's need and what the running jobs and their RAM tmps may
+//! still take (`NodeRunnerClaims::tmp_room_bytes`), a job that has run a while counting there by the memory it has shown
+//! (`Shown`), NODE_PCT of the node at most. If a node's jobs and tmps all fill together, the compute slice's MemoryMax holds them
 //! (`node_runner` MEM_HOLD_SH), which counts tmpfs pages. A RAM tmp that filled is named in the job's log by the node's
 //! runner; the job runs once more with its tmp on disk (`mark_filled`), as do its kind's next runs (FULL_HOLD_S).
 
+use crate::cache_ram::CacheRam;
+use crate::claim_pool::TmpRoom;
 use crate::store::JobRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -85,21 +87,22 @@ pub struct TmpUse { pub peak_bytes: u64, pub size_bytes: u64, pub full: bool, pu
 pub struct Ask { pub stated_bytes: u64, pub grant_bytes: u64, pub learned: Learned, pub never: Option<&'static str> }
 
 /// The node's side: the per-job size it declares (capabilities.tmp_tmpfs_mb), its RAM (0: unread), what its live jobs' RAM
-/// tmps hold between them, and the memory left for this one past every claim, the floor and the other tmps' unwritten part (None: unread or unbounded).
+/// tmps hold between them, and the memory left for this one (None: unread or unbounded).
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Room { pub declared_mb: Option<u64>, pub ram_bytes: u64, pub held_mb: u64, pub free_bytes: Option<u64>, pub limit_bytes: Option<u64> }
+pub struct Room { pub declared_mb: Option<u64>, pub ram_bytes: u64, pub held_mb: u64, pub free: Option<TmpRoom>, pub limit_bytes: Option<u64> }
 
 /// Where one job's tmp lives: `ram_mb` 0 is its scratch on disk; `why` says what decided it. `hold_mb`: what of it the next
 /// RAM tmps on the node leave for it, its kind's measured need, or for a kind nothing measured UNSEEN_HOLD_MB, or the scratch it stated when that is more.
+/// `cache`: its project's folder in this node's memory (crate::cache_ram), beside the tmp.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobTmp { pub ram_mb: u64, pub hold_mb: u64, pub why: String }
+pub struct JobTmp { pub ram_mb: u64, pub hold_mb: u64, pub why: String, pub cache: Option<CacheRam> }
 
 impl JobTmp {
-    fn disk(why: String) -> Self { Self { ram_mb: 0, hold_mb: 0, why } }
+    fn disk(why: String) -> Self { Self { why, ..Self::default() } }
 
     /// Written as `attempt` of `job` is placed; the next placement writes its own over it.
     pub fn stamp(&self, job: &mut JobRecord, attempt: &str) {
-        job.extra.insert(STAMP.to_owned(), json!({ "attempt": attempt, "ram_mb": self.ram_mb, "hold_mb": self.hold_mb, "why": self.why }));
+        job.extra.insert(STAMP.to_owned(), json!({ "attempt": attempt, "ram_mb": self.ram_mb, "hold_mb": self.hold_mb, "why": self.why, "cache": self.cache }));
     }
 
     /// The stamp `attempt` of `job` was placed with; None for one an fabd without these stamps placed.
@@ -107,7 +110,8 @@ impl JobTmp {
         let doc = job.extra.get(STAMP)?;
         attempt.filter(|a| doc.get("attempt").and_then(Value::as_str) == Some(a))?;
         let ram_mb = doc.get("ram_mb")?.as_u64()?;
-        Some(Self { ram_mb, hold_mb: doc.get("hold_mb").and_then(Value::as_u64).unwrap_or(ram_mb), why: doc.get("why").and_then(Value::as_str).unwrap_or_default().to_owned() })
+        Some(Self { ram_mb, hold_mb: doc.get("hold_mb").and_then(Value::as_u64).unwrap_or(ram_mb), why: doc.get("why").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            cache: doc.get("cache").and_then(|c| CacheRam::deserialize(c).ok()) })
     }
 }
 
@@ -136,7 +140,7 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     if let Some(mb) = ask.learned.filled_mb { return JobTmp::disk(format!("its kind filled a RAM tmp of {mb} MB within {FULL_HOLD_S}")); }
     let learned = ask.learned.peak_bytes.map_or(0, |p| p.saturating_add(p / 100 * rules.headroom_pct));
     let need_mb = ask.stated_bytes.max(learned).div_ceil(MIB);
-    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why };
+    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why, cache: None };
     let need_words = if ask.stated_bytes >= learned { "the scratch it asked" } else { "its kind's measured tmp with headroom" };
     let (most, most_words) = match room.declared_mb {
         Some(mb) => (mb, "capabilities.tmp_tmpfs_mb"),
@@ -153,9 +157,10 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
             None => JobTmp::disk("the node's RAM is unread".to_owned()),
         };
     }
+    let free_words = room.free.map_or_else(String::new, |r| format!("left of the {} MB it has available, past {} MB its running jobs and tmps may still take, this job's need and the floor", r.available / MIB, r.growing / MIB));
     let bounds = [
         (Some((room.ram_bytes / MIB * rules.node_pct / 100).saturating_sub(room.held_mb)), "left under job.tmp_ram_node_pct beside the RAM tmps of its live jobs"),
-        (room.free_bytes.map(|b| b / MIB), "left of the node's memory past every claim, tmp and the floor"),
+        (room.free.map(|r| r.bytes / MIB), free_words.as_str()),
         (room.limit_bytes.map(|b| b.saturating_sub(ask.grant_bytes) / MIB), "of the job's own memory limit past its grant"),
     ];
     let (left, left_words) = bounds.into_iter().filter_map(|(mb, w)| mb.map(|mb| (mb, w))).min_by_key(|b| b.0).unwrap_or((want, ""));
@@ -177,7 +182,8 @@ mod tests {
     const RULES: Rules = Rules { max_mb: 16_384, node_pct: 25, min_mb: 4_096, headroom_pct: 25 };
 
     fn at(ask: Ask, room: Room) -> JobTmp { choose(&RULES, &ask, &room) }
-    fn roomy() -> Room { Room { ram_bytes: 128 * GIB, free_bytes: Some(100 * GIB), ..Room::default() } }
+    fn left(gib: u64) -> Option<TmpRoom> { Some(TmpRoom { bytes: gib * GIB, ..TmpRoom::default() }) }
+    fn roomy() -> Room { Room { ram_bytes: 128 * GIB, free: left(100), ..Room::default() } }
 
     #[test]
     fn the_size_is_the_grants_between_the_least_and_the_most() {
@@ -203,8 +209,8 @@ mod tests {
         assert_eq!(at(ask, Room { held_mb: 24 * 1024, ..roomy() }).ram_mb, 8_192);
         assert_eq!(at(ask, Room { held_mb: 31 * 1024, ..roomy() }).ram_mb, 0);
         // Free memory past the claims.
-        assert_eq!(at(ask, Room { free_bytes: Some(6 * GIB), held_mb: 4_096, ..roomy() }).ram_mb, 6_144);
-        assert_eq!([3, 1].map(|gib| at(ask, Room { free_bytes: Some(gib * GIB), ..roomy() }).ram_mb), [3_072, 0], "no less than what nearly all tmps hold");
+        assert_eq!(at(ask, Room { free: left(6), held_mb: 4_096, ..roomy() }).ram_mb, 6_144);
+        assert_eq!([3, 1].map(|gib| at(ask, Room { free: left(gib), ..roomy() }).ram_mb), [3_072, 0], "no less than what nearly all tmps hold");
         // Its own limit holds the grant and the tmp.
         assert_eq!(at(ask, Room { limit_bytes: Some(13 * GIB), ..roomy() }).ram_mb, 0);
         assert_eq!(at(Ask { stated_bytes: 9 * GIB, ..ask }, Room { held_mb: 24 * 1024, ..roomy() }).ram_mb, 0, "a stated 9 GiB is never cut to 8");

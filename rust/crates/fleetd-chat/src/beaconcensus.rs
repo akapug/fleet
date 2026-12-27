@@ -156,6 +156,11 @@ pub trait SeatSide: Send + Sync {
     fn seat_verdict(&self, _seat: &str) -> Result<(String, String), String> {
         Ok(("Unknown".into(), "seat verdict unbound".into()))
     }
+    /// Pass-scoped [`Self::seat_verdict`] sharing one census walk and one `VerdictPass` across every seat in a
+    /// `fleet chat seats` pass; defaults to [`Self::seat_verdict`] per seat for test stubs.
+    fn seat_verdict_pass(&self, seats: &[String]) -> BTreeMap<String, Result<(String, String), String>> {
+        seats.iter().map(|s| (s.clone(), self.seat_verdict(s))).collect()
+    }
     fn holder_liveness(&self, _holder: &str, _session: Option<&str>) -> String {
         "unknown".into()
     }
@@ -904,7 +909,7 @@ impl Beacons {
                 blind = Some("beacon registry contains an unreadable row".to_owned());
                 json!({"unreadable": true})
             });
-            rows.entry(key).or_default().push(with(&body, json!({"pid": row.pid, "seat": row.stem})));
+            rows.entry(key).or_default().push(with(&body, json!({"pid": row.pid, "seat": row.stem, "written": row.mtime})));
         }
         (rows, blind)
     }
@@ -1247,7 +1252,8 @@ impl Beacons {
             if let Some(failure) = &facts.turn_failure { why = format!("{why}; {failure}"); }
         }
         let (rest_word, rest_why) = self.seats.rest(seat, now);
-        if !rest_word.is_empty() { (word, why) = (rest_word.to_owned(), rest_why); }
+        let unrested = rest_word.is_empty();
+        if !unrested { (word, why) = (rest_word.to_owned(), rest_why); }
         // A seat marked down takes no wake on purpose, as one at rest does: no alarm asks it to re-arm.
         else if let Some(down) = fleetd_seats::wake::rest::down_of(&record) {
             (word, why) = ("RESTING".to_owned(), fleetd_seats::wake::rest::describe_down(&down));
@@ -1277,6 +1283,12 @@ impl Beacons {
             "unlistable": !procs.complete, "pause": null, "rearm": null, "pane_woken": pane, "pane_unread": pane_unread,
         });
         let mut row = row;
+        if row["verdict"] == "RESTING" && fleetd_seats::wake::rest::sleeping_expert(&record, now).is_some() {
+            row["undrained_evidence"]["owed_quiet"] = json!(self.quiet_for_sleeper(&names, &read.evidence.owed_rows));
+            if let Some(until) = record.get("expert").and_then(|mark| num(mark.get("until"))).filter(|_| unrested) {
+                row["rest_since"] = json!(until);
+            }
+        }
         if let Some(id) = guest_again { row["guest_again"] = json!(id); }
         let prior = roster_row.get("attendance");
         if let Some(pair) = prior.and_then(|a| a.get("undrained_row")).and_then(Value::as_array).filter(|a| a.len() == 2) {
@@ -1293,6 +1305,22 @@ impl Beacons {
             }
         }
         observe(row, prior)
+    }
+
+    /// In step with `rows`: true for a row a sleeping expert's lead is owed no word of. The owner's own row always
+    /// counts. Any other counts while it asks the seat something ([`crate::needs_act::asks_nothing`]), nobody but its
+    /// sender has answered it and its meeting is not closed. A row whose whole text does not read counts.
+    fn quiet_for_sleeper(&self, names: &[String], rows: &[Value]) -> Vec<bool> {
+        let closed = crate::owedindex::closed_melds(&self.store, rows.iter().filter_map(|r| r["room"].as_str()).collect());
+        rows.iter().map(|owed| {
+            let (room, id) = (owed["room"].as_str().unwrap_or_default(), owed["id"].as_str().unwrap_or_default());
+            let whole = crate::span_index::find_last_by_id(&self.store, room, id).ok().flatten().and_then(|r| serde_json::to_value(r).ok());
+            let Some(row) = whole.as_ref().or(Some(owed)).and_then(Value::as_object) else { return false };
+            !crate::needs_act::owner_message(row, &self.settings)
+                && (crate::needs_act::asks_nothing(&self.settings, row, room, names)
+                    || closed.contains(room)
+                    || crate::owedindex::answered_by_another(&self.store, owed["from"].as_str().unwrap_or_default(), id))
+        }).collect()
     }
 
     fn typed_rows(&self, seat: &str) -> Result<Map<String, Value>, String> {
@@ -1466,6 +1494,41 @@ impl SeatsReads {
         self.cached_census(seat, need_comm.as_deref())
     }
 
+    fn census_for_seats(&self, seats: &[String]) -> Arc<fleetd_seats::census::Census> {
+        let mut needed: Vec<String> = Vec::new();
+        for seat in seats {
+            if let Some(comm) = self
+                .seats
+                .seat_record(seat)
+                .ok()
+                .flatten()
+                .and_then(|rec| fleetd_seats::recipe::vendor_comm(&rec))
+            {
+                if !needed.contains(&comm) {
+                    needed.push(comm);
+                }
+            }
+        }
+        let candidate = self.lock_held().as_ref().and_then(|h| {
+            (h.at.elapsed() < DOWN_VERDICT_CENSUS_TTL
+                && needed.iter().all(|c| h.vendored.contains(c)))
+            .then(|| Arc::clone(&h.census))
+        });
+        if let Some(c) = candidate.filter(|c| !seats.iter().any(|s| Self::held_pids_gone(&self.proc, c, s))) {
+            return c;
+        }
+        let extra: Vec<&str> = needed.iter().map(String::as_str).collect();
+        let check: Vec<&str> = seats.iter().map(String::as_str).collect();
+        if let Some(c) = self.shared_cached_census(&extra, &check) {
+            return c;
+        }
+        let mut vendored = self.seats.vendor_comms();
+        for c in &needed {
+            vendored.extend(fleetd_seats::census::names_of(c));
+        }
+        self.walk_with_vendored(vendored, true)
+    }
+
     /// A census walked now (and held for the next reader), never the held one. A walk that did not complete replaces the
     /// held census only when `keep_incomplete` (the cache's own refresh, as before): a DOWN check's confirming walk that
     /// fails must not leave every later reader an incomplete census.
@@ -1552,6 +1615,24 @@ impl SeatSide for SeatsReads {
         let census = self.seat_census(seat);
         let (v, _) = self.seats.verdict_lazy_with(seat, &census, &self.proc.root)?;
         Ok((v.state.to_owned(), v.reason))
+    }
+
+    fn seat_verdict_pass(&self, seats: &[String]) -> BTreeMap<String, Result<(String, String), String>> {
+        if seats.is_empty() {
+            return BTreeMap::new();
+        }
+        let census = self.census_for_seats(seats);
+        let mut pass = self.seats.verdict_lazy_pass();
+        seats
+            .iter()
+            .map(|seat| {
+                let res = self
+                    .seats
+                    .verdict_lazy_with_pass(seat, &census, &self.proc.root, &mut pass)
+                    .map(|(v, _)| (v.state.to_owned(), v.reason));
+                (seat.clone(), res)
+            })
+            .collect()
     }
 
     fn holder_liveness(&self, holder: &str, session: Option<&str>) -> String {
@@ -2147,6 +2228,54 @@ mod down_verdict_reuse_tests {
         }
         assert!(pass(&latch).is_empty(), "the second original counts as handed over");
         assert_eq!(fs::read_to_string(&target).unwrap().lines().count(), 1, "one copy");
+    }
+
+    #[test]
+    fn a_sleeping_experts_held_page_names_only_rows_that_ask_it() {
+        let root = std::env::temp_dir().join(format!("held-sleeper-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = fs::remove_dir_all(&root);
+        let (global, chat, proc_dir) = (root.join("_global"), root.join("_global").join("chat"), root.join("proc"));
+        let _clean = CleanProc { root: root.clone(), proc_dir: proc_dir.clone() };
+        fs::create_dir_all(chat.join("dm")).unwrap();
+        fs::create_dir_all(global.join("seats")).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        store.ensure_dirs().unwrap();
+        let now = 1_797_183_500.0;
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        let rec = json!({"seat": "expert-a", "harness": "claude", "ts": "2026-12-13T16:00:00Z",
+            "session": "11111111-1111-1111-1111-111111111101", "stopped": {"by": "expert-a", "at": "2026-12-13T16:00:00Z"},
+            "expert": {"topic": "the front", "sid": "sid", "until": 1_797_100_000.0}});
+        let Value::Object(mut rec) = rec else { unreachable!() };
+        fleetd_seats::record::put_map(&reg, "expert-a", &mut rec).unwrap();
+        let lane = store.room_path(&crate::store::dm_room("expert-a"));
+        let row = |id: &str, text: &str| format!("{}\n", json!({"id": id, "from": "peer", "dm": "expert-a", "to": ["expert-a"],
+                                                                "ts": "2026-12-13T17:00:01Z", "text": text}));
+        let named = row("aa0000000001", "[FYI] @expert-a wrote that part, for the record");
+        let asked = row("aa0000000002", "[ASK] @expert-a which file holds it?");
+        let duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = Arc::new(SeatsReads::new(duty, &global, &global, &proc_dir));
+        let beacons = Beacons::new(store.clone(), Settings::new(&global), reads, &proc_dir);
+        // What the live latch held: the sweep first saw it asleep before these rows.
+        let mut seen = Map::new();
+        seen.insert("held:expert-a".into(), json!({"since": 1_797_100_000.0, "paged": 0}));
+        let pass = |rows: &str, latch: &Map<String, Value>| {
+            fs::write(&lane, rows).unwrap();
+            let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
+            let rep = beacons.census_at(Some(&["expert-a".to_owned()]), now);
+            let seat = rep["seats"][0].clone();
+            assert_eq!(seat["verdict"], "RESTING", "{seat}");
+            assert!(!seat["undrained_evidence"]["owed_at"].as_array().unwrap().is_empty(), "the census read its rows: {seat}");
+            crate::deafwake::plan_held(&[seat], latch, now)
+        };
+        let (latch, due) = pass(&named, &seen);
+        assert!(latch.is_empty() && due.is_empty(), "a row that only names it: no page, no latch");
+        // With that latch gone, a later ask is still news: its rest began when its goal ended.
+        let (_, due) = pass(&format!("{named}{asked}"), &latch);
+        assert_eq!(due.iter().map(|d| (d.unread, d.backlog)).collect::<Vec<_>>(), [(1, 0)], "the page names the ask only");
+        let reply = json!({"id": "aa0000000003", "from": "lead-seat", "dm": "expert-a", "to": ["peer"], "reply_to": "aa0000000002",
+                           "ts": "2026-12-13T17:00:02Z", "text": "[FYI] it is deafwake.rs"});
+        let (_, due) = pass(&format!("{named}{asked}{reply}\n"), &latch);
+        assert!(due.is_empty(), "an ask somebody answered owes no page");
     }
 
     #[test]
@@ -2992,5 +3121,53 @@ mod light_tests {
         assert_eq!(awake_v, beacons::DEAF, "an expert whose window still stands must still alarm: {awake_w}");
         let (plain_v, plain_w) = ans.get("stopped-plain").and_then(|v| v.as_ref()).expect("stopped seat verdict");
         assert_eq!(plain_v, beacons::DEAF, "a stopped seat with no expert mark must still alarm: {plain_w}");
+    }
+
+    /// danger: stuck: serve_seats re-reads .roster.json and re-fetches seat census once per roster seat (~120 MiB/call)
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn serve_seats_shares_census_and_verdict_pass_across_roster() {
+        let root = std::env::temp_dir().join(format!("g5-serve-seats-pass-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (global, chat, proc_dir) = (root.join("global"), root.join("chat"), root.join("proc"));
+        let reg = fleetd_seats::record::Register::new(global.join("seats"), global.join("seats"));
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(&chat).unwrap();
+        fs::create_dir_all(&proc_dir).unwrap();
+
+        let now = fleetd_infra::time::UtcTimestamp::now().map_or(1_760_000_000.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
+        let pad = "x".repeat(4_800);
+        let mut roster = Map::new();
+        for i in 0..50 {
+            let name = format!("roster-seat-{i:02}");
+            roster.insert(
+                name.clone(),
+                json!({"session": format!("s-{i:02}"), "seen": now, "note": pad}),
+            );
+            if i < 5 {
+                let mut map = match json!({"seat": name, "harness": "claude", "ts": "2023-11-14T22:13:20Z"}) {
+                    Value::Object(m) => m,
+                    _ => unreachable!(),
+                };
+                fleetd_seats::record::put_map(&reg, &name, &mut map).unwrap();
+            }
+        }
+        fs::write(chat.join(".roster.json"), serde_json::to_vec(&Value::Object(roster)).unwrap()).unwrap();
+
+        let seats_duty = Arc::new(fleetd_seats::SeatsDuty::new(&global, &global, Some(chat.clone())));
+        let reads = SeatsReads::new(seats_duty, &global, &global, &proc_dir);
+        let store = ChatStore::new(&chat, &global);
+        let settings = Settings::new(&global);
+
+        let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let answer = crate::chat_read::serve_seats(&store, &settings, Some(&reads), &["--all".to_string()]);
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(answer.rc, 0);
+        assert!(
+            delta < 2 * 1024 * 1024,
+            "serve_seats over 50 roster seats (~250 KiB .roster.json) must share census + VerdictPass (< 2 MiB, got {delta} B)"
+        );
     }
 }

@@ -171,6 +171,7 @@ pub struct Delivered {
 pub struct Attendance {
     store: ChatStore,
     settings: Settings,
+    off_clock: bool,
 }
 
 fn keys_of(seat: &str, rows: &Map<String, Value>) -> Option<String> {
@@ -181,7 +182,24 @@ fn keys_of(seat: &str, rows: &Map<String, Value>) -> Option<String> {
 }
 
 impl Attendance {
-    pub fn new(store: ChatStore, settings: Settings) -> Attendance { Attendance { store, settings } }
+    pub fn new(store: ChatStore, settings: Settings) -> Attendance { Attendance { store, settings, off_clock: false } }
+
+    /// For a look off the pass's clock (one seat, asked by its dot): it reads and records, and is no sample toward
+    /// `beacons.lead_after_samples`.
+    pub fn off_clock(mut self) -> Attendance {
+        self.off_clock = true;
+        self
+    }
+
+    /// The re-arm typed to a deaf seat is under two passes old and nothing has proved it failed (a refused or ignored one
+    /// has another outcome): its alarm waits, so a repair that works is told to nobody.
+    fn under_repair(&self, att: &Value, now: f64) -> bool {
+        let Some(ep) = att.get("repair").filter(|e| e.is_object()) else { return false };
+        // An UNPROVEN sample restarts `since`; a DEAF one binds the repair to its own spell.
+        let spell = match field(att, "state") { "DEAF" => ep.get("since") == att.get("since"), "UNPROVEN" => true, _ => false };
+        spell && truthy(att.get("alarm")) && !truthy(att.get("pane")) && field(ep, "kind") == "rearm" && field(ep, "outcome") == "typed"
+            && num(ep.get("closed_at")).is_some_and(|at| now - at < 2.0 * self.settings.number("beacons.pass_every_s"))
+    }
 
     pub fn edge_lock(&self) -> Result<crate::store::RoomLockGuard, String> {
         self.store.named_lock(EDGE_LOCK).map_err(|e| format!("escalation lock: {e}"))
@@ -238,7 +256,8 @@ impl Attendance {
             // A BEACON READING UNKNOWN IS NOT A CHANGE: a proven-unreachable seat keeps its alarm through an UNPROVEN sample.
             let (is_edge, prior_alarm) = (edge(&crow), truthy(prior.get("alarm")));
             let alarm = is_edge || (word == "UNPROVEN" && prior_alarm);
-            let samples = if alarm && prior_alarm { num(prior.get("samples")).unwrap_or(0.0) as i64 + 1 } else { i64::from(alarm) };
+            let one = i64::from(!self.off_clock);
+            let samples = if alarm && prior_alarm { num(prior.get("samples")).unwrap_or(0.0) as i64 + one } else if alarm { one } else { 0 };
             // THE LEAD PAGE IS ITS OWN DELIVERY: a spell whose samples reach the threshold owes one more delivery, latched by
             // `lead_paged` until it ends; owed only on a PROVEN unreachable sample.
             let paged = truthy(prior.get("lead_paged")) && alarm && prior_alarm;
@@ -311,7 +330,9 @@ impl Attendance {
         let mut out = Delivered { chat: true, ..Delivered::default() };
         let run = || -> Result<(usize, Vec<String>), String> {
             let _edge = self.edge_lock()?;
-            let fresh = self.pending(transitions)?;
+            let mut fresh = self.pending(transitions)?;
+            let now = fleetd_infra::time::now_epoch();
+            fresh.retain(|t| !self.under_repair(&t.1, now)); // unacknowledged, so still owed to a later pass
             let alarms = fresh.iter().filter(|t| truthy(t.1.get("alarm"))).count();
             if fresh.is_empty() { return Ok((alarms, Vec::new())); }
             if !poster(&fresh) { return Err("chat delivery returned no receipt".to_owned()); }

@@ -37,10 +37,13 @@ use crate::git::{Git, How};
 use crate::retire;
 use crate::settings::Settings;
 use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Where receipts live, under the fleet global directory (beside `.state/trash-reap`).
@@ -451,6 +454,48 @@ fn fabd_state(settings: &Settings, global: &Path) -> PathBuf {
     PathBuf::from(crate::workgc::shellexpand_home(&raw)).join("state")
 }
 
+const SAME_BYTES_CACHE_CAP: usize = 512;
+
+type StampTuple = (u64, u64, u64, i64, i64, i64, i64);
+
+fn stamp_tuple(s: FileStamp) -> StampTuple {
+    (s.dev, s.ino, s.len, s.mtime, s.mtime_nsec, s.ctime, s.ctime_nsec)
+}
+
+fn canonical_pair(a: FileStamp, b: FileStamp) -> (FileStamp, FileStamp) {
+    if stamp_tuple(a) <= stamp_tuple(b) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+type SameBytesEntry = ((FileStamp, FileStamp), bool);
+
+static SAME_BYTES_CACHE: OnceLock<Mutex<Vec<SameBytesEntry>>> = OnceLock::new();
+
+fn same_bytes_cache() -> &'static Mutex<Vec<SameBytesEntry>> {
+    SAME_BYTES_CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.trash_release.same_bytes",
+                "trash_release.rs:SAME_BYTES_CACHE",
+                "SAME_BYTES_CACHE_CAP",
+            )
+            .bound(SAME_BYTES_CACHE_CAP);
+            let Some(held) = SAME_BYTES_CACHE.get() else {
+                return Some(vec![r.entries(0).bytes(0)]);
+            };
+            Some(vec![r.read(held, |r, c| {
+                let bytes = (c.len() * std::mem::size_of::<SameBytesEntry>()) as u64;
+                r.entries(c.len()).bytes(bytes)
+            })])
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
 /// Whether two plain files hold the same bytes.
 fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     use std::io::Read;
@@ -458,20 +503,55 @@ fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
     if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
         return Ok(false);
     }
+    let (sa, sb) = (FileStamp::from_meta(&ma), FileStamp::from_meta(&mb));
+    let cache = same_bytes_cache();
+    if (sa.dev, sa.ino) == (sb.dev, sb.ino) {
+        return Ok(true);
+    }
+    let settled = sa.settled() && sb.settled();
+    let pair = canonical_pair(sa, sb);
+    if settled {
+        let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(k, _)| *k == pair) {
+            let matched = held[pos].1;
+            fleetd_infra::filecache::touch(&mut held, pos);
+            return Ok(matched);
+        }
+    }
     // fail-open-allow: FAIL-CLOSED: the error is carried out by `?`, and any but "not there" keeps the room.
-    let (mut fa, mut fb) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let mut fa = fleetd_infra::fs::open_no_follow(a, OpenOptions::new().read(true), true)?;
+    let mut fb = fleetd_infra::fs::open_no_follow(b, OpenOptions::new().read(true), true)?;
+    let (oa, ob) = (fa.metadata()?, fb.metadata()?);
+    if !oa.is_file() || !ob.is_file() || oa.len() != ob.len() {
+        return Ok(false);
+    }
     let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    let mut left = ma.len();
+    let mut left = oa.len();
+    let mut matched = true;
     while left > 0 {
         let n = left.min(1 << 16) as usize;
         fa.read_exact(&mut ba[..n])?;
         fb.read_exact(&mut bb[..n])?;
         if ba[..n] != bb[..n] {
-            return Ok(false);
+            matched = false;
+            break;
         }
         left -= n as u64;
     }
-    Ok(fa.read(&mut ba[..1])? == 0 && fb.read(&mut bb[..1])? == 0)
+    if matched && (fa.read(&mut ba[..1])? != 0 || fb.read(&mut bb[..1])? != 0) {
+        matched = false;
+    }
+    if settled {
+        let post_ok = fa.metadata().ok().map(|m| FileStamp::from_meta(&m)) == Some(sa)
+            && fb.metadata().ok().map(|m| FileStamp::from_meta(&m)) == Some(sb)
+            && sa.settled()
+            && sb.settled();
+        if post_ok {
+            let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
+            fleetd_infra::filecache::hold_newest(&mut held, SAME_BYTES_CACHE_CAP, (pair, matched), |x, y| x.0 == y.0);
+        }
+    }
+    Ok(matched)
 }
 
 /// Every file a proved room keeps in a `.fab-artifacts` folder lies in fabd's store too, under the job it was fetched from
@@ -526,7 +606,13 @@ pub(crate) fn outputs_in(settings: &Settings, global: &Path, within: &Path, work
                 }
             }
             let Some((k, v)) = matched else {
-                return Err(format!("it holds a job output fabd's store does not hold: {}", shown.display()));
+                let (at, job) = (dir.join(&rel), job.to_string_lossy().into_owned());
+                let bytes = std::fs::symlink_metadata(&at).map_or(0, |m| m.len());
+                return Err(format!(
+                    "it holds a job output fabd's store does not hold: {} ({bytes} bytes, fetched from {job}). If it can be built again (a program this lane built), `rm {}` and release again",
+                    shown.display(),
+                    at.display()
+                ));
             };
             outputs.insert(k, v);
         }
@@ -889,5 +975,63 @@ mod tests {
         ] {
             assert!(!retire::is_admin_cache(bad), "{bad} must not match admin cache");
         }
+    }
+
+    /// danger: stuck: work.release (retire::retire) calls keepsakes -> outputs_in -> same_bytes 3x per call and trash_release::release/verify calls it 3x more, re-reading 6x of every .fab-artifacts binary (1,063 MiB in 9 live work.release calls)
+    #[test]
+    fn same_bytes_caches_settled_pairs_and_fast_paths_hardlinks_while_failing_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "g5-same-bytes-cache-{}-{}",
+            std::process::id(),
+            wall_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = vec![0x5Au8; 4 << 20];
+        let a = dir.join("wt_bin");
+        let b = dir.join("store_bin");
+        let linked = dir.join("hardlink_bin");
+        std::fs::write(&a, &payload).unwrap();
+        std::fs::write(&b, &payload).unwrap();
+        std::fs::hard_link(&b, &linked).unwrap();
+
+        // Advance test clock past the 2 s racy-clean settle window so settled FileStamp caching engages.
+        let _clock = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(5));
+
+        // 1. Hardlink fast-path: same (dev, ino) proves identical bytes in 0 B read.
+        let m_hl = fleetd_infra::proc::thread_read_mark();
+        assert!(same_bytes(&linked, &b).unwrap(), "hardlink pair must match");
+        let hl_delta = fleetd_infra::proc::thread_read_delta(m_hl).unwrap_or(0);
+        assert!(hl_delta < 64 * 1024, "hardlink same_bytes must not stream files (read {hl_delta} B)");
+
+        // 2. Cold copy pair reads once; 2nd and 3rd calls on settled pair must hit cache (< 64 KiB).
+        assert!(same_bytes(&a, &b).unwrap(), "equal copies must match");
+        let m_warm = fleetd_infra::proc::thread_read_mark();
+        assert!(same_bytes(&a, &b).unwrap(), "2nd settled call must match");
+        assert!(same_bytes(&b, &a).unwrap(), "3rd reversed settled call must match");
+        let warm_delta = fleetd_infra::proc::thread_read_delta(m_warm).unwrap_or(0);
+        assert!(
+            warm_delta < 64 * 1024,
+            "warm settled same_bytes over 4 MiB pair read {warm_delta} B (expected < 64 KiB)"
+        );
+
+        // 3. Heap census registration.
+        let registered = fleetd_infra::heap::registered();
+        assert!(
+            registered.iter().any(|r| r.owner == "tasks.trash_release.same_bytes"),
+            "tasks.trash_release.same_bytes must be registered in heap census"
+        );
+
+        // 4. Fail-closed on 1-byte mutation (same length) and symlink swap.
+        let mut mutated = payload.clone();
+        mutated[2 << 20] ^= 0xFF;
+        std::fs::write(&a, &mutated).unwrap();
+        assert!(!same_bytes(&a, &b).unwrap(), "mutated file must not match");
+
+        let sym = dir.join("sym_bin");
+        std::os::unix::fs::symlink(&b, &sym).unwrap();
+        assert!(!same_bytes(&sym, &b).unwrap(), "symlink must fail closed");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

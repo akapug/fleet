@@ -29,6 +29,8 @@ pub(super) struct Back {
     pub proved: BTreeSet<TestId>,
     /// Those of them that no proof laid on it.
     pub suspected: BTreeSet<TestId>,
+    /// True when the take-out holds this lane read-first until another family reads the new tip.
+    pub read_first: bool,
 }
 
 /// What the tests that took it out say of the change now.
@@ -89,7 +91,7 @@ impl Door<'_> {
             }
             let on = |stay: &Stay| paths.is_none_or(|paths| !paths.is_disjoint(&stay.landed.touched.paths));
             let because = |stay: &Stay| book.because(&stay.out.as_ref()?.place.commit).filter(|b| !matches!(b, Because::Word { by, .. } if is_own_word(by))).cloned();
-            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), stay: stay.clone() })).take(LOOKED_AT).collect()
+            book.outs().filter(|stay| on(stay)).filter_map(|stay| Some(Back { because: because(stay)?, proved: book.proved(stay), suspected: book.suspected(stay), read_first: book.is_sticky_undo(stay), stay: stay.clone() })).take(LOOKED_AT).collect()
         };
         // A file that is not there has no lines; a read that fails is not an empty file — what came back cannot be ruled out.
         let text = |commit: &Oid, path: &str| self.git.contents_or_none(&format!("{commit}:{path}")).map(|t| t.unwrap_or_default());
@@ -121,7 +123,7 @@ impl Way<'_> {
         self.back.get_or_init(|| {
             let backs = self.door.backs(c, self.take.over.is_some(), new, paths);
             if !backs.is_empty() {
-                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because))));
+                let did = words::say_back(c, backs.iter().filter_map(|b| Some((&b.stay.landed.change, b.stay.out.as_deref()?, &b.because, b.read_first))));
                 // fail-open-allow: the author reads one line less
                 let _ = self.door.append(Event::Beat { part: "enter".into(), round: 0, did, ended: None });
             }

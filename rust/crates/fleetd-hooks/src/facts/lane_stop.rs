@@ -11,6 +11,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use fleetd_bones::sensors;
 use fleetd_infra::crypto::{blake2b_hex, hex_decode_lower, hex_encode, sha256_hex};
+use fleetd_infra::roomstatus::{stat_key, StatKey};
 use fleetd_infra::fs::{open_no_follow, read_no_follow, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::{civil_from_days, UtcTimestamp};
 use fleetd_store::store_jit::FileSig;
@@ -30,7 +31,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("dropwatch.bound", read_dropwatch_bound),
     ("lane.rows", read_lane_rows), ("lane.dirty", read_lane_dirty),
     ("lane.stop_ordered", read_lane_stop_ordered),
-    ("stop.context", read_stop_context), ("chat.inbox", read_chat_inbox), ("chat.beacon", read_chat_beacon),
+    ("stop.context", read_stop_context), ("stop.turn_owner", read_stop_turn_owner), ("chat.inbox", read_chat_inbox), ("chat.beacon", read_chat_beacon),
     ("stop.reply_data", read_stop_reply_data),
     ("door.said", read_door_said),
     ("door.store_routes", read_door_store_routes), ("door.store_entries", read_door_store_entries),
@@ -581,7 +582,7 @@ fn read_lane_dirty_with_git(ctx: &LiveFactContext, args: &Value, git_bin: &Path)
     let Some(dir) = wt.filter(|d| Path::new(d).is_dir()) else { return Ok(unknown); };
     let max_age_s = ctx.settings.get("lane_ledger.dirty_max_age_s").and_then(Value::as_f64).filter(|s| s.is_finite()).unwrap_or(60.0).max(0.0);
     let spawn = ctx.settings.get("fleetd.request_spawn").and_then(Value::as_bool).unwrap_or(true);
-    let key = git_stat_key(Path::new(&dir));
+    let key = stat_key(Path::new(&dir));
     if let Some(held) = dirty_snapshots().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&dir) {
         let fresh = key.is_some() && held.key == key && held.at.elapsed().as_secs_f64() < max_age_s;
         let held_clean = held.value.get("dirty").and_then(Value::as_u64) == Some(0);
@@ -618,7 +619,7 @@ fn read_lane_dirty_with_git(ctx: &LiveFactContext, args: &Value, git_bin: &Path)
 }
 
 struct DirtySnapshot {
-    key: Option<GitStatKey>,
+    key: Option<StatKey>,
     at: std::time::Instant,
     value: Value,
 }
@@ -626,45 +627,9 @@ struct DirtySnapshot {
 /// The most worktrees whose snapshot one process keeps; past it the oldest goes.
 const DIRTY_SNAPSHOTS_MAX: usize = 512;
 
-/// (dev, inode, size, mtime_ns) of the git dir's `index` and `HEAD` and of the ref HEAD names (or `packed-refs`): an
-/// add, a commit or a checkout moves one.
-type GitStatKey = [(u64, u64, u64, i128); 3];
-
 fn dirty_snapshots() -> &'static Mutex<BTreeMap<String, DirtySnapshot>> {
     static HELD: OnceLock<Mutex<BTreeMap<String, DirtySnapshot>>> = OnceLock::new();
     HELD.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// The worktree's git dir: `.git` itself, or the `gitdir:` a linked worktree's `.git` file names.
-fn git_dir_of(worktree: &Path) -> Option<PathBuf> {
-    let dot = worktree.join(".git");
-    if dot.is_dir() {
-        return Some(dot);
-    }
-    let text = String::from_utf8(read_regular(&dot).ok()?).ok()?;
-    let named = text.lines().find_map(|l| l.strip_prefix("gitdir:")).map(str::trim).filter(|s| !s.is_empty())?;
-    let named = Path::new(named);
-    Some(if named.is_absolute() { named.to_path_buf() } else { worktree.join(named) })
-}
-
-fn git_stat_key(worktree: &Path) -> Option<GitStatKey> {
-    use std::os::unix::fs::MetadataExt;
-    let dir = git_dir_of(worktree)?;
-    let stamp = |path: &Path| {
-        fs::metadata(path).ok().map(|m| (m.dev(), m.ino(), m.size(), i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec())))
-    };
-    let head = String::from_utf8(read_regular(&dir.join("HEAD")).ok()?).ok()?;
-    // A linked worktree keeps its refs in the common dir its `commondir` file names.
-    let common = read_regular(&dir.join("commondir"))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty())
-        .map(|c| if Path::new(&c).is_absolute() { PathBuf::from(c) } else { dir.join(c) })
-        .unwrap_or_else(|| dir.clone());
-    let named = head.strip_prefix("ref:").map(str::trim).filter(|r| r.starts_with("refs/"));
-    let tip = named.and_then(|r| stamp(&common.join(r))).or_else(|| stamp(&common.join("packed-refs"))).unwrap_or_default();
-    Some([stamp(&dir.join("index")).unwrap_or_default(), stamp(&dir.join("HEAD"))?, tip])
 }
 
 fn session_seat_in_roster(rows: &Map<String, Value>, sid: &str) -> Option<String> {
@@ -763,6 +728,24 @@ fn read_stop_context(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
         "helper_nag": helper_nag,
         "has_last_assistant_message": last.is_some(), "last_assistant_message": last,
     }))
+}
+
+fn read_stop_turn_owner(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    use crate::settle::owner_provenance::{StopTurn, StopTurnProvenance};
+    let admit_midturn = ctx
+        .settings
+        .get("away.midturn_owner_present")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let turn = StopTurn::read(&ctx.payload, &ctx.settings);
+    Ok(match turn {
+        Some(turn) => match turn.provenance(&ctx.global_dir, &ctx.settings, admit_midturn) {
+            StopTurnProvenance::Owner => json!(true),
+            StopTurnProvenance::Machine => json!(false),
+            StopTurnProvenance::Unknown => Value::Null,
+        },
+        None => Value::Null,
+    })
 }
 
 fn read_declared_helpers(ctx: &LiveFactContext, seat: &str) -> Vec<Map<String, Value>> {
@@ -1222,14 +1205,24 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
         let which = pid.map_or_else(|| "no proved pid".to_string(), |p| format!("pid {p}"));
         format!(". The last one ({which}) already exited ({how}): a wait returns at once while a row waits for you, so arm a fresh one after reading")
     });
-    // The arm the seat is taught everywhere (fleetd_seats::wake::waiters::beacon_arm over its register record): WARM where
-    // its `beacons.arm_recipes` recipe follows (Claude Code's Monitor streams each row, so no re-arm per row), else the
-    // one-shot a background task holds.
     let names = record.map(fleetd_seats::recipe::arm_names).unwrap_or_default();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let arm = fleetd_seats::wake::waiters::beacon_arm(&names, &stamped, &|k| ctx.settings.get(k).cloned());
-    let hold = if arm.warm {
-        format!("No beacon armed: arm it warm, once: {}. Each row reaches you as its event while it runs, so it needs no re-arm per row; arm it again only when the Monitor reports its timeout{gone}", arm.call)
+    let quiet_bg = arm
+        .warm
+        .then(|| {
+            crate::settle::owner_provenance::StopTurn::read(&ctx.payload, &ctx.settings)
+                .and_then(|turn| turn.prompt())
+                .and_then(|prompt| crate::settle::prompt::beacon_timeout_rows(&prompt))
+                .and_then(|rows| arm.quiet_command(rows))
+        })
+        .flatten();
+    let hold = if let Some(cmd) = quiet_bg {
+        format!(
+            "No beacon armed: quiet Monitor timeout — run in background `{cmd}` (Bash with run_in_background: true; in a REPL, `.timeout(3000)`), not the Monitor. It waits with no timeout until a row comes{gone}"
+        )
+    } else if arm.warm {
+        format!("No beacon armed: arm it warm, once: {}. Each row reaches you as its event while it runs, so it needs no re-arm per row; {}{gone}", arm.call, fleetd_seats::wake::waiters::REARM_WHEN)
     } else {
         format!("No beacon armed: run in background `{}`. It stays up through your working turns and exits only to wake you idle, so arm it once per wake{gone}", arm.command)
     };
@@ -1411,15 +1404,24 @@ fn scope_marked(ctx: &LiveFactContext, steer: &str) -> bool {
 
 /// Whether `session` (its helper `agent`, else the session itself) was given the note `steer`.
 pub(crate) fn scope_spent(state_root: &std::path::Path, session: &str, agent: Option<&str>, steer: &str) -> bool {
+    scope_marks(state_root, session, agent, |s| s == steer) > 0
+}
+
+/// How many notes opening with `prefix` that context was given.
+pub(crate) fn scope_count(state_root: &std::path::Path, session: &str, agent: Option<&str>, prefix: &str) -> usize {
+    scope_marks(state_root, session, agent, |s| s.starts_with(prefix))
+}
+
+fn scope_marks(state_root: &std::path::Path, session: &str, agent: Option<&str>, is: impl Fn(&str) -> bool) -> usize {
     let seg = sanitize_segment(session);
     let trimmed = seg.trim_matches('.');
     let safe = if trimmed.is_empty() { "default" } else { trimmed };
     let path = state_root.join(".state/scope-notes").join(format!("{safe}.json"));
-    let Ok(Some(doc)) = super::seat::read_json_cached(&path) else { return false };
-    doc.get("entries").and_then(Value::as_array).is_some_and(|entries| {
-        entries.iter().any(|e| {
-            e.get("steer").and_then(Value::as_str) == Some(steer) && e.get("agent").and_then(Value::as_str) == agent
-        })
+    let Ok(Some(doc)) = super::seat::read_json_cached(&path) else { return 0 };
+    doc.get("entries").and_then(Value::as_array).map_or(0, |entries| {
+        entries.iter().filter(|e| {
+            e.get("steer").and_then(Value::as_str).is_some_and(&is) && e.get("agent").and_then(Value::as_str) == agent
+        }).count()
     })
 }
 
@@ -2442,16 +2444,19 @@ fn read_pkill_reach(_: &LiveFactContext, args: &Value) -> Result<Value, String> 
     Ok(Value::Number(count.into()))
 }
 
+/// herdr's words are its adapter's own (`host::herdr::slots`). tmux's and Orca's stand here: their adapters declare fewer.
 fn hosts_sends_value() -> Value {
-    json!({ "tmux": [["send-keys"], ["send"], ["paste-buffer"], ["set-buffer"]], "orca": [["terminal", "send"], ["terminal", "write"]], "herdr": [["pane", "send"], ["pane", "type"], ["send"]] })
+    let herdr = fleetd_seats::host::herdr::slots().sends;
+    json!({ "tmux": [["send-keys"], ["send"], ["paste-buffer"], ["set-buffer"]], "orca": [["terminal", "send"], ["terminal", "write"]], "herdr": herdr["herdr"] })
 }
 
 fn read_pane_tables(_: &LiveFactContext, _: &Value) -> Result<Value, String> {
+    let herdr = fleetd_seats::host::herdr::slots();
     Ok(json!({
         "sends": hosts_sends_value(),
-        "texts": { "tmux": ["-l"], "orca": ["--text", "-t"], "herdr": ["--text"] },
-        "submits": { "tmux": ["Enter", "C-m", "KPEnter"], "orca": ["--submit", "--enter"], "herdr": ["--enter"] },
-        "targets": { "tmux": ["-t"], "orca": ["--terminal", "--id", "--pane"], "herdr": ["--pane", "-p"] },
+        "texts": { "tmux": ["-l"], "orca": ["--text", "-t"], "herdr": herdr.texts["herdr"] },
+        "submits": { "tmux": ["Enter", "C-m", "KPEnter"], "orca": ["--submit", "--enter"], "herdr": herdr.submits["herdr"] },
+        "targets": { "tmux": ["-t"], "orca": ["--terminal", "--id", "--pane"], "herdr": herdr.targets["herdr"] },
         "grammar": {
             "tmux": { "style": "getopt", "options": "f:L:S:T:", "separator": ";", "aliases": { "send": "send-keys" }, "values": { "send-keys": "t:N:" } },
             "orca": { "style": "long" }, "herdr": { "style": "long" }
@@ -2462,11 +2467,18 @@ fn read_pane_tables(_: &LiveFactContext, _: &Value) -> Result<Value, String> {
 fn read_pane_target(_: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let arr = args.as_array().ok_or("pane.target wants [program, words]")?;
     let prog = arr.first().and_then(Value::as_str).unwrap_or("");
+    let words: Vec<&str> = arr.get(1).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let flags: &[&str] = match prog {
-        "tmux" => &["-t"], "orca" => &["--terminal", "--id", "--pane"], "herdr" => &["--pane", "-p"],
+        "tmux" => &["-t"], "orca" => &["--terminal", "--id", "--pane"],
+        "herdr" => {
+            let (pane, text_at) = fleetd_seats::host::herdr::pane_and_text(&words);
+            return Ok(match pane {
+                Some(at) => json!({ "handle": words[at], "why": null, "text_at": text_at }),
+                None => json!({ "handle": null, "why": "it names no pane (the host refuses the send)", "text_at": text_at }),
+            });
+        }
         _ => return Ok(json!({ "handle": null, "why": "unknown pane host" })),
     };
-    let words: Vec<&str> = arr.get(1).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let (mut seen, mut value, mut i) = (false, None, if prog == "tmux" { usize::from(matches!(words.first().copied(), Some("send-keys" | "send" | "paste-buffer" | "set-buffer"))) } else { 0 });
     while i < words.len() {
         let w = words[i];
@@ -2641,7 +2653,6 @@ fn read_pane_composer(ctx: &LiveFactContext, args: &Value) -> Result<Value, Stri
         DraftState::Null => Some("null"),
         DraftState::NonString => Some("non_string"),
         DraftState::Unknown => Some("unknown"),
-        DraftState::Busy => Some("busy"),
     };
     Ok(json!({ "text": text, "why": why }))
 }

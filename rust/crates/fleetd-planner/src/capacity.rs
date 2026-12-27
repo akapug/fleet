@@ -43,6 +43,12 @@ pub struct Cap {
     pub source: String,
 }
 
+/// What supersedes the split for a worded seat. Only an unbounded word owns the expiry.
+pub(crate) enum PlanOverride<'a> {
+    Word(u64, Option<&'a str>),
+    Roof(crate::doorb::EffectiveCap),
+}
+
 impl Cap {
     pub fn lanes(&self) -> Option<u64> {
         match self.limit {
@@ -318,6 +324,8 @@ pub struct Inputs {
     pub(crate) measured_without_word: BTreeMap<String, u64>,
     /// Per-seat explicit unread ceiling reason (`ceiling_why`) when `lanes_ceiling` is null in fresh `seat-facts.json`.
     pub(crate) measured_why: BTreeMap<String, String>,
+    /// Why a seat's pool reading is not to be trusted, read each round while Door B acts for any pool.
+    pub pool_unsure: BTreeMap<String, String>,
     /// Seats whose `lanes_ceiling == 0` is due to being parked/resting on an admitting pool (not a 0-lane pool).
     pub(crate) measured_parked: std::collections::BTreeSet<String>,
     /// The lane cuts the main-seat pace made and that stand now: seat -> (lanes, until). A pace-owned limit, composed with the
@@ -446,6 +454,7 @@ impl Inputs {
             last_measured: BTreeMap::new(),
             measured_without_word: BTreeMap::new(),
             measured_why: BTreeMap::new(),
+            pool_unsure: BTreeMap::new(),
             measured_parked: std::collections::BTreeSet::new(),
             pace_cuts: BTreeMap::new(),
             pace_unread: None,
@@ -524,6 +533,7 @@ impl Inputs {
             last_measured: self.last_measured.clone(),
             measured_without_word: self.measured_without_word.clone(),
             measured_why: self.measured_why.clone(),
+            pool_unsure: self.pool_unsure.clone(),
             measured_parked: self.measured_parked.clone(),
             pace_cuts: self.pace_cuts.iter().filter(|(_, (_, until, ..))| *until > when).map(|(s, c)| (s.clone(), *c)).collect(),
             pace_unread: self.pace_unread.clone(),
@@ -724,6 +734,7 @@ impl Inputs {
             .and_then(CapWord::standing)
             .and_then(|n| u64::try_from(n).ok());
         crate::doorb::DoorInput {
+            mode: self.door_mode(seat),
             seat,
             family,
             model,
@@ -737,10 +748,22 @@ impl Inputs {
             taken,
             prior_size,
             wall_hits,
-            reading_uncertain_at_running: None,
+            unsure: self.pool_unsure.get(seat).cloned(),
             card_room,
             walls: None,
             now,
+        }
+    }
+
+    /// Door B's mode in the pool `seat` spends; a family that did not read is no pool, so it never acts there.
+    pub fn door_mode(&self, seat: &str) -> crate::doorb::Mode {
+        use crate::doorb::Mode;
+        let Ok(s) = self.settings.as_ref() else { return Mode::Off };
+        let entry = self.register.as_ref().ok().and_then(|r| r.get(seat));
+        match entry.and_then(|e| Some((e.family.as_deref().ok()?, e.project.as_deref()))) {
+            Some((family, project)) => Mode::of_seat(family, project, s),
+            None if Mode::from_settings(s) == Mode::Off => Mode::Off,
+            None => Mode::Shadow,
         }
     }
 
@@ -764,53 +787,19 @@ impl Inputs {
         self.door_b_input_with_rival(seat, taken, prior_size, wall_hits, card_room, now)
     }
 
-    fn door_b_on_cap(&self, seat: &str) -> Option<crate::doorb::EffectiveCap> {
-        let s = self.settings.as_ref().ok()?;
-        if crate::doorb::Mode::from_settings(s) != crate::doorb::Mode::On {
-            return None;
-        }
-        // resolve_effective_cap never reads prior_size or wall_hits -> zero disk reads.
+    /// B's own number for `seat` at the native door, or why it has none. Neither prior size nor walls are read for it.
+    fn door_b_own(&self, seat: &str) -> Result<crate::doorb::EffectiveCap, String> {
         let input = self.door_b_input_with_rival(seat, 0, None, 0, None, self.clock.now);
-        Some(crate::doorb::resolve_effective_cap(&input, s))
-    }
-
-    #[allow(clippy::type_complexity)]
-    fn door_b_effective(
-        &self,
-        seat: &str,
-    ) -> Option<(
-        crate::doorb::Mode,
-        crate::doorb::EffectiveCap,
-        Option<crate::doorb::DoorVerdict>,
-        Option<crate::doorb::EffectiveCap>,
-    )> {
-        let s = self.settings.as_ref().ok()?;
-        let mode = crate::doorb::Mode::from_settings(s);
-        match mode {
-            crate::doorb::Mode::Off => None,
-            crate::doorb::Mode::On => {
-                // Mode::On at the door never reads rival -> avoid disk I/O for prior_size / wall_hits.
-                let input = self.door_b_input_with_rival(seat, 0, None, 0, None, self.clock.now);
-                Some((mode, crate::doorb::resolve_effective_cap(&input, s), None, None))
-            }
-            crate::doorb::Mode::Shadow => {
-                let input = self.door_b_input(seat, 0, None, self.clock.now);
-                Some((
-                    mode,
-                    crate::doorb::resolve_effective_cap(&input, s),
-                    Some(crate::doorb::evaluate_measured(&input, s)),
-                    crate::doorb::resolve_rival_cap(&input, s),
-                ))
-            }
-        }
+        crate::doorb::resolve_effective_cap(&input, self.settings.as_ref().map_err(Clone::clone)?)
     }
 
     /// [`Self::limit`] as the spawn rule judges it: bounded by the seat's published measured ceiling ([`Self::measured_under`]),
-    /// and by B at the door when `capacity.door_b.mode == "on"`.
+    /// and last by B's own number in a pool where `capacity.door_b.mode` is on.
     pub fn spawn_limit(&self, seat: &str) -> Result<Cap, Raised> {
         self.spawn_limit_bound(seat).map(|(cap, _)| cap)
     }
 
+    /// Lane-fill door cap: built on [`Self::spawn_limit`] (NEVER `Self::limit`), so it never falls back to the family word.
     pub fn door_b_limit(&self, seat: &str) -> Result<Cap, Raised> {
         self.spawn_limit(seat)
     }
@@ -818,16 +807,29 @@ impl Inputs {
     /// [`Self::spawn_limit`] and whether the measured ceiling is what bounds it: the guard's number (`subagent_cap.limit`)
     /// and the spawn line's (crate::reading) are this one answer, and the line names the bound when there is one.
     pub fn spawn_limit_bound(&self, seat: &str) -> Result<(Cap, bool), Raised> {
-        let cap = self.limit(seat)?;
-        if let Some(eff) = self.door_b_on_cap(seat) {
-            return Ok((
-                Cap {
-                    limit: Limit::Lanes(eff.lanes),
-                    source: format!("door_b {} (over {})", eff.source, cap.source),
-                },
-                true,
-            ));
+        let (cap, bound) = self.today_bound(seat)?;
+        Ok(match self.binding_door_b(seat, &cap.limit) {
+            Some(own) => (Cap { limit: Limit::Lanes(own.lanes), source: format!("door_b {} caps {}", own.source, cap.source) }, true),
+            None => (cap, bound),
+        })
+    }
+
+    /// The active spawn bound, without shadow history reads or any admission action.
+    fn binding_door_b(&self, seat: &str, limit: &Limit) -> Option<crate::doorb::EffectiveCap> {
+        if self.door_mode(seat) != crate::doorb::Mode::On {
+            return None;
         }
+        let own = self.door_b_own(seat);
+        crate::doorb::binds(&own, limit).cloned()
+    }
+
+    /// The seat's limit without Door B, whatever its mode: what B's own number is held against.
+    pub fn limit_today(&self, seat: &str) -> Result<Cap, Raised> {
+        self.today_bound(seat).map(|(cap, _)| cap)
+    }
+
+    fn today_bound(&self, seat: &str) -> Result<(Cap, bool), Raised> {
+        let cap = self.limit(seat)?;
         Ok(match self.measured_under(seat, &cap.limit) {
             Some((lanes, said)) => {
                 (Cap { limit: Limit::Lanes(lanes), source: format!("{said} caps {}; levers: capacity.mode_words, pace.main_burst", cap.source) }, true)
@@ -839,64 +841,46 @@ impl Inputs {
     /// [`Self::door`] as the spawn rule judges it, bounded the same way as [`Self::spawn_limit`].
     pub fn spawn_door(&self, seat: &str) -> Result<Door, Raised> {
         let mut door = self.door(seat)?;
-        if let Some((mode, eff, measured, rival)) = self.door_b_effective(seat) {
-            match mode {
-                crate::doorb::Mode::On => {
-                    door.cap = Limit::Lanes(eff.lanes);
-                    door.evidence["door_b"] = json!({"lanes": eff.lanes, "source": eff.source});
-                    door.source = format!("door_b {} (over {})", eff.source, door.source);
-                    return Ok(door);
-                }
-                crate::doorb::Mode::Shadow => {
-                    let (measured_json, measured_text) = match measured {
-                        Some(crate::doorb::DoorVerdict::Admit { effective: Some(n), reason })
-                        | Some(crate::doorb::DoorVerdict::Refuse { effective: Some(n), reason, .. }) => (
-                            json!({"lanes": n, "source": reason}),
-                            format!("{n} ({reason})"),
-                        ),
-                        Some(crate::doorb::DoorVerdict::Unknown { reason }) => (
-                            json!({"lanes": Value::Null, "source": reason}),
-                            format!("unknown ({reason})"),
-                        ),
-                        Some(crate::doorb::DoorVerdict::Admit { effective: None, reason })
-                        | Some(crate::doorb::DoorVerdict::Refuse { effective: None, reason, .. }) => (
-                            json!({"lanes": Value::Null, "source": reason}),
-                            reason,
-                        ),
-                        None => (
-                            json!({"lanes": Value::Null, "source": "unread: no measured account plan"}),
-                            "unknown (unread: no measured account plan)".to_owned(),
-                        ),
-                    };
-                    let (rival_json, rival_text) = match rival {
-                        Some(r) => (
-                            json!({"lanes": r.lanes, "source": r.source}),
-                            format!("{} ({})", r.lanes, r.source),
-                        ),
-                        None => (
-                            json!({"lanes": Value::Null, "source": "no lane-capacity.jsonl history in last 24h"}),
-                            "unknown (no lane-capacity.jsonl history in last 24h)".to_owned(),
-                        ),
-                    };
-                    door.evidence["door_b_shadow"] = json!({
-                        "ours": {"lanes": eff.lanes, "source": eff.source},
-                        "measured": measured_json,
-                        "rival": rival_json,
-                        "line": format!(
-                            "door_b shadow {seat}: ours={} ({}) | measured={measured_text} | rival={rival_text}",
-                            eff.lanes, eff.source
-                        ),
-                    });
-                }
-                crate::doorb::Mode::Off => {}
-            }
-        }
         if let Some((lanes, said)) = self.measured_under(seat, &door.cap) {
             door.cap = Limit::Lanes(lanes);
             door.evidence["measured_ceiling"] = json!({"lanes": lanes, "said": said});
             // A SIP mode's lanes are the pace too; a walled, empty or reserved pool's are not.
             door.evidence["ceiling_paced"] = json!(self.measured.get(seat).is_some_and(|(_, from)| crate::ceilings::is_pace_source(from)));
             door.source = format!("{said} caps {}", door.source);
+        }
+        let (mode, own) = match self.door_mode(seat) {
+            crate::doorb::Mode::Off => return Ok(door),
+            mode => (mode, self.door_b_own(seat)),
+        };
+        let (lanes, source) = match (crate::doorb::binds(&own, &door.cap), &own) {
+            (Some(own), _) => (Limit::Lanes(own.lanes), own.source.clone()),
+            (None, Ok(own)) => (door.cap.clone(), format!("today's limit; B's own is {}: {}", own.lanes, own.source)),
+            (None, Err(why)) => (door.cap.clone(), format!("today's limit; {why}")),
+        };
+        let ours = json!({"lanes": lanes.json(), "source": source});
+        if mode == crate::doorb::Mode::On {
+            if lanes != door.cap {
+                door.source = format!("door_b {source} caps {}", door.source);
+                door.cap = lanes;
+            }
+            door.evidence["door_b"] = ours;
+        } else if let Ok(s) = &self.settings {
+            use crate::doorb::DoorVerdict::{Admit, Refuse, Unknown};
+            let input = self.door_b_input(seat, 0, None, self.clock.now);
+            let (measured, why) = match crate::doorb::evaluate_measured(&input, s) {
+                Admit { effective, reason } | Refuse { effective, reason, .. } => (effective, reason),
+                Unknown { reason } => (None, reason),
+            };
+            let (rival, from) = crate::doorb::resolve_rival_cap(&input, s)
+                .map_or((None, "no lane-capacity.jsonl history in last 24h".to_owned()), |r| (Some(r.lanes), r.source));
+            let said = |n: Option<u64>| n.map_or("unknown".to_owned(), |n| n.to_string());
+            door.evidence["door_b_shadow"] = json!({
+                "line": format!("door_b shadow {seat}: ours={} ({source}) | measured={} ({why}) | rival={} ({from})",
+                    said(lanes.json().as_u64()), said(measured), said(rival)),
+                "ours": ours,
+                "measured": {"lanes": measured, "source": why},
+                "rival": {"lanes": rival, "source": from},
+            });
         }
         Ok(door)
     }
@@ -1048,6 +1032,30 @@ impl Inputs {
         self.gated_door(seat, true)
     }
 
+    /// `seat`'s own word where it is the width the door admits at (no family word, ceiling, share or gate under it) and
+    /// is not `plan`, the count its family's mode row states: the count and the day the word ends. A reader that says the
+    /// plan's number to `seat` says this beside it, or the seat takes the plan's for its own.
+    pub(crate) fn width_over_plan(&self, seat: &str, plan: Option<i64>) -> Option<(u64, Option<&str>)> {
+        match self.word_over_plan(seat, plan)? {
+            PlanOverride::Word(n, until) => Some((n, until)),
+            PlanOverride::Roof(_) => None,
+        }
+    }
+
+    /// A seat word bypasses the measured split, not an active spawn roof. Keep its source for the board;
+    /// the seat word's expiry does not describe a tighter roof.
+    pub(crate) fn word_over_plan(&self, seat: &str, plan: Option<i64>) -> Option<PlanOverride<'_>> {
+        let planned = plan?;
+        let word = self.words.get(seat)?;
+        let n = self.word_width(self.settings.as_ref().ok()?, word.standing()?)?;
+        let limit = self.door(seat).ok()?.cap;
+        if limit != Limit::Lanes(n) { return None; }
+        if let Some(roof) = self.binding_door_b(seat, &limit) {
+            return Some(PlanOverride::Roof(roof));
+        }
+        (u64::try_from(planned) != Ok(n)).then_some(PlanOverride::Word(n, word.valid_until.as_deref()))
+    }
+
     /// The door's cap with no hard ceiling applied: the width a probe rule that steps a seat down steps from, so the
     /// ceiling it wrote last pass never lowers the base of the next (one step, never a ratchet).
     pub(crate) fn cap_before_ceilings(&self, seat: &str) -> Result<Limit, Raised> {
@@ -1180,7 +1188,7 @@ impl Inputs {
 
 impl Limit {
     /// Whether this limit is above `c` lanes (an uncapped limit is above every count).
-    fn lanes_over(&self, c: u64) -> bool {
+    pub(crate) fn lanes_over(&self, c: u64) -> bool {
         match self {
             Limit::Lanes(n) => *n > c,
             Limit::Uncapped => true,

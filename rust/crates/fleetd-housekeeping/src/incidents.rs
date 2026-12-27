@@ -1,6 +1,6 @@
 //! Data-driven resident incident watch (`timer:pass:incidents`, Duty 13).
 //!
-//! Covers the 22 live estate incidents (5 bounded auto-repairs + 17 probe+row/page sensors;
+//! Covers the 24 live estate incidents (5 bounded auto-repairs + 19 probe+row/page sensors;
 //! 3 retired rows explicitly listed) under a single 7-rule repair controller:
 //! 1. Cheapest first: Tier 1 links/files -> Tier 2 in-process listener -> Tier 3 restart.
 //! 2. Two failed looks >= 60 s apart; probe timeout under host I/O or memory PSI grades
@@ -33,8 +33,8 @@ pub use crate::incidents_probes::{
     probe_agent_link, probe_baseload_switch_log,
     probe_dead_lead, probe_front_socket_hello, probe_hog_tool_child, probe_hook_homes_drift,
     probe_hub_power_on_ac, probe_kernel_oom, probe_login_expiry,
-    probe_quota_underburn, read_host_pressure, repair_agent_link, restart_residents_systemd,
-    scan_hog_tool_children, PauseRegistryLoad,
+    probe_quota_underburn, probe_tasks_growing, read_host_pressure, repair_agent_link,
+    restart_residents_systemd, scan_hog_tool_children, PauseRegistryLoad,
 };
 use crate::settings::Settings;
 use crate::{atomic_write_bytes, CommandOutput};
@@ -63,6 +63,14 @@ pub const RETIRED_INCIDENTS: &[(&str, &str)] = &[
     (
         "board-unowned-red",
         "the 0.1 rollout gate board is retired; live health, land, and timer watches cover operational faults",
+    ),
+    (
+        "start-history-silent",
+        "retired: replaced by timer:pass:start-history under the unified job beat probe (jobs-silent)",
+    ),
+    (
+        "edit-clippy-blind",
+        "retired: replaced by timer:pass:edit-check under the unified job beat probe (jobs-silent)",
     ),
 ];
 
@@ -116,7 +124,7 @@ pub struct IncidentSpec {
     pub every_s: Option<f64>,
 }
 
-/// The 22 live incident specifications (5 bounded auto-repairs + 17 probe+row/page sensors).
+/// The 24 live incident specifications (5 bounded auto-repairs + 19 probe+row/page sensors).
 pub const ENTRIES: &[IncidentSpec] = &[
     // --- 5 bounded auto-repairs ---
     IncidentSpec {
@@ -169,7 +177,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         self_probe: true,
         every_s: None,
     },
-    // --- 17 probe + bounded latched row/page sensors ---
+    // --- 19 probe + bounded latched row/page sensors ---
     IncidentSpec {
         id: "resident-vitals",
         summary: "resident memory growth and hook latency baseline (stack_pass)",
@@ -321,18 +329,18 @@ pub const ENTRIES: &[IncidentSpec] = &[
         every_s: None,
     },
     IncidentSpec {
-        id: "start-history-silent",
-        summary: "builders who start are told what earlier helpers did on the same work (cv)",
+        id: "jobs-silent",
+        summary: "every scheduled job runs on its period and acts when cases arrive",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
         units: &[],
         self_probe: false,
-        every_s: Some(900.0),
+        every_s: None,
     },
     IncidentSpec {
-        id: "edit-clippy-blind",
-        summary: "the Clippy check after an edit gives verdicts on the edited crate",
+        id: "tasks-growing",
+        summary: "no project's task list outgrew its ends over the watch's window",
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
@@ -353,8 +361,8 @@ pub fn code_of(id: &str) -> &'static str {
         "seat-skills-link" | "agent-link-stomped" | "dead-lead" => "rust/crates/fleetd-seats/src",
         _ if id.ends_with("-hooks") => "rust/crates/fleetd-seats/src",
         "quota-underburn" | "baseload-switch-log" | "login-expiry" => "rust/crates/fleetd-planner",
-        "start-history-silent" => "rust/crates/fleetd-hooks",
-        "edit-clippy-blind" => "rust/crates/fleetd-hooks/src/editcheck",
+        "jobs-silent" => "rust/crates/fleetd-bones",
+        "tasks-growing" => "rust/crates/fleetd-tasks/src/burn.rs",
         _ => "rust/crates/fleetd-housekeeping",
     }
 }
@@ -475,6 +483,15 @@ pub struct LeadSample {
 }
 
 #[derive(Debug, Clone)]
+pub struct ProjectGrowth {
+    pub project: String,
+    pub opened: u64,
+    pub ended: u64,
+    pub open: u64,
+    pub lead: Option<String>,
+}
+
+#[derive(Debug, Clone)]
 pub struct HogCandidate {
     pub pid: u32,
     pub age_s: f64,
@@ -491,6 +508,7 @@ pub type AlertFn = Arc<dyn Fn(&AlertEvent) -> bool + Send + Sync>;
 pub type FlipHoldFn = Arc<dyn Fn(&str, f64, f64) -> bool + Send + Sync>;
 pub type QuotaRoomsFn = Arc<dyn Fn(f64) -> Result<Vec<QuotaRoom>, String> + Send + Sync>;
 pub type LeadSamplesFn = Arc<dyn Fn() -> Result<Vec<LeadSample>, String> + Send + Sync>;
+pub type TaskGrowthFn = Arc<dyn Fn(f64) -> Result<Vec<ProjectGrowth>, String> + Send + Sync>;
 pub type VitalsReadingFn = Arc<dyn Fn(f64) -> ProbeReading + Send + Sync>;
 pub type LoginCredPathsFn = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
 pub type HogCandidatesFn = Arc<dyn Fn(f64) -> Result<Vec<HogCandidate>, String> + Send + Sync>;
@@ -522,6 +540,10 @@ pub struct IncidentSeams {
     pub landing: Option<Arc<dyn Fn(f64) -> [ProbeReading; 2] + Send + Sync>>,
     pub quota_rooms: Option<QuotaRoomsFn>,
     pub lead_samples: Option<LeadSamplesFn>,
+    /// The task list's own growth (`tasks-growing`), read through `fleetd_tasks::burn::per_project` — the same count
+    /// `fab task burn` answers, so the ring never names a number the verb contradicts.
+    pub task_growth: Option<TaskGrowthFn>,
+    pub job_beats: Option<VitalsReadingFn>,
     pub vitals_reading: Option<VitalsReadingFn>,
     pub login_cred_paths: Option<LoginCredPathsFn>,
     pub hog_candidates: Option<HogCandidatesFn>,
@@ -933,7 +955,7 @@ impl IncidentEngine {
                 let fname = settings.text("autoswitch.log_file");
                 let path = self.state_root.join(if fname.is_empty() { "autoswitch.log" } else { &fname });
                 let tail = settings.int("incidents.file_tail_bytes").max(256) as u64;
-                probe_baseload_switch_log(&path, 900.0, tail, now)
+                probe_baseload_switch_log(&path, tail)
             }
             "hub-power-on-ac" => {
                 #[cfg(target_os = "linux")]
@@ -1078,18 +1100,21 @@ impl IncidentEngine {
                 },
                 None => ProbeReading::unknown("not read: hog-tool-child scanner not bound"),
             },
-            "start-history-silent" => crate::incidents_probes::probe_start_history(
-                &self.global.join(".state/start-history.jsonl"),
-                settings.int("incidents.start_history.window_s").max(1) as f64,
-                usize::try_from(settings.int("incidents.start_history.min_starts")).unwrap_or(1).max(1),
-                now,
-            ),
-            "edit-clippy-blind" => crate::incidents_probes::probe_edit_clippy(
-                &self.global.join(".state/editcheck.json"),
-                settings.int("incidents.edit_clippy.window_s").max(1) as f64,
-                usize::try_from(settings.int("incidents.edit_clippy.min_runs")).unwrap_or(1).max(1),
-                now,
-            ),
+            "jobs-silent" => match &self.seams.job_beats {
+                Some(f) => f(now),
+                None => ProbeReading::unknown("not read: job beat reader not bound"),
+            },
+            "tasks-growing" => match &self.seams.task_growth {
+                Some(f) => match f(now) {
+                    Ok(growth) => crate::incidents_probes::probe_tasks_growing(
+                        &growth,
+                        settings.int("incidents.tasks_growing.window_s").max(1) as f64,
+                        usize::try_from(settings.int("incidents.tasks_growing.growth")).unwrap_or(20).max(1),
+                    ),
+                    Err(why) => ProbeReading::unknown(why),
+                },
+                None => ProbeReading::unknown("not read: task-list growth source not bound"),
+            },
             _ => ProbeReading::unknown("no probe bound"),
         }
     }

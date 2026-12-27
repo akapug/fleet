@@ -148,11 +148,74 @@ impl ChatDuty {
     }
 
     /// Both roster doors use this front's one dispatch fold. No seat or chat duty is retained by the reader.
-    pub fn bind_review_view(&self, seats: &fleetd_seats::SeatsDuty, rows: Arc<crate::meld::review::ReadRows>) {
+    pub fn bind_review_view(&self, seats: &fleetd_seats::SeatsDuty, rows: Arc<crate::meld::review::ReadRows>, holds: Arc<crate::meld::review::Holds>) {
         let (store, settings) = (self.store.clone(), self.settings.clone());
         seats.bind_review_view(Arc::new(move |duty, call, args| {
-            crate::chat_read::serve_review(&store, &settings, duty, call, args, rows.as_ref())
+            crate::chat_read::serve_review(&store, &settings, duty, call, args, rows.as_ref(), holds.as_ref())
         }));
+    }
+
+    pub fn bind_expert_chat(&self, seats: &fleetd_seats::SeatsDuty) {
+        let (post_store, post_wake) = (self.store.clone(), Arc::clone(&self.wake));
+        let poster: fleetd_seats::experts::ExpertAskPoster = Arc::new(move |target, asker, ask_id, text| {
+            if asker.trim().is_empty() { return Err(fleetd_seats::experts::UNNAMED_CALLER.to_owned()); }
+            let seed = crate::agreement::load_machine_seed(&post_store).map_err(|e| format!("the machine key does not read: {e}"))?;
+            let opts = crate::post::machine_options("bones", seed.as_ref(), Some(&format!("expert-ask:{ask_id}")), None).map_err(|e| e.to_string())?;
+            let (room, stored) = crate::post::dm(&post_store, target, "bones", text, &opts).map_err(|e| e.to_string())?;
+            post_wake.notify_room(&room);
+            Ok(fleetd_seats::experts::ExpertPosted { row_id: stored.id.unwrap_or_default(), room })
+        });
+        let (store, settings) = (self.store.clone(), self.settings.clone());
+        let reader: fleetd_seats::experts::ExpertReplyReader = Arc::new(move |q| {
+            let caller = q.caller.trim();
+            if caller.is_empty() { return Err(fleetd_seats::experts::UNNAMED_CALLER.to_owned()); }
+            let is_owner = caller.eq_ignore_ascii_case("owner") || crate::postop::owner_names(&settings).iter().any(|o| o.eq_ignore_ascii_case(caller));
+            let auth = readop::AuthorizedSeat::for_seat(&store, caller, q.read_any_lane || is_owner);
+            let target_aliases = roster::aliases_for(&store, q.target);
+            let asker_aliases = (!q.asker.is_empty()).then(|| roster::aliases_for(&store, q.asker));
+            let party = auth.read_any_lane || target_aliases.iter().chain(asker_aliases.iter().flatten())
+                .any(|a| auth.aliases.iter().any(|c| crate::names::recipient_matches(c, a)));
+            if !party { return Err(format!("ask {} is a private ask between other agents; nothing read", q.ask_id)); }
+            let to_reply = |r: &crate::render::Row, fallback_id: &str| fleetd_seats::experts::ExpertReply {
+                row_id: r.get("id").and_then(Value::as_str).unwrap_or(fallback_id).to_owned(),
+                from: r.get("from").and_then(Value::as_str).unwrap_or("").to_owned(),
+                ts: r.get("ts").and_then(Value::as_str).unwrap_or("").to_owned(),
+                text: r.get("text").and_then(Value::as_str).unwrap_or("").to_owned(),
+            };
+            let mut lanes = vec![q.room.to_owned()];
+            if !q.asker.is_empty() {
+                if let Ok(r) = store.resolve_dm_target(&dm_room(q.asker)) { if !lanes.contains(&r) { lanes.push(r); } }
+                for a in asker_aliases.iter().flatten() {
+                    for t in &target_aliases {
+                        let pair = crate::meld::standing::room_for(a, t);
+                        if !lanes.contains(&pair) { lanes.push(pair); }
+                    }
+                }
+            }
+            for lane in &lanes {
+                if let Some(hit) = crate::rows::read_checked(&store, lane).rows.iter().rev().find(|r| {
+                    r.get("id").and_then(Value::as_str) != Some(q.row_id) && readop::is_dm_sender(&target_aliases, r)
+                        && (r.get("reply_to").and_then(Value::as_str) == Some(q.row_id)
+                            || r.get("text").and_then(Value::as_str).is_some_and(|t| (!q.ask_id.is_empty() && t.contains(q.ask_id)) || (!q.row_id.is_empty() && t.contains(q.row_id))))
+                }) { return Ok(Some(to_reply(hit, ""))); }
+            }
+            for act in crate::pending::ack_acts_shared(&store, q.room).0.iter().rev() {
+                if act.get("ackstate").and_then(Value::as_str) != Some("done") || !readop::is_dm_sender(&target_aliases, act)
+                    || !crate::render::ack_ids(act).iter().any(|id| id == q.row_id) { continue; }
+                if let Some(rid) = act.get("evidence").and_then(|e| e.get("reply")).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some((rroom, rrow)) = crate::locate::row_by_id_for_seat(&store, rid, caller) {
+                        if readop::dm_row_party_allowed(&store, &auth.dm_lanes, Some(&auth.aliases), &rroom, &rrow, auth.read_any_lane) {
+                            return Ok(Some(to_reply(&rrow, rid)));
+                        }
+                    }
+                }
+                if act.get("text").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) {
+                    return Ok(Some(to_reply(act, q.row_id)));
+                }
+            }
+            Ok(None)
+        });
+        seats.bind_expert_chat(poster, reader);
     }
 
     /// The same duty with `fleet beacons` served: the census over this store, duty 2's reads through `seats`, registry
@@ -164,7 +227,7 @@ impl ChatDuty {
         self
     }
 
-    /// The same duty with the post door typing a pane seat's read into its idle pane at post time, through `side` and the
+    /// The same duty with the post door typing a pane seat's read into its pane at post time, through `side` and the
     /// bound census's waker (the once-per-row ledger and pane cooldown the beacon pass shares).
     pub fn with_pane(mut self, side: Arc<dyn crate::beaconpass::PaneSide + Send + Sync>) -> Self {
         self.pane = Some(side);
@@ -258,7 +321,7 @@ impl ChatDuty {
 
     /// One pass of the reach and review-wait clocks (crate::reach), acting through `seams`; the front's beacon pass runs it.
     pub fn sweep_reach(&self, now: f64, seams: &dyn crate::deafwake::Seams) -> Result<crate::reach::Swept, String> {
-        crate::reach::sweep(&self.store, &self.settings, &self.root, now, seams)
+        crate::reach::sweep(&self.store, &self.settings, &self.root, now, seams, &|seat| self.parked(seat))
     }
 
     pub fn sweep_repeat_ask(&self, now: f64) -> Result<crate::repeatask::Swept, String> {
@@ -1063,5 +1126,72 @@ mod tests {
         assert_eq!(outside_win["rc"], crate::RC_CLEAN, "{outside_win}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: secret: private expert-ask DM rows and replies must never be readable by a third-party or unnamed caller.
+    #[test]
+    fn bind_expert_chat_posts_one_dm_row_reads_reply_and_guards_private_lanes() {
+        let scratch = Scratch::new("expert-chat-e2e");
+        let (global, state_root, chat_dir) = (scratch.0.join("_global"), scratch.0.join("_global/fleetd-front"), scratch.0.join("_global/fleetd-front/chat"));
+        std::fs::create_dir_all(state_root.join("seats")).unwrap();
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        let _ = crate::machinekey::ensure(&state_root).unwrap();
+        let (seats, chat) = (fleetd_seats::SeatsDuty::new(&global, &state_root, Some(chat_dir.clone())), ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global));
+        chat.bind_expert_chat(&seats);
+        let sid = "c0de1234-0000-4000-8000-000000000009";
+        std::fs::write(state_root.join("seats/fleet-demovb-codex.json"), json!({"seat": "fleet-demovb-codex", "harness": "vendor-cli", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"chat.owner_names": ["owner-chief"]}).to_string()).unwrap();
+        std::fs::write(global.join(fleetd_seats::experts::FILE), json!({(sid): {"domain": "codex-ops", "topic": "codex-ops", "state": "warm", "harness": "codex", "seat": "fleet-demovb-codex"}}).to_string()).unwrap();
+
+        let call_seats = |words: &[&str], caller: &Value| {
+            let req = json!({"op": WORDS_OP, "words": words});
+            seats.call(&Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(caller), roster: &Nobody, deadline: Instant::now() + std::time::Duration::from_secs(5) }).unwrap()
+        };
+        let parse_json = |ans: &Value| -> Value {
+            let lines: Vec<&str> = ans["lines"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            serde_json::from_str(&lines.join("\n")).unwrap()
+        };
+        let asker = json!({"principal_id": "p-neon", "name": "fleet-demofc", "seat_id": "fleet-demofc"});
+        let asked = call_seats(&["expert", "ask", "codex-ops", "why is lane 4 stuck?", "--json"], &asker);
+        assert_eq!(asked["rc"], json!(0), "{asked}");
+        let doc = parse_json(&asked);
+        let (ask_id, row_id) = (doc["ask_id"].as_str().unwrap().to_owned(), doc["row_id"].as_str().unwrap().to_owned());
+        let target_dm = chat.store().resolve_dm_target(&dm_room("fleet-demovb-codex")).unwrap();
+        let dm_rows = crate::read::read_room_all(chat.store(), &target_dm).unwrap();
+        assert_eq!((&doc["room"], dm_rows.len(), dm_rows[0].id.as_deref()), (&json!(target_dm), 1, Some(row_id.as_str())));
+        assert!(dm_rows[0].text.as_deref().unwrap_or("").starts_with("[ACT] @fleet-demovb-codex ") && dm_rows[0].text.as_deref().unwrap_or("").contains(&ask_id));
+
+        // Third-party and unnamed callers are refused (ask, open --goal, and --status while running), posting no row.
+        assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &json!({"principal_id": "p-other", "name": "other-seat"}) )["rc"], json!(1));
+        for anon in [json!({"principal_id": "p-anon"}), json!({"principal_id": "p-blank", "name": "   "})] {
+            for w in [vec!["expert", "ask", "codex-ops", "q"], vec!["expert", "open", "codex-ops", "--goal", "g", "--apply"], vec!["expert", "ask", "--status", &ask_id]] {
+                let ans = call_seats(&w, &anon);
+                assert_eq!((&ans["rc"], &ans["notes"]), (&json!(1), &json!(["say who asks: run it as your agent"])), "{anon} {w:?}: {ans}");
+            }
+        }
+        assert_eq!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().len(), 1);
+
+        // Target replies via DM; asker and signed-in owner both read it, and signed-in owner can ask/open as itself.
+        crate::post::dm(chat.store(), "fleet-demofc", "fleet-demovb-codex", &format!("[expert-ask {ask_id}] lock held by build-9"), &crate::post::PostOptions::default()).unwrap();
+        let status = call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &asker);
+        assert_eq!(status["rc"], json!(0), "{status}");
+        let status_doc = parse_json(&status);
+        assert!(status_doc["status"] == json!("done") && status_doc["answer"].as_str().unwrap_or("").contains("lock held by build-9"), "{status_doc}");
+        assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id], &json!({"principal_id": "p-anon"}))["notes"], json!(["say who asks: run it as your agent"]));
+
+        // Reply posted in the pair's standing room (where `fleet chat dm` routes between paired seats) is read too, with the same caller guard.
+        let asked2 = call_seats(&["expert", "ask", "codex-ops", "what about standing room?", "--json"], &asker);
+        let ask_id2 = parse_json(&asked2)["ask_id"].as_str().unwrap().to_owned();
+        let standing = crate::meld::standing::room_for("fleet-demofc", "fleet-demovb-codex");
+        crate::post::post(chat.store(), &standing, "fleet-demovb-codex", &format!("[expert-ask {ask_id2}] standing room answer"), &crate::post::PostOptions::default()).unwrap();
+        assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id2], &json!({"principal_id": "p-other", "name": "other-seat"}))["rc"], json!(1));
+        let st2 = parse_json(&call_seats(&["expert", "ask", "--status", &ask_id2, "--json"], &asker));
+        assert!(st2["status"] == json!("done") && st2["answer"].as_str().unwrap_or("").contains("standing room answer"), "{st2}");
+
+        let owner = json!({"principal_id": "p-owner", "name": "owner-chief"});
+        assert_eq!(call_seats(&["expert", "ask", "--status", &ask_id, "--json"], &owner)["rc"], json!(0));
+        assert_eq!(call_seats(&["expert", "ask", "codex-ops", "owner check", "--json"], &owner)["rc"], json!(0));
+        assert!(crate::read::read_room_all(chat.store(), &target_dm).unwrap().last().unwrap().text.as_deref().unwrap_or("").contains("from owner-chief"));
+        assert_eq!(call_seats(&["expert", "open", "codex-ops", "--goal", "owner goal", "--dry-run"], &owner)["rc"], json!(0));
     }
 }

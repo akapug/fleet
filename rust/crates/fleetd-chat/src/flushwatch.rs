@@ -345,7 +345,7 @@ fn flush_report(rep: &FlushReport) -> Map<String, Value> {
 /// could drop. When `expired_rows == 0` or `cut_byte < chat.room_window_min_drop_bytes`, the sweep
 /// skips both `read_room_all` and `window_retention`, reading only the small aged prefix (typically
 /// tens to hundreds of KiB) instead of reading the entire multi-MB room twice on every flush pass.
-fn expired_prefix(path: &Path, floor: f64) -> Result<(usize, u64), String> {
+fn expired_prefix(path: &Path, floor: f64, stop_at_bytes: u64) -> Result<(usize, u64), String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     let file = match fleetd_infra::fs::open_no_follow(path, &mut opts, true) {
@@ -383,6 +383,9 @@ fn expired_prefix(path: &Path, floor: f64) -> Result<(usize, u64), String> {
                 if older {
                     expired_rows += 1;
                     cut_byte = line.at.saturating_add(line.len);
+                    if cut_byte >= stop_at_bytes {
+                        break;
+                    }
                     continue;
                 }
                 // First in-window (or unparseable-timestamp) row ends the cut prefix.
@@ -425,13 +428,15 @@ fn room_window_sweep(
             continue;
         }
         // Stream only the aged prefix: when no rows are older than `floor` OR the aged prefix is
-        // still below `chat.room_window_min_drop_bytes`, skip the full-file read and retention cut.
-        let (expired_rows, cut_byte) = match expired_prefix(&path, floor) {
+        // still below `effective_min_drop` (at least `size / 16` for large active rooms when
+        // `min_drop > 0`, capping rewrite amplification to <= 16x), skip the full-file retention cut.
+        let effective_min_drop = if min_drop == 0 { 0 } else { min_drop.max(size / 16) };
+        let (expired_rows, cut_byte) = match expired_prefix(&path, floor, effective_min_drop.max(1)) {
             Ok(got) => got,
             Err(_) => continue,
         };
         looked += 1;
-        if expired_rows == 0 || cut_byte < min_drop {
+        if expired_rows == 0 || cut_byte < effective_min_drop {
             continue;
         }
         if let Ok(rep) = rotate_flush::window_retention_before(store, &room, floor) {
@@ -553,7 +558,7 @@ impl<'a> Pass<'a> {
         if self.restore_owed() {
             let attempt = self.restore_attempts + 1;
             let max = self.settings.int("chat.auto_restore_max_attempts").max(1);
-            let refused = match rotate_flush::restore_journal(self.store) {
+            let refused = match fleetd_bones::clock::note_spent("boot_restore", || rotate_flush::restore_journal(self.store)) {
                 Ok(r) if !r.rooms_lock_refused.is_empty() => Err(format!(
                     "room lock unavailable on {} — {} room{} NOT restored",
                     r.rooms_lock_refused.join(", "),
@@ -575,7 +580,9 @@ impl<'a> Pass<'a> {
                     let err = format!("boot restore refused after {attempt} attempts: {why}");
                     // Never fall through to log_flush on a failed boot restore (flushing an empty wiped bus would
                     // overwrite the failed health streak back to ok and hide the refusal) and alert immediately.
-                    flush_watchdog(None, &report, &health_path, &deliver, Some(&err), now, &chat_dir);
+                    fleetd_bones::clock::note_spent("flush_watchdog", || {
+                        flush_watchdog(None, &report, &health_path, &deliver, Some(&err), now, &chat_dir)
+                    });
                     let _ = deliver(
                         &format!(
                             "CHAT BOOT RESTORE FAILED after {attempt} attempts: {why}. Nothing was flushed; \
@@ -626,10 +633,12 @@ impl<'a> Pass<'a> {
             }
         }
 
-        match rotate_flush::log_flush(self.store, None, None) {
+        match fleetd_bones::clock::note_spent("log_flush", || rotate_flush::log_flush(self.store, None, None)) {
             Err(e) => {
                 let err = e.to_string();
-                flush_watchdog(None, &report, &health_path, &deliver, Some(&err), now, &chat_dir);
+                fleetd_bones::clock::note_spent("flush_watchdog", || {
+                    flush_watchdog(None, &report, &health_path, &deliver, Some(&err), now, &chat_dir)
+                });
                 out.notes.push(format!("fleet chat: log-flush FAILED — {err}"));
                 out.rc = 1;
                 out.state = "failed".into();
@@ -641,7 +650,7 @@ impl<'a> Pass<'a> {
                     report.insert(k, v);
                 }
                 let n = if rep.isolated.is_some() { -1 } else { rep.rows_flushed as i64 };
-                match room_window_sweep(self.store, self.settings, now, &rep.quarantined) {
+                match fleetd_bones::clock::note_spent("room_window", || room_window_sweep(self.store, self.settings, now, &rep.quarantined)) {
                     Ok((cut, _looked, torn_notes)) => {
                         out.rooms_cut = cut;
                         report.insert("window_cut".into(), json!(cut));
@@ -653,9 +662,11 @@ impl<'a> Pass<'a> {
                 // room, window off, or tear in the kept region) still gets its torn lines set aside
                 // whole on disk so the next pass recovers cleanly instead of staying degraded.
                 if rep.isolated.is_none() && !rep.quarantined.is_empty() {
-                    out.notes.extend(torn_quarantine_sweep(self.store, &rep.quarantined));
+                    out.notes.extend(fleetd_bones::clock::note_spent("torn_quarantine", || torn_quarantine_sweep(self.store, &rep.quarantined)));
                 }
-                let health = flush_watchdog(Some(n), &report, &health_path, &deliver, None, now, &chat_dir);
+                let health = fleetd_bones::clock::note_spent("flush_watchdog", || {
+                    flush_watchdog(Some(n), &report, &health_path, &deliver, None, now, &chat_dir)
+                });
                 out.lines.push(format!(
                     "fleet chat: log-flush appended {} row{} -> {}",
                     n,
@@ -852,17 +863,21 @@ mod tests {
     /// Hub Phase 5 regression + A/B `/proc/thread-self/io` proof for `timer:pass:chat-flush`:
     /// Appending 1 row to a >2 MiB in-window room must flush incrementally and skip full-room window
     /// sweeps (O(delta) rchar, not 4x room size = 12+ MiB). Also proves old rooms still trim properly.
-    #[test]
-    fn p5_chat_flush_appended_room_and_window_sweep_reads_delta_only() {
+    fn scratch_store(tag: &str) -> (PathBuf, ChatStore) {
         let dir = std::env::temp_dir().join(format!(
-            "flushwatch-p5-delta-{}-{}",
+            "{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let chat_dir = dir.join("chat");
-        let store = ChatStore::new(&chat_dir, &dir);
+        let store = ChatStore::new(dir.join("chat"), &dir);
         store.ensure_dirs().unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn p5_chat_flush_appended_room_and_window_sweep_reads_delta_only() {
+        let (dir, store) = scratch_store("flushwatch-p5-delta");
         let settings = Settings::new(&dir);
         let wake = WakePlane::new();
         let pass = Pass::new(&store, &settings, &wake, &dir);
@@ -1289,5 +1304,58 @@ mod tests {
         assert_eq!(out2.rows_flushed, 2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: a 39 MiB active room rotated every 12 min to trim 256 KiB (0.65% of file), thrashing disk I/O and invalidating every stat-keyed cache
+    #[test]
+    fn room_window_sweep_scales_min_drop_proportionally_for_large_rooms() {
+        use std::io::Write;
+        let (dir, store) = scratch_store("flushwatch-prop-mindrop");
+        let settings = Settings::new(&dir);
+        let wake = WakePlane::new();
+        let pass = Pass::new(&store, &settings, &wake, &dir);
+
+        let now = 1_797_200_000.0;
+        let ts_old = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 10.0 * 86_400.0) as i64, 0)
+            .unwrap()
+            .format_utc_seconds();
+        let ts_fresh = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 60.0) as i64, 0)
+            .unwrap()
+            .format_utc_seconds();
+
+        // Seed a ~6.5 MiB room whose aged prefix is ~300 KiB (> 256 KiB default min_drop, but < size / 16 ≈ 406 KiB).
+        let rp = store.room_path("bigactive");
+        let pad = "w".repeat(1000);
+        {
+            let mut w = std::io::BufWriter::new(fs::File::create(&rp).unwrap());
+            for i in 0..6_000usize {
+                let ts = if i < 275 { &ts_old } else { &ts_fresh };
+                let row = json!({"id": format!("ba{i:010x}"), "ts": ts, "from": "seat-a", "text": format!("row {i} {pad}")});
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let sz = fs::metadata(&rp).unwrap().len();
+        assert!(sz > 6_200_000, "expected >6.2 MiB fixture: {sz}");
+
+        let out1 = pass.run(now);
+        assert_eq!(out1.rc, 0, "{:?}", out1.notes);
+        assert_eq!(out1.rooms_cut, 0, "300 KiB aged prefix on {sz} B room (< size/16) must not trigger rotation");
+
+        // Once the aged prefix exceeds size / 16 (e.g. >500 KiB aged on the same 6.5 MiB room), sweep MUST cut it.
+        let rp2 = store.room_path("bigactive-ready");
+        {
+            let mut w = std::io::BufWriter::new(fs::File::create(&rp2).unwrap());
+            for i in 0..6_000usize {
+                let ts = if i < 600 { &ts_old } else { &ts_fresh };
+                let row = json!({"id": format!("br{i:010x}"), "ts": ts, "from": "seat-a", "text": format!("row {i} {pad}")});
+                writeln!(w, "{row}").unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let out2 = pass.run(now + 180.0);
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(out2.rc, 0, "{:?}", out2.notes);
+        assert_eq!(out2.rooms_cut, 1, "aged prefix >= size/16 must trigger rotation");
     }
 }

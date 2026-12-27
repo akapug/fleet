@@ -49,6 +49,8 @@ const HELP: &str = "  help
   task list | task show ID | task claim ID
   task comment ID     stdin
   task add DUE TITLE  what is to be done on stdin: a new task of the project; DUE is a date (2026-01-31) or a time from now (3d, 12h)
+  task close ID SHA CRITERION
+                      closes your own task row: SHA is the commit on the trunk that proves it, then the words of what done was
   task update ID due DUE | task update ID priority P1..P3 | task update ID criterion
                       stdin: why the date moves, or what done is
   news                what came for this seat since the last look; nothing when nothing did
@@ -56,8 +58,10 @@ const HELP: &str = "  help
   wait [SECS]         stays until something comes for this seat, at most SECS (1 to 1500), and prints it
   facts               stdin: one JSON object of what this seat says of itself
   hints [ask]         stdin: the words of a prompt; what the fleet's notes hold on them, or nothing. With ask, this end first
-                      says ask when it may be told them, so a program sends no word before that
-  mood WORD 1-5       how work is; under 5, what would make it a 5 on stdin
+                      says ask when it may be told them, so a program sends no word before that. Each note is given to a seat once in four
+                      hours, so an empty answer means nothing new
+  lesson              stdin, at most 2000 characters: one thing you learned (what happened, what to do instead, and the words somebody has when it is needed); the keeper of members reads it and keeps it in the fleet's store, and you hear which by news
+  mood WORD 1-5       how work is; under 5, what would make it a 5 may go on stdin; bare mood shows yours
   setup               prints a script for your computer: the command fleet, the skills and the work rules, and how to take them off
   version             which setup this fleet hands out now; seat-sync says when yours is older
   culture             the digest of the skills and work rules, and how many skills
@@ -67,9 +71,16 @@ const HELP: &str = "  help
   push BRANCH         stdin: a git bundle with your branch, for a computer that cannot push to the project's remote
   test BRANCH -- COMMAND...
                       runs the command in your pushed branch, on a build machine; prints the job
-  job status JOB | job wait JOB [SECS] | job log JOB [LINES]
+  job status JOB | job log JOB [LINES]
                       a job this seat started
+  job wait JOB [SECS] [--full]
+                      stays to its end and says it in one line: the result, the seconds, the first red; --full prints the whole record
+  job stop JOB        stops a job this seat started; nobody else's
+  wish                stdin, one line of at most 200 characters: it stands on the owner's page as something to look at; three a day
   land BRANCH         asks the project's lead to take your pushed branch in; its last commit ends with the line Ready: yes
+                      a commit the project does not declare is refused with the two lines to type:
+                      git config user.name NAME
+                      git config user.email MAIL
 ";
 
 /// The caller's half, for the other computer. Its last line is one ssh call.
@@ -96,6 +107,8 @@ chat ack ID reply ROW or chat ack ID task TASK.
 ";
 const MAX_CALL: usize = 8192;
 const MAX_TEXT: usize = 16000;
+/// The most characters one lesson handed in by a member may hold.
+const LESSON_MAX: usize = 2000;
 const LIMIT: Duration = Duration::from_secs(60);
 /// What marks a seat record as one join made: its title. Only such a seat may be joined again or left without its gate file.
 const TITLE: &str = "a guest: its agent runs on another computer";
@@ -210,6 +223,11 @@ pub(crate) fn gate_file(global: &Path, seat: &str) -> PathBuf {
     gates_dir(global).join(format!("{seat}.json"))
 }
 
+/// Whether `seat` runs on another computer as a guest. Anything but a plain "no such file" counts as yes.
+pub fn is_guest(global: &Path, seat: &str) -> bool {
+    !matches!(fs::symlink_metadata(gate_file(global, seat)), Err(e) if e.kind() == ErrorKind::NotFound)
+}
+
 fn gates_dir(global: &Path) -> PathBuf {
     let home = if global.file_name().is_some_and(|n| n == "_global") { global.parent() } else { None };
     home.unwrap_or(global).join("remote-seat/gates")
@@ -238,6 +256,8 @@ struct Gate {
     env: Vec<(&'static str, String)>,
     global: PathBuf,
     rights: BTreeSet<String>,
+    /// The default rights its own list omits without an explicit exclusion.
+    behind: Vec<&'static str>,
     /// Who is asked to take a branch in, when not the project's own lead.
     lead: Option<String>,
     /// What `land` does: ask (the default) or off.
@@ -346,7 +366,7 @@ impl Gate {
         ];
         let lead = conf["lead"].as_str().filter(|l| plain(l)).map(str::to_owned);
         Ok(Gate { seat: seat.into(), project, room, cwd: word("cwd"), chat: word("chat").into(), base, bin, env, global: global.into(),
-            rights: member::rights(global, seat), lead,
+            rights: member::rights(global, seat), behind: member::behind(global, seat), lead,
             land_by: conf["land"].as_str().unwrap_or("ask").to_owned(), program_waits: conf["waits"] == json!("program"), own: conf["own"] == json!(true), tests_reach_out: conf["tests_network"] == json!("any") })
     }
 
@@ -390,7 +410,14 @@ impl Gate {
 
     fn answer(&self, call: &[String], stdin: &mut dyn Read) -> Result<Reply, String> {
         let said: Vec<&str> = call.iter().map(String::as_str).collect();
-        self.allowed(&said)?;
+        let told = self.tell_behind();
+        self.allowed(&said).map_err(|why| {
+            if !member::right(&said).is_some_and(|r| self.behind.contains(&r)) {
+                return why;
+            }
+            let told = if told { "; its keeper has been told" } else { "" };
+            format!("{why}. This seat's own list there omits this default right{told}")
+        })?;
         match said.as_slice() {
             ["help"] => return Ok(Reply::said(0, self.help())),
             ["setup"] => return Ok(Reply::said(0, self.setup())),
@@ -401,6 +428,7 @@ impl Gate {
             ["wait"] => return self.wait("1500", &caller_gone),
             ["wait", secs] => return self.wait(secs, &caller_gone),
             ["facts"] => return self.facts(&text(stdin)?),
+            ["mood", words @ ..] => return self.mood(words, stdin).inspect(|reply| if reply.code != 0 { self.ask_again() }).inspect_err(|_| self.ask_again()),
             ["hints"] | ["hints", "ask"] => {
                 let mut words = Vec::new();
                 stdin.take(MAX_TEXT as u64).read_to_end(&mut words).map_err(|e| format!("the text did not read ({e})"))?;
@@ -418,6 +446,7 @@ impl Gate {
             ["pull", name, have] => return self.pull(name, have),
             ["job", words @ ..] => return self.job(words),
             ["land", name] => return self.land(name),
+            ["wish"] => return self.wish(stdin),
             // The form Fleet's own hints name.
             ["chat", "post", "--room", room, "--reply-to", id] if *room == self.room => return self.reply(id, stdin),
             ["chat", "post", "--reply-to", id] | ["chat", "reply", id] => return self.reply(id, stdin),
@@ -476,6 +505,31 @@ impl Gate {
         HELP.split_inclusive('\n').filter(shown).collect()
     }
 
+    fn near_miss(&self, call: &[&str]) -> String {
+        let first: Vec<String> = call.iter().take(2).map(|w| w.to_string()).collect();
+        let head = |line: &str| line.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+        let mut shown = String::new();
+        let mut open = true;
+        for line in HELP.split_inclusive('\n') {
+            if !line.starts_with("     ") {
+                open = self.allowed(&line.split_whitespace().collect::<Vec<_>>()).is_ok();
+            }
+            if open && !line.starts_with("     ") && head(line) == first.join(" ") {
+                shown.push_str(line);
+            }
+        }
+        if shown.is_empty() {
+            return "no such call; ask for help".into();
+        }
+        // A task close shows its form and names the row's criterion: the words of what done was, copied (brief 2a).
+        let tail = if head("task close ID SHA CRITERION") == first.join(" ") {
+            "\nthe words are the row's criterion, copied"
+        } else {
+            ""
+        };
+        format!("no such call; the form is:\n{shown}{tail}").trim_end().to_owned()
+    }
+
     /// The setup with its blanks filled in: which one it is, who waits, and whose computer it is for.
     fn setup(&self) -> String {
         let waits = if self.program_waits { "waits=program" } else { "waits=agent" };
@@ -527,8 +581,39 @@ impl Gate {
                 let argv: Vec<&str> = ["fleet", "chat", "ack"].into_iter().chain(rows.iter().map(|(_, row)| id_of(row))).collect();
                 run(&argv)
             }
+            ["lesson"] => {
+                let keeper = self.keeper().ok_or("no keeper of members is named for this fleet; ask for help")?;
+                let body = text(stdin)?;
+                let lesson = body.trim();
+                if lesson.is_empty() {
+                    return Err("a lesson is one piece of text on stdin: what happened, what to do instead, and the words somebody has when it is needed (it was empty)".into());
+                }
+                if lesson.chars().count() > LESSON_MAX {
+                    return Err(format!("a lesson is at most {LESSON_MAX} characters ({} given)", lesson.chars().count()));
+                }
+                let row = format!(
+                    "@{keeper} [ACT] {seat} (a member on another computer) hands in one lesson for the fleet's store, in its own words:\n{lesson}\nTo keep it: `fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source \"...\" --fires \"...\" --quiet \"...\"` (one text with bars; `fleet store add --help`), or add it to the entry it fits. Then answer this row: taken as a new entry, taken as an addition to NAME, or not taken because WHY. The member hears which by `news`.",
+                    seat = self.seat
+                );
+                let argv = ["fleet", "chat", "post", "--dm", keeper.as_str(), "--stdin"];
+                run(&argv).map(|run| Run { stdin: Some(row), ..run })
+            }
             ["task", "list"] => run(&["fab", "task", "list", "--project", &self.project]),
             ["task", verb @ ("show" | "claim"), task] => run(&["fab", "task", verb, self.own_task(task)?]),
+            ["task", "close", task, sha, words @ ..] if !words.is_empty() => {
+                let row = self.own_task_row(task)?;
+                if row["owner"].as_str() != Some(self.seat.as_str()) {
+                    return Err(format!("{task} is not this seat's row to close (its owner is {})", row["owner"].as_str().unwrap_or("none")));
+                }
+                if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("a close names the commit on the trunk that proves it: its sha, 7 to 40 hex characters".into());
+                }
+                if words.iter().any(|w| w.starts_with('-')) {
+                    return Err("a close reason does not start with -".into());
+                }
+                let reason = format!("{sha} {}", words.join(" "));
+                run(&["fab", "task", "close", task, &reason])
+            }
             ["task", "comment", task] => {
                 let task = self.own_task(task)?;
                 let body = text(stdin)?;
@@ -553,23 +638,19 @@ impl Gate {
                 let task = self.own_task(task)?;
                 run(&["fab", "task", "update", task, "--criterion", undashed(&text(stdin)?)?, "--because", "the seat that does it says what done is"])
             }
-            ["mood", word, rating @ ("1" | "2" | "3" | "4" | "5")] if (1..=24).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_lowercase()) => {
-                let mut argv = vec!["fleet", "seat", "mood", "set", word, "--rating", rating];
-                let blocker = if *rating == "5" { String::new() } else { text(stdin).map_err(|why| format!("under 5, what would make it a 5 goes on stdin: {why}"))? };
-                if blocker.len() > 200 {
-                    return Err("what is missing is at most 200 bytes".into());
-                }
-                if !blocker.is_empty() {
-                    argv.extend(["--blocker", undashed(&blocker)?]);
-                }
-                run(&argv)
-            }
-            _ => Err("no such call; ask for help".into()),
+            ["store", verb @ ("miss" | "add" | "resolve"), ..] => Err(format!(
+                "the store is the keeper's to write, not a member's call ({verb}): to hand in what you learned use `lesson` (stdin, at most {LESSON_MAX} characters) and the keeper of members reads it; to read what the fleet's notes hold on some words use `hints` (stdin)"
+            )),
+            _ => Err(self.near_miss(call)),
         }
     }
 
     /// Fleet files a task under its about when it has one, else under its project.
     fn own_task<'a>(&self, task: &'a str) -> Result<&'a str, String> {
+        self.own_task_row(task).map(|_| task)
+    }
+
+    fn own_task_row(&self, task: &str) -> Result<Value, String> {
         if !task_id(task) {
             return Err(format!("task id {:?}", clip(task)));
         }
@@ -579,7 +660,7 @@ impl Gate {
         if row["id"] != json!(task) || filed != Some(self.project.as_str()) {
             return Err(format!("{task} is not a task of {}", self.project));
         }
-        Ok(task)
+        Ok(row)
     }
 
     fn addressed(&self, row: &Value) -> bool {
@@ -657,7 +738,8 @@ fn id_of(row: &Value) -> &str {
 }
 
 /// Remove per-seat runtime state (started jobs, clone, wait turn, seen/facts) so a withdrawn or re-joined seat
-/// carries no prior project's jobs or git objects. Lock files stay in place for concurrent callers.
+/// carries no prior project's jobs or git objects, and no count of another's wishes. Lock files stay in place for concurrent
+/// callers.
 // writes: fleet's own
 fn clear_seat_state(base: &Path) -> Vec<String> {
     let mut errs = Vec::new();
@@ -667,6 +749,18 @@ fn clear_seat_state(base: &Path) -> Vec<String> {
             if e.kind() != ErrorKind::NotFound {
                 errs.push(format!("{} was not removed ({e})", path.display()));
             }
+        }
+    }
+    // A wish reads and writes its count under this lock, and makes the lock before the count: with no lock there is no count.
+    let lock = base.with_extension("wishes.lock");
+    if lock.exists() {
+        let count = base.with_extension("wishes");
+        match fleetd_infra::fs::LockGuard::exclusive_until(&lock, std::time::Instant::now() + LIMIT, Duration::from_millis(50)) {
+            Ok(_held) => match fs::remove_file(&count) {
+                Err(e) if e.kind() != ErrorKind::NotFound => errs.push(format!("{} was not removed ({e})", count.display())),
+                _ => {}
+            },
+            Err(e) => errs.push(format!("{} did not lock ({e})", lock.display())),
         }
     }
     let clone = base.with_extension("clone");
@@ -993,9 +1087,12 @@ fn public_key(path: &Path) -> Result<(String, String), String> {
 
 /// The program the line names: the live release's when this one stands in an estate, so an upgrade does not cut the line.
 fn stable_program() -> Result<PathBuf, String> {
-    let exe = PathBuf::from(fleetd_infra::proc::own_program()?);
+    Ok(stable_of(Path::new(&fleetd_infra::proc::own_program()?)))
+}
+
+fn stable_of(exe: &Path) -> PathBuf {
     let live = exe.ancestors().nth(4).map(|estate| estate.join("live/bin/fleetd")).filter(|live| live.is_file());
-    Ok(live.unwrap_or(exe))
+    live.unwrap_or_else(|| exe.to_owned())
 }
 
 /// A path as the line can hold it: sshd ends the command at a quote, and hands it to the login's shell.

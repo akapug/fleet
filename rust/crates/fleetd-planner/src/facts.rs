@@ -116,7 +116,7 @@ pub fn homed_waste_for(inputs: &Inputs, room: &crate::reading::Room, seat: &str,
     let share = s.number("capacity.mode.refill_waste_pct").unwrap_or(10.0);
     let within_h = s.number("capacity.mode.refill_waste_within_h").unwrap_or(24.0).max(0.0);
     let max_age_s = s.number("capacity.mode.refill_waste_max_age_s").unwrap_or(1800.0);
-    let short_wall_s = s.number("capacity.mode.short_wall_h").unwrap_or(0.0).max(0.0) * 3600.0;
+    let short_wall_s = s.number("capacity.mode.short_wall_h").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("capacity.mode.short_wall_h")).max(0.0) * 3600.0;
     let default_rate = s.number("lane_plan.default_burn_pct_per_lane_h").unwrap_or(0.4);
     let modes = crate::reading::look_modes(inputs, room, now).unwrap_or_default();
     let named_rate = |p: &crate::pools::Pool| -> Option<f64> {

@@ -21,7 +21,7 @@ Fleet has two programs and a command line:
 ## Fix a small bug
 
 1. Search the message or word the bug names: `git grep -n '<the word>'`. Messages for the Go command line are in `go/client`; messages for the server are in `rust/crates`.
-2. Make a branch, change the smallest thing that fixes it, and add a test that fails without your change. Use the test command CONTRIBUTING.md gives for the crate or package you changed.
+2. Make a branch and change the smallest thing that fixes it. Show the failure before your change and the pass after (`fab test --patch FILE` runs a test that stays out of the tree, or use the test command CONTRIBUTING.md gives); commit a new test only for money, logins, secrets, lost data, refusals, reverts, releases, or a fault that reached people.
 3. Run the test and the build. For a change in `rust/crates`, from the repository root:
 
 ```sh

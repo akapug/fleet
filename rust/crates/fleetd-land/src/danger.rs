@@ -62,7 +62,15 @@ pub fn say(project: &Path, paths: &[String]) -> Result<Vec<String>, Fault> {
 
 /// Whether any of `patterns` matches any path in `paths`.
 pub fn any(patterns: &[Pattern], paths: &BTreeSet<String>) -> bool {
-    !paths.is_empty() && patterns.iter().any(|p| matches_any(&p.0, paths))
+    first_match(patterns, paths).is_some()
+}
+
+/// The first path in `paths` matched by any pattern in `patterns`, if any.
+pub fn first_match<'a>(patterns: &[Pattern], paths: &'a BTreeSet<String>) -> Option<&'a str> {
+    if paths.is_empty() {
+        return None;
+    }
+    patterns.iter().filter_map(|p| first_matching(&p.0, paths)).min()
 }
 
 /// The paths that ALWAYS stay read-first even when `dangers_mode` is `flag`:
@@ -93,6 +101,17 @@ pub fn of(dangers: &BTreeMap<Danger, Vec<Pattern>>, paths: &BTreeSet<String>) ->
         return BTreeSet::new();
     }
     dangers.iter().filter(|(_, patterns)| any(patterns, paths)).map(|(danger, _)| *danger).collect()
+}
+
+/// Each danger of a change that touches these paths, paired with the first matching path that raised it.
+pub fn why(dangers: &BTreeMap<Danger, Vec<Pattern>>, paths: &BTreeSet<String>) -> BTreeMap<Danger, String> {
+    if paths.is_empty() {
+        return BTreeMap::new();
+    }
+    dangers
+        .iter()
+        .filter_map(|(&danger, patterns)| first_match(patterns, paths).map(|p| (danger, p.to_owned())))
+        .collect()
 }
 
 /// Whether a file of Rust is the same program before and after, when its test modules are left out. One that can not be read is not.
@@ -191,9 +210,9 @@ fn program(text: &[u8]) -> Option<String> {
     Some(format!("{kept}\n{}", safety(text)))
 }
 
-/// Whether `pattern` (already validated by `Pattern::try_from`, so only `*`, `?`, and whole-segment `**` are special)
-/// matches any path in the sorted `paths` set. Uses O(log P) prefix pruning on `BTreeSet` and zero-allocation matching.
-fn matches_any(pattern: &str, paths: &BTreeSet<String>) -> bool {
+/// The first path in sorted `paths` that `pattern` (already validated by `Pattern::try_from`, so only `*`, `?`,
+/// and whole-segment `**` are special) matches. Uses O(log P) prefix pruning on `BTreeSet` and zero-allocation matching.
+fn first_matching<'a>(pattern: &str, paths: &'a BTreeSet<String>) -> Option<&'a str> {
     let pats: Vec<&str> = pattern.split('/').collect();
     let has_wild = |s: &str| s.as_bytes().iter().any(|&b| b == b'*' || b == b'?');
 
@@ -202,17 +221,17 @@ fn matches_any(pattern: &str, paths: &BTreeSet<String>) -> bool {
 
     // Exact literal path: O(log P) lookup.
     if lit_len == pats.len() {
-        return paths.contains(pattern);
+        return paths.get(pattern).map(String::as_str);
     }
 
     // All remaining segments are `**` (e.g. `**` or `dir/sub/**`): O(log P) prefix check.
     if pats[lit_len..].iter().all(|&s| s == "**") {
         if lit_len == 0 {
-            return !paths.is_empty();
+            return paths.first().map(String::as_str);
         }
         let prefix = prefix_of(pattern, lit_len);
-        if paths.contains(prefix) {
-            return true;
+        if let Some(p) = paths.get(prefix) {
+            return Some(p.as_str());
         }
         let mut slash = String::with_capacity(prefix.len() + 1);
         slash.push_str(prefix);
@@ -220,7 +239,8 @@ fn matches_any(pattern: &str, paths: &BTreeSet<String>) -> bool {
         return paths
             .range::<str, _>((Bound::Included(slash.as_str()), Bound::Unbounded))
             .next()
-            .is_some_and(|p| p.starts_with(slash.as_str()));
+            .filter(|p| p.starts_with(slash.as_str()))
+            .map(String::as_str);
     }
 
     // Leading literal directory prefix with a non-trivial suffix: only scan the matching range in `BTreeSet`.
@@ -234,31 +254,38 @@ fn matches_any(pattern: &str, paths: &BTreeSet<String>) -> bool {
         return paths
             .range::<str, _>((Bound::Included(slash.as_str()), Bound::Unbounded))
             .take_while(|p| p.starts_with(slash.as_str()))
-            .any(|p| path_matches(&p[cut..], rest));
+            .find(|p| path_matches(&p[cut..], rest))
+            .map(String::as_str);
     }
 
     // Common case: `**/filename_pat` (one or more leading `**` followed by one non-`**` segment).
     let star_prefix = pats.iter().take_while(|&&s| s == "**").count();
     if star_prefix > 0 && star_prefix + 1 == pats.len() {
         let last_pat = pats[star_prefix];
-        return paths.iter().any(|p| {
-            let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
-            seg_matches(file, last_pat)
-        });
+        return paths
+            .iter()
+            .find(|p| {
+                let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
+                seg_matches(file, last_pat)
+            })
+            .map(String::as_str);
     }
 
     // General wildcard pattern: zero-allocation two-pointer segment matcher, with a quick last-segment filter when possible.
     let last_pat = *pats.last().unwrap();
     let filter_last = last_pat != "**";
-    paths.iter().any(|p| {
-        if filter_last {
-            let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
-            if !seg_matches(file, last_pat) {
-                return false;
+    paths
+        .iter()
+        .find(|p| {
+            if filter_last {
+                let file = p.rsplit_once('/').map_or(p.as_str(), |x| x.1);
+                if !seg_matches(file, last_pat) {
+                    return false;
+                }
             }
-        }
-        path_matches(p, &pats)
-    })
+            path_matches(p, &pats)
+        })
+        .map(String::as_str)
 }
 
 /// First `segments` `/`-separated segments of `pattern` as a slice of `pattern`.

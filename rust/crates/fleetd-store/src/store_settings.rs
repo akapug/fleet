@@ -6,43 +6,8 @@ use fleetd_infra::regex::{python as py_regex, Regex};
 use serde_json::Value;
 use std::path::Path;
 
-const DEFAULT_SUPERSEDED_STATUSES: &[&str] = &["delete_eligible", "superseded"];
-const DEFAULT_ROUTING_SEATS: &[&str] = &[
-    "codex", "claude", "opus", "sonnet", "haiku", "fable", "grok", "kimi", "gemini", "devin",
-    "qwen", "ds4", "deepseek", "glm", "cursor", "muse", "spark",
-];
-const DEFAULT_ROUTING_SHAPES: &[&str] = &[
-    r"\brout(?:e|es|ed|ing)\b[^.;:\n]{0,40}\b{seat}\w*",
-    r"\b{seat}\w*[^.;:\n]{0,25}\brout(?:e|es|ed|ing)\b",
-    r"\b{seat}\w*[ -](?:lanes?|subagents?|workforce|workhorse|capacity|headroom)\b",
-    r"\blanes per\b",
-    r"\bworkforce\b",
-    r"(?m)^give {seat}\w*$",
-    r"\bgive {seat}\w*\s+(?:the\s+|more\s+|its\s+)?(?:lanes?|rows?|work|builds?|reviews?|reads?)\b",
-];
-
-const DEFAULT_ROUTING_CONFIDENCE_CAP: f64 = 0.7;
 const MIN_ROUTING_CONFIDENCE_CAP: f64 = 0.05;
 const MAX_ROUTING_CONFIDENCE_CAP: f64 = 0.99;
-
-const DEFAULT_DUP_NOTE_MIN_WORDS: usize = 5;
-const DEFAULT_DUP_NOTE_MIN_PROBES: usize = 2;
-const DEFAULT_DUP_NOTE_TOP_CELLS: usize = 2;
-
-const DEFAULT_PREMISE_PLACEHOLDER_SOURCES: &[&str] = &[
-    "human",
-    "explicit",
-    "agent",
-    "agent-inferred",
-    "inferred",
-    "asked-once",
-    "owner",
-    "x",
-    "-",
-    "?",
-    "none",
-    "unknown",
-];
 
 /// Effective mode for `store.premise_warrant` on `fleet store add premise`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +24,7 @@ pub(crate) enum RetractPermission {
     ApproveAll,
 }
 
-fn read_words_setting(state_root: &Path, key: &str, default: &[&str]) -> Vec<String> {
+fn read_words_setting(state_root: &Path, key: &str) -> Vec<String> {
     match host_setting(state_root, key) {
         Some(Value::Array(items)) => items
             .into_iter()
@@ -72,17 +37,18 @@ fn read_words_setting(state_root: &Path, key: &str, default: &[&str]) -> Vec<Str
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect(),
-        _ => default.iter().map(|s| (*s).to_string()).collect(),
+        _ => fleetd_infra::settings_read::fleet_default_words(key),
     }
 }
 
-fn read_usize_setting(state_root: &Path, key: &str, default: usize, min: usize, max: usize) -> usize {
+fn read_usize_setting(state_root: &Path, key: &str, min: usize, max: usize) -> usize {
     let raw = match host_setting(state_root, key) {
         Some(Value::Number(n)) => n.as_u64().map(|v| v as usize),
         Some(Value::String(s)) => s.trim().parse::<usize>().ok(),
         _ => None,
     };
-    raw.unwrap_or(default).clamp(min, max)
+    raw.unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
+        .clamp(min, max)
 }
 
 fn escape_regex_literal(text: &str) -> String {
@@ -99,19 +65,15 @@ fn escape_regex_literal(text: &str) -> String {
 
 /// Casefolded status names treated as the superseded stage (`store.superseded_statuses`).
 pub(crate) fn superseded_statuses(state_root: &Path) -> Vec<String> {
-    read_words_setting(
-        state_root,
-        "store.superseded_statuses",
-        DEFAULT_SUPERSEDED_STATUSES,
-    )
-    .into_iter()
-    .map(|s| s.to_ascii_lowercase())
-    .collect()
+    read_words_setting(state_root, "store.superseded_statuses")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
 }
 
 /// Seat/family words substituted for `{seat}` in `store.routing_shapes` (`store.routing_seats`).
 pub(crate) fn routing_seats(state_root: &Path) -> Vec<String> {
-    read_words_setting(state_root, "store.routing_seats", DEFAULT_ROUTING_SEATS)
+    read_words_setting(state_root, "store.routing_seats")
         .into_iter()
         .map(|s| s.to_ascii_lowercase())
         .collect()
@@ -126,7 +88,7 @@ pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
         let escaped: Vec<String> = seats.iter().map(|s| escape_regex_literal(s)).collect();
         Some(format!("(?:{})", escaped.join("|")))
     };
-    let templates = read_words_setting(state_root, "store.routing_shapes", DEFAULT_ROUTING_SHAPES);
+    let templates = read_words_setting(state_root, "store.routing_shapes");
     let mut compiled = Vec::new();
     for raw in templates {
         let expanded = if raw.contains("{seat}") {
@@ -154,7 +116,7 @@ pub(crate) fn routing_confidence_cap(state_root: &Path) -> f64 {
     };
     match raw {
         Some(v) if v.is_finite() => v.clamp(MIN_ROUTING_CONFIDENCE_CAP, MAX_ROUTING_CONFIDENCE_CAP),
-        _ => DEFAULT_ROUTING_CONFIDENCE_CAP,
+        _ => fleetd_infra::settings_read::fleet_default_f64("store.routing_confidence_cap"),
     }
 }
 
@@ -179,7 +141,7 @@ pub(crate) fn is_routing_prior(state_root: &Path, statement: &str, keywords: &st
 
 /// Extra casefolded owner names accepted in `--owner-said` besides `"owner"` (`store.owner_names`).
 pub(crate) fn owner_names(state_root: &Path) -> Vec<String> {
-    read_words_setting(state_root, "store.owner_names", &[])
+    read_words_setting(state_root, "store.owner_names")
         .into_iter()
         .map(|s| s.to_ascii_lowercase())
         .collect()
@@ -224,40 +186,18 @@ pub(crate) fn is_protected_rule(entry: &StoreEntry) -> bool {
 
 /// Thresholds `(min_words, min_probes, top_cells)` for near-duplicate notes on `fleet store add`.
 pub(crate) fn dup_note_thresholds(state_root: &Path) -> (usize, usize, usize) {
-    let min_words = read_usize_setting(
-        state_root,
-        "store.dup_note_min_words",
-        DEFAULT_DUP_NOTE_MIN_WORDS,
-        1,
-        100,
-    );
-    let min_probes = read_usize_setting(
-        state_root,
-        "store.dup_note_min_probes",
-        DEFAULT_DUP_NOTE_MIN_PROBES,
-        1,
-        100,
-    );
-    let top_cells = read_usize_setting(
-        state_root,
-        "store.dup_note_top_cells",
-        DEFAULT_DUP_NOTE_TOP_CELLS,
-        1,
-        100,
-    );
+    let min_words = read_usize_setting(state_root, "store.dup_note_min_words", 1, 100);
+    let min_probes = read_usize_setting(state_root, "store.dup_note_min_probes", 1, 100);
+    let top_cells = read_usize_setting(state_root, "store.dup_note_top_cells", 1, 100);
     (min_words, min_probes, top_cells)
 }
 
 /// Casefolded placeholder source words that carry no premise warrant (`store.premise_placeholder_sources`).
 pub(crate) fn premise_placeholder_sources(state_root: &Path) -> Vec<String> {
-    read_words_setting(
-        state_root,
-        "store.premise_placeholder_sources",
-        DEFAULT_PREMISE_PLACEHOLDER_SOURCES,
-    )
-    .into_iter()
-    .map(|s| s.to_ascii_lowercase())
-    .collect()
+    read_words_setting(state_root, "store.premise_placeholder_sources")
+        .into_iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect()
 }
 
 /// Whether `source` carries a premise warrant: non-empty, not an unfilled `<template>` slot,

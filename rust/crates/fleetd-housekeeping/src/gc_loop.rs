@@ -21,9 +21,9 @@ pub const STALE_ALARM_TITLE: &str = "resident gc loop stale";
 /// This owner's name in the pieces off document.
 pub const PIECE: &str = "gc";
 
-pub const ALL_STEPS: [&str; 15] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
+pub const ALL_STEPS: [&str; 16] = ["retention", "work-gc", "work-reap", "worktree-gc", "retire-rooms", "disk", "pack-index",
                                    "trash-reap", "ledger-verify", "memory-gc", crate::seat_archive::STEP, crate::settings_lapse::STEP,
-                                   ORCA_PROJECTS, crate::devin_stores::STEP, crate::config_read::STEP];
+                                   ORCA_PROJECTS, crate::devin_stores::STEP, crate::config_read::STEP, crate::his_asks::STEP];
 /// The step that removes the pane host's projects whose folder is gone (fleetd_seats::hostprojects).
 pub const ORCA_PROJECTS: &str = "orca-projects";
 /// The scheduled-pass gates of the two steps that move data into the trash: off, a scheduled pass only reports what it
@@ -47,7 +47,7 @@ pub const GC_USAGE: &str = concat!(
     "usage: fleet gc [--dry | --apply] [--json] [--wait]\n",
     "       fleet gc --status [--json]\n",
     "       fleet gc --pass ID [--json]\n",
-    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects, devin-stores, config-read)\n",
+    "       fleet gc --step STEP [--apply | --dry] [--json] [--wait]      (STEP: retention, work-gc, work-reap, worktree-gc, retire-rooms, disk, pack-index, trash-reap, ledger-verify, memory-gc, seat-archive, settings-lapse, orca-projects, devin-stores, config-read, his-asks)\n",
     "       fleet gc --step trash-reap [--apply | --dry] [--early] [--json] [--wait]\n",
     "       fleet gc --step disk --apply [--manifest PATH --manifest-sha256 HEX] [--json] [--wait]\n",
     "       fleet gc --step trash-reap --manifest PATH --manifest-sha256 HEX --only LIST [--json]   (deletes nothing)\n",
@@ -66,9 +66,17 @@ pub const GC_USAGE: &str = concat!(
     "  orca-projects removes each Orca project whose folder is gone through Orca's own remove call (a scheduled pass\n",
     "  only reports unless seats.orca_prune_missing_projects is on; off reads nothing).\n",
     "  devin-stores counts each Devin session store's size, conversations and dead-unnamed-idle sessions once a day,\n",
-    "  read-only; past devin.stores.alarm_gb or devin.stores.dead_alarm one line goes to the store's seat lead.\n",
+    "  read-only; past devin.stores.alarm_gb or devin.stores.dead_alarm one line goes to the store's seat lead; once a\n",
+    "  month (devin.stores.clean_every_days) it makes a verified copy and deletes unnamed conversations idle\n",
+    "  devin.stores.clean_idle_days or more.\n",
     "  config-read walks the registered repos' shared `.git/config` and asks git whether it can still read it;\n",
     "  on failure it names the offending line to the repo's keeper.\n",
+    "  his-asks keeps the file behind the console page of what the owner asked: `<global>/.state/his-asks.jsonl`,\n",
+    "  mode 600, one row per ask (its id, when, its records, its project, a gist of at most 15 plain words, one of six\n",
+    "  states, its task). It seeds from the newest journal census when the file holds nothing, then reads the record of\n",
+    "  his words past its own cursor each pass, asks a different-family reader (the routes of inject.aftlog_model) whether\n",
+    "  each new word is an ask, and sets a row's state from the task that names its record. His words stay in the record:\n",
+    "  the file carries the gist and nothing of a test, a commit, a job or a room.\n",
     "  A step runs under the resident that owns gc: the verb answers a receipt at once (`started`, or `joined` the\n",
     "  pass already running) and never waits for work that outlasts the request. --wait follows the pass's events up\n",
     "  to gcloop.wait_s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
@@ -508,6 +516,9 @@ pub struct GcHome {
     pub liveness: Arc<LivenessFn>,
     pub roster: Arc<RosterFn>,
     pub post: Option<Poster>,
+    /// his-asks' reader and devin-stores' owner push, handed in by the program above; a step without its own refuses.
+    pub ask_route: Option<Arc<crate::his_asks::AskRouteFn>>,
+    pub owner_push: Option<crate::devin_stores::OwnerPushDoor>,
     pub proven: ProvenLedgers,
 }
 
@@ -526,8 +537,15 @@ impl GcHome {
             liveness,
             roster,
             post: None,
+            ask_route: None,
+            owner_push: None,
             proven: load_proven(&fleet_global),
         }
+    }
+
+    /// Shared `say(kind, about, to, text, still)` episode ledger in the obligation kernel (`<global>/.state/bones-say.json`).
+    pub fn say_book(&self) -> fleetd_bones::say::SayBook {
+        fleetd_bones::say::SayBook::open(&self.global)
     }
 
     pub fn settings(&self) -> Settings {
@@ -940,25 +958,33 @@ impl GcHome {
                 }
             }
             crate::devin_stores::STEP => {
-                // Read-only count, once a day (devin.stores.count_every_s); past the bar one line goes to the
-                // store's seat lead, once per episode. `apply` persists the doc and posts; a dry look recounts.
+                // Daily read-only count (devin.stores.count_every_s) plus monthly clean with verified backup first
+                // (devin.stores.clean_every_days, devin.stores.clean_idle_days). `apply` persists, cleans when due,
+                // and posts; a dry look recounts read-only and touches nothing.
                 let prev = self.step_record(crate::devin_stores::STEP).get("devin_stores").cloned();
-                let post = |room: &str, text: &str| match &self.post {
-                    Some(p) => p(room, text),
-                    None => Ok(()),
-                };
-                let got = crate::devin_stores::run(
-                    &self.global,
-                    &self.chat_root.join("seats"),
-                    &self.global.join(".state").join("seat-archive"),
-                    Some(self.chat_dir.as_path()),
-                    settings, now, apply, prev.as_ref(), &post,
-                );
-                out.acts = got.acts.iter().map(|(a, b)| pair(a, b)).collect();
-                out.lines = got.lines;
-                out.extra.insert("devin_stores".into(), got.doc);
-                if got.errors > 0 {
-                    out.error = Some(format!("{} devin store{} unreadable", got.errors, plural(got.errors, "", "s")));
+                if let Some(push) = &self.owner_push {
+                    let post = |room: &str, text: &str| match &self.post {
+                        Some(p) => p(room, text),
+                        None => Ok(()),
+                    };
+                    let clean_env = crate::devin_stores::CleanEnv::live(&self.global, Arc::clone(push));
+                    let got = crate::devin_stores::run(
+                        &self.global,
+                        &self.chat_root.join("seats"),
+                        &self.global.join(".state").join("seat-archive"),
+                        Some(self.chat_dir.as_path()),
+                        settings, now, apply, prev.as_ref(), &post, &clean_env,
+                    );
+                    out.acts = got.acts.iter().map(|(a, b)| pair(a, b)).collect();
+                    out.lines = got.lines;
+                    out.extra.insert("devin_stores".into(), got.doc);
+                    if got.errors > 0 {
+                        out.error = Some(format!("{} devin store{} failed or unreadable", got.errors, plural(got.errors, "", "s")));
+                    }
+                } else {
+                    // The last count stays in the step's record: nothing was looked at, so nothing replaces it.
+                    out.extra.extend(prev.map(|doc| ("devin_stores".to_string(), doc)));
+                    out.error = Some("no owner push (notify_cli::owner_push) was handed to this step: nothing counted, cleaned or posted".into());
                 }
             }
             crate::config_read::STEP => {
@@ -981,6 +1007,26 @@ impl GcHome {
                 out.extra.insert("config_read".into(), got.doc);
                 if got.errors > 0 {
                     out.error = Some(format!("{} repo{}'s .git/config cannot be read", got.errors, plural(got.errors, "", "s")));
+                }
+            }
+            crate::his_asks::STEP => {
+                // The file behind the console page of what the owner asked: seed it from the newest journal census when
+                // it holds nothing, read the record of his words past its cursor, ask a different-family reader whether
+                // each new word is an ask, and set each row's state from the task that names its record.
+                if let Some(ask) = &self.ask_route {
+                    let got = crate::his_asks::run_at(&self.global, &self.chat_root, now, apply, settings, ask.as_ref());
+                    out.lines = got.lines;
+                    // The rows themselves stay in the file: the pass record says only how many and how they stand.
+                    out.extra.insert("rows".into(), json!(got.rows.len()));
+                    out.extra.insert("states".into(), json!(crate::his_asks::census(&got.rows)));
+                    out.extra.insert("added".into(), json!(got.added));
+                    out.extra.insert("joined".into(), json!(got.joined));
+                    out.extra.insert("restated".into(), json!(got.restated));
+                    if got.errors > 0 {
+                        out.error = Some(format!("{} of the his-asks pass did not read", got.errors));
+                    }
+                } else {
+                    out.error = Some("no reader (superfan::ask_route) was handed to this step: nothing read or written".into());
                 }
             }
             ORCA_PROJECTS => {
@@ -1299,24 +1345,13 @@ impl GcHome {
                     sm.insert(step.clone(), json!({"last_pass": step_now, "ran_at": step_now, "ok": got.ok, "error": got.error,
                         "acts": got.acts.len(), "witness": seen.filter(|_| got.ok || partial), "due": got.due, "cpu_s": got.cpu_s, "wall_s": got.wall_s,
                         "rss_kb": null, "last_acts": acts}));
-                    // When it last worked and since when it has not: a failure that repeats is said again by its age.
+                    // When it last worked (kept for status telemetry); failure repeat and told-once marks live in `bones-say.json`.
                     let was_ok = kept.get("ok").and_then(Value::as_bool) == Some(true);
                     let last_ok = if got.ok { json!(step_now) } else {
                         kept.get("last_ok").cloned().or_else(|| kept.get("ran_at").filter(|_| was_ok).cloned()).unwrap_or(Value::Null)
                     };
-                    let since = kept.get("failed_since").filter(|v| v.is_number()).cloned().unwrap_or(json!(step_now));
                     if let Some(Value::Object(rec)) = sm.get_mut(step.as_str()) {
                         rec.insert("last_ok".into(), last_ok);
-                        if !got.ok {
-                            rec.insert("failed_since".into(), since);
-                            if let Some(said) = kept.get("failed_said") {
-                                rec.insert("failed_said".into(), said.clone());
-                            }
-                        }
-                        // Rooms whose owners were told; one that is gone since is dropped, so the list holds only what stands.
-                        if let Some(told) = kept.get("told") {
-                            rec.insert("told".into(), told.clone());
-                        }
                         for key in ["skipped_rows", "counts", "refusals", "cpu_budget_alarm", "partial", "failed", "landed", "pushed", "slices", "ending", "devin_stores", "config_read"] {
                             if let Some(value) = got.extra.get(key) {
                                 rec.insert(key.into(), value.clone());
@@ -1348,9 +1383,9 @@ impl GcHome {
                 if let Some(post_rec) = self.announce(&settings, &outcomes) {
                     state.insert("last_post".into(), post_rec);
                 }
-                self.announce_failing(&settings, &mut state, done_at);
-                self.tell_owners(&settings, &mut state);
-                self.tell_setters(&settings, &mut state);
+                self.announce_failing(&settings, &state, done_at);
+                self.tell_owners(&settings, &state);
+                self.tell_setters(&settings, &state);
                 if let Some(cpu_rec) = self.announce_cpu_budget(&settings, &outcomes) {
                     state.insert("last_cpu_alarm".into(), cpu_rec);
                 }
@@ -1412,93 +1447,194 @@ impl GcHome {
         if alerts.trim().is_empty() { settings.text("gcloop.room") } else { alerts }
     }
 
-    /// One `[ALARM]` row for the steps that have failed for a day, and again each day they still do.
-    fn announce_failing(&self, settings: &Settings, state: &mut Map<String, Value>, now: f64) {
+    fn announce_failing(&self, settings: &Settings, state: &Map<String, Value>, now: f64) {
         let Some(post) = self.post.as_ref() else { return };
-        let Some(Value::Object(steps)) = state.get_mut("steps") else { return };
-        let at = |rec: &Value, k: &str| rec.get(k).and_then(valid_stamp);
-        let due: Vec<String> = steps.iter().filter(|(_, r)| r.get("ok").and_then(Value::as_bool) == Some(false)
-            && at(r, "failed_since").is_some_and(|t| now - t >= FAILING_S)
-            && at(r, "failed_said").is_none_or(|t| now - t >= FAILING_S)).map(|(n, _)| n.clone()).collect();
-        if due.is_empty() { return; }
-        let parts: Vec<String> = due.iter().map(|n| {
-            let rec = &steps[n];
-            let days = (now - at(rec, "failed_since").unwrap_or(now)) / FAILING_S;
-            let why: String = rec.get("error").and_then(Value::as_str).unwrap_or("no reason recorded").chars().take(200).collect();
-            format!("{n} has failed every pass for {days:.1} days: {why}")
-        }).collect();
-        if post(&Self::alerts_room(settings), &format!("[ALARM] gc step failing: {} — `fleet gc --status` names each item", parts.join("; "))).is_ok() {
-            for n in due { steps[&n]["failed_said"] = json!(now); }
-        }
+        let Some(Value::Object(steps)) = state.get("steps") else { return };
+        let items: Vec<(String, fleetd_bones::say::Still)> = steps
+            .iter()
+            .filter_map(|(name, rec)| match rec.get("ok").and_then(Value::as_bool) {
+                Some(false) => Some((
+                    name.clone(),
+                    fleetd_bones::say::Still::once(now).onset_delay(FAILING_S).repeat_after(FAILING_S),
+                )),
+                Some(true) => Some((name.clone(), fleetd_bones::say::Still::clear(now))),
+                None => None,
+            })
+            .collect();
+        let _ = self.say_book().say_group(
+            "gc.failing",
+            items,
+            &Self::alerts_room(settings),
+            |_, due| {
+                let parts: Vec<String> = due
+                    .iter()
+                    .map(|d| {
+                        let days = (now - d.onset) / FAILING_S;
+                        let why: String = steps
+                            .get(&d.about)
+                            .and_then(|r| r.get("error"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("no reason recorded")
+                            .chars()
+                            .take(200)
+                            .collect();
+                        format!("{} has failed every pass for {days:.1} days: {why}", d.about)
+                    })
+                    .collect();
+                Some(format!(
+                    "[ALARM] gc step failing: {} — `fleet gc --status` names each item",
+                    parts.join("; ")
+                ))
+            },
+            |room, text| post(room, text),
+        );
     }
 
-    /// Say once, to whoever landed it, each finished room that stays for a reason only a person can clear (uncommitted work,
-    /// a file git does not hold). One row a pass names the new ones; a room said is never said again while it stands.
-    fn tell_owners(&self, settings: &Settings, state: &mut Map<String, Value>) {
+    fn tell_owners(&self, settings: &Settings, state: &Map<String, Value>) {
         let Some(post) = self.post.as_ref() else { return };
-        let Some(rec) = state.get_mut("steps").and_then(|s| s.get_mut("work-gc")).and_then(Value::as_object_mut) else { return };
+        let Some(rec) = state.get("steps").and_then(|s| s.get("work-gc")).and_then(Value::as_object) else { return };
         let rows: Vec<Value> = rec.get("landed").and_then(|l| l.get("rows")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let pushed_rows: Vec<Value> = rec.get("pushed").and_then(Value::as_array).cloned().unwrap_or_default();
         let word = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let standing: BTreeSet<String> = rows.iter().map(|r| word(r, "path")).collect();
-        let mut told: BTreeSet<String> = rec.get("told").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_str).filter(|p| standing.contains(*p)).map(str::to_owned).collect();
-        // A room only waiting out its window goes by itself; nobody has to be told of it.
-        let fresh: Vec<&Value> = rows.iter().filter(|r| !told.contains(&word(r, "path")) && !word(r, "why").contains("ago, inside ")).collect();
-        if !fresh.is_empty() {
-            let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for r in &fresh {
-                let (seat, path) = (word(r, "seat"), word(r, "path"));
-                let name = path.rsplit('/').next().unwrap_or_default().to_owned();
-                let who = if seat.is_empty() { "no seat on record".to_owned() } else { format!("@{seat}") };
-                by.entry(who).or_default().push(format!("{name} ({})", word(r, "why").chars().take(90).collect::<String>()));
-            }
-            let parts: Vec<String> = by.iter().map(|(who, names)| {
-                let more = if names.len() > TOLD_PER_SEAT { format!(" and {} more", names.len() - TOLD_PER_SEAT) } else { String::new() };
-                format!("{who}: {}{more}", names.iter().take(TOLD_PER_SEAT).cloned().collect::<Vec<_>>().join(", "))
-            }).collect();
-            let text = format!("[FYI] {} landed room(s) stay on the disk until someone clears them, each said once: {} — all of them: `fleet gc --status --json`, steps.work-gc.landed",
-                fresh.len(), parts.join("; "));
-            if post(&settings.text("gcloop.room"), &text).is_ok() {
-                told.extend(fresh.iter().map(|r| word(r, "path")));
-            }
-        }
-        rec.insert("told".into(), json!(told));
-        // A push happens once, so its owner hears of it once.
-        let pushed: Vec<String> = rec.get("pushed").and_then(Value::as_array).into_iter().flatten().map(|r| {
+        let now = crate::unix_now_f64();
+        let room = settings.text("gcloop.room");
+        let say = self.say_book();
+
+        let landed_standing: BTreeSet<String> = rows.iter().map(|r| word(r, "path")).collect();
+        let _ = say.reconcile_missing("gc.landed", &landed_standing, now, 0.0);
+        let landed_by_path: BTreeMap<String, &Value> = rows
+            .iter()
+            .filter(|r| !word(r, "why").contains("ago, inside "))
+            .map(|r| (word(r, "path"), r))
+            .collect();
+        let landed_items: Vec<(String, fleetd_bones::say::Still)> = landed_by_path
+            .keys()
+            .map(|p| (p.clone(), fleetd_bones::say::Still::once(now)))
+            .collect();
+        let _ = say.say_group(
+            "gc.landed",
+            landed_items,
+            &room,
+            |_, due| {
+                let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for d in due {
+                    let Some(r) = landed_by_path.get(&d.about) else { continue };
+                    let (seat, path) = (word(r, "seat"), word(r, "path"));
+                    let name = path.rsplit('/').next().unwrap_or_default().to_owned();
+                    let who = if seat.is_empty() { "no seat on record".to_owned() } else { format!("@{seat}") };
+                    by.entry(who).or_default().push(format!("{name} ({})", word(r, "why").chars().take(90).collect::<String>()));
+                }
+                if by.is_empty() {
+                    return None;
+                }
+                let parts: Vec<String> = by
+                    .iter()
+                    .map(|(who, names)| {
+                        let more = if names.len() > TOLD_PER_SEAT { format!(" and {} more", names.len() - TOLD_PER_SEAT) } else { String::new() };
+                        format!("{who}: {}{more}", names.iter().take(TOLD_PER_SEAT).cloned().collect::<Vec<_>>().join(", "))
+                    })
+                    .collect();
+                Some(format!(
+                    "[FYI] {} landed room(s) stay on the disk until someone clears them, each said once: {} — all of them: `fleet gc --status --json`, steps.work-gc.landed",
+                    due.len(),
+                    parts.join("; ")
+                ))
+            },
+            |r, text| post(r, text),
+        );
+
+        let mut pushed_labels: BTreeMap<String, String> = BTreeMap::new();
+        let mut orphan_labels: BTreeMap<String, String> = BTreeMap::new();
+        for r in &pushed_rows {
+            let branch = word(r, "branch");
             let seat = word(r, "seat");
-            format!("{}{}", word(r, "branch"), if seat.is_empty() { String::new() } else { format!(" (@{seat})") })
-        }).collect();
-        if !pushed.is_empty() {
-            // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
-            let _ = post(&settings.text("gcloop.room"), &format!("[FYI] {} idle lane(s) held commits no remote had; they are on the remote under their own names now, and each room goes once it has sat for work.gc_idle_s: {}",
-                pushed.len(), pushed.join(", ")));
+            let label = format!("{branch}{}", if seat.is_empty() { String::new() } else { format!(" (@{seat})") });
+            if r.get("orphan").and_then(Value::as_bool) == Some(true) {
+                orphan_labels.insert(branch, label);
+            } else {
+                pushed_labels.insert(branch, label);
+            }
         }
+        let pushed_standing: BTreeSet<String> = pushed_labels.keys().cloned().collect();
+        let orphan_standing: BTreeSet<String> = orphan_labels.keys().cloned().collect();
+        let _ = say.reconcile_missing("gc.pushed", &pushed_standing, now, 0.0);
+        let _ = say.reconcile_missing("gc.orphan", &orphan_standing, now, 0.0);
+        let pushed_items: Vec<(String, fleetd_bones::say::Still)> = pushed_labels
+            .keys()
+            .map(|b| (b.clone(), fleetd_bones::say::Still::once(now)))
+            .collect();
+        let _ = say.say_group(
+            "gc.pushed",
+            pushed_items,
+            &room,
+            |_, due| {
+                let labels: Vec<String> = due.iter().filter_map(|d| pushed_labels.get(&d.about).cloned()).collect();
+                (!labels.is_empty()).then(|| format!(
+                    "[FYI] {} idle lane(s) held commits no remote had; they are on the remote under their own names now, and each room goes once it has sat for work.gc_idle_s: {}",
+                    labels.len(),
+                    labels.join(", ")
+                ))
+            },
+            // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
+            |r, text| post(r, text),
+        );
+        let orphan_items: Vec<(String, fleetd_bones::say::Still)> = orphan_labels
+            .keys()
+            .map(|b| (b.clone(), fleetd_bones::say::Still::once(now)))
+            .collect();
+        let _ = say.say_group(
+            "gc.orphan",
+            orphan_items,
+            &room,
+            |_, due| {
+                let labels: Vec<String> = due.iter().filter_map(|d| orphan_labels.get(&d.about).cloned()).collect();
+                (!labels.is_empty()).then(|| format!(
+                    "[FYI] {} idle orphan lane(s) share no history with the trunk; never pushed, and each room stays: {}",
+                    labels.len(),
+                    labels.join(", ")
+                ))
+            },
+            // fail-open-allow: the pass's own lines and record name them whether or not the room takes the row
+            |r, text| post(r, text),
+        );
     }
 
-    /// Say once, to whoever set it, each override that ends within `settings.ending_notice_h` and falls back to another
-    /// value. One row a pass names the new ones; a row the room does not take is said again next pass.
-    fn tell_setters(&self, settings: &Settings, state: &mut Map<String, Value>) {
+    fn tell_setters(&self, settings: &Settings, state: &Map<String, Value>) {
         let Some(post) = self.post.as_ref() else { return };
-        let Some(rec) = state.get_mut("steps").and_then(|s| s.get_mut(crate::settings_lapse::STEP)).and_then(Value::as_object_mut) else { return };
+        let Some(rec) = state.get("steps").and_then(|s| s.get(crate::settings_lapse::STEP)).and_then(Value::as_object) else { return };
         let rows: Vec<Value> = rec.get("ending").and_then(Value::as_array).cloned().unwrap_or_default();
         let word = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let standing: BTreeSet<String> = rows.iter().map(|r| word(r, "id")).collect();
-        let mut told: BTreeSet<String> = rec.get("told").and_then(Value::as_array).into_iter().flatten()
-            .filter_map(Value::as_str).filter(|p| standing.contains(*p)).map(str::to_owned).collect();
-        let fresh: Vec<&Value> = rows.iter().filter(|r| !told.contains(&word(r, "id"))).collect();
-        if !fresh.is_empty() {
-            let parts: Vec<String> = fresh.iter().map(|r| {
-                let who = word(r, "who");
-                let who = if who.is_empty() { "no setter on record".to_owned() } else { format!("@{who}") };
-                format!("{who}: {}", word(r, "line"))
-            }).collect();
-            let text = format!("[FYI] {} setting override(s) end soon and fall back: {} — keep one with `settings set KEY VALUE --because TEXT` (no --until); `fleet digest` lists them",
-                fresh.len(), parts.join("; "));
-            if post(&settings.text("gcloop.room"), &text).is_ok() {
-                told.extend(fresh.iter().map(|r| word(r, "id")));
-            }
-        }
-        rec.insert("told".into(), json!(told));
+        let now = crate::unix_now_f64();
+        let say = self.say_book();
+        let by_id: BTreeMap<String, &Value> = rows.iter().map(|r| (word(r, "id"), r)).collect();
+        let standing: BTreeSet<String> = by_id.keys().cloned().collect();
+        let _ = say.reconcile_missing("gc.override-ending", &standing, now, 0.0);
+        let items: Vec<(String, fleetd_bones::say::Still)> = by_id
+            .keys()
+            .map(|id| (id.clone(), fleetd_bones::say::Still::once(now)))
+            .collect();
+        let _ = say.say_group(
+            "gc.override-ending",
+            items,
+            &settings.text("gcloop.room"),
+            |_, due| {
+                let parts: Vec<String> = due
+                    .iter()
+                    .filter_map(|d| {
+                        let r = by_id.get(&d.about)?;
+                        let who = word(r, "who");
+                        let who = if who.is_empty() { "no setter on record".to_owned() } else { format!("@{who}") };
+                        Some(format!("{who}: {}", word(r, "line")))
+                    })
+                    .collect();
+                (!parts.is_empty()).then(|| format!(
+                    "[FYI] {} setting override(s) end soon and fall back: {} — keep one with `settings set KEY VALUE --because TEXT` (no --until); `fleet digest` lists them",
+                    parts.len(),
+                    parts.join("; ")
+                ))
+            },
+            |r, text| post(r, text),
+        );
     }
 
     /// Emit ONE `[ALARM]` row per pass whenever one or more steps exceeded `gcloop.step_cpu_budget_s`.
@@ -2422,5 +2558,53 @@ mod tests {
         assert_eq!(alarm_after, "{corrupt-alarm", "check_stale_alarm must not overwrite corrupt gcloop-alarm.json");
         assert_eq!(paged_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "check_stale_alarm must not storm-page on corrupt alarm file");
         assert!(!alarm_res.paged);
+    }
+
+    /// danger: reached-people: without this test, tell_owners posts to gcloop.room claiming unpushed orphan lanes are on the remote and will be reaped.
+    #[test]
+    fn tell_owners_does_not_claim_orphan_lanes_were_pushed() {
+        let tmp = TmpHome::new("tell-owners-orphan");
+        let global = tmp.0.join(".fleet/_global");
+        let state_root = global.join("fleetd-front");
+        let chat_dir = state_root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"gcloop.room":"fleet"}"#).unwrap();
+
+        let posted = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let posted_ref = Arc::clone(&posted);
+        let mut home = GcHome::under(&global, &chat_dir, &state_root);
+        home.post = Some(Arc::new(move |room, text| {
+            posted_ref.lock().unwrap().push((room.to_owned(), text.to_owned()));
+            Ok(())
+        }));
+        let settings = Settings::load(&global);
+        let state = serde_json::json!({
+            "steps": {
+                "work-gc": {
+                    "pushed": [
+                        {"branch": "lane/orphan", "path": "/tmp/orphan", "seat": "seat-orphan", "orphan": true},
+                        {"branch": "lane/normal", "path": "/tmp/normal", "seat": "seat-normal"}
+                    ]
+                }
+            }
+        }).as_object().unwrap().clone();
+
+        home.tell_owners(&settings, &state);
+
+        let msgs = posted.lock().unwrap();
+        assert_eq!(msgs.len(), 2, "expected separate notices for pushed and orphan lanes: {msgs:?}");
+        assert!(msgs[0].1.contains("on the remote under their own names now") && msgs[0].1.contains("lane/normal (@seat-normal)") && !msgs[0].1.contains("lane/orphan"), "pushed notice must exclude orphan: {}", msgs[0].1);
+        assert!(msgs[1].1.contains("never pushed") && msgs[1].1.contains("lane/orphan (@seat-orphan)") && !msgs[1].1.contains("lane/normal"), "orphan notice must state never pushed: {}", msgs[1].1);
+        drop(msgs);
+
+        // The kept steps.work-gc.pushed record stays from the last pass that really ran work-gc: the same lanes must not
+        // be told again on the next pass.
+        home.tell_owners(&settings, &state);
+        home.tell_owners(&settings, &state);
+        let msgs = posted.lock().unwrap();
+        assert_eq!(msgs.len(), 2, "a told lane joins the shared bones-say ledger: the pushed and orphan rows must be said once, not again on each pass: {msgs:?}");
+        assert!(state["steps"]["work-gc"].get("told").is_none(), "bespoke told mark must be deleted from gcloop state");
+        assert!(home.say_book().episode("gc.pushed", "lane/normal").is_some_and(|e| e.sent == 1));
+        assert!(home.say_book().episode("gc.orphan", "lane/orphan").is_some_and(|e| e.sent == 1));
     }
 }

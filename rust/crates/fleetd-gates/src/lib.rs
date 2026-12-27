@@ -14,6 +14,10 @@ mod testhome;
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
 pub mod commitguard;
+// The hook's stand-in must run with the test-only bare upstream reader.
+#[cfg(test)]
+#[path = "../tests/commitguard_edit_checks.rs"]
+mod commitguard_edit_checks;
 pub mod escalation;
 pub mod evalstatus;
 pub mod gate;

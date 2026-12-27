@@ -36,3 +36,4 @@ rust/patched/** linguist-vendored
 go/client/** linguist-vendored
 # The classify census holds whole settings documents: git grep must say "Binary file ... matches" instead of printing 12 MB on one line.
 ledger/classify/*.v -diff
+rust/crates/fleetd-fab/src/engine.rs fleet-bulk=ok

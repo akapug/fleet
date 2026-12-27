@@ -11,7 +11,7 @@
 //!
 //! A job's rows, in the order they are read:
 //!   1. markers: every row matched by a class (the land marker), a gate declaration or a quiet ask. They hold together,
-//!   the stricter value of each column, and nothing the submitter says sheds them;
+//!      the stricter value of each column, and nothing the submitter says sheds them;
 //!   2. its own word, `fab test --work-kind WORD` (`placement.work_kind`): that row, joined to the markers' the same way;
 //!   3. with neither, the first row its verb, its requirements, its program family or its priority matches;
 //!   4. else the row `other`, which as shipped needs what every job did before the table.
@@ -24,6 +24,7 @@ use crate::store::JobRecord;
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 /// The table: a list of rows, read live. A row naming a shipped kind replaces only the columns it names; a new kind is read
 /// before the shipped rows that are no markers.
@@ -232,6 +233,19 @@ struct Match {
 impl Match {
     fn marker(&self) -> bool { !self.class.is_empty() || self.gate || self.quiet }
 
+    fn matches(&self, s: &Signs<'_>) -> bool {
+        let has = |list: &[String], word: &str| list.iter().any(|w| w == word);
+        if has(&self.class, s.class) || (self.gate && s.gate) || (self.quiet && s.quiet) { return true; }
+        if s.verb.is_some_and(|v| has(&self.verb, v)) { return true; }
+        if s.requires.iter().any(|r| has(&self.requires, r.split('=').next().unwrap_or(r))) { return true; }
+        let names = |f: &str, w: &str| match w.split_once('*') {
+            Some((head, tail)) => { let file = fleetd_infra::shell::basename(f.split(' ').next().unwrap_or(f)); file.len() >= head.len() + tail.len() && file.starts_with(head) && file.ends_with(tail) }
+            None => f.strip_prefix(w).is_some_and(|rest| rest.is_empty() || rest.starts_with(' ')),
+        };
+        if s.families.iter().any(|f| self.family.iter().any(|w| names(f, w))) { return true; }
+        has(&self.priority, s.priority)
+    }
+
     fn why(&self, s: &Signs<'_>) -> Option<String> {
         let has = |list: &[String], word: &str| list.iter().any(|w| w == word);
         if has(&self.class, s.class) { return Some(format!("class {}", s.class)); }
@@ -373,9 +387,11 @@ fn lay(row: &mut Row, o: &serde_json::Map<String, Value>, at: usize) -> Result<(
     Ok(())
 }
 
+static SHIPPED_TABLE: LazyLock<Table> = LazyLock::new(|| Table::read(None).unwrap_or(Table { rows: Vec::new() }));
+
 impl Table {
     /// The shipped rows alone.
-    pub fn shipped() -> Table { Table::read(None).unwrap_or(Table { rows: Vec::new() }) }
+    pub fn shipped() -> Table { SHIPPED_TABLE.clone() }
 
     /// The shipped rows with `live`'s laid over them.
     pub fn read(live: Option<&Value>) -> Result<Table, String> {
@@ -443,8 +459,25 @@ impl Table {
         self.rows.iter().filter(|r| !r.by.marker()).find_map(|r| Some((r, r.by.why(s)?)))
     }
 
-    /// What a job showing `s` needs.
-    pub fn needs(&self, s: &Signs<'_>) -> Needs { self.of(s).0 }
+    /// What a job showing `s` needs (allocation-free hot path; matches `of(s).0` identically).
+    pub fn needs(&self, s: &Signs<'_>) -> Needs {
+        let mut acc: Option<Needs> = None;
+        let mut marked = false;
+        for r in &self.rows {
+            if r.by.marker() && r.by.matches(s) {
+                marked = true;
+                acc = Some(acc.map_or(r.needs, |n| n.join(r.needs)));
+            }
+        }
+        let nature = s.word.and_then(|w| self.rows.iter().find(|r| r.kind == w && !r.reserved()))
+            .or_else(|| (!marked).then(|| self.rows.iter().find(|r| !r.by.marker() && r.by.matches(s))).flatten());
+        if let Some(r) = nature {
+            if !r.by.marker() || !r.by.matches(s) {
+                acc = Some(acc.map_or(r.needs, |n| n.join(r.needs)));
+            }
+        }
+        acc.unwrap_or_else(|| self.rows.iter().find(|r| r.kind == OTHER).map_or(Needs::OTHER, |r| r.needs))
+    }
 
     /// The needs, with each row they come from and why it is the job's.
     fn of(&self, s: &Signs<'_>) -> (Needs, Vec<(&str, String)>, Option<&str>) {

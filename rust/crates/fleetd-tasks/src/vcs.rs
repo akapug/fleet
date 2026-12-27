@@ -2,6 +2,7 @@
 use crate::git::{Git, How, Ran};
 use crate::kept::{Dep, Kept};
 use crate::trunkgain::{self, Standing, Turn};
+use crate::workgc::LandDoc;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -17,7 +18,8 @@ const LANDED_BY_COMMIT: &str = "landed-by-commit";
 const LANDED_BY_CONTENT: &str = "landed-by-content";
 const UNSTARTED: &str = "unstarted";
 pub const LANE_LANDED: &str = "landed";
-const LANE_UNLANDED: &str = "unlanded";
+/// The lane's tip is on no landedness proof: the first look read a trunk that does not hold it.
+pub const LANE_UNLANDED: &str = "unlanded";
 pub const LANE_UNSTARTED: &str = "unstarted";
 const LANE_GONE: &str = "gone";
 pub const LANE_UNKNOWN: &str = "unknown";
@@ -44,23 +46,78 @@ pub struct Caps {
     pub cherry: usize,
 }
 
-/// The land rows a repository's lands left (duty 4's record): (tip, landed sha) in ledger order.
-pub trait LandRows {
-    fn rows(&self, root: &Path) -> Vec<(String, String)>;
-}
-
-pub struct NoLandRows;
-
-impl LandRows for NoLandRows {
-    fn rows(&self, _root: &Path) -> Vec<(String, String)> {
-        Vec::new()
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Verdict {
     pub state: &'static str,
     pub proof: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordWord {
+    /// The record holds the tip and did not take it out: landed.
+    Landed,
+    /// The record took the tip out of main again, or handed it in and has no answer yet: not landed.
+    Unlanded,
+    /// The record did not read, or its row is of another project: UNKNOWN, never git's guess.
+    Unknown,
+    /// The record does not name the tip: git's rules judge.
+    Unmentioned,
+}
+
+impl RecordWord {
+    fn word(self) -> &'static str {
+        match self {
+            RecordWord::Landed => "landed",
+            RecordWord::Unlanded => "not-landed",
+            RecordWord::Unknown => "unknown",
+            RecordWord::Unmentioned => "unmentioned",
+        }
+    }
+}
+
+pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWord {
+    if doc.unreadable {
+        return RecordWord::Unknown;
+    }
+    // A tip handed in with no answer yet counts as not landed whichever project it waits in.
+    if doc.waits.contains(tip) {
+        return RecordWord::Unlanded;
+    }
+    match doc.rows.get(tip) {
+        // A row of another project does not answer this checkout (fleet-demovb-codex's counterexample): UNKNOWN, never git.
+        Some(row) if project.is_some_and(|want| row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| have != want)) => RecordWord::Unknown,
+        Some(row) if project.is_none() && row.get("project").and_then(serde_json::Value::as_str).is_some_and(|have| !have.is_empty()) => RecordWord::Unknown,
+        Some(_) if doc.out.contains(tip) => RecordWord::Unlanded,
+        Some(_) => RecordWord::Landed,
+        None if doc.out.contains(tip) => RecordWord::Unlanded,
+        None => RecordWord::Unmentioned,
+    }
+}
+
+fn shadow_said_once(path: &Path, lane: &str, tip: &str) -> bool {
+    // fail-open-allow: the shadow log is evidence for one day, never the answer: a file that will not read is a reason
+    // to write the line, not to lose a difference that was never recorded.
+    let Ok(bytes) = fleetd_infra::fs::read_regular(path) else {
+        return true;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        return true;
+    };
+    !text.lines().filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok()).any(|l| {
+        l.get("lane").and_then(serde_json::Value::as_str) == Some(lane) && l.get("tip").and_then(serde_json::Value::as_str) == Some(tip)
+    })
+}
+
+fn write_shadow_line(path: &Path, lane: &str, tip: &str, git_state: &str, record: RecordWord) {
+    let line = serde_json::json!({"at": crate::clock::iso(crate::clock::now()), "lane": lane, "tip": tip, "git": git_state, "record": record.word()});
+    // fail-open-allow: the shadow line is evidence for one day, never the answer: a file that will not open writes nothing.
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = serde_json::to_string(&line).map(|mut s| {
+            s.push('\n');
+            std::io::Write::write_all(&mut file, s.as_bytes())
+        });
+    }
 }
 
 pub(crate) fn full_sha(s: &str) -> bool {
@@ -444,7 +501,7 @@ impl<'a> Repo<'a> {
             return Ok((reference, None));
         }
         let full = trunk_ref_full(&reference).unwrap_or_else(|| reference.clone());
-        let declare = format!("cd {} && fab trunk declare --ref refs/heads/<branch> --apply", q(&root));
+        let declare = format!("git -C {0} config --local fab.trunkRef refs/heads/<branch> && git -C {0} config --local fab.trunkRemote <remote, or . for none>", q(&root));
         let mut remote = None;
         if full.starts_with("refs/remotes/") {
             let listed = self.text(&["remote"]);
@@ -488,6 +545,29 @@ impl<'a> Repo<'a> {
             return (None, Some(format!("the remotes could not be listed ({})", first_line(if remotes.err.is_empty() { "git remote failed" } else { &remotes.err }))));
         }
         (None, Some(format!("no trunk remote is declared (git config fab.trunkRemote reads {})", if lines.is_empty() { "nothing".to_owned() } else { lines.join(", ") })))
+    }
+
+    pub fn fetch_trunk_once(&mut self) -> Result<(), String> {
+        let remote = match self.declaration().map_err(|e| format!("the trunk declaration could not be read ({e})"))? {
+            (Some(r), _) if r != "." => r,
+            _ => {
+                let listed = self.text(&["remote"]);
+                if !listed.ok() {
+                    return Err(format!("the remotes could not be listed ({})", first_line(&listed.err)));
+                }
+                let names: Vec<&str> = listed.out.split_whitespace().collect();
+                match names.iter().find(|n| **n == "origin").copied().or_else(|| names.first().copied()) {
+                    Some(r) => r.to_owned(),
+                    None => return Ok(()),
+                }
+            }
+        };
+        let got = self.git.run_remote(&self.root, &["fetch", remote.as_str()]);
+        if got.ok() {
+            Ok(())
+        } else {
+            Err(format!("git fetch {remote} did not read ({})", first_line(&got.err)))
+        }
     }
 
     pub fn ahead_behind(&mut self, base: &str, tip: &str, cwd: Option<&Path>) -> Option<(String, String)> {
@@ -1155,10 +1235,58 @@ impl<'a> Repo<'a> {
         tip_commit: bool,
         ahead_hint: Option<u64>,
         rows: &[(String, String)],
+        doc: &LandDoc,
+        project: Option<&str>,
+        first: bool,
+        shadow: Option<&Path>,
     ) -> Verdict {
         let Some(tip) = tip else {
             return Verdict { state: LANE_GONE, proof: "no lane branch and no retired tip — there is nothing under this lease to ask the trunk about".into() };
         };
+        let record = record_word(doc, tip, project);
+        if first {
+            match record {
+                RecordWord::Unlanded => {
+                    return Verdict { state: LANE_UNLANDED, proof: "the landing record names this tip as not landed (taken out of main again, or handed in and not answered yet) — git's rules were not asked".into() };
+                }
+                RecordWord::Landed => {
+                    return Verdict { state: LANE_LANDED, proof: "the landing record holds this tip: landed in, and not taken out — git's rules were not asked".into() };
+                }
+                RecordWord::Unknown => {
+                    return Verdict { state: LANE_UNKNOWN, proof: "the landing record cannot answer this tip (it did not read, or its row is of another project) — nothing is released on git's guess".into() };
+                }
+                RecordWord::Unmentioned => {}
+            }
+        }
+        let git = self.lane_judged_git(lane, tip, retired, trunk_sha, trunk_commit, tip_commit, ahead_hint, rows);
+        if !first {
+            if let Some(path) = shadow {
+                let differs = match record {
+                    RecordWord::Landed => git.state != LANE_LANDED,
+                    RecordWord::Unlanded => git.state != LANE_UNLANDED,
+                    RecordWord::Unknown => git.state != LANE_UNKNOWN,
+                    RecordWord::Unmentioned => false,
+                };
+                if differs && shadow_said_once(path, lane, tip) {
+                    write_shadow_line(path, lane, tip, git.state, record);
+                }
+            }
+        }
+        git
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lane_judged_git(
+        &mut self,
+        lane: &str,
+        tip: &str,
+        retired: bool,
+        trunk_sha: &str,
+        trunk_commit: bool,
+        tip_commit: bool,
+        ahead_hint: Option<u64>,
+        rows: &[(String, String)],
+    ) -> Verdict {
         let named = tip_commit && trunk_commit && ahead_hint.is_some_and(|n| n > 0) && !rows.iter().any(|(t, _)| t == tip);
         self.unread = false;
         let carried = if named { self.still_stands(tip, trunk_sha) } else { None };
@@ -1194,7 +1322,7 @@ impl<'a> Repo<'a> {
             return Verdict { state: LANE_LANDED, proof: word };
         }
         if carried == Some(false) {
-            return Verdict { state: LANE_UNSTARTED, proof: "at the trunk with nothing authored yet — claimed, not landed".into() };
+            return Verdict { state: LANE_UNSTARTED, proof: "the tip is on the trunk and this branch holds no commit of its own (claimed and not started, or landed under another name)".into() };
         }
         if let Some(dropped) = dropped {
             let state = self.landed_state(&dropped, trunk_sha);
@@ -1211,21 +1339,21 @@ impl<'a> Repo<'a> {
         Verdict { state: LANE_UNKNOWN, proof: "the tip is on the trunk, but the lane's reflog cannot say whether it authored anything, so landed and never-started cannot be told apart".into() }
     }
 
-    pub fn lanes_landed(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> BTreeMap<String, Verdict> {
+    pub fn lanes_landed(&mut self, lanes: &BTreeSet<String>, doc: &LandDoc, project: Option<&str>, first: bool, shadow: Option<&Path>) -> BTreeMap<String, Verdict> {
         if lanes.is_empty() {
             return BTreeMap::new();
         }
-        let mut at = self.landing(lanes, land_rows);
+        let mut at = self.landing(lanes, doc, project, first, shadow);
         lanes.iter().map(|lane| (lane.clone(), self.lane_landed(&mut at, lane))).collect()
     }
 
-    /// What every one of `lanes` is judged from, read once for them all: the trunk, each lane's tip and the land rows.
+    /// What every one of `lanes` is judged from, read once for them all: the trunk, each lane's tip and the landing record.
     /// The board judges a lane at a time, letting other readers in between, and asks this once before the first.
-    pub fn landing(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> Landing {
-        self.landing_read(lanes, land_rows).unwrap_or_else(|why| Landing { why: Some(why), ..Landing::default() })
+    pub fn landing(&mut self, lanes: &BTreeSet<String>, doc: &LandDoc, project: Option<&str>, first: bool, shadow: Option<&Path>) -> Landing {
+        self.landing_read(lanes, doc, project, first, shadow).unwrap_or_else(|why| Landing { why: Some(why), ..Landing::default() })
     }
 
-    fn landing_read(&mut self, lanes: &BTreeSet<String>, land_rows: &dyn LandRows) -> Result<Landing, String> {
+    fn landing_read(&mut self, lanes: &BTreeSet<String>, doc: &LandDoc, project: Option<&str>, first: bool, shadow: Option<&Path>) -> Result<Landing, String> {
         if !self.root.join(".git").exists() {
             return Err(format!("no git checkout at {}", self.root.display()));
         }
@@ -1285,7 +1413,8 @@ impl<'a> Repo<'a> {
         let trunk_info = refs.get(&full).ok_or_else(|| format!("the trunk {trunk} does not resolve here"))?;
         let trunk_sha = trunk_info.sha.clone();
         let trunk_is_commit = trunk_info.is_commit && trunk_commit_sha.as_deref() == Some(trunk_sha.as_str());
-        Ok(Landing { why: None, trunk_sha, trunk_is_commit, refs, rows: land_rows.rows(&self.root), messages: None })
+        let rows: Vec<(String, String)> = Vec::new();
+        Ok(Landing { why: None, trunk_sha, trunk_is_commit, refs, rows, doc: std::sync::Arc::new(doc.clone()), project: project.map(str::to_owned), first, shadow: shadow.map(Path::to_path_buf), messages: None })
     }
 
     /// One lane's verdict from what `landing` read for it, sharing what the lanes before it learned of the trunk.
@@ -1305,7 +1434,7 @@ impl<'a> Repo<'a> {
         let tip_commit = chosen.is_some_and(|i| i.is_commit);
         let ahead_hint = if at.trunk_is_commit && tip_commit { chosen.and_then(|i| i.ahead) } else { None };
         std::mem::swap(&mut self.messages, &mut at.messages);
-        let verdict = self.lane_judged(lane, tip, retired_info.is_some(), &at.trunk_sha, at.trunk_is_commit, tip_commit, ahead_hint, &at.rows);
+        let verdict = self.lane_judged(lane, tip, retired_info.is_some(), &at.trunk_sha, at.trunk_is_commit, tip_commit, ahead_hint, &at.rows, &at.doc, at.project.as_deref(), at.first, at.shadow.as_deref());
         std::mem::swap(&mut self.messages, &mut at.messages);
         verdict
     }
@@ -1317,8 +1446,6 @@ struct RefInfo {
     ahead: Option<u64>,
 }
 
-/// `Repo::landing`'s reading: `why` when nothing can be judged, else the trunk, the tips and the land rows, and what the
-/// lanes judged so far read of the trunk.
 #[derive(Default)]
 pub struct Landing {
     why: Option<String>,
@@ -1326,6 +1453,10 @@ pub struct Landing {
     trunk_is_commit: bool,
     refs: HashMap<String, RefInfo>,
     rows: Vec<(String, String)>,
+    doc: std::sync::Arc<LandDoc>,
+    project: Option<String>,
+    first: bool,
+    shadow: Option<PathBuf>,
     messages: Option<Messages>,
 }
 
@@ -1674,7 +1805,7 @@ mod hardening_w2_tests {
         }
 
         /// One board's verdicts, each lane in a hold of its own as the board walks them, and the git processes it started.
-        fn judge(&self, kept: &mut Kept) -> (BTreeMap<String, (&'static str, String)>, u64) {
+        fn judge(&self, kept: &mut Kept, doc: &LandDoc, project: Option<&str>, first: bool, shadow: Option<&Path>) -> (BTreeMap<String, (&'static str, String)>, u64) {
             let git = Git { timeout: Duration::from_secs(60) };
             let before = kept.started;
             let caps = Caps { sequence: 64, twin_window: 1000, cherry: 1000 };
@@ -1682,7 +1813,7 @@ mod hardening_w2_tests {
                 f(&mut Repo::new(kept, &git, &git, self.dir.clone(), self.dir.join(".git"), caps, 10_000));
             };
             let (mut at, mut said) = (Landing::default(), BTreeMap::new());
-            step(kept, &mut |repo| at = repo.landing(&self.lanes, &NoLandRows));
+            step(kept, &mut |repo| at = repo.landing(&self.lanes, doc, project, first, shadow));
             for lane in &self.lanes {
                 step(kept, &mut |repo| {
                     let v = repo.lane_landed(&mut at, lane);
@@ -1718,10 +1849,82 @@ mod hardening_w2_tests {
         let body = format!("#!/bin/sh\ncase \"$*\" in *'diff --name-only'*{trunk}) exit 3;; esac\nexec git \"$@\"\n");
         fleetd_infra::fs::replace_unsynced(&shim, body.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o755 }).unwrap();
         let mut kept = Board::kept();
-        let (blind, _) = crate::git::with_bin(Some(&shim), || board.judge(&mut kept));
+        let (blind, _) = crate::git::with_bin(Some(&shim), || board.judge(&mut kept, &LandDoc::default(), None, false, None));
         assert_eq!(blind["l0"].0, LANE_UNLANDED, "the shim hid the land: {blind:?}");
-        let (said, _) = board.judge(&mut kept);
+        let (said, _) = board.judge(&mut kept, &LandDoc::default(), None, false, None);
         assert_eq!((said["l0"].0, said["l1"].0), (LANE_LANDED, LANE_UNLANDED), "{said:?}");
+    }
+
+    #[test]
+    fn the_land_record_answers_a_tip_before_the_git_rules() {
+        let board = Board::new("record", 2);
+        let trunk = board.git(&["rev-parse", "main"]);
+        let tip0 = board.git(&["rev-parse", "lane/l0"]);
+        let row = serde_json::json!({"project": "toy", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"});
+        let mut kept = Board::kept();
+        // Landed: the record holds the tip, and git's ancestry agrees (main merged the lane).
+        let mut doc = LandDoc::default();
+        doc.rows.insert(tip0.clone(), row.clone());
+        let (said, _) = board.judge(&mut kept, &doc, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_LANDED, "the record holds l0's tip: {said:?}");
+        assert_eq!(said["l1"].0, LANE_UNLANDED, "the record does not name l1's tip, so git's rules still judge it: {said:?}");
+        // Taken out while the tip is still an ancestor of main: the record says not landed, git's ancestry would say landed.
+        doc.out.insert(tip0.clone());
+        let (said, _) = board.judge(&mut kept, &doc, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNLANDED, "landed and then taken out reads not landed even while the tip is an ancestor: {said:?}");
+        // The same tip entered again: out cleared, the row stands — landed.
+        doc.out.remove(&tip0);
+        let (said, _) = board.judge(&mut kept, &doc, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_LANDED, "the same tip entered again reads landed: {said:?}");
+        // Handed in and not answered yet (waits): not landed, whichever project it waits in.
+        let mut waits = LandDoc::default();
+        waits.waits.insert(tip0.clone());
+        let (said, _) = board.judge(&mut kept, &waits, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNLANDED, "a tip handed in with no answer reads not landed: {said:?}");
+        // An unreadable record answers nothing: UNKNOWN, never git's guess.
+        let mut unreadable = LandDoc::unreadable();
+        unreadable.rows.insert(tip0.clone(), row.clone());
+        let (said, _) = board.judge(&mut kept, &unreadable, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNKNOWN, "an unreadable record reads UNKNOWN, never git's guess: {said:?}");
+        // A row of another project does not answer this checkout: UNKNOWN (project A took T out, B landed the same T).
+        let mut other = LandDoc::default();
+        other.rows.insert(tip0.clone(), serde_json::json!({"project": "other", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        let (said, _) = board.judge(&mut kept, &other, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNKNOWN, "a row of another project reads UNKNOWN: {said:?}");
+        // The same tip taken out by A and landed by B, asked for A: the row names B, so A gets UNKNOWN, not git's.
+        let mut taken = LandDoc::default();
+        taken.rows.insert(tip0.clone(), serde_json::json!({"project": "other", "lane": "lane/l0", "seat": "t", "commit": trunk, "at": "1970-01-01T00:00:00Z"}));
+        taken.out.insert(tip0.clone());
+        let (said, _) = board.judge(&mut kept, &taken, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNKNOWN, "a tip taken out by A and landed by B reads UNKNOWN for A: {said:?}");
+        // A tip A took out with no row at all still reads not landed (out answers whatever project holds it).
+        let mut bare = LandDoc::default();
+        bare.out.insert(tip0.clone());
+        let (said, _) = board.judge(&mut kept, &bare, Some("toy"), true, None);
+        assert_eq!(said["l0"].0, LANE_UNLANDED, "a tip out with no row reads not landed: {said:?}");
+        // A row that names a project, and no project known here to compare with: the row may be another project's, so
+        // it answers nothing — UNKNOWN, never git's guess (the same counterexample through the door of a missing project).
+        let mut blind = LandDoc::default();
+        blind.rows.insert(tip0.clone(), row.clone());
+        let (said, _) = board.judge(&mut kept, &blind, None, true, None);
+        assert_eq!(said["l0"].0, LANE_UNKNOWN, "a row of a project, with no project known here, reads UNKNOWN: {said:?}");
+        // Shadow: git's answer decides, and one line where the two answers differ — l0, whose tip is ahead of main so
+        // git's ancestry says unlanded while the record holds it (landed); l1 gets no line, the record does not name
+        // its tip and so the two answers are no difference.
+        let shadow = board.top.join("land-record-shadow.jsonl");
+        let mut shadowed = LandDoc::default();
+        shadowed.rows.insert(tip0.clone(), row.clone());
+        let (said, _) = board.judge(&mut kept, &shadowed, Some("toy"), false, Some(&shadow));
+        assert_eq!(said["l0"].0, LANE_UNLANDED, "shadow still lets git decide, and the lane's tip is ahead of main: {said:?}");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&shadow).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        assert_eq!(lines.len(), 1, "one line, where the two answers differ: {lines:?}");
+        assert!(lines.iter().all(|l| l.get("lane").is_some() && l.get("tip").is_some() && l.get("git").is_some() && l.get("record").is_some()), "{lines:?}");
+        assert_eq!(lines[0].get("record").and_then(serde_json::Value::as_str), Some("landed"), "the line names the record's word beside git's: {lines:?}");
+        // A second reading of the same board writes none: the lane and tip already have their line.
+        let (said, _) = board.judge(&mut kept, &shadowed, Some("toy"), false, Some(&shadow));
+        assert_eq!(said["l0"].0, LANE_UNLANDED, "shadow still lets git decide: {said:?}");
+        let again: Vec<serde_json::Value> = std::fs::read_to_string(&shadow).unwrap().lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        assert_eq!(again.len(), 1, "a second reading of the same lane and tip writes no line: {again:?}");
     }
 
     /// danger: false-green: measures thread-self rchar around render_patch_ids over 8x~240KB diffs so reading git log -p into fleetd fails.

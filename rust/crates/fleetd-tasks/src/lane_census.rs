@@ -8,7 +8,45 @@ use std::fs::OpenOptions;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+const BOUND_CLAUDE_CENSUS_MAX: usize = 32;
+
+static CLAUDE_CENSUS: OnceLock<Mutex<HashMap<PathBuf, fleetd_seats::helperdoor::SubagentCensus>>> =
+    OnceLock::new();
+
+fn bound_claude_censuses() -> &'static Mutex<HashMap<PathBuf, fleetd_seats::helperdoor::SubagentCensus>> {
+    CLAUDE_CENSUS.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new(
+                "tasks.lane_census.claude_census",
+                "lane_census.rs:CLAUDE_CENSUS",
+                "resident-bound incremental Claude subagent census per global root",
+            )
+            .bound(BOUND_CLAUDE_CENSUS_MAX);
+            let Some(held) = CLAUDE_CENSUS.get() else {
+                return Some(vec![r.entries(0)]);
+            };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(HashMap::new())
+    })
+}
+
+pub fn bind_claude_census(global: &Path, census: fleetd_seats::helperdoor::SubagentCensus) {
+    let mut guard = bound_claude_censuses().lock().unwrap_or_else(|e| e.into_inner());
+    let key = global.to_path_buf();
+    if !guard.contains_key(&key) && guard.len() >= BOUND_CLAUDE_CENSUS_MAX {
+        guard.clear();
+    }
+    guard.insert(key, census);
+}
+
+pub(crate) fn bound_claude_census(global: &Path) -> Option<fleetd_seats::helperdoor::SubagentCensus> {
+    let guard = bound_claude_censuses().lock().unwrap_or_else(|e| e.into_inner());
+    guard.get(global).cloned()
+}
 const NAMED_UNREAD: &str =
     "the named worktree did not read and no owned branch places this lane: UNKNOWN";
 const TREE_UNREAD: &str =
@@ -34,6 +72,16 @@ pub struct Knobs {
     pub git_timeout_s: f64,
     /// `lane_ledger.read_cache_bytes`: the most the kept reads of unchanged transcripts may weigh (`Kept`). 0 keeps none.
     pub read_cache_bytes: u64,
+    /// `subagent_cap.stop_statuses`: `<status>` words on a `<task-notification>` that prove a subagent stopped.
+    pub stop_statuses: Vec<String>,
+    /// `subagent_cap.waiting_marker`: `<note>` substring meaning the agent paused for its own background work (empty = off).
+    pub waiting_marker: String,
+    /// `subagent_cap.interrupt_marker`: leading text of an interrupted child's last `user` record (empty = off).
+    pub interrupt_marker: String,
+    /// `subagent_cap.notify_window_bytes`: max trailing bytes of the parent transcript searched for stop envelopes.
+    pub notify_window_bytes: u64,
+    /// `subagent_cap.count_budget_s`: deadline budget in seconds for parent stop scans (default 0.7 s, spawn door).
+    pub count_budget_s: f64,
 }
 
 impl Knobs {
@@ -52,7 +100,30 @@ impl Knobs {
             worktree_pattern: text(v, "lane_ledger.worktree_pattern", "-wt[/-]")?,
             git_timeout_s: number(v, "lane_ledger.git_timeout_s", 5.0, 1.0, 300.0)?,
             read_cache_bytes: bytes("lane_ledger.read_cache_bytes", READ_CACHE_BYTES as f64, 0.0, 1_073_741_824.0)?,
+            stop_statuses: list(v, "subagent_cap.stop_statuses", &fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES)?,
+            waiting_marker: text(v, "subagent_cap.waiting_marker", fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER)?,
+            interrupt_marker: text(v, "subagent_cap.interrupt_marker", fleetd_seats::helperdoor::INTERRUPTED)?,
+            notify_window_bytes: bytes("subagent_cap.notify_window_bytes", 67_108_864.0, 1_048_576.0, 17_179_869_184.0)?,
+            count_budget_s: number(
+                v,
+                "subagent_cap.count_budget_s",
+                fleetd_seats::helperdoor::DEFAULT_STOP_BUDGET_S,
+                0.0,
+                300.0,
+            )?,
         })
+    }
+
+    pub fn stop_settings(&self) -> fleetd_seats::helperdoor::StopSettings {
+        fleetd_seats::helperdoor::StopSettings {
+            stop_statuses: self.stop_statuses.clone(),
+            waiting_marker: self.waiting_marker.clone(),
+            interrupt_marker: self.interrupt_marker.clone(),
+            notify_window_bytes: self.notify_window_bytes,
+            tail_bytes: self.tail_bytes,
+            count_budget_s: self.count_budget_s,
+            live_max_age_s: self.live_max_age_s,
+        }
     }
 }
 
@@ -285,6 +356,19 @@ pub(crate) fn living_in_app_helper_rows_in(
     claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
     stat: &dyn fleetd_seats::lifecycle::StatSource,
 ) -> Result<BTreeSet<String>, String> {
+    fleetd_bones::clock::note_spent("in_app_helpers", || {
+        living_in_app_helper_rows_read(global, state_root, seat, now, claude_census, stat)
+    })
+}
+
+fn living_in_app_helper_rows_read(
+    global: &Path,
+    state_root: Option<&Path>,
+    seat: &str,
+    now: f64,
+    claude_census: Option<&fleetd_seats::helperdoor::SubagentCensus>,
+    stat: &dyn fleetd_seats::lifecycle::StatSource,
+) -> Result<BTreeSet<String>, String> {
     let vals = crate::resident::values_arc(global);
     let memo_s = vals.get("stopguard.slots_memo_s").and_then(Value::as_f64).unwrap_or(300.0);
     let max_bytes = vals.get("planner.slots_memo_max_bytes").and_then(Value::as_u64).unwrap_or(65536).max(1);
@@ -351,7 +435,13 @@ pub(crate) fn living_in_app_helper_rows_in(
         return Ok(out);
     };
     let sub_dir = sess.join("subagents");
-    let reading = fleetd_seats::helperdoor::living_brief(&[sub_dir], 0.0, claude_census);
+    let stop = Knobs::of(&vals).map(|k| k.stop_settings()).unwrap_or_default();
+    let bound_census = match claude_census {
+        Some(_) => None,
+        None => bound_claude_census(global),
+    };
+    let effective_census = claude_census.or(bound_census.as_ref());
+    let reading = fleetd_seats::helperdoor::living_brief_with(&[sub_dir], 0.0, effective_census, &stop);
     if let Some(why) = reading.unknown() {
         return Err(why);
     }
@@ -507,16 +597,21 @@ fn read_agy_desc_cached(desc_path: &Path) -> Option<(String, String, Vec<String>
     Some((desc, prompt, workspace_rows))
 }
 
-fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
+fn read_tx_head_cached(
+    path: &Path,
+    max_bytes: u64,
+    parse: impl FnOnce(&[u8]) -> String,
+) -> io::Result<Option<String>> {
     let mut opts = OpenOptions::new();
     opts.read(true);
-    let mut file = match open_no_follow(child_tx, &mut opts, true) {
+    let mut file = match open_no_follow(path, &mut opts, true) {
         Ok(f) => f,
-        Err(_) => return String::new(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
     };
-    let Ok(meta) = file.metadata() else { return String::new() };
+    let meta = file.metadata()?;
     if !meta.is_file() {
-        return String::new();
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
     let stamp = fleetd_infra::filecache::FileStamp::from_meta(&meta);
     let (dev, ino, len) = (meta.dev(), meta.ino(), meta.len());
@@ -524,7 +619,7 @@ fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
     // Fast path: verify only the first <= 128 bytes against the cached byte-0 prefix.
     // Once a non-empty brief is parsed from byte 0 of an append-only JSONL transcript, later appends
     // never alter byte 0; a truncation or rewrite changes the inode/len/prefix and invalidates immediately.
-    let cached = agy_child_cache().lock().ok().and_then(|g| g.heads.get(child_tx).cloned());
+    let cached = agy_child_cache().lock().ok().and_then(|g| g.heads.get(path).cloned());
     if let Some(entry) = cached {
         let same_file = entry.dev == dev && entry.ino == ino && entry.max_bytes == max_bytes;
         let reusable = if !entry.prompt.is_empty() {
@@ -538,51 +633,25 @@ fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
                 if let Ok(mut guard) = agy_child_cache().lock() {
                     guard.tick = guard.tick.wrapping_add(1);
                     let tick = guard.tick;
-                    if let Some(e) = guard.heads.get_mut(child_tx) {
+                    if let Some(e) = guard.heads.get_mut(path) {
                         e.tick = tick;
                     }
                 }
-                return entry.prompt;
+                return Ok(Some(entry.prompt));
             }
-            if file.seek(SeekFrom::Start(0)).is_err() {
-                return String::new();
-            }
+            file.seek(SeekFrom::Start(0))?;
         }
     }
 
     let mut bytes = Vec::new();
-    if file.take(max_bytes).read_to_end(&mut bytes).is_err() {
-        return String::new();
-    }
+    file.take(max_bytes).read_to_end(&mut bytes)?;
     let proof_len = bytes.len().min(AGY_CHILD_PROOF_BYTES);
     let proof = bytes[..proof_len].to_vec();
-    let truncated = bytes.len() as u64 == max_bytes && !bytes.ends_with(b"\n");
-    let head_slice = if truncated {
-        bytes.iter().rposition(|&b| b == b'\n').map_or(&[][..], |nl| &bytes[..=nl])
-    } else {
-        &bytes[..]
-    };
-    let mut prompt = String::new();
-    for raw_line in head_slice.split(|&b| b == b'\n').take(32) {
-        let trimmed = raw_line.trim_ascii();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed) else { continue };
-        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-        let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
-        let is_brief = kind == "USER_INPUT" || (kind == "SYSTEM_MESSAGE" && source != "SYSTEM_SDK");
-        if is_brief {
-            if let Some(c) = obj.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                prompt = c.split(FLEET_TRAILER).next().unwrap_or(c).to_owned();
-                break;
-            }
-        }
-    }
+    let prompt = parse(&bytes);
     let should_cache = !prompt.is_empty() || stamp.settled();
     if should_cache {
         if let Ok(mut guard) = agy_child_cache().lock() {
-            if !guard.heads.contains_key(child_tx) && guard.heads.len() >= AGY_CHILD_HEAD_CACHE_MAX {
+            if !guard.heads.contains_key(path) && guard.heads.len() >= AGY_CHILD_HEAD_CACHE_MAX {
                 if let Some(oldest) = guard.heads.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
                     guard.heads.remove(&oldest);
                 }
@@ -590,12 +659,101 @@ fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
             guard.tick = guard.tick.wrapping_add(1);
             let tick = guard.tick;
             guard.heads.insert(
-                child_tx.to_path_buf(),
+                path.to_path_buf(),
                 AgyTxHeadCached { dev, ino, proof, stamp, max_bytes, prompt: prompt.clone(), tick },
             );
         }
     }
-    prompt
+    Ok(Some(prompt))
+}
+
+fn read_agy_tx_brief_cached(child_tx: &Path, max_bytes: u64) -> String {
+    read_tx_head_cached(child_tx, max_bytes, |bytes| {
+        let truncated = bytes.len() as u64 == max_bytes && !bytes.ends_with(b"\n");
+        let head_slice = if truncated {
+            bytes.iter().rposition(|&b| b == b'\n').map_or(&[][..], |nl| &bytes[..=nl])
+        } else {
+            bytes
+        };
+        for raw_line in head_slice.split(|&b| b == b'\n').take(32) {
+            let trimmed = raw_line.trim_ascii();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(trimmed) else { continue };
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let source = obj.get("source").and_then(Value::as_str).unwrap_or("");
+            let is_brief = kind == "USER_INPUT" || (kind == "SYSTEM_MESSAGE" && source != "SYSTEM_SDK");
+            if is_brief {
+                if let Some(c) = obj.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                    let body = c
+                        .strip_prefix("[Message]")
+                        .and_then(|rest| rest.split_once("content=").map(|(_, b)| b))
+                        .unwrap_or(c);
+                    return body.split(FLEET_TRAILER).next().unwrap_or(body).to_owned();
+                }
+            }
+        }
+        String::new()
+    })
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+fn read_claude_meta_desc_cached(meta_path: &Path) -> io::Result<String> {
+    if let Some(pre) = fleetd_infra::filecache::FileStamp::of_file(meta_path).filter(fleetd_infra::filecache::FileStamp::settled) {
+        if let Ok(mut guard) = agy_child_cache().lock() {
+            if guard.descs.get(meta_path).is_some_and(|e| e.stamp == pre) {
+                guard.tick = guard.tick.wrapping_add(1);
+                let tick = guard.tick;
+                if let Some(entry) = guard.descs.get_mut(meta_path) {
+                    entry.tick = tick;
+                    return Ok(entry.desc.clone());
+                }
+            }
+        }
+    }
+    let pre = fleetd_infra::filecache::FileStamp::of_file(meta_path);
+    let mut desc = String::new();
+    if let Some(bytes) = read_head_prefix(meta_path, 16 * 1024)? {
+        if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
+            if let Some(d) = doc.get("description").and_then(Value::as_str).map(str::trim) {
+                desc = d.to_owned();
+            }
+        }
+        if let Some(stamp) = pre.filter(fleetd_infra::filecache::FileStamp::settled) {
+            if fleetd_infra::filecache::FileStamp::of_file(meta_path) == Some(stamp) {
+                if let Ok(mut guard) = agy_child_cache().lock() {
+                    if !guard.descs.contains_key(meta_path) && guard.descs.len() >= AGY_CHILD_HEAD_CACHE_MAX {
+                        if let Some(oldest) = guard.descs.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                            guard.descs.remove(&oldest);
+                        }
+                    }
+                    guard.tick = guard.tick.wrapping_add(1);
+                    let tick = guard.tick;
+                    guard.descs.insert(
+                        meta_path.to_path_buf(),
+                        AgyDescCached { stamp, desc: desc.clone(), prompt: String::new(), workspace_rows: Vec::new(), tick },
+                    );
+                }
+            }
+        }
+    }
+    Ok(desc)
+}
+
+fn read_claude_subagent_brief_cached(path: &Path) -> io::Result<String> {
+    Ok(read_tx_head_cached(path, 32 * 1024, |bytes| {
+        let text = String::from_utf8_lossy(bytes);
+        let first = text.lines().next().unwrap_or("");
+        fleetd_infra::json::decode::<Value>(first.as_bytes())
+            .ok()
+            .filter(Value::is_object)
+            .map(|rec| brief_of(&rec))
+            .unwrap_or_else(|| first.to_owned())
+    })?
+    .unwrap_or_default())
 }
 
 /// Extract target task row IDs (`task/N`) for one Antigravity child conversation from its descriptor
@@ -623,42 +781,10 @@ fn agy_child_rows(parent_dir: Option<&Path>, child_tx: &Path, cid: Option<&str>,
             rows.push(id);
         }
     }
-    rows
-}
-
-/// Lightweight Claude subagent running check when no planner `running` reader is bound: `meta.json` `finished: true`
-/// is not running; otherwise inspect the transcript tail for a finished tool-free assistant `end_turn`.
-fn claude_is_running(path: &Path, k: &Knobs) -> Option<bool> {
-    let meta_path = path.with_extension("meta.json");
-    if let Some(bytes) = read_head_prefix(&meta_path, 16 * 1024).ok()? {
-        if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
-            if doc.get("finished").and_then(Value::as_bool) == Some(true) {
-                return Some(false);
-            }
-        }
-    }
-    let (bytes, cut) = fs::read_no_follow(path, k.tail_bytes, true).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    if cut && !lines.is_empty() {
-        lines.remove(0);
-    }
-    for line in lines.iter().rev() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(Value::Object(obj)) = fleetd_infra::json::decode::<Value>(line.as_bytes()) else { continue };
-        if obj.get("type").and_then(Value::as_str) == Some("assistant") {
-            let msg = obj.get("message").and_then(Value::as_object);
-            let stop = msg.and_then(|m| m.get("stop_reason")).and_then(Value::as_str);
-            let has_tool = msg
-                .and_then(|m| m.get("content"))
-                .and_then(Value::as_array)
-                .is_some_and(|arr| arr.iter().any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use")));
-            return Some(!(stop == Some("end_turn") && !has_tool));
-        }
-    }
-    Some(true)
+    let part = if prompt.is_empty() { Some(fleetd_infra::helperplaces::UNREAD_PART.to_owned()) } else { fleetd_infra::helperplaces::stated_part(&prompt) };
+    rows.into_iter()
+        .map(|row| fleetd_infra::helperplaces::row_take_key(&row, part.as_deref()))
+        .collect()
 }
 
 /// [`running_helper_rows`] for a Devin seat, whose memo names its session and store instead of a transcript
@@ -683,8 +809,10 @@ fn devin_helper_rows(session: &Value, seat: &str, state_dir: Option<&Path>) -> R
     let mut owners = BTreeMap::new();
     for h in got.briefs {
         let task = h.task.split(FLEET_TRAILER).next().unwrap_or(&h.task);
+        let part = fleetd_infra::helperplaces::stated_part(task);
         for row in crate::custody::brief_task_ids(&h.title, task) {
-            owners.entry(row).or_insert_with(|| format!("in-agent helper {} of {seat}", h.agent));
+            let key = fleetd_infra::helperplaces::row_take_key(&row, part.as_deref());
+            owners.entry(key).or_insert_with(|| format!("in-agent helper {} of {seat}", h.agent));
         }
     }
     Ok(Some(owners))
@@ -768,40 +896,29 @@ pub fn running_helper_rows(
         Some(read) => Some(read(session, now)?),
         None => None,
     };
+    let sub_dir = sess.join("subagents");
+    let stop = k.stop_settings();
+    let deadline = fleetd_seats::helperdoor::budget_deadline(std::time::Instant::now(), stop.count_budget_s);
     for f in found {
         let alive = match &verdicts {
-            Some(map) => map.get(&f.id).copied().flatten() == Some(true),
-            None => claude_is_running(&f.path, k) == Some(true),
+            // Named with no verdict (its tail did not read) holds the row; not named is the census's "gone".
+            Some(map) => map.get(&f.id).is_some_and(|v| *v != Some(false)),
+            None => {
+                fleetd_seats::helperdoor::claude_helper_running_with(&sub_dir, &f.id, &f.path, &stop, Some(deadline))
+                    != Some(false)
+            }
         };
         if !alive {
             continue;
         }
-        let mut desc = String::new();
         let meta_path = f.path.with_extension("meta.json");
-        if let Some(bytes) = read_head_prefix(&meta_path, 16 * 1024)
-            .map_err(|e| format!("{} did not read ({e})", meta_path.display()))?
-        {
-            if let Ok(Value::Object(doc)) = fleetd_infra::json::decode::<Value>(&bytes) {
-                if let Some(d) = doc.get("description").and_then(Value::as_str).map(str::trim) {
-                    desc = d.to_owned();
-                }
-            }
-        }
-        let prompt = read_head_prefix(&f.path, 32 * 1024)
-            .map_err(|e| format!("{} did not read ({e})", f.path.display()))?
-            .map(|b| {
-                let text = String::from_utf8_lossy(&b);
-                let first = text.lines().next().unwrap_or("");
-                fleetd_infra::json::decode::<Value>(first.as_bytes())
-                    .ok()
-                    .filter(Value::is_object)
-                    .map(|rec| brief_of(&rec))
-                    .unwrap_or_else(|| first.to_owned())
-            })
-            .unwrap_or_default();
+        let desc = read_claude_meta_desc_cached(&meta_path).unwrap_or_default();
+        let prompt = read_claude_subagent_brief_cached(&f.path).unwrap_or_default();
         let caller_prompt = prompt.split(FLEET_TRAILER).next().unwrap_or(&prompt);
+        let part = if prompt.is_empty() { Some(fleetd_infra::helperplaces::UNREAD_PART.to_owned()) } else { fleetd_infra::helperplaces::stated_part(caller_prompt) };
         for row in crate::custody::brief_task_ids(&desc, caller_prompt) {
-            owners.entry(row).or_insert_with(|| format!("in-agent helper {} of {seat}", f.id));
+            let key = fleetd_infra::helperplaces::row_take_key(&row, part.as_deref());
+            owners.entry(key).or_insert_with(|| format!("in-agent helper {} of {seat}", f.id));
         }
     }
     Ok(owners)
@@ -4156,6 +4273,215 @@ mod hardening_tests {
         let (_, whole, _) = load("p1", &packed, k.head_bytes);
         assert!(!whole, "corrupt packed head must mark whole=false");
         assert!(tail_facts_full(&packed, &k).is_none(), "corrupt packed tail must fail closed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: stuck: running_helper_rows re-reads 16 KiB meta.json + 32 KiB transcript head uncached for every
+    /// living Claude subagent on every plan-lead-tick and lane-fill-nudge pass.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn running_helper_rows_caches_claude_subagent_brief_and_meta_across_appends() {
+        let dir = std::env::temp_dir().join(format!("g5-lane-census-claude-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sess = dir.join("sess-c");
+        let sub = sess.join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let pad = "w".repeat(24 * 1024);
+        let mut bases = Vec::new();
+        for i in 0..8usize {
+            let aid = format!("c{i:02}");
+            std::fs::write(
+                sub.join(format!("agent-{aid}.meta.json")),
+                json!({"description": format!("builder helper {i}")}).to_string(),
+            )
+            .unwrap();
+            let line1 = json!({
+                "type": "user",
+                "timestamp": "2026-12-25T10:00:00Z",
+                "message": {"content": format!("Work on task/{} {pad}", 40100 + i)}
+            });
+            let body = format!("{line1}\n");
+            std::fs::write(sub.join(format!("agent-{aid}.jsonl")), &body).unwrap();
+            bases.push((aid, body));
+        }
+        let session = json!({"transcript_path": dir.join("sess-c.jsonl")});
+        let k = Knobs::of(&Map::new()).unwrap();
+        let now = mtime_of(&std::fs::metadata(sub.join("agent-c00.jsonl")).unwrap()) + 10.0;
+        let all_running = |_s: &Value, _now: f64| -> Result<BTreeMap<String, Option<bool>>, String> {
+            Ok((0..8usize).map(|i| (format!("c{i:02}"), Some(true))).collect())
+        };
+
+        let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
+        let cold = running_helper_rows(Some(&session), "seat-c", now, &k, Some(&all_running)).unwrap();
+        assert_eq!(cold.len(), 8, "expected 8 brief rows: {cold:?}");
+        assert!(cold.contains_key("task/40100"));
+
+        let r0 = fleetd_infra::proc::thread_read_bytes().unwrap();
+        for _ in 0..20 {
+            let warm = running_helper_rows(Some(&session), "seat-c", now, &k, Some(&all_running)).unwrap();
+            assert_eq!(warm.len(), 8);
+        }
+        let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r0);
+        // Uncached: 20 x 8 x 32 KiB = 5.12 MiB; cached with 128-byte proof: < 128 KiB.
+        assert!(
+            warm_rchar < 128 * 1024,
+            "20 warm running_helper_rows calls over 8 living Claude subagents read {warm_rchar} B (expected < 128 KiB)"
+        );
+
+        // Appending a new turn to agent-c00.jsonl must stay a byte-0 proof hit and keep returning task/40100.
+        let p0 = sub.join("agent-c00.jsonl");
+        let appended = format!("{}{}\n", bases[0].1, json!({"type": "assistant", "message": {"content": "working"}}));
+        std::fs::write(&p0, &appended).unwrap();
+        let after_append = running_helper_rows(Some(&session), "seat-c", now, &k, Some(&all_running)).unwrap();
+        assert!(after_append.contains_key("task/40100"));
+
+        // Rewriting byte 0 with a new brief must invalidate immediately.
+        let rewritten = format!(
+            "{}\n",
+            json!({"type": "user", "timestamp": "2026-12-25T10:01:00Z", "message": {"content": "Switched to task/49999"}})
+        );
+        std::fs::write(&p0, &rewritten).unwrap();
+        let after_rewrite = running_helper_rows(Some(&session), "seat-c", now, &k, Some(&all_running)).unwrap();
+        assert!(after_rewrite.contains_key("task/49999"), "rewritten brief must invalidate cache: {after_rewrite:?}");
+        assert!(!after_rewrite.contains_key("task/40100"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // danger: stuck: a Claude helper stopped by TaskStop holds its row until age-out; SendMessage revives it, quiet and unreadable helpers stay held.
+    #[test]
+    fn claude_stopped_helper_releases_row_and_revives_on_send_message() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!("g5-lane-census-t15336-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("global");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        let proj = dir.join("projects/p");
+        let sess = proj.join("sess-stop");
+        let sub = sess.join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let parent_tx = proj.join("sess-stop.jsonl");
+        std::fs::write(&parent_tx, "").unwrap();
+
+        let now = crate::clock::now();
+        let ts = |off: f64| fleetd_seats::record::epoch_ts(now + off).unwrap();
+        let write_helper = |id: &str, row: &str, lines: &[Value]| {
+            std::fs::write(sub.join(format!("agent-{id}.meta.json")), json!({"description": format!("Work {row}")}).to_string()).unwrap();
+            let body: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(sub.join(format!("agent-{id}.jsonl")), body).unwrap();
+        };
+        let brief = |row: &str, at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": format!("Work {row}")}});
+        let work = |at: f64| json!({"type": "assistant", "timestamp": ts(at), "message": {"role": "assistant", "stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls"}}]}});
+        let interrupted = |at: f64| json!({"type": "user", "timestamp": ts(at), "interruptedBySystem": true, "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}});
+        let resumed = |at: f64| json!({"type": "user", "timestamp": ts(at), "message": {"role": "user", "content": "Continue work"}});
+
+        // 1. Quiet helper -> holds task/1533601
+        write_helper("h_quiet", "task/1533601", &[brief("task/1533601", -60.0), work(-50.0)]);
+        write_helper("h_int", "task/1533602", &[brief("task/1533602", -60.0), work(-50.0), interrupted(-30.0)]);
+        // 3. Stopped via parent TaskStop toolUseResult WITHOUT helper interrupt line -> NOT living
+        write_helper("h_pts", "task/1533603", &[brief("task/1533603", -60.0), work(-50.0)]);
+        // 4. Stopped via interrupt AND THEN messaged again (SendMessage) -> LIVING again
+        write_helper("h_rev_int", "task/1533604", &[brief("task/1533604", -60.0), work(-50.0), interrupted(-30.0), resumed(-20.0)]);
+        // 5. Stopped via parent TaskStop AND THEN messaged again (SendMessage) -> LIVING again
+        write_helper("h_rev_pts", "task/1533605", &[brief("task/1533605", -60.0), work(-50.0), resumed(-20.0)]);
+
+        let stop_rec = |id: &str, at: f64| {
+            json!({
+                "type": "user",
+                "timestamp": ts(at),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": format!("t_{id}"), "content": format!("Successfully stopped task: {id}")}]},
+                "toolUseResult": {"message": format!("Successfully stopped task: {id}"), "task_id": id, "task_type": "local_agent"}
+            })
+        };
+        std::fs::write(&parent_tx, format!("{}\n{}\n", stop_rec("h_pts", -30.0), stop_rec("h_rev_pts", -30.0))).unwrap();
+
+        let session = json!({"session_id": "sess-stop", "transcript_path": parent_tx});
+        std::fs::write(
+            global.join(".state/stopguard-slots-seat-c.json"),
+            json!({"v": 1, "seat": "seat-c", "at": now, "running": 3, "effective": 4, "subagents": session}).to_string(),
+        )
+        .unwrap();
+
+        let k = Knobs::of(&Map::new()).unwrap();
+        let expected: BTreeSet<String> = ["task/1533601", "task/1533604", "task/1533605"].into_iter().map(String::from).collect();
+        let by_rows: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, None).unwrap().into_keys().collect();
+        assert_eq!(by_rows, expected, "running_helper_rows must exclude stopped and include quiet+revived");
+        let by_living = living_in_app_helper_rows(&global, "seat-c", now, None).unwrap();
+        assert_eq!(by_living, expected, "living_in_app_helper_rows must agree with running_helper_rows");
+
+        // A bound census that names a helper without a verdict (its tail did not read) holds its row; an ended one does not.
+        let census = |_: &Value, _: f64| Ok(BTreeMap::from([("h_quiet".to_owned(), None), ("h_int".to_owned(), Some(false))]));
+        let judged: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, Some(&census)).unwrap().into_keys().collect();
+        assert_eq!(judged, BTreeSet::from(["task/1533601".to_owned()]), "no verdict holds, ended releases");
+
+        // Unreadable symlinked helper transcript still holds its row in running_helper_rows.
+        std::fs::write(sub.join("agent-h_unr.meta.json"), json!({"description": "Work task/1533606"}).to_string()).unwrap();
+        let target = dir.join("sym.jsonl");
+        std::fs::write(&target, format!("{}\n", brief("task/1533606", -60.0))).unwrap();
+        std::os::unix::fs::symlink(&target, sub.join("agent-h_unr.jsonl")).unwrap();
+        std::fs::OpenOptions::new().append(true).open(&parent_tx).unwrap().write_all(format!("{}\n", stop_rec("h_unr", -10.0)).as_bytes()).unwrap();
+        let with_unr: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, None).unwrap().into_keys().collect();
+        assert!(with_unr.contains("task/1533606#?"), "unreadable helper must still hold its row: {with_unr:?}");
+
+        // Helper waiting on its own background command (backgroundTaskId + tool-free end_turn) MUST still hold its row.
+        let bg_start = json!({"type": "user", "timestamp": ts(-45.0), "toolUseResult": {"backgroundTaskId": "bg_w1"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "running"}]}});
+        let end_turn = json!({"type": "assistant", "timestamp": ts(-35.0), "message": {"role": "assistant", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Waiting on background build"}]}});
+        write_helper("h_bg", "task/1533607", &[brief("task/1533607", -60.0), work(-50.0), bg_start, end_turn.clone()]);
+        let with_bg: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, None).unwrap().into_keys().collect();
+        assert!(with_bg.contains("task/1533607"), "helper waiting on own background command must still hold its row: {with_bg:?}");
+
+        // Parity between living_in_app_helper_rows (:424) and running_helper_rows (:892):
+        // (a) plain tool-free end_turn (no finished:true, no open bg) -> GONE in BOTH;
+        // (b) end_turn with open background start >100 KiB back (>64 KiB tail) -> HOLDS in BOTH;
+        // (c) after <task-notification> + end_turn appended -> RELEASES in BOTH.
+        std::fs::remove_file(sub.join("agent-h_unr.jsonl")).unwrap();
+        std::fs::remove_file(sub.join("agent-h_unr.meta.json")).unwrap();
+        write_helper("h_end_plain", "task/1533608", &[brief("task/1533608", -60.0), end_turn.clone()]);
+        let pad = "z".repeat(3800);
+        let mut far_lines = vec![
+            brief("task/1533609", -120.0),
+            work(-115.0),
+            json!({"type": "user", "timestamp": ts(-110.0), "toolUseResult": {"backgroundTaskId": "bg_far_lc"}, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "b1", "content": "running"}]}}),
+        ];
+        for i in 0..32 {
+            far_lines.push(json!({"type": "assistant", "timestamp": ts(-100.0 + i as f64 * 0.5), "pad": pad}));
+        }
+        far_lines.push(end_turn.clone());
+        write_helper("h_bg_far", "task/1533609", &far_lines);
+        assert!(std::fs::metadata(sub.join("agent-h_bg_far.jsonl")).unwrap().len() > 120 * 1024);
+
+        let rows_both_1: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, None).unwrap().into_keys().collect();
+        let living_both_1 = living_in_app_helper_rows(&global, "seat-c", now, None).unwrap();
+        assert!(!rows_both_1.contains("task/1533608"), "running_helper_rows must release plain end_turn: {rows_both_1:?}");
+        assert!(!living_both_1.contains("task/1533608"), "living_in_app_helper_rows must release plain end_turn: {living_both_1:?}");
+        assert!(rows_both_1.contains("task/1533609"), "running_helper_rows must hold >64 KiB open bg: {rows_both_1:?}");
+        assert!(living_both_1.contains("task/1533609"), "living_in_app_helper_rows must hold >64 KiB open bg: {living_both_1:?}");
+        assert_eq!(living_both_1, rows_both_1, "living_in_app_helper_rows and running_helper_rows must agree");
+
+        let bg_done = json!({"type": "user", "timestamp": ts(-10.0), "message": {"role": "user", "content": "<task-notification><task-id>bg_far_lc</task-id><status>completed</status></task-notification>"}});
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(sub.join("agent-h_bg_far.jsonl"))
+            .unwrap()
+            .write_all(format!("{bg_done}\n{end_turn}\n").as_bytes())
+            .unwrap();
+        let rows_both_2: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k, None).unwrap().into_keys().collect();
+        let living_both_2 = living_in_app_helper_rows(&global, "seat-c", now, None).unwrap();
+        assert!(!rows_both_2.contains("task/1533609"), "running_helper_rows must release after <task-notification>: {rows_both_2:?}");
+        assert!(!living_both_2.contains("task/1533609"), "living_in_app_helper_rows must release after <task-notification>: {living_both_2:?}");
+        assert_eq!(living_both_2, rows_both_2, "living_in_app_helper_rows and running_helper_rows must agree after bg completion");
+
+        // Expired deadline (`subagent_cap.count_budget_s = 0.0`) holds parent-stopped helper (`h_pts`) instead of dropping it,
+        // and custom `subagent_cap.interrupt_marker = ""` disables interrupt reading (`h_int` holds).
+        let mut s_zero = Map::new();
+        s_zero.insert("subagent_cap.count_budget_s".into(), json!(0.0));
+        s_zero.insert("subagent_cap.interrupt_marker".into(), json!(""));
+        let k_zero = Knobs::of(&s_zero).unwrap();
+        let held_zero: BTreeSet<String> = running_helper_rows(Some(&session), "seat-c", now, &k_zero, None).unwrap().into_keys().collect();
+        assert!(held_zero.contains("task/1533603"), "0s budget must fail safe (hold h_pts): {held_zero:?}");
+        assert!(held_zero.contains("task/1533602"), "empty interrupt_marker must disable interrupt stop (hold h_int): {held_zero:?}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

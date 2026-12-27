@@ -1,13 +1,6 @@
 
-:root{--c-build:#338ced;--c-regress:#e0405c;--c-legacy:#d9822b;--c-land:#00a888;--c-hub:#d28e05;--c-review:#e24d8b;--c-coord:#0aac23;--c-other:#9887ef;--c-quiet:#3a3a37}
-@media (prefers-color-scheme:light){:root{--c-build:#257de0;--c-regress:#d6304a;--c-legacy:#f58442;--c-land:#00b894;--c-hub:#f2a600;--c-review:#ee7fac;--c-coord:#008a17;--c-other:#6a4ce2;--c-quiet:#d9d8d2}}
-/* The Activity chart: w1-w5 are fleet's own kinds of work (one hue), p1-p12 the other projects (the
-   dataviz validator's measure, all pairs: 13 apart by eye in both, where the set before it had 7). */
-:root{--w1:#1f62b5;--w2:#3987e5;--w3:#6da7ec;--w4:#a3c8f3;--w5:#d2e4fa;--p1:#e82c5f;--p2:#f68443;--p3:#9e6034;--p4:#d9c72e;--p5:#37d16c;--p6:#137b5e;--p7:#6dd6e8;--p8:#7e48e2;--p9:#c1a1e4;--p10:#c162f4;--p11:#9f518e;--p12:#fe6cb0}
-@media (prefers-color-scheme:light){:root{--w1:#0b3f80;--w2:#2a78d6;--w3:#5b9be6;--w4:#93bff0;--w5:#c4dcf7;--p1:#aa003d;--p2:#d87d4c;--p3:#7c4111;--p4:#897f30;--p5:#2ea957;--p6:#057558;--p7:#2f9fb1;--p8:#601dbc;--p9:#715390;--p10:#c565f8;--p11:#bc28a4;--p12:#f74ca1}}
 /* One screen's frame. The shell's line about the connection steps back, so the page starts higher. */
 .sheet h2:first-child,.sheet h2:first-of-type{margin-top:0}
-.sheet h2 small{margin-left:6px}
 .sheet p{max-width:none;margin:8px 0}
 .sheet p:first-child{margin-top:0}
 .sheet h3{margin-top:14px}
@@ -16,21 +9,6 @@
 .sheet>p.sub{font-size:var(--t-xs);margin:8px 0 0}
 .lines{margin:4px 0;padding-left:18px}
 .sheet .lines li{max-width:none;margin:2px 0;font-size:var(--t-sm);overflow-wrap:anywhere}
-/* The words along a time axis, of the tracks here and of the Activity chart (console_activity.css). */
-:is(.stack-chart,.hours) b{position:absolute;font-size:12px;line-height:1;font-weight:400;color:var(--mut);white-space:nowrap}
-.hours{position:absolute;left:30px;right:0;bottom:20px;border-top:1px solid var(--line2);height:20px}
-.hours b{top:6px;transform:translateX(-50%)}
-.hours b::before{content:"";position:absolute;left:50%;top:-6px;height:4px;border-left:1px solid var(--line2)}
-/* A row of choices; the one that is on is a word, every other a link. */
-.ctl{display:flex;flex-wrap:wrap;align-items:center;gap:4px 24px;margin:0 0 8px;font-size:var(--t-sm);color:var(--mut)}
-.ctl span,.ctl form{display:flex;flex-wrap:wrap;align-items:center;gap:2px 10px}
-.ctl b{color:var(--fg);border-bottom:2px solid var(--accent)}
-.legend{display:flex;flex-wrap:wrap;gap:4px 20px;margin:12px 0 10px;font-size:var(--t-sm);color:var(--mut);white-space:nowrap}
-.legend i,th i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px}
-.legend b{color:var(--fg);font-weight:600}
-/* What a chart says under the pointer. */
-.readout{position:fixed;z-index:9;pointer-events:none;padding:5px 9px;font-size:12px;line-height:1.4;white-space:pre;color:var(--fg);background:var(--elev);border:1px solid var(--line2);border-radius:5px}
-@media (max-width:760px){.hours .six,.wide{display:none}.legend{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px 12px;font-size:var(--t-xs);white-space:normal}}
 /* A mood, wherever one is drawn: its face; pale with its age when it is not now's; the reason it gave under one press. */
 .mf.old{color:var(--mut)}.mf.old:not(details),.mf.old>summary{filter:grayscale(1);opacity:.6}.mf small{display:block;font-size:var(--t-xs);line-height:1}
 .mf>summary{list-style:none;cursor:pointer;font-weight:400;text-align:center}.mf>summary::-webkit-details-marker{display:none}

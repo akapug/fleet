@@ -1,13 +1,13 @@
 //! The timer's pass also withdraws the chat asks whose every named task ended after they were written ([`end_asks`]).
 
 use crate::git::{Git, How};
-use crate::settings::Settings;
+use crate::settings::{measured_checkout, Settings};
 use crate::text::repr;
 use crate::{argv, clock, record, Tasks, TaskUnion};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::pyjson::{self, PyJson};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -136,6 +136,16 @@ struct Late {
     owner: String,
     title: String,
     past_s: i64,
+}
+
+struct WaitPerson {
+    id: String,
+    owner: String,
+    title: String,
+    /// The person's name as the row states it.
+    person: String,
+    /// How long the row has stood with this wait, in seconds.
+    age_s: i64,
 }
 
 fn stamp(value: Option<&Value>) -> Option<f64> {
@@ -327,12 +337,329 @@ fn landed<R: std::borrow::Borrow<Map<String, Value>>>(
     (out, unread)
 }
 
-fn measured_checkout(st: &Settings) -> Option<PathBuf> {
-    let named = st.measured_repo.trim();
-    if !named.is_empty() {
-        return Some(PathBuf::from(named));
+fn agent_names(root: &Path) -> BTreeSet<String> {
+    let seats_dir = root.join("seats");
+    if !seats_dir.is_dir() {
+        return BTreeSet::new();
     }
-    fleetd_seats::oldcopy::measured_repo(&|_| None, fleetd_seats::identity::running_release_root().as_deref()).map(PathBuf::from)
+    fleetd_seats::record::Register::new(seats_dir.clone(), seats_dir).names().unwrap_or_default()
+}
+
+fn holds_row_id(waits: &str) -> bool {
+    !fleetd_infra::taskid::explicit_task_ids(waits).is_empty()
+}
+
+/// Returns the person's name as the row states it (the first capitalized token that is not an agent, not the owner and
+/// not a date/version/row token), so the digest can name WHO the wait is on.
+fn wait_person(row: &Map<String, Value>, agents: &BTreeSet<String>, owner_names: &[String]) -> Option<String> {
+    let waits = row.get("waits_for").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    // A wait on the owner is never ended by the sweep (the owner's words are not a wait to be closed by a machine),
+    // and a row marked `waits:owner` / `owner-only` / `needs-person` is the owner's own wait.
+    if fleetd_infra::owner_wait::marked_waits_on_owner(&Value::Object(row.clone())) {
+        return None;
+    }
+    // A wait that holds a task row id is recorded: the ask is in that row, so it is not "a wait nobody asked about".
+    if holds_row_id(waits) {
+        return None;
+    }
+    // A wait on a date, a version or a machine names no person: it is a clock, a release or a box, not a human.
+    if names_only_clock_or_version(waits) {
+        return None;
+    }
+    // A wait that names any agent (register, as a phrase — seat names carry hyphens and dots, so a whole-token match
+    // would never hit) is a wait on an agent, not a person.
+    if names_an_agent(waits, agents) {
+        return None;
+    }
+    // The person is a token that is neither the owner (owner_names) nor a common function word.
+    let person = person_token(waits, owner_names)?;
+    Some(person)
+}
+
+fn names_an_agent(waits: &str, agents: &BTreeSet<String>) -> bool {
+    let lower = waits.to_ascii_lowercase();
+    agents.iter().any(|a| !a.is_empty() && lower.contains(&a.to_ascii_lowercase()))
+}
+
+fn names_only_clock_or_version(waits: &str) -> bool {
+    let lower = waits.to_ascii_lowercase();
+    // A date: a month name, a day-of-week, or a `MM-DD` / `YYYY-MM-DD` / `HH:MM` token.
+    let has_date = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+        .iter()
+        .any(|m| lower.contains(m))
+        || regex_like_date(&lower);
+    // A version: `N.N.N` or `vN.N`.
+    let has_version = waits.contains(".0.") || waits.contains(".1.") || waits.contains(".2.") || waits.to_ascii_lowercase().starts_with('v');
+    has_date || has_version
+}
+
+fn regex_like_date(lower: &str) -> bool {
+    // A `NN-NN` or `NNNN-NN-NN` or `NN:NN` token: a run of digits/dashes/colons holding a separator and at least 4 chars.
+    lower
+        .split(|c: char| !(c.is_ascii_digit() || c == '-' || c == ':'))
+        .any(|tok| tok.len() >= 4 && (tok.contains('-') || tok.contains(':')))
+}
+
+fn person_token(waits: &str, owner_names: &[String]) -> Option<String> {
+    // Split on every non-alphanumeric, so a possessive ("the teammate's") reads as the name "teammate".
+    for tok in waits.split(|c: char| !c.is_alphanumeric()) {
+        let clean = tok;
+        if clean.is_empty() {
+            continue;
+        }
+        // An acronym or a version, not a name: all caps, or carrying a digit.
+        let upper_count = clean.chars().filter(|c| c.is_uppercase()).count();
+        let has_digit = clean.chars().any(|c| c.is_numeric());
+        if has_digit || upper_count > 1 {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        // The owner is not a person the sweep ends (the owner's own asks are never ended).
+        if owner_names.iter().any(|n| n.to_lowercase() == lower) {
+            continue;
+        }
+        // A common function word, not a name.
+        if COMMON_NON_NAMES.contains(&lower.as_str()) {
+            continue;
+        }
+        return Some(clean.to_owned());
+    }
+    None
+}
+
+#[derive(Debug)]
+struct HoldFreed {
+    id: String,
+    owner: String,
+    title: String,
+    /// What already happened, in the row's own words: when the end ran out, which task closed, which commit is live.
+    kind: String,
+    /// How long ago the end ran out, in seconds; 0 when the row names no passed end.
+    past_s: i64,
+}
+
+fn waits_on_person(row: &Map<String, Value>, owner: &str) -> bool {
+    use fleetd_infra::owner_wait;
+    if owner_wait::marked_waits_on_owner(&Value::Object(row.clone())) {
+        return true;
+    }
+    let text = hold_words(row);
+    let phrases: Vec<String> = owner_wait::DEFAULT_PHRASES.iter().map(|p| (*p).to_owned()).collect();
+    !owner.is_empty() && owner_wait::hands_a_question(&text, &[owner.to_owned()], &phrases).is_some()
+}
+
+/// The hold text a row's wait is said in: the stand-down's reason, ends and reason test. The row's own title, next and
+/// comments are NOT read: the hold waits on what its hold text names, and a sha or task id named elsewhere on the row
+/// (a cure it recorded, a plan it cited) is evidence about the row, not the thing it waits for.
+fn hold_words(row: &Map<String, Value>) -> String {
+    row.get("standdown")
+        .filter(|v| !v.is_null())
+        .and_then(Value::as_object)
+        .map(|h| {
+            ["reason", "ends", "reason_test"]
+                .iter()
+                .filter_map(|k| h.get(*k).and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default()
+}
+
+fn end_passed(row: &Map<String, Value>, now: f64, lift_s: f64) -> Option<i64> {
+    let hold = row.get("standdown").filter(|v| !v.is_null()).and_then(Value::as_object)?;
+    let end = crate::actuator::standdown_end(hold, lift_s)?;
+    (end <= now).then(|| (now - end).max(0.0) as i64)
+}
+
+/// The sha-shaped tokens `text` names: 7 to 40 lower hex with at least one digit and one letter, the same shape
+/// [`crate::resident::rowclock::proofs`] reads (a card id or a meld id is not one; git cannot be asked about it).
+fn sha_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '/'))
+        .filter(|tok| {
+            (7..=40).contains(&tok.len())
+                && tok.bytes().all(|b| b.is_ascii_hexdigit())
+                && tok.bytes().any(|b| b.is_ascii_digit())
+                && tok.bytes().any(|b| b.is_ascii_lowercase())
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn names_closed_task(id: &str, row: &Map<String, Value>, rows: &BTreeMap<String, impl std::borrow::Borrow<Map<String, Value>>>) -> Option<String> {
+    for token in hold_words(row).split(|c: char| !(c.is_alphanumeric() || c == '/' || c == '_' || c == '-')) {
+        if token == id || !token.contains('/') {
+            continue;
+        }
+        let named = rows.get(token).map(|r| crate::record::closed(r.borrow())).unwrap_or(false);
+        if named {
+            return Some(token.to_owned());
+        }
+    }
+    None
+}
+
+const COMMON_NON_NAMES: &[&str] = &[
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "at", "by", "for", "with", "its", "his", "her", "their",
+    "my", "your", "our", "day", "week", "hour", "minute", "second", "yes", "no", "list", "agent", "person",
+    "computer", "machine", "box", "seat", "runner", "count", "pass", "round", "window", "release", "version",
+    "image", "exam", "spec", "text", "cut", "address", "network", "restart", "proxies", "side", "end", "summaries",
+    "night", "wall", "questions", "sealed", "use", "far", "member", "skill", "store", "hint", "instalment", "push",
+    "check", "main", "building", "days", "writes", "load", "test", "build", "folders", "memory", "evening", "mode",
+    "live", "set", "close", "items", "read", "one", "first", "has", "switch", "blowers", "shrouds", "power", "leads",
+    "card", "downloads", "speaker", "microphone", "pcs", "back", "dinner", "three", "full", "idle", "queued",
+    "reserve", "stop", "cure", "guard", "kill", "reading", "page", "fresh", "stranger", "machines", "forecast", "hit",
+    "screen", "pictures", "helper", "target", "talking", "over", "own", "start", "nine", "agents", "nobody",
+    "restarted", "clear", "drained", "tuesday", "sunday", "monday", "friday", "saturday", "thursday", "wednesday",
+    "am", "pm", "pt", "utc", "z", "rollout", "post", "compaction", "run", "bytes", "turn", "across", "seats",
+    "families", "qualifying", "past", "finished", "messaged", "cards", "taking", "work", "quick", "medium", "leaves",
+    "house", "word", "only", "each", "email", "row", "yes", "back", "on", "it", "is", "be", "as", "up", "so", "if",
+    "then", "than", "that", "this", "these", "those", "there", "here", "when", "where", "why", "how", "all", "any",
+    "some", "not", "but", "was", "were", "been", "being", "am", "are", "do", "does", "did", "have", "has", "had",
+    "will", "would", "can", "could", "should", "may", "might", "must", "shall", "got", "get", "gets", "going", "go",
+    "come", "comes", "back", "out", "off", "into", "about", "after", "before", "between", "through", "during", "until",
+    "while", "once", "again", "also", "just", "only", "still", "already", "now", "today", "tomorrow", "yesterday",
+    "soon", "later", "earlier", "final", "last", "next", "first", "second", "third", "fourth", "fifth", "done", "end",
+    "ends", "ended", "finish", "finished", "start", "starts", "started", "begin", "begins", "began", "open", "opens",
+    "closed", "closes", "close", "wait", "waits", "waited", "waiting", "ask", "asks", "asked", "answer", "answers",
+    "answered", "reply", "replies", "replied", "confirm", "confirms", "confirmed", "decide", "decides", "decided",
+    "clear", "cleared", "drained", "ready", "pick", "picked", "up", "it", "its", "own", "the", "their", "them", "they",
+    "we", "us", "you", "your", "yours", "me", "mine", "he", "him", "she", "her", "hers", "who", "whom", "whose",
+    "which", "what", "whatever", "whoever", "everything", "nothing", "something", "anything", "everyone", "no one",
+    "nobody", "somebody", "anybody", "each", "every", "either", "neither", "both", "few", "many", "more", "most",
+    "other", "others", "another", "such", "same", "different", "new", "old", "good", "bad", "right", "left", "true",
+    "false", "may", "might", "must", "shall", "should", "would", "can", "cannot", "could", "will", "would",
+    // Single letters and possessive fragments a split leaves behind ("owner's" -> "owner" + "s").
+    "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w",
+    "x", "y", "z", "owner", "the", "their", "them", "they", "its", "his", "her", "hers", "my", "your", "our", "mine",
+    "yours", "ours", "s", "t", "d", "re", "ve", "ll", "m",
+];
+
+fn wait_persons<R: std::borrow::Borrow<Map<String, Value>>>(
+    rows: &BTreeMap<String, R>,
+    now: f64,
+    agents: &BTreeSet<String>,
+    owner_names: &[String],
+) -> (Vec<WaitPerson>, u64) {
+    let (mut out, recorded) = (Vec::new(), 0u64);
+    for (id, row) in rows {
+        let row: &Map<String, Value> = row.borrow();
+        let Some(person) = wait_person(row, agents, owner_names) else { continue };
+        let at = last_note(row).unwrap_or(now);
+        let age = (now - at).max(0.0);
+        out.push(WaitPerson {
+            id: id.clone(),
+            owner: text_of(row, "owner"),
+            title: text_of(row, "title"),
+            person,
+            age_s: age as i64,
+        });
+    }
+    out.sort_by(|a, b| b.age_s.cmp(&a.age_s).then_with(|| a.id.cmp(&b.id)));
+    (out, recorded)
+}
+
+fn live_commits(root: &Path, repo: &Path, git: &Git, tokens: &[String]) -> Result<Vec<String>, String> {
+    let Some(live) = fleetd_seats::duty::live_release_commit(root) else {
+        return Ok(Vec::new());
+    };
+    // Only a full 40-hex OID is asked of git: a card id, a meld id or a truncated token git cannot resolve, and a
+    // release git will not answer for, are never called live.
+    let mut full = tokens
+        .iter()
+        .filter(|t| t.len() == 40 && t.bytes().all(|b| b.is_ascii_hexdigit()))
+        .cloned()
+        .collect::<Vec<_>>();
+    full.sort();
+    full.dedup();
+    if full.is_empty() {
+        return Ok(Vec::new());
+    }
+    let lacked = std::cell::OnceCell::new();
+    let mut on_live = Vec::new();
+    for sha in &full {
+        let held = fleetd_infra::revlist_cache::is_ancestor(repo, sha, &live, || {
+            lacked.get_or_init(|| {
+                let not_live = format!("^{live}");
+                let args: Vec<&str> = ["rev-list"].into_iter().chain(full.iter().map(String::as_str)).chain([not_live.as_str(), "--"]).collect();
+                let ran = git.run(repo, &args);
+                ran.ok().then(|| ran.out.lines().map(str::to_owned).collect::<BTreeSet<_>>()).ok_or(ran.err)
+            }).as_ref().map(|lacked| !lacked.contains(sha)).map_err(Clone::clone)
+        });
+        // A commit git cannot read, or a release it will not answer for, is never called live.
+        if held.unwrap_or(false) {
+            on_live.push(sha.clone());
+        }
+    }
+    Ok(on_live)
+}
+
+fn holds_freed<R: std::borrow::Borrow<Map<String, Value>>>(
+    root: &Path,
+    st: &Settings,
+    rows: &BTreeMap<String, R>,
+    now: f64,
+    git: &Git,
+) -> (Vec<HoldFreed>, Vec<String>) {
+    let lift_s = crate::resident::idleassigned::standdown_lift_s(&crate::resident::values(root));
+    let (mut out, mut why) = (Vec::new(), Vec::new());
+    // The shas the held rows' texts name are gathered first, so the live release is read once and git is asked
+    // once over the whole list (the shape `landed_marks` and `version_waits` already take).
+    let mut tokens: Vec<String> = Vec::new();
+    for row in rows.values() {
+        let row: &Map<String, Value> = row.borrow();
+        if row.get("standdown").filter(|v| !v.is_null()).is_none() || crate::record::closed(row) {
+            continue;
+        }
+        tokens.extend(sha_tokens(&hold_words(row)));
+    }
+    tokens.sort();
+    tokens.dedup();
+    let live = match measured_checkout(st) {
+        None => BTreeMap::new(),
+        Some(repo) => match live_commits(root, &repo, git, &tokens) {
+            Ok(on_live) => on_live.into_iter().map(|sha| (sha.clone(), format!("{sha} in live"))).collect(),
+            Err(e) => {
+                why.push(format!("the live release was not read ({e}); no hold is named for a commit that is live"));
+                BTreeMap::new()
+            }
+        },
+    };
+    for (id, row) in rows {
+        let row: &Map<String, Value> = row.borrow();
+        if row.get("standdown").filter(|v| !v.is_null()).is_none() || crate::record::closed(row) {
+            continue;
+        }
+        let owner = text_of(row, "owner");
+        if waits_on_person(row, &owner) {
+            continue;
+        }
+        let words = hold_words(row);
+        let mut kind = None;
+        if let Some(past) = end_passed(row, now, lift_s) {
+            kind = Some((format!("hold's end passed {} ago", fmt_age(past)), past));
+        }
+        if kind.is_none() {
+            if let Some(named) = names_closed_task(id, row, rows) {
+                kind = Some((format!("hold text names {named}, closed"), 0));
+            }
+        }
+        if kind.is_none() {
+            if let Some((sha, what)) = sha_tokens(&words).into_iter().find_map(|t| live.get(&t).map(|w| (t, w.clone()))) {
+                let _ = sha;
+                kind = Some((format!("hold text names a commit {what}"), 0));
+            }
+        }
+        let Some((kind, past_s)) = kind else { continue };
+        out.push(HoldFreed {
+            id: id.clone(),
+            owner: owner.clone(),
+            title: text_of(row, "title"),
+            kind,
+            past_s,
+        });
+    }
+    out.sort_by(|a, b| b.past_s.cmp(&a.past_s).then_with(|| a.id.cmp(&b.id)));
+    (out, why)
 }
 
 fn trunk_commits(repo: &Path, st: &Settings, git: &Git, since: f64, max: usize) -> Result<Vec<(String, f64, String)>, String> {
@@ -388,7 +715,8 @@ pub mod late_probe {
     }
 }
 
-fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &[&Proposal], landed: &[&Landed]) -> String {
+#[allow(clippy::too_many_arguments)]
+fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &[&Proposal], landed: &[&Landed], wait_persons: &[&WaitPerson], holds: &[&HoldFreed]) -> String {
     let mut out = vec![format!("fleet stale sweep: {} row(s) untouched past {}{}", items.len(), fmt_age(bound as i64), if owner.is_empty() { " (no owner recorded)" } else { "" })];
     for item in items {
         let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
@@ -425,11 +753,26 @@ fn digest(owner: &str, items: &[&Item], bound: u64, late: &[&Late], proposals: &
             out.push(format!("  {:<14} {:<6} {title}-> landed {what} as {sha}: landed: criterion met? close it with the cause, or move the due", item.id, fmt_age(item.age_s), what = fmt_age(item.age_s), sha = item.sha));
         }
     }
+    if !wait_persons.is_empty() {
+        out.push(format!("  {} row(s) whose waits-for names a person and holds no row id of the ask:", wait_persons.len()));
+        for item in wait_persons {
+            let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
+            out.push(format!("  {:<14} {:<6} {title}-> waits on {}: name where they were asked, or end the wait", item.id, fmt_age(item.age_s), item.person));
+        }
+    }
+    if !holds.is_empty() {
+        out.push(format!("  {} hold(s) whose wait already happened:", holds.len()));
+        for item in holds {
+            let title = if item.title.is_empty() { String::new() } else { format!("\"{}\" ", item.title.chars().take(60).collect::<String>()) };
+            out.push(format!("  {:<14} {title}-> {}: end the hold (`fab task end {}`) or say why it still stands", item.id, item.kind, item.id));
+        }
+    }
     out.push("Reply CONCUR or OVERRULE per line, on the row in `fab task`.".into());
     out.join("\n")
 }
 
-fn fingerprint(owner: &str, items: &[&Item], late: &[&Late], proposals: &[&Proposal], landed: &[&Landed]) -> String {
+#[allow(clippy::too_many_arguments)]
+fn fingerprint(owner: &str, items: &[&Item], late: &[&Late], proposals: &[&Proposal], landed: &[&Landed], wait_persons: &[&WaitPerson], holds: &[&HoldFreed]) -> String {
     let mut ids: Vec<&str> = items.iter().map(|i| i.id.as_str()).collect();
     ids.sort();
     let mut days: Vec<i64> = items.iter().map(|i| i.age_s.div_euclid(86_400)).collect();
@@ -446,7 +789,15 @@ fn fingerprint(owner: &str, items: &[&Item], late: &[&Late], proposals: &[&Propo
     land_ids.sort();
     let mut land_days: Vec<i64> = landed.iter().map(|l| l.age_s.div_euclid(86_400)).collect();
     land_days.sort();
-    let key = pyjson::dumps_value(&json!([owner, ids, days, late_ids, late_days, prop_ids, prop_days, land_ids, land_days]), None, true);
+    let mut wp_ids: Vec<&str> = wait_persons.iter().map(|w| w.id.as_str()).collect();
+    wp_ids.sort();
+    let mut wp_days: Vec<i64> = wait_persons.iter().map(|w| w.age_s.div_euclid(86_400)).collect();
+    wp_days.sort();
+    let mut hold_ids: Vec<&str> = holds.iter().map(|h| h.id.as_str()).collect();
+    hold_ids.sort();
+    let mut hold_days: Vec<i64> = holds.iter().map(|h| h.past_s.div_euclid(86_400)).collect();
+    hold_days.sort();
+    let key = pyjson::dumps_value(&json!([owner, ids, days, late_ids, late_days, prop_ids, prop_days, land_ids, land_days, wp_ids, wp_days, hold_ids, hold_days]), None, true);
     fleetd_infra::crypto::sha256_hex(key.as_bytes())[..16].to_owned()
 }
 
@@ -527,9 +878,13 @@ struct Report {
     proposals: usize,
     unled: u64,
     landed: usize,
+    wait_persons: usize,
+    wait_recorded: u64,
     /// Why the trunk could not be read, when a checkout IS named: the pass says this rather than answering the clean
     /// pass of "nothing landed". An estate that names no checkout measures no trunk and says nothing.
     trunk: Vec<String>,
+    holds: usize,
+    hold_unread: Vec<String>,
     at: f64,
 }
 
@@ -552,7 +907,11 @@ impl Report {
             ("proposals".into(), n(self.proposals as u64)),
             ("unled".into(), n(self.unled)),
             ("landed".into(), n(self.landed as u64)),
+            ("wait_persons".into(), n(self.wait_persons as u64)),
+            ("wait_recorded".into(), n(self.wait_recorded)),
             ("trunk".into(), PyJson::Array(self.trunk.iter().map(|w| s(w)).collect())),
+            ("holds".into(), n(self.holds as u64)),
+            ("hold_unread".into(), PyJson::Array(self.hold_unread.iter().map(|w| s(w)).collect())),
             ("at".into(), PyJson::Float(self.at)),
         ])
     }
@@ -591,8 +950,20 @@ impl Report {
                 self.landed
             ));
         }
+        if self.wait_persons > 0 || self.wait_recorded > 0 {
+            out.push(format!(
+                "  {} open row(s) whose waits-for names a person and holds no row id of the ask ({} hold a row id, so the ask is recorded)",
+                self.wait_persons, self.wait_recorded
+            ));
+        }
         for why in &self.trunk {
             out.push(format!("  trunk UNREADABLE: {why} — no row is named as landed, which is not the same as none"));
+        }
+        if self.holds > 0 {
+            out.push(format!("  {} open row(s) held by a wait that already happened", self.holds));
+        }
+        for why in &self.hold_unread {
+            out.push(format!("  live release UNREADABLE: {why} — no hold is named for a commit that is live, which is not the same as none"));
         }
         out
     }
@@ -615,6 +986,13 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
     for item in &items {
         by_owner.entry(item.owner.as_str()).or_default().push(item);
     }
+    let agents = agent_names(root);
+    let owner_names = crate::owner::owner_names(st);
+    let (wait_persons_list, wait_recorded) = wait_persons(rows, now, &agents, &owner_names);
+    let mut wp_by_owner: BTreeMap<&str, Vec<&WaitPerson>> = BTreeMap::new();
+    for item in &wait_persons_list {
+        wp_by_owner.entry(item.owner.as_str()).or_default().push(item);
+    }
     let reach_s = st.stale_look_days * 86_400;
     let (proposals, unled) = proposals(root, rows, now, reach_s);
     let mut trunk: Vec<String> = Vec::new();
@@ -630,6 +1008,11 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
             }
         },
     };
+    let (holds, hold_unread) = holds_freed(root, st, rows, now, &Git { timeout: TRUNK_GIT_TIMEOUT });
+    let mut hold_by_owner: BTreeMap<&str, Vec<&HoldFreed>> = BTreeMap::new();
+    for item in &holds {
+        hold_by_owner.entry(item.owner.as_str()).or_default().push(item);
+    }
     let mut prop_by_lead: BTreeMap<&str, Vec<&Proposal>> = BTreeMap::new();
     for p in &proposals {
         prop_by_lead.entry(p.who.as_str()).or_default().push(p);
@@ -651,9 +1034,10 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
             owners.push(owner);
         }
     }
-    // A lead with a proposal standing on one of his rows, and an owner whose work reached the trunk after his last
-    // note, are named too: a row that LOOKS done is owed its answer whoever happens to hold it.
-    for who in prop_by_lead.keys().chain(land_by_owner.keys()) {
+    // A lead with a proposal standing on one of his rows, an owner whose work reached the trunk after his last
+    // note, an owner whose row waits on a person nobody asked about, and an owner whose holds were freed by waits
+    // that already happened, are named too: each is owed its answer whoever happens to hold the row.
+    for who in prop_by_lead.keys().chain(land_by_owner.keys()).chain(wp_by_owner.keys()).chain(hold_by_owner.keys()) {
         if !owners.iter().any(|o| o == who) {
             owners.push(who);
         }
@@ -664,7 +1048,9 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         let late_group = late_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
         let prop_group = prop_by_lead.get(owner).map_or(&[][..], |v| &v[..]);
         let land_group = land_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
-        let print = fingerprint(owner, group, late_group, prop_group, land_group);
+        let wp_group = wp_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
+        let hold_group = hold_by_owner.get(owner).map_or(&[][..], |v| &v[..]);
+        let print = fingerprint(owner, group, late_group, prop_group, land_group, wp_group, hold_group);
         // One row can be asked of two: its owner, and the lead who alone ends it. Each ask has its own latch.
         let mine = |id: &str| format!("{owner} {id}");
         let still = |id: &str| still_latched(latched.get(&mine(id)), &print, now, st.stale_repropose_s);
@@ -672,6 +1058,8 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
             .chain(late_group.iter().map(|i| i.id.as_str()))
             .chain(prop_group.iter().map(|p| p.id.as_str()))
             .chain(land_group.iter().map(|l| l.id.as_str()))
+            .chain(wp_group.iter().map(|w| w.id.as_str()))
+            .chain(hold_group.iter().map(|h| h.id.as_str()))
             .collect();
         // An ask is held only when there IS one and every row of it is still latched. `all` over an empty group is
         // vacuously true, so an owner with no untouched row but a row past its own due would be held by nothing.
@@ -680,7 +1068,7 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
             continue;
         }
         let fresh: Vec<String> = ids.iter().filter(|id| !still(id)).map(|id| mine(id)).collect();
-        let text = digest(owner, group, bound, late_group, prop_group, land_group);
+        let text = digest(owner, group, bound, late_group, prop_group, land_group, wp_group, hold_group);
         digests.push((if owner.is_empty() { "(unowned)".to_owned() } else { owner.to_string() }, text.clone()));
         if !post || quiet {
             continue;
@@ -722,7 +1110,11 @@ fn sweep<R: std::borrow::Borrow<Map<String, Value>>>(root: &Path, st: &Settings,
         proposals: proposals.len(),
         unled,
         landed: landed.len(),
+        wait_persons: wait_persons_list.len(),
+        wait_recorded,
         trunk,
+        holds: holds.len(),
+        hold_unread,
         at: now,
     }
 }
@@ -862,8 +1254,17 @@ pub fn tick(root: &Path, st: &Settings, rows: &BTreeMap<String, Map<String, Valu
         if report.proposals > 0 || report.landed > 0 {
             out.push_str(&format!("staletick: {} close proposal(s) standing, {} of them naming no lead, {} open row(s) whose work reached the trunk after their last note\n", report.proposals, report.unled, report.landed));
         }
+        if report.wait_persons > 0 || report.wait_recorded > 0 {
+            out.push_str(&format!("staletick: {} open row(s) whose waits-for names a person and holds no row id of the ask, {} hold a row id (ask recorded)\n", report.wait_persons, report.wait_recorded));
+        }
+        if report.holds > 0 {
+            out.push_str(&format!("staletick: {} open row(s) held by a wait that already happened\n", report.holds));
+        }
         for why in &report.trunk {
             out.push_str(&format!("staletick: trunk UNREADABLE \u{2014} {why}; no row is named as landed, which is not the same as none\n"));
+        }
+        for why in &report.hold_unread {
+            out.push_str(&format!("staletick: live release UNREADABLE \u{2014} {why}; no hold is named for a commit that is live, which is not the same as none\n"));
         }
     }
     let mut err = String::new();
@@ -992,6 +1393,39 @@ mod hardening_w3_tests {
         rows.insert("task/11".into(), row("task/11", "seat-a", json!({"close_proposal": {"by": "seat-a", "at": now - 172_800.0, "reason": "cured", "flags": ["--cause"]}})));
         rows.insert("task/12".into(), row("task/12", "seat-b", json!({})));
         rows.insert("task/13".into(), row("task/13", "seat-c", json!({"refs": ["waits:task/99"], "close_proposal": {"by": "seat-c", "at": now - 3600.0, "reason": "waiting"}})));
+        rows.insert("task/25099".into(), row("task/25099", "seat-d", json!({"waits_for": "the teammate's own clear yes to the list (row de3468bd3db3) and the agent's DRAINED with it", "created": now - 3600.0})));
+        // A wait on AN AGENT (a seat in the register) is not a wait on a person: excluded.
+        rows.insert("task/24262".into(), row("task/24262", "seat-e", json!({"waits_for": "a build-runner runner to pick it up", "created": now - 3600.0})));
+        // A wait on the OWNER is never ended by the sweep: excluded.
+        rows.insert("task/25345".into(), row("task/25345", "seat-f", json!({"waits_for": "a medium leaves the house only on the owner's word", "created": now - 3600.0})));
+        // A wait on a DATE names no person: excluded.
+        rows.insert("task/24897".into(), row("task/24897", "seat-g", json!({"waits_for": "2026-12-27 08:30Z the box comes back", "created": now - 3600.0})));
+        // A CLOSED row that still waits on a person and holds no row id: looked at too (the STATES rule) — a finished
+        // ask stays work for ever if only open rows are read.
+        rows.insert("task/22788".into(), row("task/22788", "seat-h", json!({"state": "done", "waits_for": "a teammate's yes to each email", "created": now - 3600.0})));
+
+        let agents: BTreeSet<String> = ["build-runner", "test-seat"].iter().map(|s| s.to_string()).collect();
+        let owner_names = vec!["owner".to_string()];
+        let (wp, recorded) = wait_persons(&rows, now, &agents, &owner_names);
+        let wp_ids: Vec<&str> = wp.iter().map(|w| w.id.as_str()).collect();
+        assert!(wp_ids.contains(&"task/25099"), "the 15099 shape (waits on a person, no row id) MUST land: {wp_ids:?}");
+        assert!(!wp_ids.contains(&"task/24262"), "a wait on an agent is not a wait on a person: {wp_ids:?}");
+        assert!(!wp_ids.contains(&"task/25345"), "a wait on the owner is never ended by the sweep: {wp_ids:?}");
+        assert!(!wp_ids.contains(&"task/24897"), "a wait on a date names no person: {wp_ids:?}");
+        assert!(wp_ids.contains(&"task/22788"), "a CLOSED row still waiting on a person is looked at too (STATES rule): {wp_ids:?}");
+        assert_eq!(recorded, 0, "no row holds a task row id, so none is recorded");
+        // The digest names the person and the row, with what to do.
+        let wp_ref: Vec<&WaitPerson> = wp.iter().collect();
+        let wtext = digest("seat-d", &[], 0, &[], &[], &[], &wp_ref, &[]);
+        assert!(wtext.contains("task/25099"), "the wait-person row is named in the digest:\n{wtext}");
+        assert!(wtext.contains("teammate"), "the digest names WHO the wait is on:\n{wtext}");
+        rows.insert("task/14".into(), row("task/14", "seat-a", json!({"standdown": {"reason": "held", "until": now - 3600.0, "by": "seat-a", "ts": now - 7200.0}})));
+        rows.insert("task/15".into(), row("task/15", "seat-b", json!({"standdown": {"reason": "waits for task/16 to close", "by": "seat-b", "ts": now - 7200.0}})));
+        rows.insert("task/16".into(), row("task/16", "seat-d", json!({"state": "done", "standdown": {"reason": "waits for task/15", "by": "seat-d", "ts": now - 7200.0}})));
+        rows.insert("task/17".into(), row("task/17", "seat-e", json!({"standdown": {"reason": "waits for task/18 to end", "by": "seat-e", "ts": now - 7200.0}})));
+        rows.insert("task/18".into(), row("task/18", "seat-f", json!({"state": "open"})));
+        rows.insert("task/19".into(), row("task/19", "seat-g", json!({"standdown": {"reason": "the owner must decide: yes or no", "by": "seat-g", "ts": now - 7200.0}})));
+        rows.insert("task/20".into(), row("task/20", "seat-h", json!({"standdown": {"reason": "held", "until": now + 3600.0, "by": "seat-h", "ts": now - 7200.0}})));
 
         let (props, _) = proposals(&root, &rows, now, reach);
         assert_eq!(props.len(), 1, "only the standing proposal is named: {props:?}");
@@ -1007,14 +1441,25 @@ mod hardening_w3_tests {
 
         let props_ref: Vec<&Proposal> = props.iter().collect();
         let landed_ref: Vec<&Landed> = landed.iter().collect();
-        let text = digest("seat-a", &[], 0, &[], &props_ref, &landed_ref);
+        let (holds, hold_unread) = holds_freed(&root, &Settings::from_values(&Map::new()).unwrap(), &rows, now, &Git { timeout: std::time::Duration::from_secs(5) });
+        assert!(hold_unread.is_empty(), "the live release read said nothing: {hold_unread:?}");
+        assert_eq!(holds.len(), 2, "only the freed holds are named: {holds:?}");
+        let hold_ids: Vec<&str> = holds.iter().map(|h| h.id.as_str()).collect();
+        assert!(hold_ids.contains(&"task/14"), "the hold whose end ran out is named: {holds:?}");
+        assert!(hold_ids.contains(&"task/15"), "the hold naming a closed task is named: {holds:?}");
+        let hold_ref: Vec<&HoldFreed> = holds.iter().collect();
+        let wp_ref: Vec<&WaitPerson> = wp.iter().collect();
+        let text = digest("seat-a", &[], 0, &[], &props_ref, &landed_ref, &wp_ref, &hold_ref);
         let said = |what: &str| text.lines().find(|l| l.contains(what)).unwrap_or_default().to_owned();
-        for (row, want) in [("task/11", "confirm it or say why not"), ("task/12", "landed: criterion met?")] {
+        for (row, want) in [("task/11", "confirm it or say why not"), ("task/12", "landed: criterion met?"), ("task/14", "end the hold")] {
             let line = said(row);
             assert!(!line.is_empty(), "{row} is not named in the digest:\n{text}");
             assert!(line.contains(want), "{row} is named with no {want}: {line}");
         }
         assert!(!text.contains("task/13"), "a waits row is out of both lists: {text}");
+        assert!(!text.contains("task/17"), "a hold waiting on an open task is not freed: {text}");
+        assert!(!text.contains("task/19"), "a hold waiting on a person is not this list's: {text}");
+        assert!(!text.contains("task/20"), "a hold whose end is ahead is not named: {text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1045,5 +1490,154 @@ mod hardening_w3_tests {
         assert!(!stale_exists, "stale sweep must not write into stale <global>/chat/alerts.jsonl");
         assert_eq!(posted.len(), 1, "digest must land in live front chat store: {posted:?}");
         assert!(posted[0].text.as_deref().unwrap_or_default().contains("task/777"));
+    }
+
+    #[test]
+    fn the_replay_names_the_passed_holds_and_at_most_three_false() {
+        let dir = std::env::temp_dir().join(format!("t15507-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A throwaway repo with two commits: the ancestor is the commit a hold text names, the descendant (HEAD) is
+        // the live release. `is_ancestor` (the SAME reader `holds_freed` runs) then answers the named sha live.
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = Git { timeout: std::time::Duration::from_secs(5) };
+        let setup: [&[&str]; 3] = [
+            &["init", "-q"],
+            &["config", "user.email", "replay@test"],
+            &["config", "user.name", "replay"],
+        ];
+        for args in setup {
+            let ran = git.run(&repo, args);
+            assert!(ran.ok(), "git {} failed: {}", args.join(" "), ran.err);
+        }
+        let first = git.run(&repo, &["commit", "--allow-empty", "-q", "-m", "first"]);
+        assert!(first.ok(), "git commit failed: {}", first.err);
+        let first_sha = {
+            let ran = git.run(&repo, &["rev-parse", "HEAD"]);
+            assert!(ran.ok(), "git rev-parse failed: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        let second = git.run(&repo, &["commit", "--allow-empty", "-q", "-m", "second"]);
+        assert!(second.ok(), "git commit failed: {}", second.err);
+        let live_sha = {
+            let ran = git.run(&repo, &["rev-parse", "HEAD"]);
+            assert!(ran.ok(), "git rev-parse failed: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        // A commit that is NOT an ancestor of live: a side branch off the first commit, so it is in the repo (git can
+        // resolve it) but is not on live's history (is_ancestor answers no). This is the sha the not-live arm asks of
+        // git and gets a real "not held" for — a 40-zero sha would never be asked, because [`sha_tokens`] wants a
+        // lowercase letter and git cannot resolve it.
+        let side = git.run(&repo, &["branch", "side", &first_sha]);
+        assert!(side.ok(), "git branch failed: {}", side.err);
+        let checkout_side = git.run(&repo, &["checkout", "-q", "side"]);
+        assert!(checkout_side.ok(), "git checkout failed: {}", checkout_side.err);
+        let side_commit = git.run(&repo, &["commit", "--allow-empty", "-q", "-m", "side-commit"]);
+        assert!(side_commit.ok(), "git commit failed: {}", side_commit.err);
+        let not_live_sha = {
+            let ran = git.run(&repo, &["rev-parse", "HEAD"]);
+            assert!(ran.ok(), "git rev-parse failed: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        // No need to check back out: the estate's `live` names live_sha by hash, and is_ancestor is asked of git over
+        // the object database, so HEAD does not matter for the read. The side commit stays a real object git can
+        // resolve but not an ancestor of live_sha.
+
+        // The estate the replay reads its live release from: <dir>/estate/{releases,live}, the shape
+        // `estate_live_release_commit` answers, with `live` naming the live commit (HEAD) above.
+        let estate = dir.join("estate");
+        std::fs::create_dir_all(estate.join("releases").join(&live_sha)).unwrap();
+        std::os::unix::fs::symlink(estate.join("releases").join(&live_sha), estate.join("live")).unwrap();
+        let mut settings = Map::new();
+        settings.insert(
+            fleetd_seats::seathooks::ESTATE_ROOT_KEY.to_owned(),
+            Value::String(estate.display().to_string()),
+        );
+        std::fs::write(dir.join("settings.json"), Value::Object(settings).to_string()).unwrap();
+
+        let mut st = Settings::from_values(&Map::new()).unwrap();
+        // The replay reads its live release and its checkout from the throwaway estate and repo above, never from
+        // the hub's: `land.meter.repo` names the checkout `holds_freed` reads the live commits from.
+        st.measured_repo = repo.display().to_string();
+
+        let now = clock::now();
+        let reach = 604_800u64;
+        // The record shape `holds_freed` reads: a nested `standdown` whose `until` is the instant the record stores as
+        // a JSON number (crate::update::hold_over writes it as Option<f64>), not the journal's rendered string.
+        let row = |id: &str, owner: &str, hold_reason: &str, ends: Value, until: Value, state: &str| -> Map<String, Value> {
+            json!({
+                "id": id, "state": state, "owner": owner, "title": id, "created": now - reach as f64,
+                "hold_reason": hold_reason, "ends": ends, "until": until,
+                "standdown": {"reason": hold_reason, "ends": ends, "until": until, "by": owner, "ts": now - 3600.0},
+            })
+            .as_object()
+            .unwrap()
+            .clone()
+        };
+        let mut rows: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+
+        // VERDICT PASSED, arm end_passed: twelve rows whose written end ran out (`until` a past instant).
+        let past = now - 7_200.0;
+        let mut passed: BTreeSet<String> = BTreeSet::new();
+        for (i, owner) in ["seat-a", "seat-b", "seat-c", "seat-d", "seat-e", "seat-f", "seat-g", "seat-h", "seat-i", "seat-j", "seat-k", "seat-l"].iter().enumerate() {
+            let id = format!("task/100{i:02}");
+            rows.insert(id.clone(), row(&id, owner, "build after the event", json!(null), json!(past), "open"));
+            passed.insert(id);
+        }
+
+        // VERDICT PASSED, arm names_closed_task: a row whose hold text names a task the fold answers closed.
+        let closed_id = "task/9000".to_owned();
+        rows.insert(closed_id.clone(), row(&closed_id, "seat-z", "the ask this hold rests on", json!(null), json!(now + 3_600.0), "done"));
+        let names_id = "task/100c".to_owned();
+        rows.insert(names_id.clone(), row(&names_id, "seat-m", &format!("waits for {closed_id} to land"), json!(null), json!(now + 3_600.0), "open"));
+        passed.insert(names_id);
+
+        // VERDICT PASSED, arm live_commits: a row whose hold text names the ancestor commit, which the live release
+        // (HEAD) holds. Its own end is ahead, so the sha is the only arm that can name it.
+        let live_id = "task/100d".to_owned();
+        rows.insert(live_id.clone(), row(&live_id, "seat-n", &format!("waits for the next version; {first_sha} read whole"), json!(null), json!(now + 3_600.0), "open"));
+        passed.insert(live_id);
+
+        // NOT PASSED — more than 3 rows a naive "name everything" detector would wrongly name, so the false assert
+        // has a real tooth: a detector that names every open held row would name 5 false and the assert (<=3) fails.
+        // (a) a hold whose end is still AHEAD (no arm fires).
+        let ahead_id = "task/100e".to_owned();
+        rows.insert(ahead_id.clone(), row(&ahead_id, "seat-o", "build after the next version", json!(null), json!(now + 86_400.0), "open"));
+        // (b) a hold waiting on a PERSON: marked `waits:owner`, so [`waits_on_person`] keeps it out even though its end passed.
+        let person_id = "task/100f".to_owned();
+        let mut person_row = row(&person_id, "seat-p", "the owner must answer first", json!(null), json!(past), "open");
+        person_row.insert("waits".to_owned(), json!("owner"));
+        rows.insert(person_id.clone(), person_row);
+        // (c) a hold naming a commit the live release does NOT hold: the side commit, which git CAN resolve (it is a
+        // real object) but is NOT an ancestor of live, so is_ancestor answers no. (A 40-zero sha would never be asked
+        // of git at all, because sha_tokens wants a lowercase letter; this sha is asked and gets a real "not held".)
+        let notlive_id = "task/100g".to_owned();
+        rows.insert(notlive_id.clone(), row(&notlive_id, "seat-q", &format!("waits for {not_live_sha}"), json!(null), json!(now + 3_600.0), "open"));
+        // (d) a hold whose text names a task that is still OPEN (names_closed_task finds nothing).
+        let open_named_id = "task/100h".to_owned();
+        rows.insert(open_named_id.clone(), row(&open_named_id, "seat-r", "waits for task/100e to finish", json!(null), json!(now + 3_600.0), "open"));
+        // (e) a hold with NO written end and NO sha and NO closed task named: every arm stays silent.
+        let no_end_id = "task/100i".to_owned();
+        rows.insert(no_end_id.clone(), row(&no_end_id, "seat-s", "held for a reason nobody wrote down", json!(null), json!(Value::Null), "open"));
+
+        let (holds, hold_unread) = holds_freed(&dir, &st, &rows, now, &git);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(hold_unread.is_empty(), "the live release read said something: {hold_unread:?}");
+
+        let named: BTreeSet<String> = holds.iter().map(|h| h.id.clone()).collect();
+        // The verdict set is the INDEPENDENT list above, not the fixture's own keys: a false is a named row its verdict
+        // does not mark PASSED. The fixture carries 5 NOT-PASSED rows a name-everything detector would wrongly name.
+        let found = named.iter().filter(|id| passed.contains(*id)).count();
+        let false_positive = named.len() - found;
+        // The bar: at least 12 verdict-PASSED rows named, at most 3 false.
+        assert!(found >= 12, "the sweep named only {found} of the verdict-PASSED holds: {named:?}");
+        assert!(false_positive <= 3, "the sweep named {false_positive} rows its verdict does not mark PASSED: {named:?}");
+        // The five NOT-PASSED rows must EACH stay out on their own: a detector that names them (even two of them,
+        // which the <=3 bar above would still let through) is a failure, so each is named here explicitly.
+        for not_passed in [&ahead_id, &person_id, &notlive_id, &open_named_id, &no_end_id] {
+            assert!(!named.contains(not_passed), "the sweep wrongly named NOT-PASSED row {not_passed}: {named:?}");
+        }
     }
 }

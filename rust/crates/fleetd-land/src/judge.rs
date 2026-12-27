@@ -5,7 +5,7 @@
 //! `pass` alone, `danger NAME WORDS` with a [Danger] by its name, or `unsure WORDS`. It only adds. Anything else (a failed
 //! command, too long, too much to hand it) asks a reader under [Danger::Guard]: a look that did not happen found nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -91,6 +91,47 @@ fn read(out: &str) -> Result<Said, String> {
 
 fn cut(words: &str) -> String {
     words.chars().take(WORDS).collect()
+}
+
+/// Extracts the most specific location (`FILE:LINE`, else a touched `FILE`, else the judge's trimmed words) from a
+/// judge finding, returning `(location, has_line)`. Composes [`crate::lints::named_file`].
+pub(crate) fn where_of(why: &str, paths: &BTreeSet<String>) -> Option<(String, bool)> {
+    let strip_diff_prefix = |p: &str| -> String {
+        if !paths.contains(p) {
+            if let Some(rest) = p.strip_prefix("b/").filter(|rest| paths.contains(*rest)) {
+                return rest.to_owned();
+            }
+        }
+        p.to_owned()
+    };
+    for word in why.split_whitespace() {
+        if let Some((path, Some(line))) = crate::lints::named_file(word) {
+            if !path.ends_with('.') {
+                return Some((format!("{}:{line}", strip_diff_prefix(path)), true));
+            }
+        }
+        let tok = word.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | ';' | ':'));
+        if let Some((path, line_s)) = tok.split_once(':') {
+            let path = strip_diff_prefix(path.strip_prefix("./").unwrap_or(path));
+            if paths.contains(&path) {
+                if let Ok(line) = line_s.split(':').next().unwrap_or("").parse::<usize>() {
+                    if line > 0 {
+                        return Some((format!("{path}:{line}"), true));
+                    }
+                }
+            }
+        }
+    }
+    for word in why.split_whitespace() {
+        if let Some((path, None)) = crate::lints::named_file(word) {
+            let path = strip_diff_prefix(path);
+            if paths.contains(&path) {
+                return Some((path, false));
+            }
+        }
+    }
+    let trimmed = why.trim();
+    (!trimmed.is_empty()).then(|| (trimmed.to_owned(), false))
 }
 
 /// A folder that goes when the look ends.

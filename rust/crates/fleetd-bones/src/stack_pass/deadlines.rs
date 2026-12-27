@@ -558,6 +558,9 @@ mod tests {
                     "at": now + step as f64,
                     "op": "cli.run",
                     "verb": "seat",
+                    "unit": "a.service",
+                    "shape": {"flags": ["--json"], "kinds": ["word"]},
+                    "hook": {"event": "Stop"},
                     "answer_sha256": dl_sha,
                 });
                 writeln!(f, "{row}").unwrap();

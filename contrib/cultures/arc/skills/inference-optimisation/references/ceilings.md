@@ -33,10 +33,12 @@ At concurrency N, dense weights are read once a step for all streams, experts fo
 
 ```
 flops_per_token ≈ 2 × active_linear_params
-                + 4 × n_full_attn_layers × n_heads × head_dim × position   (causal: average position = L/2)
+                + 4 × n_attn_layers × n_heads × head_dim × rows_read       (reads all: on average L/2)
                 + linear-attention / SSM terms
 prefill_ceiling(L) ≈ 0.5 × measured_peak_flops / mean_flops_per_token(L)
 ```
+
+An attention that picks part of the context reads no more rows than its limit (`attn_rows`, or `attn_groups` × `rows_per_group`, in `ceiling.py`); without it the ceiling for long prompts comes out too low.
 
 Int8/FP8 tensor cores double the peak where used. For MoE, few rows per expert at a given chunk size lower GEMM efficiency; usually the biggest gap.
 

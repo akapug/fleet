@@ -204,6 +204,9 @@ fn a_wall_the_screen_no_longer_shows_is_read_from_the_seats_own_store() {
     assert_eq!(walled.state, crate::state::CUT_OFF, "{walled:?} {:?}", facts.details);
     // scripts/reboot-acceptance excuses a walled seat by these words.
     assert!(walled.reason.contains(&format!("its own store says: refused until {}", crate::pytext::epoch_ts(reset))), "the wall is named with its date: {}", walled.reason);
+    // A person reads that refusal as the wall it is; the key above stays Cut off.
+    let word = super::roster::said_at(&world.duty, SEAT, walled.state, &walled.reason, now);
+    assert!(word.starts_with("Walled until "), "{word}");
     let register = world.duty.register();
     let holds = DutyHolds { duty: &world.duty, register: &register, now: Some(now), asking: None };
     let record = register.get_map(SEAT).unwrap().unwrap();

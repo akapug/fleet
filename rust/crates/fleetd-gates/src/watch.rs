@@ -70,11 +70,22 @@ pub struct Conf {
     pub fetch_every_s: f64,
     /// land.left_after_s: so long may a refused change lie before somebody but its author hears of it.
     pub left_after_s: f64,
+    /// `land.not_tested_landings`: non-undo landings past the last ended whole round before main reads NOT TESTED.
+    pub not_tested_landings: usize,
+    /// `land.not_tested_after_s`: seconds after the first untested landing before main reads NOT TESTED.
+    pub not_tested_after_s: f64,
     pub meter_every_s: f64,
     pub project_lands_hours: f64,
     pub main_watch_enabled: bool,
     /// (seat, path glob) pairs, from `seat=glob` words.
     pub main_watch_seat_paths: Vec<(String, String)>,
+    pub bars_half_min: f64,
+    /// `main_watch.bars_nine_min`: the same, for nine of ten.
+    pub bars_nine_min: f64,
+    /// `main_watch.bars_no_red_pct`: the bar the share of minutes with no red test on main is measured against.
+    pub bars_no_red_pct: f64,
+    /// `main_watch.bars_spells`: the bar red spells over 15 minutes are measured against.
+    pub bars_spells: u64,
     /// Where the next read comes from; None (`Conf::read`) keeps the values as given.
     live: Option<fleetd_bones::settings::Live>,
 }
@@ -92,6 +103,14 @@ impl Conf {
 
     fn refresh(&mut self) {
         *self = self.now();
+    }
+
+    pub fn not_tested_bar(&self) -> stand::NotTestedBar {
+        stand::NotTestedBar { max_landings: self.not_tested_landings, max_age_s: self.not_tested_after_s }
+    }
+
+    pub fn bars(&self) -> stand::MainBars {
+        stand::MainBars { half_min: self.bars_half_min, nine_min: self.bars_nine_min, no_red_pct: self.bars_no_red_pct, spells: self.bars_spells }
     }
 
     pub fn read(raw: &dyn Fn(&str) -> Option<Value>) -> Conf {
@@ -115,12 +134,18 @@ impl Conf {
             fetches: flag("bones.keeper_lag.enabled", true),
             fetch_every_s: num("bones.keeper_lag.fetch_every_s", 600.0, 60.0, 86_400.0),
             left_after_s: num("land.left_after_s", 3600.0, 600.0, 604_800.0),
+            not_tested_landings: num("land.not_tested_landings", 20.0, 1.0, 10_000.0) as usize,
+            not_tested_after_s: num("land.not_tested_after_s", 7200.0, 60.0, 604_800.0),
             meter_every_s: num("land.meter.every_s", 120.0, 30.0, 3600.0),
             project_lands_hours: num("land.project_lands.hours", 24.0, 0.04, 8760.0),
             main_watch_enabled: flag("main_watch.enabled", true),
             main_watch_seat_paths: words("main_watch.seat_paths", &[]).iter()
                 .filter_map(|w| w.split_once('=')).filter(|(s, g)| !s.is_empty() && !g.is_empty())
                 .map(|(s, g)| (s.to_owned(), g.to_owned())).collect(),
+            bars_half_min: num("main_watch.bars_half_min", 3.0, 0.0, 1440.0),
+            bars_nine_min: num("main_watch.bars_nine_min", 8.0, 0.0, 1440.0),
+            bars_no_red_pct: num("main_watch.bars_no_red_pct", 90.0, 0.0, 100.0),
+            bars_spells: num("main_watch.bars_spells", 3.0, 0.0, 10_000.0) as u64,
             live: None,
         }
     }

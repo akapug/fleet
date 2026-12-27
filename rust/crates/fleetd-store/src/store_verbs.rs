@@ -44,6 +44,56 @@ pub struct AddRequest {
     pub body: String,
 }
 
+/// A live store rule whose `seen_on` foreign-program version differs from the version observed now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgramVersionRule {
+    pub id: String,
+    pub entry_type: String,
+    pub program: String,
+    pub seen_version: String,
+    pub statement: String,
+}
+
+/// Active rules citing `program` at a version other than `current_version` (strip leading `v`/`V`).
+pub fn rules_for_program_version_change(
+    state_root: &Path,
+    project: Option<&str>,
+    program: &str,
+    current_version: &str,
+    now: f64,
+) -> Vec<ProgramVersionRule> {
+    let target_prog = program.trim().to_ascii_lowercase();
+    let cur = current_version.trim().trim_start_matches(['v', 'V']);
+    if target_prog.is_empty() || cur.is_empty() {
+        return Vec::new();
+    }
+    let rows = load_all_rows(state_root, project, now);
+    let superseded = store_resolve::superseded_row_indices(&rows, project, now);
+    let mut out = Vec::new();
+    for (i, e) in rows.iter().enumerate() {
+        if superseded.contains(&i)
+            || !matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
+            || expired(e, now)
+        {
+            continue;
+        }
+        for (prog, ver) in e.seen_on_pairs() {
+            if prog == target_prog && ver.trim_start_matches(['v', 'V']) != cur {
+                out.push(ProgramVersionRule {
+                    id: e.id.clone(),
+                    entry_type: e.entry_type.clone(),
+                    program: prog,
+                    seen_version: ver,
+                    statement: e.statement.clone(),
+                });
+                break;
+            }
+        }
+    }
+    out.sort_by(|a, b| a.entry_type.cmp(&b.entry_type).then_with(|| a.id.cmp(&b.id)));
+    out
+}
+
 /// Lint issue discovered in a store entry.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LintIssue {
@@ -473,6 +523,11 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
         if !e.valid_until.trim().is_empty() && time::iso_epoch(&e.valid_until).is_none() {
             push(e, "invalid_valid_until", format!("unparseable valid_until: {}", e.valid_until));
         }
+        if !e.display.seen_on.trim().is_empty() {
+            if let Err(why) = crate::store_model::parse_seen_on(&e.display.seen_on) {
+                push(e, "invalid_seen_on", why);
+            }
+        }
         for gid in gate_ids(&e.gates) {
             let (_, target_slug) = split_gate(gid);
             if !known_slugs.contains(&target_slug) {
@@ -542,6 +597,22 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
                     e,
                     "superseded_missing_successor",
                     format!("superseded entry names missing successor '{succ}'"),
+                );
+            }
+        }
+        if is_active && !e.display.pending_revision_statement.trim().is_empty() {
+            let age_s = time::iso_epoch(&e.display.pending_revision_ts)
+                .map(|t| now - t)
+                .unwrap_or(f64::INFINITY);
+            if age_s > 86_400.0 {
+                push(
+                    e,
+                    "stale_pending_revision",
+                    format!(
+                        "pending revision from {} is older than 1 day; confirm it or drop with `fleet store revise {} --drop`",
+                        if e.display.pending_revision_ts.is_empty() { "?" } else { &e.display.pending_revision_ts },
+                        e.id
+                    ),
                 );
             }
         }

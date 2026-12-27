@@ -1764,7 +1764,12 @@ pub(crate) fn notary_summary_line(row: &Value) -> String {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("unchecked");
-    format!("{seat} notary: {count}; {head}; check: {check}")
+    let standing = status
+        .get("standing_gap")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or_else(String::new, |s| format!("; standing: {s}"));
+    format!("{seat} notary: {count}; {head}; check: {check}{standing}")
 }
 
 fn signing_seats_divergence() -> Value {

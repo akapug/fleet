@@ -168,6 +168,8 @@ pub struct Family {
     pub wakes_itself: Option<bool>,
     /// Its CLI takes a typed line while a turn runs.
     pub mid_turn_input: bool,
+    /// Its CLI keeps a loop of its own that the goal prompt arms (Claude Code's `/loop`): the boot brief tells it the arming line.
+    pub own_loop: bool,
     /// The model ids a claude-proxy family serves.
     pub models: &'static [&'static str],
     /// The launcher this family's seats run behind, when the seat's process is that launcher and not the CLI.
@@ -182,6 +184,8 @@ pub struct Family {
     pub lost_regex: Option<&'static str>,
     /// Where its seats' MCP servers are declared.
     pub mcp: Option<McpSource>,
+    /// The most bytes of one rules file its CLI reads, the rest cut; None: no limit is known.
+    pub rules_file_max: Option<usize>,
     /// The reader of a seat's context fill from its CLI's own store, by its name in `vendorctx.READERS`.
     pub context: Option<&'static str>,
     /// The argv tail that has the CLI run a first prompt and stay interactive, `{prompt}` filled as one word.
@@ -255,9 +259,10 @@ pub const RUNTIME_LABELS_VENDOR: &[(&str, &str)] =
     &[("FLEET_AGENT_HARNESS", VENDOR_CLI), ("FLEET_MODEL_BACKEND", VENDOR_CLI)];
 
 const FAMILY_BASE: Family = Family {
+    rules_file_max: None,
     name: "", harness: VENDOR_CLI, cli: None, comms: &[], turn: TURN_DRIVER, hooks: None, acp: false,
     meters: &[], fold: None, port: None, compaction: "native", push: "agent", labels: &[],
-    wakes_itself: None, mid_turn_input: false, models: &[], launcher: None,
+    wakes_itself: None, mid_turn_input: false, own_loop: false, models: &[], launcher: None,
     home_env: "XDG_CONFIG_HOME", own_session: None, exit_text: None, lost_regex: None,
     mcp: None, context: None, first_turn_argv: None, print_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
 };
@@ -267,8 +272,8 @@ const FOLD_PORT_BASE: FoldPort = FoldPort {
 };
 
 pub static TRANSPORTS: &[Family] = &[
-    Family { name: CLAUDE_NATIVE, harness: CLAUDE_NATIVE, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_NATIVE, first_turn_argv: Some("{prompt}"), ..FAMILY_BASE },
-    Family { name: CLAUDE_PROXY, harness: CLAUDE_PROXY, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_PROXY, first_turn_argv: Some("{prompt}"), ..FAMILY_BASE },
+    Family { name: CLAUDE_NATIVE, harness: CLAUDE_NATIVE, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_NATIVE, first_turn_argv: Some("{prompt}"), own_loop: true, ..FAMILY_BASE },
+    Family { name: CLAUDE_PROXY, harness: CLAUDE_PROXY, turn: TURN_HOOKS, hooks: Some("claude-settings"), labels: RUNTIME_LABELS_PROXY, first_turn_argv: Some("{prompt}"), own_loop: true, ..FAMILY_BASE },
     Family { name: VENDOR_CLI, labels: RUNTIME_LABELS_VENDOR, ..FAMILY_BASE },
 ];
 
@@ -362,7 +367,9 @@ pub static FAMILIES: &[Family] = &[
         name: "devin", cli: Some("devin"), hooks: Some("devin-config"), acp: true, meters: DEVIN_METERS,
         port: Some(DEVIN_PORT), wakes_itself: Some(false), mid_turn_input: true, exit_text: Some("/exit"),
         lost_regex: Some(r"Agent connection lost|Devin crashed\. Send a message to attempt recovery"),
-        mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), print_argv: Some("-p -- {prompt}"), ..FAMILY_BASE
+        mcp: Some(DEVIN_MCP), context: Some("devin"), first_turn_argv: Some("-- {prompt}"), print_argv: Some("-p -- {prompt}"),
+        // Devin 3000.18.13 says so itself where it cuts one.
+        rules_file_max: Some(16_384), ..FAMILY_BASE
     },
     Family {
         name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], hooks: Some("opencode-plugin"), port: Some(OPENCODE_PORT), wakes_itself: Some(false),

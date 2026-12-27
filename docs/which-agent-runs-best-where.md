@@ -65,7 +65,7 @@ Do steps 1 to 3 of the [Quickstart](../README.md#quickstart) first. Install the 
 | Program | Sign in once | Model names |
 |---|---|---|
 | Antigravity | `agy login`. Then run `agy` once in the project and answer yes when it asks whether you trust the folder. | `agy models` |
-| Codex | `codex login` | the models your Codex account offers (default `gpt-5.4`) |
+| Codex | `codex login` | the models your Codex account offers (default `gpt-6-sol`) |
 | Devin | `devin auth login` | the names Devin shows |
 | Grok | `grok login` | `grok models` |
 | Claude Code with a proxy | Sign the proxy in to its provider, as its own guide says. | the names your proxy serves |
@@ -74,7 +74,7 @@ Then take the line for your program and run it in the project's folder. The shor
 
 ```sh
 # 1. Claude in Claude Code
-fleet seat add P-claude
+fleet seat add P-claude --approve-start
 
 # 2. Any family through your proxy, in Claude Code (GPT, DeepSeek, GLM, Kimi)
 fleet seat add NAME --harness claude-proxy --family FAMILY --model MODEL --proxy-dir PROXY_DIR --project P --cwd DIR --config-home HOME_DIR --room ROOM
@@ -119,7 +119,7 @@ Start it with `fleet seat spawn NAME`. `fleet seat list` shows what is running.
 | `--cwd` | the top folder of that checkout |
 | `--repo` | for the programs other than Claude Code: the agent's folder, at each start |
 | `--room` | the room the project's other agents use, else the project's name |
-| `--config-home` | for Claude Code, the agent's own folder, `~/.fleet/_global/seats/NAME/claude` |
+| `--config-home` | for Claude on its own login, the fleet home (`accounts.fleet_home_path`) when it is signed in and its account may serve the project; else the agent's own folder, `~/.fleet/_global/seats/NAME/claude` |
 
 With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken for you. Without `--cwd` the folder comes from where you run it, so run it inside the project.
 
@@ -142,6 +142,14 @@ fleet settings set seats.vendor_cli_cmd '["opencode=cd {worktree} && OC={seatdir
 fleet settings set seats.vendor_cli_login_check '["opencode=curl -s -m 8 -o /dev/null http://127.0.0.1:8080/v1/models"]' --because "my own model"
 fleet settings set seats.vendor_cli_model_regex '["opencode=[A-Za-z0-9][A-Za-z0-9._-]*"]' --because "my own model"
 fleet seat add NAME --harness vendor-cli --cli opencode --family FAMILY --model MODEL --project P --cwd DIR --room ROOM
+```
+
+`seats.vendor_cli_args` (`<cli>=<arguments>`) gives every start of one program an extra argument, also a seat that keeps its own start line.
+
+In the last line, FAMILY is the maker of the model and NAME is the project and FAMILY. MODEL is the name your server lists: `curl -s http://127.0.0.1:8080/v1/models`. `context` in the file is the most tokens the server takes in one request; the same answer may show it (vLLM: `max_model_len`), else see how you started the server. For a model listed as `qwen3-30b`, in the project `app`:
+
+```sh
+fleet seat add app-qwen --harness vendor-cli --cli opencode --family qwen --model qwen3-30b --project app --cwd "$PWD" --room app
 ```
 
 `--auto` starts OpenCode without permission prompts. We ran these lines once, with OpenCode 2.5.1 and a Qwen model.

@@ -136,10 +136,9 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
             let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
             let span = match ttl { 0 => window_span(0), n => format!("for {}", window_span(n)) };
-            // One line and its button, above every page: what happens after the press is said after the press.
-            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Press <strong>Request approval</strong> to sign in, then approve this window from your phone or laptop. It lasts {span}.</p>
+            return format!(r#"<section class="signin window"><div class="windows" id="hub-window"><p role="status">Reading only.</p>
                 <button type="button" data-win id="ask-window">Request approval</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How it works</summary><p>This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+                <details><summary>How</summary><p>Press <strong>Request approval</strong> to sign in, then approve this window from your phone or laptop. It lasts {span}. This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };

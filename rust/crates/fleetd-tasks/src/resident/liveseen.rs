@@ -3,17 +3,6 @@
 //! the row clock knows which commits are live (measured by admin: `[live ...]`); this pass composes those readers onto a
 //! keyed direct message per author, never one per row.
 //!
-//!   tick `liveseen`  every `tasks.liveseen.look_s`: duty 8's task rows (the union the other residents read), the estate's
-//!   live release commit (`live_release_commit`), and for each open row filed within
-//!   `tasks.liveseen.horizon_hours` whose own record carries a measured trunk commit (`observed`, the
-//!   land meter's `trunk_cites` observation) an ancestry check against that release (revlist_cache
-//!   `is_ancestor`, the one `landed_marks` reads). Each row whose commit is live belongs to its author:
-//!   grouped by author, ONE keyed message per author per live version lists every row now live and the
-//!   form of the answer (`fab task comment ROW "SEEN: what I did, what came back"`); a row its author has
-//!   already SEEN with proof is named with its close command; rows that wait on purpose (a stand-down
-//!   hold) are left alone. An answer is read by how the comment BEGINS: "SEEN:" (or "SEEN" and a time or a
-//!   word) is seen, "NOT SEEN" is its own answer and its missing part is quoted on the row's line.
-//!
 //! The reader that decides a commit is live is the one every `[live ...]` mark reads (`landed_marks`), and it is
 //! unchanged: a commit git cannot read against the release is never called live.
 //!
@@ -33,6 +22,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 
+use super::lookrun;
+
 pub const TICK: &str = "timer:kernel:tick:liveseen";
 pub const ENABLED: &str = "tasks.liveseen.enabled";
 pub const LOOK_S: &str = "tasks.liveseen.look_s";
@@ -41,14 +32,18 @@ pub const HORIZON_H: &str = "tasks.liveseen.horizon_hours";
 pub const HORIZON_H_DEFAULT: f64 = 168.0;
 pub const GIT_MAX: &str = "tasks.liveseen.git_max";
 pub const GIT_MAX_DEFAULT: f64 = 5000.0;
+pub const TELL_GAP_S: &str = "tasks.liveseen.tell_gap_s";
+pub const TELL_GAP_S_DEFAULT: f64 = 3600.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Knobs {
     pub enabled: bool,
     pub look_s: f64,
-    /// Hours after its filing a live row is still shown; an older row has had its time and is never shown.
+    /// Hours after its commit reached main (`observed.ts`, else the filing) a live row is still shown; an older row
+    /// has had its time and is never shown.
     pub horizon_s: f64,
     pub git_max: usize,
+    pub tell_gap_s: f64,
 }
 
 impl Knobs {
@@ -60,6 +55,7 @@ impl Knobs {
             look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
             horizon_s: num(HORIZON_H, HORIZON_H_DEFAULT).max(0.0) * 3600.0,
             git_max: num(GIT_MAX, GIT_MAX_DEFAULT).max(1.0) as usize,
+            tell_gap_s: num(TELL_GAP_S, TELL_GAP_S_DEFAULT),
         }
     }
 }
@@ -67,7 +63,20 @@ impl Knobs {
 pub struct Binds {
     pub rows: Rows,
     pub tell: Tell,
+    /// The reader of one `fleet q` question IN THE PROCESS, handed in at the mount beside the other seams: the very
+    /// reader `fleet q` is served by, so a question look answers without any seat key. `None` is no reader bound, and a
+    /// question with no reader COULD NOT RUN (it says so with that reason and stays owed), never a miss.
+    pub question: Option<lookrun::QuestionReader>,
+    pub close: CloseAsks,
 }
+
+/// What follows `[ACT] @<author> ` in every ask of this pass: how the closing door knows its own.
+pub const ASK_WORDS: &str = "your rows are live at ";
+
+/// Why the ask with these words, sent at this chat stamp, is over, or `None` while it stands.
+pub type Over<'a> = dyn Fn(&str, &str) -> Option<String> + 'a;
+/// Ack, in `author`'s DM, each open ask of this pass that `over` says is over, with its why.
+pub type CloseAsks = Arc<dyn Fn(&str, &Over<'_>) -> Result<(), String> + Send + Sync>;
 
 /// One live row owed a word, and whether its author has already SEEN it.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,8 +85,12 @@ pub struct Live {
     pub author: String,
     pub title: String,
     pub sha: String,
+    /// Proof must follow both the measured commit and any prior close.
+    pub at: f64,
     /// The author's latest answer on the row.
     pub answer: Answer,
+    pub waits_on: Option<String>,
+    pub closeable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -87,6 +100,7 @@ pub enum Answer {
     Seen,
     /// What the author found missing, one line.
     NotSeen(String),
+    Blocked,
 }
 
 /// The trunk commit an open row's own record names (the land meter's `measured` observation) and the checkout holding it.
@@ -101,23 +115,44 @@ fn trunk_commit(row: &Map<String, Value>) -> Option<(&str, &str)> {
     fleetd_seats::record::is_release_commit(sha).then(|| (commit.get("repo").and_then(Value::as_str).unwrap_or(""), sha))
 }
 
+/// When the trunk commit was made, epoch seconds, in the checkout that holds it (the close door's own read,
+/// `verbs/selfclose.rs commit_time`). `None` when git cannot read it: then nothing is measured and the notice asks
+/// as it always has. The read goes through `revlist_cache::commit_time_opt` — a commit's time is immutable,
+/// so the per-(repo, sha) answer is kept and a pass over the same live rows starts no git (goal/12; the same
+/// cache `resident/lanefill.rs lane_tip` already reads its tip time through).
+fn commit_time(git: &crate::git::Git, repo: &Path, sha: &str) -> Option<f64> {
+    fleetd_infra::revlist_cache::commit_time_opt(repo, sha, || {
+        let ran = git.run(repo, &["show", "-s", "--format=%ct", sha]);
+        ran.ok().then(|| ran.out.trim().parse::<i64>().ok()).flatten().ok_or(())
+    })
+}
+
 /// The author a live row belongs to: its owner, or "" when nobody owns it.
 fn author(row: &Map<String, Value>) -> String {
     row.get("owner").and_then(Value::as_str).map(str::trim).unwrap_or("").to_owned()
 }
 
-/// Words that mark a live command run (git alone is NOT live proof; `fab` excludes `fab task close|comment|show`).
-const COMMAND_WORDS: [&str; 5] = ["fleet", "fleetc", "curl", "cargo", "python3"];
+/// Words that mark a live command run (git alone is NOT live proof; `fab`/`cargo` exclude disallowed verbs/test runs).
+const COMMAND_WORDS: [&str; 4] = ["fleet", "fleetc", "curl", "python3"];
+/// Prose verbs immediately following a command word (`fab said Green`) are narration, not a command invocation.
+const PROSE_AFTER_CMD: [&str; 4] = ["said", "answered", "printed", "came"];
 /// The act phrases that mark something typed or run without a command word.
 const ACT_PHRASES: [&str; 3] = ["i ran", "i pressed", "i opened"];
 /// The answer markers that say what came back after an act.
 const ANSWER_MARKERS: [&str; 4] = ["said", "answered", "printed", "came back"];
-const DOOR_REFUSAL_PHRASES: [&str; 4] = [
+/// The beginnings that are an answer of what lacks, never a whole look.
+const NOT_ANSWER_PREFIXES: [&str; 2] = ["NOT SEEN", "NOT MET"];
+const DOOR_REFUSAL_PHRASES: [&str; 5] = [
     "not closed, missing:",
     "missing: a seen",
     "written since that version went live",
     "stored, but it does not count yet",
+    "that shows the tree;",
 ];
+const SAME_WITHOUT_CHANGE_PHRASE: &str = "would have been the same";
+pub(crate) const BARE_SEEN_LACK: &str = "say what you did and what came back, in its own words";
+pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type on the live version, and what came back?";
+pub(crate) const SAME_OUTPUT_LACK: &str = "a SEEN that says its output would have been the same without the change is no look; exercise the change itself and say what came back";
 /// Trivial status-only words that prove no observed output on their own (in quotes or after `->`).
 const TRIVIAL_STATUS_WORDS: [&str; 39] = [
     "live", "done", "ok", "okay", "pass", "passed", "passing", "met", "green", "verified",
@@ -144,7 +179,7 @@ fn is_trivial_status(span: &str) -> bool {
     words.all(|w| TRIVIAL_STATUS_WORDS.contains(&w) || is_bare_hex_sha(w))
 }
 
-fn word_runs(low: &str) -> Vec<&str> {
+fn word_spans(low: &str) -> Vec<(usize, usize, &str)> {
     let bytes = low.as_bytes();
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -157,21 +192,92 @@ fn word_runs(low: &str) -> Vec<&str> {
         while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
             end += 1;
         }
-        out.push(&low[start..end]);
+        out.push((start, end, &low[start..end]));
         start = end;
     }
     out
 }
 
-/// Whether `words` begins with a non-live act: `git ...` (being on main is not being seen live) or a task
-/// bookkeeping verb on a row (`fab task close|comment|show`, `task close|comment|show`).
-fn is_disallowed_act(words: &[&str]) -> bool {
+fn word_runs(low: &str) -> Vec<&str> {
+    word_spans(low).into_iter().map(|s| s.2).collect()
+}
+
+/// Whether `words` begins with a tree-only test run (`fab test`, `cargo test`, `go test`, or a shell wrapper around one).
+fn is_test_act(words: &[&str]) -> bool {
+    matches!(words, ["fab" | "cargo" | "go", "test", ..])
+        || (matches!(words, ["sh" | "bash", "c" | "lc", ..])
+            && words[2..].windows(2).any(|w| matches!(w, ["fab" | "cargo" | "go", "test"])))
+}
+
+/// Whether the row's refs or criterion name the fab client or its crate: `rust/crates/fleetd-fab`, `go/fabclient` (the fab client), `fleetd-fab`, `fabclient`, or a path segment naming either.
+pub(crate) fn row_names_fab_client(row: &Map<String, Value>) -> bool {
+    let mut text = String::new();
+    for key in ["refs", "criteria"] {
+        if let Some(arr) = row.get(key).and_then(Value::as_array) {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    text.push_str(s);
+                    text.push('\n');
+                }
+            }
+        }
+    }
+    if let Some(s) = row.get("criterion").and_then(Value::as_str) {
+        text.push_str(s);
+    }
+    let low = text.to_lowercase();
+    let spans = word_spans(&low);
+    spans.iter().any(|w| matches!(w.2, "fleetd-fab" | "fabclient"))
+        || low.contains("rust/crates/fleetd-fab")
+        || low.contains("go/fabclient")
+}
+
+fn is_disallowed_act(words: &[&str], allow_test: bool, allow_fab_test: bool) -> bool {
     matches!(
         words,
         ["git", ..]
             | ["fab", "task", "close" | "comment" | "show", ..]
             | ["task", "close" | "comment" | "show", ..]
-    )
+    ) || (!allow_test && !allow_fab_test && is_test_act(words))
+}
+
+/// Whether the row's own criterion speaks of a test (excluding stand-in `test agent`/`test seat`, dead-code
+/// `callers are tests`, and path segments like `.../tests/...`).
+pub(crate) fn criterion_speaks_of_test(row: &Map<String, Value>) -> bool {
+    let mut text = String::new();
+    if let Some(arr) = row.get("criteria").and_then(Value::as_array) {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                text.push_str(s);
+                text.push('\n');
+            }
+        }
+    }
+    if let Some(s) = row.get("criterion").and_then(Value::as_str) {
+        text.push_str(s);
+    }
+    let low = text.to_lowercase();
+    let bytes = low.as_bytes();
+    let spans = word_spans(&low);
+    for (i, &(start, end, word)) in spans.iter().enumerate() {
+        if matches!(word, "pytest" | "unittest") {
+            return true;
+        }
+        if !matches!(word, "test" | "tests") {
+            continue;
+        }
+        if (start > 0 && bytes[start - 1] == b'/') || (end < bytes.len() && bytes[end] == b'/') {
+            continue;
+        }
+        if word == "test" && spans.get(i + 1).is_some_and(|w| matches!(w.2, "agent" | "seat")) {
+            continue;
+        }
+        if word == "tests" && i >= 2 && spans[i - 2].2 == "callers" && spans[i - 1].2 == "are" {
+            continue;
+        }
+        return true;
+    }
+    false
 }
 
 /// Whether a word-run of `low` is one of `words`, matched whole (not inside a longer word).
@@ -179,14 +285,26 @@ fn has_word_run(low: &str, words: &[&str]) -> bool {
     word_runs(low).into_iter().any(|run| words.contains(&run))
 }
 
-/// Whether `low` names a live command (excluding `git` alone and `fab task close|comment|show`).
-fn has_command_word(low: &str) -> bool {
-    let runs = word_runs(low);
-    for (i, &run) in runs.iter().enumerate() {
-        if COMMAND_WORDS.contains(&run) {
-            return true;
+/// Whether `low` names a live command (excluding path/identifier substrings like `/fleet/` or `Cargo.toml`,
+/// `git` alone, `fab task close|comment|show`, prose like `fab said`, and test runs when `!allow_test`).
+fn has_command_word(low: &str, allow_test: bool, allow_fab_test: bool) -> bool {
+    let bytes = low.as_bytes();
+    let spans = word_spans(low);
+    let runs: Vec<&str> = spans.iter().map(|s| s.2).collect();
+    for (i, &(start, end, run)) in spans.iter().enumerate() {
+        if !COMMAND_WORDS.contains(&run) && !matches!(run, "fab" | "cargo") {
+            continue;
         }
-        if run == "fab" && !is_disallowed_act(&runs[i..]) {
+        if start > 0 && matches!(bytes[start - 1], b'/' | b'.' | b'-' | b'@' | b'[') {
+            continue;
+        }
+        if end < bytes.len() && matches!(bytes[end], b'/' | b'.' | b'-' | b']') {
+            continue;
+        }
+        if runs.get(i + 1).is_some_and(|w| PROSE_AFTER_CMD.contains(w)) {
+            continue;
+        }
+        if COMMAND_WORDS.contains(&run) || !is_disallowed_act(&runs[i..], allow_test, allow_fab_test) {
             return true;
         }
     }
@@ -194,8 +312,8 @@ fn has_command_word(low: &str) -> bool {
 }
 
 /// Whether `low` carries an act phrase (`i ran`, `i pressed`, `i opened`) NOT immediately followed by a disallowed
-/// non-live act (`git ...`, `fab task close|comment|show`, `task close|comment|show`).
-fn has_act_phrase(low: &str) -> bool {
+/// non-live act (`git ...`, `fab task close|comment|show`, `task close|comment|show`, or a test run when `!allow_test`).
+fn has_act_phrase(low: &str, allow_test: bool, allow_fab_test: bool) -> bool {
     let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
     let bytes = low.as_bytes();
     for phrase in ACT_PHRASES {
@@ -210,7 +328,7 @@ fn has_act_phrase(low: &str) -> bool {
                 continue;
             }
             let tail = word_runs(&low[end..]);
-            if !is_disallowed_act(&tail) {
+            if !is_disallowed_act(&tail, allow_test, allow_fab_test) {
                 return true;
             }
         }
@@ -224,8 +342,8 @@ fn has_phrase(low: &str, phrases: &[&str]) -> bool {
 }
 
 /// Whether `text` holds a backtick span naming a live command or artifact (never a bare hex SHA, status word,
-/// `git ...` command, or `fab task close|comment|show`).
-fn has_backtick_span(text: &str) -> bool {
+/// `git ...` command, `fab task close|comment|show`, or a test run when `!allow_test`).
+fn has_backtick_span(text: &str, allow_test: bool, allow_fab_test: bool) -> bool {
     let parts: Vec<&str> = text.split('`').collect();
     // Odd-indexed interior parts are the spans between matched backtick pairs.
     parts.len() >= 3
@@ -238,7 +356,7 @@ fn has_backtick_span(text: &str) -> bool {
                 return false;
             }
             let low = t.to_lowercase();
-            !is_disallowed_act(&word_runs(&low))
+            !is_disallowed_act(&word_runs(&low), allow_test, allow_fab_test)
         })
 }
 
@@ -264,9 +382,10 @@ fn has_arrow_output(text: &str) -> bool {
     })
 }
 
-/// Whether `text` names a runtime log/data artifact (`.jsonl`, `.json`, `.log`, `.txt`, `job_<hex>`) or an inspected
-/// record paired with non-trivial quoted content. Source files (`.rs`, `.go`, etc. from `git grep`) do not count.
-fn has_inspected_record(text: &str, low: &str) -> bool {
+/// Whether `text` names a runtime log/data artifact (`.jsonl`, `.json`, `.log`, `.txt`, or `job_<hex>` when
+/// `allow_test`) or an inspected record paired with non-trivial quoted content. Source files (`.rs`, `.go`, etc.
+/// from `git grep`) do not count.
+fn has_inspected_record(text: &str, low: &str, allow_test: bool) -> bool {
     const RUNTIME_EXTS: [&str; 4] = ["jsonl", "json", "log", "txt"];
     let bytes = low.as_bytes();
     let mut start = 0usize;
@@ -280,7 +399,9 @@ fn has_inspected_record(text: &str, low: &str) -> bool {
             end += 1;
         }
         let run = &low[start..end];
-        if run.split("job_").skip(1).any(|t| t.bytes().take_while(|b| b.is_ascii_hexdigit()).count() >= 6) {
+        if allow_test
+            && run.split("job_").skip(1).any(|t| t.bytes().take_while(|b| b.is_ascii_hexdigit()).count() >= 6)
+        {
             return true;
         }
         if RUNTIME_EXTS.contains(&run)
@@ -295,37 +416,186 @@ fn has_inspected_record(text: &str, low: &str) -> bool {
     has_quoted_span(text) && has_word_run(low, &["record", "transcript", "logfile", "jsonl"])
 }
 
-pub fn seen_with_proof(text: &str) -> bool {
+fn seen_with_proof_for(text: &str, allow_test: bool, allow_fab_test: bool) -> bool {
     let low = text.to_lowercase();
-    if has_phrase(&low, &DOOR_REFUSAL_PHRASES) {
+    if has_phrase(&low, &DOOR_REFUSAL_PHRASES) || low.contains(SAME_WITHOUT_CHANGE_PHRASE) {
         return false;
     }
-    let act = has_backtick_span(text)
-        || has_command_word(&low)
-        || has_act_phrase(&low)
-        || has_inspected_record(text, &low);
+    if matches!(answer_of(text), Some(Answer::NotSeen(_))) {
+        return false;
+    }
+    let act = has_backtick_span(text, allow_test, allow_fab_test)
+        || has_command_word(&low, allow_test, allow_fab_test)
+        || has_act_phrase(&low, allow_test, allow_fab_test)
+        || has_inspected_record(text, &low, allow_test);
     if !act {
         return false;
     }
     has_quoted_span(text) || has_arrow_output(text) || has_phrase(&low, &ANSWER_MARKERS)
 }
 
-/// Whether `text` begins as a SEEN and names no proof: stored, and counted as no answer.
-pub(crate) fn bare_seen(text: &str) -> bool {
-    answer_of(text) == Some(Answer::Seen) && !seen_with_proof(text)
+/// [`seen_with_proof_for`] without a test-speaking criterion (`allow_test = false`).
+#[cfg(test)]
+fn seen_with_proof(text: &str) -> bool {
+    seen_with_proof_for(text, false, false)
 }
 
-fn proved_answer(text: &str) -> Option<Answer> {
-    if bare_seen(text) { None } else { answer_of(text) }
+/// What a SEEN comment lacks on `row` (`None` when it is not a SEEN or counts as proof).
+pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static str> {
+    if answer_of(text) != Some(Answer::Seen) {
+        return None;
+    }
+    if text.to_lowercase().contains(SAME_WITHOUT_CHANGE_PHRASE) {
+        return Some(SAME_OUTPUT_LACK);
+    }
+    let allow_test = criterion_speaks_of_test(row);
+    let allow_fab_test = row_names_fab_client(row);
+    if seen_with_proof_for(text, allow_test, allow_fab_test) {
+        return None;
+    }
+    if !allow_test && seen_with_proof_for(text, true, allow_fab_test) {
+        Some(TREE_TEST_LACK)
+    } else {
+        Some(BARE_SEEN_LACK)
+    }
+}
+
+fn proved_answer(row: &Map<String, Value>, text: &str) -> Option<Answer> {
+    if seen_lack(row, text).is_some() { None } else { answer_of(text) }
+}
+
+pub(crate) fn is_proved_seen_comment(row: &Map<String, Value>, text: &str) -> bool {
+    proved_answer(row, text) == Some(Answer::Seen)
+}
+
+/// Whether the latest proved answer on `row` after `since` is a `NOT SEEN` / `NOT MET` / `SEEN IN PART`.
+pub(crate) fn has_not_seen_since(row: &Map<String, Value>, since: f64) -> bool {
+    let Some(comments) = row.get("comments").and_then(Value::as_array) else { return false };
+    comments
+        .iter()
+        .rev()
+        .find_map(|c| Some((proved_answer(row, c.get("text")?.as_str()?)?, c)))
+        .is_some_and(|(ans, c)| {
+            matches!(ans, Answer::NotSeen(_)) && c.get("at").and_then(Value::as_f64).is_some_and(|at| at > since)
+        })
+}
+
+/// Extract the awaited event from a `"NOT SEEN because: <event>"` comment (case-insensitive, non-empty).
+pub(crate) fn not_seen_because_event(text: &str) -> Option<String> {
+    const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+    const NEEDLE: &str = "not seen because:";
+    let low = text.to_ascii_lowercase();
+    let bytes = low.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = low[from..].find(NEEDLE) {
+        let at = from + rel;
+        let left_ok = at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        from = at + NEEDLE.len();
+        if !left_ok {
+            continue;
+        }
+        let line = text[from..].lines().next().unwrap_or("");
+        let cleaned = line.trim_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+        if !cleaned.is_empty() {
+            return Some(cleaned.chars().take(200).collect());
+        }
+    }
+    None
+}
+
+/// Latest post-live `"NOT SEEN because: <event>"` comment on `row` written strictly after `since`, unless
+/// superseded by a later verdict/failure comment (`NOT SEEN:`, `NOT MET:`, `WRONG END:`, `still broken`, etc.).
+pub(crate) fn not_seen_event_since(row: &Map<String, Value>, since: f64) -> Option<(String, f64, String)> {
+    let comments = row.get("comments").and_then(Value::as_array)?;
+    let (_, latest) = comments
+        .iter()
+        .filter_map(|c| {
+            let at = c.get("at").and_then(Value::as_f64)?;
+            if at <= since {
+                return None;
+            }
+            let text = c.get("text").and_then(Value::as_str)?;
+            let is_verdict = not_seen_because_event(text).is_some()
+                || proved_answer(row, text).is_some()
+                || wrong_end_reason(text).is_some();
+            is_verdict.then_some((at, c))
+        })
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let text = latest.get("text").and_then(Value::as_str)?;
+    let event = not_seen_because_event(text)?;
+    let at = latest.get("at").and_then(Value::as_f64)?;
+    let by = latest.get("by").and_then(Value::as_str).unwrap_or("").to_owned();
+    Some((by, at, event))
+}
+
+pub(crate) fn wrong_end_reason(text: &str) -> Option<String> {
+    if let Some(Answer::NotSeen(reason)) = answer_of(text) {
+        let trimmed = reason.trim();
+        return Some(if trimmed.is_empty() { text.trim().to_owned() } else { trimmed.to_owned() });
+    }
+    if answer_of(text) == Some(Answer::Seen) {
+        return None;
+    }
+    const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+    let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+    let low = stripped.to_ascii_lowercase();
+    for prefix in ["wrong end", "still broken", "no"] {
+        if let Some(rest_low) = low.strip_prefix(prefix) {
+            // "no" is the verdict only when it stands alone before punctuation: "no regressions seen" is praise.
+            let verdict = rest_low.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+            let boundary_ok = rest_low.is_empty()
+                || (prefix == "no" && (verdict.is_empty() || verdict.starts_with([':', ',', ';', '.', '!', '-', '—'])))
+                || (prefix != "no" && rest_low.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '.' | '!' | '-' | '—')));
+            if boundary_ok {
+                let rest = &stripped[prefix.len()..];
+                let reason = missing_of(rest, &MARKUP);
+                return Some(if reason.is_empty() { stripped.trim().to_owned() } else { reason });
+            }
+        }
+    }
+    // Line-anchored "still broken" on any later line (never mid-sentence, so "task/N, another thing, is still broken" does not reopen).
+    for line in text.lines().skip(1) {
+        let line_stripped = line.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+        let line_low = line_stripped.to_ascii_lowercase();
+        if let Some(rest_low) = line_low.strip_prefix("still broken") {
+            let boundary_ok = rest_low.is_empty()
+                || rest_low.starts_with(|c: char| c.is_whitespace() || matches!(c, ':' | ',' | ';' | '.' | '!' | '-' | '—'));
+            if boundary_ok {
+                let rest = &line_stripped["still broken".len()..];
+                let reason = missing_of(rest, &MARKUP);
+                return Some(if reason.is_empty() { line_stripped.trim().to_owned() } else { reason });
+            }
+        }
+    }
+    None
+}
+
+/// Specific refusal for the row's latest SEEN/NOT SEEN comment after `since` (tree-only test run or a SEEN that
+/// admits its output would have been the same without the change).
+pub(crate) fn specific_seen_lack_since(row: &Map<String, Value>, since: f64) -> Option<&'static str> {
+    let comments = row.get("comments").and_then(Value::as_array)?;
+    let (text, at) = comments.iter().rev().find_map(|c| {
+        let text = c.get("text")?.as_str()?;
+        answer_of(text)?;
+        Some((text, c.get("at")?.as_f64()?))
+    })?;
+    if at <= since {
+        return None;
+    }
+    seen_lack(row, text).filter(|&lack| lack == TREE_TEST_LACK || lack == SAME_OUTPUT_LACK)
 }
 
 /// Anybody's latest answer on the row written after `since`: who and when, when it is a SEEN with proof.
 pub(crate) fn seen_since(row: &Map<String, Value>, since: f64) -> Option<(String, f64)> {
     let comments = row.get("comments").and_then(Value::as_array)?;
-    let (answer, c) = comments.iter().rev().find_map(|c| Some((proved_answer(c.get("text")?.as_str()?)?, c)))?;
+    let (answer, c) = comments.iter().rev().find_map(|c| Some((proved_answer(row, c.get("text")?.as_str()?)?, c)))?;
     let at = c.get("at").and_then(Value::as_f64)?;
     let by = c.get("by").and_then(Value::as_str).unwrap_or("").to_owned();
     (answer == Answer::Seen && at > since).then_some((by, at))
+}
+
+pub fn has_proved_seen(row: &Map<String, Value>, at: f64) -> bool {
+    seen_since(row, at).is_some_and(|(by, _)| by.trim() == lookrun::LOOK_BY_PUB)
 }
 
 /// The row owner's latest proved SEEN comment written after `since` (and not older than the row), unless superseded
@@ -337,7 +607,7 @@ pub(crate) fn owner_seen_since(
     aliases: &BTreeMap<String, String>,
 ) -> Option<(String, f64)> {
     let comments = row.get("comments").and_then(Value::as_array)?;
-    if let Some((Answer::NotSeen(_), c)) = comments.iter().rev().find_map(|c| Some((proved_answer(c.get("text")?.as_str()?)?, c))) {
+    if let Some((Answer::NotSeen(_), c)) = comments.iter().rev().find_map(|c| Some((proved_answer(row, c.get("text")?.as_str()?)?, c))) {
         if c.get("at").and_then(Value::as_f64).is_some_and(|at| at > since) {
             return None;
         }
@@ -352,47 +622,112 @@ pub(crate) fn owner_seen_since(
         if !fleetd_bones::seat_passes::lifecycle::same_seat(by, owner, aliases) {
             return None;
         }
-        Some((proved_answer(c.get("text")?.as_str()?)?, c))
+        Some((proved_answer(row, c.get("text")?.as_str()?)?, c))
     })?;
     let at = c.get("at").and_then(Value::as_f64)?;
     let by = c.get("by").and_then(Value::as_str).unwrap_or("").to_owned();
     (answer == Answer::Seen && at > since && at >= created_floor).then_some((by, at))
 }
 
+pub(crate) fn other_family_seen_since(
+    row: &Map<String, Value>,
+    since: f64,
+    mut is_other_family: impl FnMut(&str) -> bool,
+) -> Option<(String, f64)> {
+    let comments = row.get("comments").and_then(Value::as_array)?;
+    let latest_not_seen = comments
+        .iter()
+        .filter_map(|c| {
+            let at = c.get("at").and_then(Value::as_f64)?;
+            let text = c.get("text").and_then(Value::as_str)?;
+            matches!(proved_answer(row, text), Some(Answer::NotSeen(_))).then_some(at)
+        })
+        .fold(f64::NEG_INFINITY, f64::max);
+    let floor = since.max(latest_not_seen);
+    comments
+        .iter()
+        .filter_map(|c| {
+            let at = c.get("at").and_then(Value::as_f64)?;
+            if at <= floor {
+                return None;
+            }
+            let text = c.get("text").and_then(Value::as_str)?;
+            if proved_answer(row, text) != Some(Answer::Seen) {
+                return None;
+            }
+            let by = c.get("by").and_then(Value::as_str).unwrap_or("").trim();
+            (!by.is_empty() && is_other_family(by)).then(|| (by.to_owned(), at))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 /// The answer a comment BEGINS with, leading markup aside. A "SEEN" further in is prose, not an answer.
 fn answer_of(text: &str) -> Option<Answer> {
     const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
     let text = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
-    if let Some(rest) = text.strip_prefix("NOT SEEN") {
-        if rest.starts_with(char::is_alphanumeric) {
-            return None;
+    for prefix in NOT_ANSWER_PREFIXES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            if rest.starts_with(char::is_alphanumeric) {
+                return None;
+            }
+            return Some(Answer::NotSeen(missing_of(rest, &MARKUP)));
         }
-        // "missing:" in any case; ASCII lowering keeps the byte offsets.
-        let from = rest.to_ascii_lowercase().find("missing:").map_or(0, |at| at + "missing:".len());
-        let line = rest[from..].trim_start_matches(|c: char| c.is_whitespace() || ":,;.-".contains(c) || MARKUP.contains(&c));
-        return Some(Answer::NotSeen(line.lines().next().unwrap_or("").trim_end().chars().take(160).collect()));
+    }
+    if let Some(after) = text.to_ascii_lowercase().strip_prefix("blocked") {
+        if after.is_empty() || after.starts_with([':', ',', '-', ' ']) {
+            return Some(Answer::Blocked);
+        }
     }
     let rest = text.strip_prefix("SEEN")?.trim_start_matches(MARKUP);
     let word_follows = rest.starts_with(char::is_whitespace) && rest.trim_start().starts_with(char::is_alphanumeric);
-    (rest.starts_with([':', ',']) || word_follows).then_some(Answer::Seen)
+    if !(rest.starts_with([':', ',']) || word_follows) {
+        return None;
+    }
+    // "SEEN IN PART ..." is the look that stops short of its own criterion: what lacks, never a whole look. Only the
+    // words right after "SEEN" count, so "SEEN: the fix is in part live" stays the look it is.
+    if word_runs(&rest.to_ascii_lowercase()).starts_with(&["in", "part"]) {
+        return Some(Answer::NotSeen(missing_of(rest, &MARKUP)));
+    }
+    Some(Answer::Seen)
 }
 
-/// The author's latest answer on this row.
-fn answered(row: &Map<String, Value>, author: &str) -> Answer {
-    row.get("comments")
+/// How many characters of what lacks the notice quotes.
+const MISSING_MAX: usize = 160;
+
+/// The first line of what lacks: what follows its own "missing:" when it says one, in any case.
+fn missing_of(rest: &str, markup: &[char; 5]) -> String {
+    // ASCII lowering keeps the byte offsets.
+    let from = rest.to_ascii_lowercase().find("missing:").map_or(0, |at| at + "missing:".len());
+    let line = rest[from..].trim_start_matches(|c: char| c.is_whitespace() || ":,;.-".contains(c) || markup.contains(&c));
+    line.lines().next().unwrap_or("").trim_end().chars().take(MISSING_MAX).collect()
+}
+
+/// Only the author's own reply ends the reminder. A program's proof can satisfy `seen_since`
+/// without speaking for the author. Both readers require proof strictly newer than the floor.
+fn answered(row: &Map<String, Value>, author: &str, since: f64) -> Answer {
+    let latest = row
+        .get("comments")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .rev()
         .filter(|c| c.get("by").and_then(Value::as_str).unwrap_or("").trim().eq_ignore_ascii_case(author))
-        .find_map(|c| proved_answer(c.get("text").and_then(Value::as_str).unwrap_or("")))
-        .unwrap_or(Answer::None)
-
+        .find_map(|c| Some((proved_answer(row, c.get("text").and_then(Value::as_str).unwrap_or(""))?, c)));
+    let Some((answer, c)) = latest else { return Answer::None };
+    if c.get("at").and_then(Value::as_f64).unwrap_or(0.0) <= since {
+        return Answer::None;
+    }
+    answer
 }
 
 /// Whether a row waits on purpose (a stand-down hold): named and left alone, never pushed.
 fn waits(row: &Map<String, Value>, now: f64, lift_s: f64) -> bool {
     actuator::standdown_hold_map(row, now, lift_s).is_some()
+}
+
+/// What the row's own fields say it waits for, or `None` when it names nothing.
+pub fn waits_on(row: &Map<String, Value>, now: f64) -> Option<String> {
+    super::offer::is_waiting(row, now)
 }
 
 /// The row's filing instant, epoch seconds, when it reads.
@@ -404,9 +739,20 @@ fn filed(row: &Map<String, Value>) -> Option<f64> {
         .find(|t| t.is_finite() && *t > 0.0)
 }
 
+/// The moment the row's commit reached main, epoch seconds, when it reads: the trunk meter's own observation time
+/// (`observed.ts`, the same record `trunk_commit` reads its commit from). `None` when the row carries no such time.
+fn reached_main(row: &Map<String, Value>) -> Option<f64> {
+    row.get("observed")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("ts"))
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite() && *t > 0.0)
+}
+
 /// Each live row owed a word at `now`, in row order. A row is live when git knows its measured trunk commit as an
 /// ancestor of `live` (the one `landed_marks` reads); a commit git cannot read is never called live.
 pub fn live_rows(
+    global: &Path,
     rows: &BTreeMap<String, Arc<Map<String, Value>>>,
     live: &str,
     now: f64,
@@ -426,8 +772,7 @@ pub fn live_rows(
         if author.is_empty() {
             continue;
         }
-        // A row older than its horizon has had its time and is never shown.
-        if let Some(at) = filed(row) {
+        if let Some(at) = reached_main(row).or_else(|| filed(row)) {
             if k.horizon_s > 0.0 && now - at > k.horizon_s {
                 continue;
             }
@@ -449,13 +794,18 @@ pub fn live_rows(
             continue;
         }
         let title = row.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
-        let answer = answered(row, &author);
+        let since = commit_time(&git, Path::new(repo), sha).unwrap_or(0.0).max(crate::duetruth::closed_at(row).unwrap_or(0.0));
+        let answer = answered(row, &author, since);
+        let closeable = answer == Answer::Seen && crate::verbs::close::self_closeable(global, row);
         out.push(Live {
             id: id.clone(),
             author,
             title: if title.is_empty() { id.clone() } else { title },
             sha: sha[..10].to_owned(),
+            at: since,
             answer,
+            waits_on: waits_on(row, now),
+            closeable,
         });
     }
     out
@@ -463,33 +813,57 @@ pub fn live_rows(
 
 /// Build the message text for one author's live rows: the rows now live and the form of the answer.
 pub fn message_text(author: &str, live: &str, rows: &[&Live], at: f64) -> String {
-    let mut text = format!("[ACT] @{author} your rows are live at {} (release {}):\n", stamp_minute(at), &live[..10]);
+    let mut text = format!("[ACT] @{author} {ASK_WORDS}{} (release {}):\n", stamp_minute(at), &live[..10]);
     for row in rows {
-        let form = format!("answer with the form fab task comment {} \"SEEN: what I did, what came back\"", row.id);
+        // The closing door's own form (verbs/selfclose.rs `look`): the notice asks for what the close takes.
+        let form = format!("answer with the form fab task comment {} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'", row.id);
         let ask = match &row.answer {
-            Answer::Seen => format!("already SEEN, close it yourself: fab task close {}", row.id),
+            Answer::Seen if row.closeable => format!("already SEEN, close it yourself: fab task close {}", row.id),
+            Answer::Seen => "already SEEN; the close is not ready yet (the door does not hold its proof)".to_string(),
             Answer::NotSeen(missing) => format!("NOT SEEN, missing: {missing}; once it is there, {form}"),
+            Answer::Blocked => "blocked, left alone until the row changes; no reminder, no close offered".to_string(),
             Answer::None => form,
         };
         text.push_str(&format!("- {} ({}) sha {}: {ask}\n", row.id, row.title, row.sha));
     }
     text.push_str("One answer per row; a row with SEEN is offered for its close in the same answer.");
+    text.push_str(
+        "Then close this ask: fleet chat ack ID done --task task/N (ID is this row's).",
+    );
     text
 }
 
-/// `told`'s marks for one row at one sha: asked, and reminded.
-fn marks(row: &Live) -> (String, String) {
-    (format!("asked/{}@{}", row.id, row.sha), format!("reminded/{}@{}", row.id, row.sha))
+const REMINDER_GAP_S: f64 = 86_400.0;
+
+/// `told`'s marks for one row at one sha: the ask (fixed, so a second ask is the reminder), the ask's time, and the
+/// reminder.
+fn marks(row: &Live, at: f64) -> (String, String, String) {
+    (
+        format!("asked/{}@{}", row.id, row.sha),
+        format!("asked_at/{}@{}/{}", row.id, row.sha, at.floor()),
+        format!("reminded/{}@{}", row.id, row.sha),
+    )
 }
 
-/// Whether this row at this sha is still owed an ask: the first one, or the one reminder while nobody answered.
-fn owed(row: &Live, told: &BTreeSet<String>) -> bool {
-    let (asked, reminded) = marks(row);
-    !told.contains(&reminded) && (!told.contains(&asked) || row.answer == Answer::None)
+fn owed(row: &Live, told: &BTreeSet<String>, at: f64) -> bool {
+    let (asked, _, reminded) = marks(row, at);
+    if told.contains(&reminded) {
+        return false;
+    }
+    if !told.contains(&asked) {
+        return true;
+    }
+    let prefix = format!("asked_at/{}@{}/", row.id, row.sha);
+    let asked_at = told
+        .range(prefix.clone()..)
+        .take_while(|k| k.starts_with(&prefix))
+        .filter_map(|k| k[prefix.len()..].parse::<f64>().ok())
+        .max_by(|a, b| a.total_cmp(b));
+    asked_at.is_some_and(|asked_at| row.answer == Answer::None && at - asked_at >= REMINDER_GAP_S)
 }
 
 /// [`pass`] over what was already asked as kept on disk, so a restart (each release is one) asks nothing again.
-pub fn kept_pass(global: &Path, live_rows: &[Live], told: &mut BTreeSet<String>, tell: &Tell, live: &str, at: f64) -> Result<Vec<String>, String> {
+pub fn kept_pass(global: &Path, live_rows: &[Live], told: &mut BTreeSet<String>, tell: &Tell, live: &str, at: f64, gap_s: f64) -> Result<Vec<String>, String> {
     let path = global.join(".state/liveseen/told.json");
     let why = |e: String| format!("what was asked, {}: {e}", path.display());
     match fleetd_infra::fs::read_regular(&path) {
@@ -498,34 +872,200 @@ pub fn kept_pass(global: &Path, live_rows: &[Live], told: &mut BTreeSet<String>,
         Err(e) => return Err(why(e.to_string())),
     }
     let before = told.len();
-    let sent = pass(live_rows, told, tell, live, at);
-    if told.len() != before {
-        let bytes = serde_json::to_vec(&told).map_err(|e| why(e.to_string()))?;
-        path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| why(e.to_string()))?;
-        fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| why(format!("{e:?}")))?;
-    }
+    let sent = pass(live_rows, told, tell, live, at, gap_s);
+    persist_told(global, told, before)?;
     sent
 }
 
-/// Deliver one keyed live-version page once per author, over the rows still owed an ask. Returns the keys sent.
-pub fn pass(live_rows: &[Live], told: &mut BTreeSet<String>, tell: &Tell, live: &str, at: f64) -> Result<Vec<String>, String> {
+/// Write `told` back to disk when it grew, so a restart (each release is one) asks nothing again and a look already
+/// run at a version is not run again.
+fn persist_told(global: &Path, told: &BTreeSet<String>, before: usize) -> Result<(), String> {
+    if told.len() == before {
+        return Ok(());
+    }
+    let path = global.join(".state/liveseen/told.json");
+    let why = |e: String| format!("what was asked, {}: {e}", path.display());
+    let bytes = serde_json::to_vec(told).map_err(|e| why(e.to_string()))?;
+    path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| why(e.to_string()))?;
+    fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| why(format!("{e:?}")))?;
+    Ok(())
+}
+
+/// The mark one told message leaves for its author's gap.
+fn gap_mark(author: &str, at: f64) -> String {
+    format!("told/{author}@{:.0}", at.floor())
+}
+
+/// Whether `author` was told within the last `gap_s` seconds: the newest mark at or before `at`.
+fn within_gap(told: &BTreeSet<String>, author: &str, at: f64, gap_s: f64) -> bool {
+    if gap_s <= 0.0 {
+        return false;
+    }
+    let prefix = format!("told/{author}@");
+    told.range(prefix.clone()..)
+        .take_while(|k| k.starts_with(&prefix))
+        .filter_map(|k| k[prefix.len()..].parse::<f64>().ok())
+        .max_by(|a, b| a.total_cmp(b))
+        .is_some_and(|last| at - last < gap_s)
+}
+
+fn look_mark(id: &str, live: &str) -> String {
+    format!("looked/{}@{}", id, live)
+}
+
+/// The exact native revision selected before the read-only run, not a later view of the same id.
+pub struct OwedLook {
+    pub(super) look: lookrun::Look,
+    mark: String,
+    pub(super) revision: String,
+    pub(super) at: f64,
+}
+
+/// The cap is applied to the LIVE rows (`shown`), whose ids come from `live_rows`: a row whose commit git cannot read
+/// against the release, one past its horizon, one that waits on purpose, or one with no author is never here. A newly
+/// filed row with no commit is therefore NOT looked immediately; it is looked once its commit is measured and live.
+pub fn owed_looks(
+    rows: &BTreeMap<String, Arc<Map<String, Value>>>,
+    shown: &[Live],
+    owners: &[String],
+    told: &BTreeSet<String>,
+    live: &str,
+    max: usize,
+) -> Vec<OwedLook> {
+    let mut out: Vec<OwedLook> = Vec::new();
+    for live_row in shown {
+        if out.len() >= max {
+            break;
+        }
+        let Some(row) = rows.get(&live_row.id) else { continue };
+        if row_ended(row) || lookrun::is_owner_row(row, owners) {
+            continue;
+        }
+        // A prior attempt on this release cannot discharge a reopened row.
+        let mut mark = look_mark(&live_row.id, live);
+        if let Some(at) = crate::duetruth::closed_at(row) {
+            mark.push_str(&format!("/after-{at}"));
+        }
+        if told.contains(&mark) {
+            continue;
+        }
+        if has_proved_seen(row, live_row.at) {
+            continue;
+        }
+        let Some(revision) = row.get("native_revision").and_then(Value::as_str) else { continue };
+        if let Some(look) = lookrun::look_of(row) {
+            out.push(OwedLook { look, mark, revision: revision.to_owned(), at: live_row.at });
+        }
+    }
+    out
+}
+
+/// A look that COULD NOT RUN returns `None` whatever its comment write did: the reason stands on the row and the mark
+/// is left out, so the row is owed and the look is tried again at the next version. Only a look that RAN and answered
+/// is told.
+///
+/// A `count` or `event` reading whose window is NOT YET FULL also returns `None` and writes NOTHING (the lead's keep:
+/// "a window not yet full stays owed"): there is no answer to open on the row until the window has run its length.
+pub fn run_one_look(
+    global: &Path,
+    settings: &crate::settings::Settings,
+    owed: &OwedLook,
+    _live: &str,
+    now: f64,
+    question: Option<&lookrun::QuestionReader>,
+) -> Result<Option<String>, String> {
+    let look = &owed.look;
+    let reading = lookrun::reading_of(look);
+    let at = owed.at;
+    // The reason a LEDGER reading answered otherwise: it RAN and counted, and what it counted is not what the row
+    // said. Its own line, never "could not run": the reading worked, and the count is what disagrees.
+    let mut otherwise: Option<String> = None;
+    // An `Err` or a non-zero `rc` is a look that COULD NOT RUN: its reason stands whole on the row and nothing is told.
+    let ran: Result<Option<lookrun::Ran>, String> = match &reading {
+        None => Ok(None),
+        Some(lookrun::Reading::Cli(argv)) => {
+            let timeout = std::time::Duration::from_secs(settings.liveseen.look_timeout_s);
+            let dir = lookrun::look_dir(global).map_err(|e| format!("the look folder did not open: {e}"))?;
+            lookrun::run_look(argv, &dir, timeout).map(Some)
+        }
+        Some(lookrun::Reading::Question(name)) => match question {
+            Some(reader) => {
+                let timeout = std::time::Duration::from_secs(settings.liveseen.look_timeout_s);
+                lookrun::ask_question(reader, name, timeout).map(Some)
+            }
+            None => Err(lookrun::NO_READER.to_owned()),
+        },
+        // (3) count and (4) event: read the named ledger in this process, over the window from the row's own live
+        // commit time (`owed.at`, the proof floor [`live_rows`] already reads) to now. Read only, bounded.
+        Some(lookrun::Reading::Count(read, window)) if !lookrun::window_full(now, at, window) => {
+            return Ok(None);
+        }
+        Some(lookrun::Reading::Count(read, window)) => match lookrun::ledger_count(global, read, now - window.span, now) {
+            Err(why) => Err(why),
+            Ok((cases, _)) => {
+                let out = lookrun::count_answer_text(window, now - window.span, now, cases);
+                // The row named a bound and the count broke it: the reading RAN and counted, and the count disagrees.
+                if let Some(at_most) = window.at_most.filter(|at_most| cases > *at_most) {
+                    otherwise = Some(format!("{cases} cases, its row says at most {at_most}"));
+                }
+                Ok(Some(lookrun::Ran { rc: 0, out, err: String::new() }))
+            }
+        },
+        Some(lookrun::Reading::Event(read)) => match lookrun::ledger_count(global, read, at, now) {
+            Err(why) => Err(why),
+            // Zero cases is never a pass: nothing having happened is not seen, never good. The reason stands on the
+            // row and closes nothing; the liveseen ask calls the owner.
+            Ok((0, _)) => {
+                otherwise = Some("nothing has happened since the row's commit went live".to_owned());
+                Ok(Some(lookrun::Ran { rc: 0, out: lookrun::event_answer_text(0, None), err: String::new() }))
+            }
+            Ok((cases, newest)) => Ok(Some(lookrun::Ran { rc: 0, out: lookrun::event_answer_text(cases, newest), err: String::new() })),
+        },
+    };
+    // Three outcomes, never two: could not run (an `Err`, no reading, or a non-zero `rc`) is NOT a run that missed.
+    let text = match &ran {
+        Err(why) => lookrun::could_not_run_text(look, why),
+        Ok(None) => lookrun::reason_text(look, &None, "the reading cannot be run as written"),
+        Ok(Some(r)) if r.rc != 0 => lookrun::failed_run_text(look, r),
+        // A ledger that RAN and counted, and whose count is not what the row said: its own reason, with what it
+        // counted named. Never "could not run" — the reading worked.
+        Ok(_) if otherwise.is_some() => lookrun::reason_text(look, &None, &otherwise.take().unwrap_or_default()),
+        Ok(Some(r)) if !lookrun::answer_holds(&r.out, r.rc, &look.must) => {
+            lookrun::reason_text(look, &Some(r.clone()), "the answer did not hold the words its row names")
+        }
+        Ok(Some(r)) => lookrun::seen_text(look, r),
+    };
+    let wrote = lookrun::write_comment(global, settings, owed, &text, now)?;
+    // The mark is the look's attempt at this live version. A guard refusal leaves it out, so the look stands owed and
+    // is tried again at the next version. A repeat of the same answer (Written::Same) still tells this version: the
+    // words are already on the row, so nothing is written again, but the look is not run a second time within it.
+    Ok(matches!(wrote, lookrun::Written::Wrote | lookrun::Written::Same).then(|| owed.mark.clone()))
+}
+
+/// Deliver one keyed live-version page once per author, over the rows still owed an ask.
+pub fn pass(live_rows: &[Live], told: &mut BTreeSet<String>, tell: &Tell, live: &str, at: f64, gap_s: f64) -> Result<Vec<String>, String> {
     let (mut sent, mut failed) = (Vec::new(), Vec::new());
     let mut by_author: BTreeMap<&str, Vec<&Live>> = BTreeMap::new();
-    for row in live_rows.iter().filter(|r| owed(r, told)) {
+    for row in live_rows.iter().filter(|r| owed(r, told, at) && r.waits_on.is_none()) {
         by_author.entry(&row.author).or_default().push(row);
     }
     for (author, rows) in &by_author {
         let key = format!("bones/liveseen/{author}@{live}");
-        if told.contains(&key) {
+        if told.contains(&key) || within_gap(told, author, at, gap_s) {
             continue;
         }
         let text = message_text(author, live, rows, at);
         match tell_once(tell, told, author, &text, key, rows[0].id.as_str()) {
             Ok(Some(key)) => {
                 sent.push(key);
+                if gap_s > 0.0 {
+                    told.insert(gap_mark(author, at));
+                }
                 for row in rows {
-                    let (asked, reminded) = marks(row);
-                    if !told.insert(asked) {
+                    let (asked, asked_at, reminded) = marks(row, at);
+                    if told.insert(asked.clone()) {
+                        told.insert(asked_at);
+                    } else {
                         told.insert(reminded);
                     }
                 }
@@ -541,10 +1081,44 @@ pub fn pass(live_rows: &[Live], told: &mut BTreeSet<String>, tell: &Tell, live: 
     }
 }
 
+/// The rows an ask of this pass names, each with the short sha it was asked for: its own `- ID (title) sha SHA:` lines.
+fn asked_rows(text: &str) -> Vec<(&str, &str)> {
+    text.lines()
+        .filter_map(|line| {
+            let (id, rest) = line.strip_prefix("- ")?.split_once(" (")?;
+            let sha = rest.split(") sha ").skip(1).filter_map(|after| after.split_once(':')).map(|(sha, _)| sha).find(|sha| is_bare_hex_sha(sha))?;
+            Some((id, sha))
+        })
+        .collect()
+}
+
+fn ask_done(rows: &BTreeMap<String, Arc<Map<String, Value>>>, author: &str, text: &str, sent: &str) -> Option<String> {
+    let sent = crate::clock::parse_stamp(sent)?;
+    let named = asked_rows(text);
+    let done = |(id, sha): &(&str, &str)| {
+        rows.get(*id).is_some_and(|row| {
+            row_ended(row) || !trunk_commit(row).is_some_and(|(_, full)| full.starts_with(sha)) || answered(row, author, sent) != Answer::None
+        })
+    };
+    (!named.is_empty() && named.iter().all(done)).then(|| {
+        let ids: Vec<&str> = named.iter().map(|(id, _)| *id).collect();
+        format!("bones: each row this ask names is answered or closed: {}", ids.join(", "))
+    })
+}
+
+pub fn close_answered(rows: &BTreeMap<String, Arc<Map<String, Value>>>, told: &BTreeSet<String>, close: &CloseAsks) -> Result<(), String> {
+    let authors: BTreeSet<&str> = told.iter().filter_map(|key| Some(key.strip_prefix("bones/liveseen/")?.split_once('@')?.0)).collect();
+    let failed: Vec<String> = authors
+        .into_iter()
+        .filter_map(|author| close(author, &|text, sent| ask_done(rows, author, text, sent)).err().map(|why| format!("{author}: {why}")))
+        .collect();
+    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
 /// Mount the tick.
 pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
     let global = global.to_path_buf();
-    let Binds { rows, tell } = binds;
+    let Binds { rows, tell, question, close } = binds;
     let k = Knobs::of(&values(&global));
     let look_s = k.look_s;
     mount_row_watch(
@@ -566,11 +1140,50 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
                 return (k.look_s, Outcome::Unchanged);
             };
             let lift_s = super::idleassigned::standdown_lift_s(&values(&global));
-            let shown_rows = live_rows(&rows, &live, now, &k, lift_s);
-            match kept_pass(&global, &shown_rows, told, &tell, &live, now) {
-                Ok(sent) if sent.is_empty() => (k.look_s, Outcome::Unchanged),
-                Ok(_) => (k.look_s, Outcome::Changed),
-                Err(why) => (k.look_s, Outcome::Failed(why)),
+            let shown_rows = live_rows(&global, &rows, &live, now, &k, lift_s);
+            let told_before = told.len();
+            let mut changed = false;
+            let mut faults = Vec::new();
+            match kept_pass(&global, &shown_rows, told, &tell, &live, now, k.tell_gap_s) {
+                Ok(sent) if sent.is_empty() => {}
+                Ok(_) => changed = true,
+                Err(why) => faults.push(why),
+            }
+            if let Err(why) = close_answered(&rows, told, &close) {
+                faults.push(format!("an answered ask did not close ({why})"));
+            }
+            match crate::settings::Settings::load(&global) {
+                Ok(settings) => {
+                    let owners: Vec<String> = settings.owner_names.clone();
+                    let looks = owed_looks(&rows, &shown_rows, &owners, told, &live, settings.liveseen.look_max_rows);
+                    for look in &looks {
+                        match run_one_look(&global, &settings, look, &live, now, question.as_ref()) {
+                            Ok(Some(mark)) => {
+                                told.insert(mark);
+                                changed = true;
+                            }
+                            Ok(None) => {}
+                            Err(why) => faults.push(format!("a look did not run ({why})")),
+                        }
+                    }
+                    match crate::close_proposal::drop_expired_event_looks(&global, &settings, &rows, now) {
+                        Ok(dropped) if !dropped.is_empty() => changed = true,
+                        Ok(_) => {}
+                        Err(why) => faults.push(format!("expired event looks did not drop ({why})")),
+                    }
+                }
+                Err(why) => faults.push(format!("the settings did not read ({why})")),
+            }
+            if let Err(why) = persist_told(&global, told, told_before) {
+                faults.push(why);
+            }
+            if !faults.is_empty() {
+                return (k.look_s, Outcome::Failed(faults.join("; ")));
+            }
+            if changed {
+                (k.look_s, Outcome::Changed)
+            } else {
+                (k.look_s, Outcome::Unchanged)
             }
         },
     )
@@ -597,6 +1210,73 @@ mod tests {
         assert_eq!(k.horizon_s, 24.0 * 3600.0);
     }
 
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demodd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demodd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demorc-expert, one restart of test agent demodd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demodd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demorc-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+
+    const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
+    const NOT_MET_LINE: &str = "helper of fleet-demorc-expert, one restart of test agent demodd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+
+    #[test]
+    fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
+        for text in [PART_SEEN, NOT_MET] {
+            assert!(matches!(answer_of(text), Some(Answer::NotSeen(_))), "must read as what lacks: {text}");
+        }
+        let Answer::NotSeen(missing) = answer_of(PART_SEEN).unwrap() else { unreachable!() };
+        assert_eq!(missing, PART_SEEN_LINE);
+        let Answer::NotSeen(missing) = answer_of(NOT_MET).unwrap() else { unreachable!() };
+        assert_eq!(missing, NOT_MET_LINE);
+        // A whole SEEN after the commit still counts, and so does what lacks after it.
+        let whole = "SEEN: I ran fleet seat where, it said \"Restarting\"";
+        assert_eq!(answer_of(whole), Some(Answer::Seen));
+        for text in ["blocked", "blocked: waiting on the release", "blocked --note the door refused", "BLOCKED"] {
+            assert_eq!(answer_of(text), Some(Answer::Blocked), "must read as blocked: {text}");
+        }
+        assert_eq!(answer_of("blocker: not this"), None, "a word merely starting with blocked is no answer");
+        // answered() reads the answer the closing door reads, and only one written since the commit it names.
+        let row = |by: &str, comments: Vec<(&str, f64)>| {
+            let mut rec = serde_json::Map::new();
+            rec.insert("comments".into(), json!(comments.into_iter().map(|(text, at)| json!({"by": by, "at": at, "text": text})).collect::<Vec<_>>()));
+            rec
+        };
+        let commit_at = 1_000.0;
+        // At the commit or prior close itself, neither the close nor the reminder has newer proof.
+        let equal = row("seat-o", vec![(whole, commit_at)]);
+        assert!(!has_proved_seen(&equal, commit_at));
+        assert_eq!(answered(&equal, "seat-o", commit_at), Answer::None);
+        // A program can supply evidence for the seat to close on, never the seat's own reply.
+        let mut program = row(lookrun::LOOK_BY_PUB, vec![("SEEN: I ran question main, it said \"green\"", commit_at + 1.0)]);
+        program.insert("look".into(), json!("question main"));
+        program.insert("look_must".into(), json!("green"));
+        assert!(has_proved_seen(&program, commit_at));
+        assert_eq!(answered(&program, "seat-o", commit_at), Answer::None);
+        let hand = row("seat-o", vec![(whole, commit_at + 1.0)]);
+        assert!(!has_proved_seen(&hand, commit_at), "a hand-written SEEN proves nothing of the program's look");
+        // The hand SEEN still does what it always did: it is the author's answer, so the ask offers the close.
+        assert_eq!(answered(&hand, "seat-o", commit_at), Answer::Seen);
+        let cases: Vec<(Map<String, Value>, &str, f64, Answer)> = vec![
+            // An old SEEN of the author stands no longer: the commit is newer than it.
+            (row("seat-o", vec![("SEEN: I ran it, it said \"ok\"", 900.0)]), "seat-o", commit_at, Answer::None),
+            // The same SEEN after the commit is a whole look, as it was before.
+            (row("seat-o", vec![("SEEN: I ran it, it said \"ok\"", 1_100.0)]), "seat-o", commit_at, Answer::Seen),
+            // A "NOT MET:" after the commit takes the row back, whatever stood before it.
+            (row("seat-o", vec![("SEEN: I ran it, it said \"ok\"", 900.0), (NOT_MET, 1_100.0)]), "seat-o", commit_at, Answer::NotSeen(NOT_MET_LINE.into())),
+            // "SEEN IN PART" is what lacks, never a look offered for its close.
+            (row("seat-o", vec![(PART_SEEN, 1_100.0)]), "seat-o", commit_at, Answer::NotSeen(PART_SEEN_LINE.into())),
+            // Another seat's SEEN is not this author's answer.
+            (row("seat-p", vec![("SEEN: I ran it, it said \"ok\"", 1_100.0)]), "seat-o", commit_at, Answer::None),
+            (row("seat-o", vec![("blocked --note the door refused", 1_100.0)]), "seat-o", commit_at, Answer::Blocked),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .enumerate()
+            .filter(|(_, (row, by, since, want))| answered(row, by, *since) != *want)
+            .map(|(i, (row, by, since, want))| format!("case {i} since {since}: want {want:?} got {:?}", answered(row, by, *since)))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        // With no commit time at hand the notice asks as before, only never a partial look.
+        assert_eq!(answered(&row("seat-o", vec![(PART_SEEN, 900.0)]), "seat-o", 0.0), Answer::NotSeen(PART_SEEN_LINE.into()));
+    }
+
     /// danger: false-green: without this a bare SEEN closes work nobody tried.
     #[test]
     fn a_seen_is_proof_only_with_an_act_and_an_answer() {
@@ -618,12 +1298,19 @@ mod tests {
             "SEEN: I ran fab task show task/24601, it said \"open\"",
             "SEEN: I ran fab task comment task/24601 'hi', it said \"commented on task/24601\"",
             "SEEN: I ran task close task/24601, it said \"refused\"",
+            PART_SEEN, NOT_MET,
+            // Tree-only test runs (14965, 14601, 15154, 15194, 15206): test runs prove the tree, not the live version.
+            "SEEN: I ran fab test, it said exit 0",
+            "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks`, it said \"86 passed, 0 failed\"",
+            "SEEN: I ran `fab test --repo . -- sh -c \"cd checks && go test -run TestDeadPart ./...\"` (job job_cb7783069348d4ad55a48c63), it said \"ok github.com/akapug/fleet/checks 4.525s\"",
+            "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks --test suite a_probe` (job_3ed85f6e951e03a74ba3ca8c), it printed \"ok\", 1 passed 0 failed",
+            "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks`, it said \"test result: ok. 172 passed\" and fab said Green",
+            "SEEN: I ran `go test ./...`, it said \"ok checks 1.2s\"",
         ];
         for s in bad {
             assert!(!seen_with_proof(s), "must reject zero-proof SEEN: {s}");
         }
         let good = [
-            "SEEN: I ran fab test, it said exit 0",
             "SEEN: I ran X, it said \"Y\"",
             "SEEN: `fleet doctor` -> 0 faults",
             "SEEN: ran fleet capacity board -> 0 stuck seats",
@@ -632,9 +1319,84 @@ mod tests {
             "SEEN: ran curl -s localhost:8080/health -> 200 healthy",
             "SEEN: ran fab release export --check -> 0 diffs",
             "SEEN: ran fleet store noise -> 0 noisy keys",
+            // Mixed: fab test mentioned alongside a real live command/artifact still counts.
+            "SEEN: I ran `fab test --repo . -- cargo test`, it said \"1 passed\". I ran `python3 -I probe.py`, it said \"0 faults\"",
         ];
         for s in good {
             assert!(seen_with_proof(s), "must accept real SEEN: {s}");
         }
+        // Criterion-gated test run: rejected with TREE_TEST_LACK on non-test rows, accepted when criterion speaks of a test.
+        let non_test = Map::from_iter([("criteria".into(), json!(["reach also names code whose only callers are tests; fleet q shows the count"]))]);
+        let test_row = Map::from_iter([("criteria".into(), json!(["passes cargo test -p fleetd-tasks --lib paused"]))]);
+        let tree_seen = "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks`, it said \"86 passed, 0 failed\"";
+        assert_eq!(seen_lack(&non_test, tree_seen), Some(TREE_TEST_LACK));
+        assert_eq!(seen_lack(&test_row, tree_seen), None);
+
+        // A SEEN that says of itself "would have been the same" (any case) is no look, even with an act+output or a test criterion.
+        for same in [
+            r#"SEEN: I ran `fleet doctor`, it said "0 faults" (would have been the same without the fix)"#,
+            r#"SEEN: I ran `fleet q dead-parts`, it said "207" — WOULD HAVE BEEN THE SAME before this change"#,
+            r#"SEEN: I ran `fab test --repo . -- cargo test -p fleetd-tasks`, it said "86 passed" (Would Have Been The Same)"#,
+        ] {
+            assert!(!seen_with_proof(same), "must reject SEEN saying would have been the same: {same}");
+            for row in [&non_test, &test_row] {
+                let lack = seen_lack(row, same).expect("must return a lack reason");
+                assert!(lack.contains("would have been the same"), "lack must explain why: {lack:?}");
+            }
+        }
+        assert_eq!(seen_lack(&non_test, "NOT SEEN: output would have been the same without the change"), None);
+        assert_eq!(seen_lack(&non_test, "note: output would have been the same before"), None);
+    }
+
+    #[test]
+    fn fab_client_row_accepts_a_fab_test_seen() {
+        let tree_seen = "SEEN: I ran `fab test --repo . -- cargo test -p fleetd-fab`, it said \"86 passed, 0 failed\"";
+        let fab_ref = Map::from_iter([("refs".into(), json!(["rust/crates/fleetd-fab/src/lib.rs"]))]);
+        let fab_criterion = Map::from_iter([("criterion".into(), json!("the go/fabclient client runs `fab test` on the landed tip"))]);
+        let plain = Map::from_iter([("refs".into(), json!(["rust/crates/fleetd-chat/src/stopread.rs"]))]);
+        assert_eq!(seen_lack(&fab_ref, tree_seen), None, "a ref naming fleetd-fab accepts the fab test SEEN");
+        assert_eq!(seen_lack(&fab_criterion, tree_seen), None, "a criterion naming go/fabclient accepts the fab test SEEN");
+        assert_eq!(seen_lack(&plain, tree_seen), Some(TREE_TEST_LACK), "a row naming neither refuses the fab test SEEN");
+        assert!(row_names_fab_client(&fab_ref));
+        assert!(row_names_fab_client(&fab_criterion));
+        assert!(!row_names_fab_client(&plain));
+    }
+
+    /// goal/12: the per-row commit-time read is the shared immutable `revlist_cache::commit_time_opt` — the same
+    /// epochs `git show -s --format=%ct` answers, and a repeat look over the same shas starts no git at all
+    /// (the per-pass loop's items x time cost is gone; a first sight still reads once).
+    #[test]
+    fn commit_time_reads_the_same_epochs_and_repeats_start_no_git() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("g5-live-ct-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(&dir)
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        let mut shas = Vec::new();
+        for (i, epoch) in [1_700_000_000i64, 1_700_000_100].iter().enumerate() {
+            let mut cmd = std::process::Command::new("git");
+            cmd.arg("-C").arg(&dir).args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m"]).arg(format!("c{i}"))
+                .env("GIT_AUTHOR_DATE", format!("@{epoch} +0000")).env("GIT_COMMITTER_DATE", format!("@{epoch} +0000"));
+            assert!(cmd.output().unwrap().status.success());
+            shas.push(git(&["rev-parse", "HEAD"]));
+        }
+        let g = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
+        // Identical to the bare per-sha read it replaces (the epoch set above is what `git show` prints).
+        for (sha, epoch) in shas.iter().zip([1_700_000_000f64, 1_700_000_100.0]) {
+            assert_eq!(commit_time(&g, &dir, sha), Some(epoch));
+        }
+        let before = crate::git::thread_git_execs();
+        for sha in &shas {
+            assert!(commit_time(&g, &dir, sha).is_some());
+        }
+        assert_eq!(crate::git::thread_git_execs() - before, 0, "a repeat pass over the same shas still spawned git");
+        assert_eq!(commit_time(&g, &dir, &"f".repeat(40)), None, "a sha the repo does not know reads None");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

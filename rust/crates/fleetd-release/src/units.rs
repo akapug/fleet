@@ -48,7 +48,7 @@ impl UnitsSettings {
     pub const DEFAULT_FAB_RESTART_REPLACE_BATCH_SIZE: usize = 4;
     pub const DEFAULT_FAB_RESTART_REPLACE_INTERVAL_SECS: u64 = 5;
     pub const DEFAULT_BED_SETTLE_MS: u64 = 150;
-    pub const DEFAULT_RESIDENT_STOP_TIMEOUT_S: u64 = 20;
+    pub const DEFAULT_RESIDENT_STOP_TIMEOUT_S: u64 = 35;
     pub const RESIDENT_STOP_TIMEOUT_KEY: &'static str = "servicetier.resident_stop_timeout_s";
     pub const MIN_RESIDENT_STOP_TIMEOUT_S: u64 = 1;
     pub const MAX_RESIDENT_STOP_TIMEOUT_S: u64 = 3600;

@@ -99,6 +99,7 @@ pub(crate) fn check(doc: &Value) -> Result<(), FabError> {
             }
         }
         p0_seats(Some(&doc))?;
+        crate::cache_ram::named(Some(&doc))?;
         rustc_ram_temps(Some(&doc))?;
     }
     Ok(())

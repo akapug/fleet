@@ -226,7 +226,8 @@ impl Tasks {
         // The union's lock is always taken before the record's; a new id is minted past every id the union holds.
         let held = self.union_rows(&st)?;
         let past = held.rows.keys().filter_map(|id| verbs::task_number(id)).max().unwrap_or(0);
-        let how = self.with_record(|record| record.locked(|r| place(r, said, by, rows_per_day.max(1), past, &st.integrator_seat)))?;
+        let owner = matter_owner(self.root(), &st, said);
+        let how = self.with_record(|record| record.locked(|r| place(r, said, by, rows_per_day.max(1), past, &owner)))?;
         let mine = |m: &Matter| m.ids.contains(&said.id);
         let matter = self.second_time_matters()?.into_iter().find(|m| m.row == how.0 && mine(m))
             .ok_or_else(|| format!("{}: the row does not hold the message just recorded", how.0))?;
@@ -272,8 +273,43 @@ fn bumped(current: &Row) -> Row {
     row
 }
 
+fn push_ask(asks: &mut Vec<String>, ask: &str) {
+    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
+    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
+        asks.push(ask.to_owned());
+    }
+}
+
+fn matter_asks(said: &Said) -> Vec<String> {
+    let mut text = format!("{} {}", said.subject, said.words);
+    if let Some((_, _, earlier)) = &said.earlier {
+        text.push(' ');
+        text.push_str(earlier);
+    }
+    let mut asks = Vec::new();
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')));
+        if token.contains('/') {
+            push_ask(&mut asks, token);
+        }
+    }
+    for word in fleetd_seats::realms::words(&text) {
+        push_ask(&mut asks, &word);
+    }
+    asks
+}
+
+fn matter_owner(global: &std::path::Path, st: &settings::Settings, said: &Said) -> String {
+    let asks = matter_asks(said);
+    let ask_refs: Vec<&str> = asks.iter().map(String::as_str).collect();
+    let root = settings::measured_checkout(st);
+    crate::keeper_of(global, root.as_deref(), &ask_refs)
+        .filter(|seat| !seat.is_empty())
+        .unwrap_or_else(|| st.integrator_seat.clone())
+}
+
 /// The one write of [`Tasks::second_time`], under the record's lock.
-fn place(r: &mut record::Record, said: &Said, by: &str, rows_per_day: usize, past: u64, lead: &str) -> Result<(String, How), String> {
+fn place(r: &mut record::Record, said: &Said, by: &str, rows_per_day: usize, past: u64, owner: &str) -> Result<(String, How), String> {
     let all = all_matters(r);
     if let Some(m) = all.iter().find(|m| r.get(&m.row).is_some_and(|row| said_of(row).any(|x| record::s(x, "id") == said.id))) {
         return Ok((m.row.clone(), How::Joined));
@@ -321,7 +357,7 @@ fn place(r: &mut record::Record, said: &Said, by: &str, rows_per_day: usize, pas
     let id = format!("task/{}", r.ids().filter_map(|id| verbs::task_number(id)).max().unwrap_or(0).max(past) + 1);
     let mut row: Row = json!({
         "id": id, "kind": "task", "state": "open", "rev": 1, "created": now, "touched": now,
-        "title": if shares { day_title(&day, 1) } else { headline(said) }, "owner": if lead.is_empty() { "unowned" } else { lead }, "priority": null,
+        "title": if shares { day_title(&day, 1) } else { headline(said) }, "owner": if owner.is_empty() { "unowned" } else { owner }, "priority": null,
         "about": crate::update::OWN_PROJECT, "next": format!("Find why it came back, then make it stop by something that runs. {}", way_out()),
         "due": null, "recheck_s": RECHECK_S, "check": null, "criteria": [CRITERION], "refs": refs, "round": null, "rounds": 0,
         "slowed": null, "told": null, "paged": null, "closed": null,

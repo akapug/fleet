@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 const LOCK: &str = "run/console-windows.lock";
 const RECORD: &str = "run/console-windows.json";
@@ -26,9 +26,18 @@ static DISK: Mutex<()> = Mutex::new(());
 pub(crate) struct Windows {
     root: PathBuf,
     memory: Mutex<Value>,
+    call_over: OnceLock<Box<dyn Fn() + Send + Sync>>,
+}
+
+/// What a window may do. A `Call` is one phone's, for its calls: far less than a `Tab` (http/window.rs has the list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WindowKind {
+    Tab,
+    Call,
 }
 
 pub(crate) struct Approved {
+    pub(crate) kind: WindowKind,
     pub(crate) id: String,
     pub(crate) binding: String,
     pub(crate) device: String,
@@ -45,8 +54,15 @@ fn empty() -> Value {
 /// under `active`, stamps `generation` where this one stamps `seal`, and carries what it does not know along unread: it reads
 /// nothing under `approved` as a right, and an End or a sign-out made with it does not reach there. So a record it wrote
 /// counts for its own window and for nothing under `approved`.
-fn current(kept: Value) -> (Value, bool) {
+///
+/// The Call window is kept as the row of `approved` whose end is the word [`CALL`] ([`written`]) and held here under `call`.
+fn current(mut kept: Value) -> (Value, bool) {
     if kept["seal"].is_string() && kept.get("generation").is_none() && kept["approved"].is_array() {
+        let call = kept["approved"].as_array_mut().and_then(|rows| rows.iter().position(|row| row["until"] == CALL).map(|at| rows.remove(at)));
+        if let Some(mut call) = call {
+            call["until"] = call[CALL].take();
+            kept["call"] = call;
+        }
         return (kept, false);
     }
     let mut doc = empty();
@@ -59,12 +75,48 @@ fn current(kept: Value) -> (Value, bool) {
     (doc, true)
 }
 
+/// `doc` as it is kept. A release that knows no kinds must never take the Call window for a tab, nor carry it unread past a
+/// sign-out made there: to it this row's end is long past, so its first look ends it and writes that.
+fn written(mut doc: Value) -> Value {
+    if let Some(mut call) = doc.as_object_mut().and_then(|doc| doc.remove("call")) {
+        call[CALL] = std::mem::replace(&mut call["until"], json!(CALL));
+        if let Some(rows) = doc["approved"].as_array_mut() {
+            rows.push(call);
+        }
+    }
+    doc
+}
+
 fn approved(doc: &Value) -> impl Iterator<Item = &Value> {
     doc["approved"].as_array().into_iter().flatten()
 }
 
-/// End every approved window `ends` names, and no other.
+fn end_call(doc: &mut Value, ends: impl Fn(&Value) -> bool) {
+    if doc.get("call").is_some_and(ends) {
+        doc.as_object_mut().map(|doc| doc.remove("call"));
+    }
+}
+
+/// The id of the Call window that stands.
+fn call_id(doc: &Value) -> Option<String> {
+    doc.get("call")?["id"].as_str().map(str::to_owned)
+}
+
+fn read_row(row: &Value, kind: WindowKind) -> io::Result<Approved> {
+    let word = |key: &str| row[key].as_str().ok_or_else(invalid);
+    Ok(Approved {
+        kind,
+        id: word("id")?.to_owned(),
+        binding: word("binding")?.to_owned(),
+        device: word("device")?.to_owned(),
+        peer: word("peer")?.parse().map_err(|_| invalid())?,
+        until: if row["until"] == SIGN_OUT { None } else { Some(row["until"].as_u64().ok_or_else(invalid)?) },
+    })
+}
+
+/// End every approved window `ends` names, the Call window with them, and no other.
 fn end_where(doc: &mut Value, ends: impl Fn(&Value) -> bool) {
+    end_call(doc, &ends);
     if let Some(rows) = doc["approved"].as_array_mut() {
         rows.retain(|row| !ends(row));
     }
@@ -88,6 +140,8 @@ fn deadline(now: u64, ttl: u64) -> io::Result<u64> {
 /// What the record says in place of an end time when only the owner ends a window. It is a word on purpose: this
 /// release takes no other word for it, and an older one reads a word as a time long past.
 const SIGN_OUT: &str = "sign-out";
+/// What the kept row of the Call window says there, and the field that holds its end.
+const CALL: &str = "call";
 
 /// The end of an approval of `ttl` seconds; 0 is until he signs out.
 fn end_of(now: u64, ttl: u64) -> io::Result<Value> {
@@ -119,6 +173,7 @@ impl Windows {
         Self {
             root: state_root.to_owned(),
             memory: Mutex::new(empty()),
+            call_over: OnceLock::new(),
         }
     }
 
@@ -143,11 +198,12 @@ impl Windows {
         decode(&bytes).map(current).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))
     }
 
-    fn save(&self, doc: &mut Value) -> io::Result<()> {
+    fn save(&self, doc: Value) -> io::Result<()> {
         // Commit the digest last. A torn pair or a restored record alone cannot
         // match, even if the logical state cycles back to a previous value.
+        let mut doc = written(doc);
         doc["seal"] = json!(hex_encode(&random_bytes::<32>()?));
-        let bytes = encode(doc).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+        let bytes = encode(&doc).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
         if bytes.len() as u64 > LIMIT {
             return Err(invalid());
         }
@@ -155,7 +211,22 @@ impl Windows {
         write_private(&self.root.join(ANCHOR), sha256_hex(&bytes).as_bytes())
     }
 
+    /// `over` is told of every end of a Call window: ended, signed out, off his list, out of time, or another in its place.
+    pub(crate) fn on_call_over(&self, over: impl Fn() + Send + Sync + 'static) {
+        let _ = self.call_over.set(Box::new(over));
+    }
+
     fn access<T>(&self, now: u64, op: impl FnOnce(&mut Value) -> io::Result<T>) -> io::Result<T> {
+        let mut over = false;
+        let result = self.access_locked(now, op, &mut over);
+        // No lock is held here: who is told may ask this store again.
+        if let Some(tell) = self.call_over.get().filter(|_| over) {
+            tell();
+        }
+        result
+    }
+
+    fn access_locked<T>(&self, now: u64, op: impl FnOnce(&mut Value) -> io::Result<T>, over: &mut bool) -> io::Result<T> {
         let disk = !self.root.as_os_str().is_empty();
         let _guard = disk.then(|| DISK.lock().unwrap_or_else(|e| e.into_inner()));
         let _file_lock = if disk {
@@ -174,12 +245,14 @@ impl Windows {
         // Operations validate before mutation. Persist expiry even if approval
         // failed because its request had just expired.
         let result = op(&mut doc);
+        let stood = call_id(&original);
+        *over = stood.is_some() && stood != call_id(&doc);
         // Missing, truncated or mismatched pairs load empty and unsealed.
         // Seal that empty state even on a no-op End or sign-out: otherwise
         // restoring just the missing record could match the surviving anchor.
         if doc != original || unsealed {
             if disk {
-                self.save(&mut doc)?;
+                self.save(doc)?;
             } else {
                 *memory = doc;
             }
@@ -247,19 +320,41 @@ impl Windows {
 
     pub(crate) fn active(&self, window: &str, now: u64) -> io::Result<Option<Approved>> {
         self.access(now, |doc| {
-            let Some(row) = approved(doc).find(|row| matches(row, window)) else { return Ok(None) };
-            Ok(Some(Approved {
-                id: row["id"].as_str().ok_or_else(invalid)?.to_owned(),
-                binding: row["binding"].as_str().ok_or_else(invalid)?.to_owned(),
-                device: row["device"].as_str().ok_or_else(invalid)?.to_owned(),
-                peer: row["peer"]
-                    .as_str()
-                    .ok_or_else(invalid)?
-                    .parse()
-                    .map_err(|_| invalid())?,
-                until: if row["until"] == SIGN_OUT { None } else { Some(row["until"].as_u64().ok_or_else(invalid)?) },
-            }))
+            let tab = approved(doc).find(|row| matches(row, window)).map(|row| (row, WindowKind::Tab));
+            let found = tab.or_else(|| doc.get("call").filter(|row| matches(row, window)).map(|row| (row, WindowKind::Call)));
+            found.map(|(row, kind)| read_row(row, kind)).transpose()
         })
+    }
+
+    /// The Call window that stands, whoever holds its key.
+    pub(crate) fn call(&self, now: u64) -> io::Result<Option<Approved>> {
+        self.access(now, |doc| doc.get("call").map(|row| read_row(row, WindowKind::Call)).transpose())
+    }
+
+    /// Give the device `binding` the one Call window, in the place of the one that stood, for `ttl` seconds (0: until he signs
+    /// out). It takes no place of the [`APPROVED_MAX`]. Nobody is told a key: each call gets its own ([`Self::rekey_call`]).
+    pub(crate) fn grant_call(&self, binding: &str, device: &str, peer: SocketAddr, now: u64, ttl: u64) -> io::Result<()> {
+        let (binding, device, until) = (field(binding)?, field(device)?, end_of(now, ttl)?);
+        let window = hex_encode(&random_bytes::<32>()?);
+        let row = json!({"id": hex_encode(&random_bytes::<16>()?), "h": sha256_hex(window.as_bytes()), "binding": binding, "device": device, "peer": peer.to_string(), "until": until, "approved": now});
+        self.access(now, |doc| {
+            doc["call"] = row;
+            Ok(())
+        })
+    }
+
+    /// A new key for the Call window `id`: the same window, phone and end, and the key before it opens nothing from here on.
+    /// Only the console's own line for calls asks for it (http/calls.rs), for the child it starts; no request does.
+    pub(crate) fn rekey_call(&self, id: &str, now: u64) -> io::Result<String> {
+        let window = hex_encode(&random_bytes::<32>()?);
+        self.access(now, |doc| match doc.get_mut("call").filter(|call| call["id"].as_str() == Some(id)) {
+            Some(call) => {
+                call["h"] = json!(sha256_hex(window.as_bytes()));
+                Ok(())
+            }
+            None => Err(io::Error::new(ErrorKind::NotFound, "no such call window")),
+        })?;
+        Ok(window)
     }
 
     pub(crate) fn decline(&self, id: &str, now: u64) -> io::Result<Value> {
@@ -505,6 +600,7 @@ mod tests {
         assert_eq!(store.list(141).unwrap()["active"].as_array().unwrap().len(), 6, "signing out ends every window that device approved");
     }
 
+    // danger: login: a phone he signed out while an older release ran goes on calling once this one is back
     #[test]
     fn the_record_of_an_older_release_is_read_and_ours_gives_it_nothing() {
         let dir = TempDir::new("older-record");
@@ -524,6 +620,22 @@ mod tests {
         let (token, id) = request(&store, 101);
         store.approve(&id, "ref", "label", peer(), 101, 0).unwrap();
         assert!(store.active(&old, 102).unwrap().is_some() && store.active(&token, 102).unwrap().is_some());
+
+        // A release that knows no kinds ends what is not live at its first look, whatever is asked of it, and writes that:
+        // the Call window with it, and no tab. It never says that it carried one along.
+        store.grant_call("ref", "label", peer(), 102, 0).unwrap();
+        // Its key for one call: the window with it is kept as before.
+        let call = store.rekey_call(&store.call(102).unwrap().unwrap().id, 102).unwrap();
+        let mut ours = read();
+        let kept = ours["approved"].as_array().unwrap().len();
+        ours["approved"].as_array_mut().unwrap().retain(|row| live(row, 102));
+        assert_eq!((kept, ours["approved"].as_array().unwrap().len(), ours.get("call")), (3, 2, None), "{ours}");
+        assert!(Windows::new(&dir.0).active(&call, 102).unwrap().is_some_and(|w| w.kind == WindowKind::Call && w.until.is_none()), "a restart alone ends none");
+        ours["seal"] = json!("1".repeat(64));
+        keep(&ours);
+        let back = Windows::new(&dir.0);
+        assert!(back.active(&call, 103).unwrap().is_none() && back.call(103).unwrap().is_none());
+        assert!(back.active(&token, 103).unwrap().is_some());
 
         // The older release looks for its one window and finds none.
         let mut ours = read();

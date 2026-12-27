@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 const ROUTE: &str = "/nodes";
-pub(crate) const TABS: [(&str, &str); 4] = [("boxes", "Boxes"), ("queue", "Queue"), ("holds", "Holds"), ("readings", "Readings")];
+pub(crate) const TABS: [(&str, &str); 3] = [("boxes", "Boxes"), ("queue", "Queue"), ("holds", "Holds")];
+/// Every tab address the page answers.
+const EVERY_TAB: [(&str, &str); 4] = [("boxes", "Boxes"), ("queue", "Queue"), ("holds", "Holds"), ("readings", "Readings")];
 const RANGES: [(&str, f64); 4] = [("6h", 21_600.0), ("24h", 86_400.0), ("3d", 259_200.0), ("7d", 604_800.0)];
 /// The range of a bare address, an index into RANGES.
 const RANGE_FIRST: usize = 1;
@@ -70,7 +72,7 @@ impl View {
         let show = TRACKS.map(|(key, _)| shown.contains(&key));
         let fixed = instant(qv(query, "from")).map(|from| (from, instant(qv(query, "to")).unwrap_or(now))).filter(|(from, to)| to - from >= RANGE_MIN_S);
         View {
-            tab: look::tab_on(&TABS, query),
+            tab: look::tab_on(&EVERY_TAB, query),
             sort,
             down: match qv(query, "dir") { "asc" => false, "desc" => true, _ => SORTS[sort].1 },
             open: boxes("open"),
@@ -189,6 +191,13 @@ fn history_name<'h>(n: &Node, nodes: &[Node], h: &'h History) -> Option<(&'h str
     match (alike.next(), alike.next()) { (Some((name, _)), None) => Some((name, true)), _ => None }
 }
 
+/// The cores in use on a box, and the running jobs that number leaves out.
+fn in_use(n: &Node, nodes: &[Node], h: Option<&History>) -> (Option<f64>, u64) {
+    let counted = h.and_then(|h| h.samples.get(history_name(n, nodes, h)?.0)?.iter().rev().find_map(|s| Some((s.t, s.used_cores?))))
+        .filter(|(t, _)| now() - t <= HISTORY_STALE_S).map(|(_, used)| f64::from(used));
+    match counted { Some(used) => (Some(used), 0), None => (n.running("busy_cores"), uopt(&n.row["running"], "busy_unread").unwrap_or(0)) }
+}
+
 /// How the jobs are coloured: the groups' names and colours, and each job's group.
 struct Colouring<'h> { names: Vec<String>, colors: Vec<&'static str>, of: Box<dyn Fn(&Job) -> usize + 'h> }
 
@@ -237,7 +246,11 @@ fn bands(h: &History, w: &Window, name: &str, signed_in: bool) -> Vec<Band> {
     let place = |t: f64| ((t - w.from) / (w.to - w.from)).clamp(0.0, 1.0);
     let of = |list: &[Hold], idle: bool| -> Vec<Band> {
         list.iter().filter(|x| x.node == name && w.overlap(x.start, x.end) > 0.0)
-            .map(|x| Band { from: place(x.start), to: place(x.end), idle, why: format!("{}held by {}: {}", if idle { "idle while " } else { "" }, x.holder, past_reason(x, signed_in).unwrap_or("no reason given")) }).collect()
+            .map(|x| {
+                let held = if !signed_in { "held; sign in to see by whom".to_owned() }
+                    else { format!("held by {}: {}", if x.holder.starts_with("prn_") { "an account with no name here" } else { &x.holder }, past_reason(x, signed_in).unwrap_or("no reason given")) };
+                Band { from: place(x.start), to: place(x.end), idle, why: format!("{}{held}", if idle { "idle while " } else { "" }) }
+            }).collect()
     };
     let mut out = of(&h.holds, false);
     out.extend(of(&h.held_idle, true));
@@ -321,7 +334,7 @@ fn opened(n: &Node, name: &str, guessed: bool, h: &History, w: &Window, c: &Colo
 }
 
 /// The line of answers over the boxes.
-fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
+fn figures(nodes: &[Node], doc: &Value, view: &View, h: Option<&History>) -> String {
     let up: Vec<&Node> = nodes.iter().filter(|n| n.up()).collect();
     let sum = |of: &dyn Fn(&Node) -> Option<f64>| -> String {
         let read: Vec<f64> = up.iter().filter_map(|n| of(n)).collect();
@@ -330,7 +343,7 @@ fn figures(nodes: &[Node], doc: &Value, view: &View) -> String {
         format!("{}{}", nice(read.iter().sum()), if left > 0 { format!(" <small>({left} not read)</small>") } else { String::new() })
     };
     let mut out = format!("<p class=\"figs\"><span><b>{} of {}</b> machines up</span><span><b>{}</b> cores free of the {} the build runner hands out</span>", up.len(), nodes.len(), sum(&|n| n.free()), sum(&|n| n.budget().or(Some(0.0))));
-    let _ = write!(out, "<span><b>{}</b> busy</span>", sum(&|n| n.running("busy_cores")));
+    let _ = write!(out, "<span><b>{}</b> in use</span>", sum(&|n| in_use(n, nodes, h).0));
     let _ = write!(out, "<span><a href=\"{}\">{}</a>{}</span>", view.with(|v| v.tab = "queue"), esc(&crate::pages_b2::queue_count_words(&doc["queue"])), uopt(&doc["queue"], "oldest_wait_s").filter(|_| doc["queue"]["queued"] != 0).map(|s| format!(", oldest waiting for room {}", age_hm(s as f64))).unwrap_or_default());
     if let Some((n, pct)) = up.iter().filter_map(|n| Some((n, n.load_pct()?))).max_by(|a, b| a.1.total_cmp(&b.1)) {
         let _ = write!(out, "<span>busiest {} <b{}>{pct:.0}%</b></span>", esc(n.name), if pct > 100.0 { " class=\"hot\"" } else { "" });
@@ -380,7 +393,16 @@ fn node_press(n: &Node) -> String {
     if !freeable && !n.up() {
         return String::new();
     }
-    let mut out = crate::press::form("/api/owner/node", &format!("node:{}", n.name), &serde_json::json!({"node": n.name}));
+    let reason = n.holds().iter()
+        .find(|h| sv(h, "source") == "maint")
+        .or_else(|| n.holds().iter().find(|h| sv(h, "source") == "red"))
+        .map(|h| sv(h, "reason"))
+        .filter(|r| !r.is_empty());
+    let mut fixed = serde_json::json!({"node": n.name});
+    if let Some(reason) = reason {
+        fixed["reason"] = serde_json::json!(reason);
+    }
+    let mut out = crate::press::form("/api/owner/node", &format!("node:{}", n.name), &fixed);
     if freeable {
         let _ = write!(out, r#"<button name="action" value="free" data-busy="Freeing…">Free</button>"#);
     }
@@ -395,14 +417,13 @@ fn node_press(n: &Node) -> String {
 }
 
 /// One box's cells. Each carries its column's name for a phone, where a row stands as a block.
-fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
+fn row(n: &Node, view: &View, chart: &str, (used, missing): (Option<f64>, u64), press: bool, held_col: bool) -> String {
     let open = view.open.iter().any(|o| o == n.name);
     let toggle = view.with(|v| if open { v.open.retain(|o| o != n.name) } else { v.open.push(n.name.to_owned()) });
     // An opened box is brought into sight: its charts can be under the last row of the screen.
     let toggle = if open { toggle } else { format!("{toggle}#{}", esc(&qenc(n.name))) };
-    let state = match n.state { "UP" => String::new(), "" => " <span class=\"pill warn\">state not read</span>".into(), s => format!(" <span class=\"pill {}\">{}</span>", if s == "MAINT" { "warn" } else { "bad" }, if s == "MAINT" { "in maintenance".into() } else { esc(s) }) };
+    let state = match n.state { "UP" => String::new(), "" => " <span class=\"pill warn\">state not read</span>".into(), s => format!(" <span class=\"pill {}\">{}</span>", if matches!(s, "MAINT" | "VISITED") { "warn" } else { "bad" }, match s { "MAINT" => "in maintenance".into(), "VISITED" => "visited: not probed".into(), s => esc(s) }) };
     let also = sopt(n.row, "also").map(|a| format!(" <small>{}</small>", esc(a))).unwrap_or_default();
-    let (claimed, busy) = (n.running("claimed_cores"), n.running("busy_cores"));
     let cores = match (n.free(), n.budget()) {
         _ if !n.up() && !n.state.is_empty() => "no cores to offer".into(),
         (Some(free), Some(budget)) => format!("<b>{}</b> of {} cores free<div class=\"meter\"><i style=\"width:{:.0}%\"></i></div>", nice(free), nice(budget), pct(budget - free, budget)),
@@ -410,9 +431,9 @@ fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
         (Some(_), None) => "no cores to offer".into(),
         (None, budget) => format!("{} of {} cores free", unread(), said(budget)),
     };
-    let use_ = match (claimed, busy) {
+    let use_ = match (used, n.running("claimed_cores")) {
         (None, None) => unread(),
-        _ => format!("{} / {}{}", said(claimed), said(busy), uopt(&n.row["running"], "busy_unread").filter(|u| *u > 0).map(|u| format!(" <small>{u} job{} not read</small>", if u == 1 { "" } else { "s" })).unwrap_or_default()),
+        (used, widths) => format!("{} / {}{}", said(used), said(widths), if missing > 0 { format!(" <small>{missing} job{} not read</small>", if missing == 1 { "" } else { "s" }) } else { String::new() }),
     };
     let load = match (n.load(), n.threads()) {
         (Some(load), Some(threads)) => { let p = load / threads * 100.0; format!("<b{}>{p:.0}%</b> <small>{load:.2} on {}</small>", if p > 100.0 { " class=\"hot\"" } else { "" }, nice(threads)) }
@@ -422,19 +443,20 @@ fn row(n: &Node, view: &View, chart: &str, press: bool) -> String {
     let ram = &n.row["ram"];
     let ram = match (fopt(ram, "free_gb"), fopt(ram, "total_gb")) { (None, None) => unread(), (free, total) => format!("{} <small>of {} GB</small>", said(free), said(total)) };
     let cards = arr_field(n.row, "gpu_cards");
-    let gpu = if cards.is_empty() { "<em>none read</em>".into() } else {
+    let gpu = if cards.is_empty() { "<em>none seen</em>".into() } else {
         cards.iter().map(|c| format!("<span title=\"{}\">{}% busy <small>{} of {} GB memory</small></span>", esc(sv(c, "name")), said(fopt(c, "busy_pct")), said(fopt(c, "mem_used_mb").map(|m| m / 1024.0)), said(fopt(c, "mem_total_mb").map(|m| m / 1024.0)))).collect::<Vec<_>>().join("<br>")
     };
     let mut note: Vec<String> = n.holds().iter().map(|x| format!("<span class=\"one\" title=\"{0}\">{0}</span><small>{1}</small>", esc(said_here(view, x)), until(x))).collect();
     if let Some(e) = sopt(n.row, "probe_error") { note.insert(0, format!("<span class=\"one hot\" title=\"{0}\">{0}</span>", esc(e))); }
     let cell = |label: &str, class: &str, body: &str| format!("<td data-l=\"{label}\" class=\"{class}\">{body}</td>");
     let presses = if press { format!("<td data-l=\"Press\" class=\"presses\">{}</td>", node_press(n)) } else { String::new() };
+    let held_cell = if held_col { cell("Held or wrong", "note", &note.join("<br>")) } else { String::new() };
     format!(
         "<tr id=\"{}\"{}><td class=\"box\"><a href=\"{toggle}\" aria-expanded=\"{open}\">{}</a>{also}{state}</td>{}{}{}{}{}{}{}{}{}{}</tr>",
         esc(n.name), if open { " class=\"on\"" } else { "" }, esc(n.name),
-        cell("Cores", "free", &cores), cell("Over the range", "chart", chart), cell("Claimed / used", "", &use_), cell("Load", "", &load),
-        cell("Jobs", "", &said(n.running("jobs"))), cell("Memory free", "", &ram), cell("Graphics card", "", &gpu), cell("Held or wrong", "note", &note.join("<br>")),
-        cell("Read", "age", &fopt(&n.row["probe"], "stale_s").map_or_else(unread, |s| format!("{} old", age_hm(s)))),
+        cell("Cores", "free", &cores), cell("Over the range", "chart", chart), cell("In use / may grow to", "", &use_), cell("Load", "", &load),
+        cell("Jobs", "", &said(n.running("jobs"))), cell("Memory free", "", &ram), cell("Graphics card", "", &gpu), held_cell,
+        cell("Read", "age", &fopt(&n.row["probe"], "stale_s").map_or_else(unread, |s| if s > HISTORY_STALE_S { format!("<b class=\"hot\">{} old, out of date</b>", age_hm(s)) } else { format!("{} old", age_hm(s)) })),
         presses
     )
 }
@@ -447,7 +469,8 @@ fn until(hold: &Value) -> String { fopt(hold, "expires_at").map_or_else(|| "no e
 fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, String>, settings: &ConsoleSettings, press: bool) -> String {
     let nodes: Vec<Node> = arr_field(doc, "nodes").iter().map(Node::new).collect();
     let names: Vec<&str> = nodes.iter().map(|n| n.name).collect();
-    let mut out = figures(&nodes, doc, view);
+    let read = history.as_ref().ok().map(|h| &**h);
+    let mut out = figures(&nodes, doc, view, read);
     if sv(doc, "basis") == "snapshot" {
         let _ = write!(out, "<p class=\"notice warn\">Not live: these are the last utilization snapshot's numbers, {} old. fab did not answer: {}</p>", esc(&age(fopt(doc, "at"))), esc(sv(doc, "why")));
     }
@@ -463,17 +486,27 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
             if h.window_s > 0.0 && small.from < h.generated - h.window_s - 60.0 { let _ = write!(out, "<p class=\"sub\">The history holds only the last {} days; before that the charts are empty.</p>", nice(h.window_s / 86_400.0)); }
         }
     }
+    // The key and the times the small charts run over stand before the first of them.
+    if let (Some(c), Ok(h)) = (&colours, history) {
+        let seen: Vec<bool> = { let mut seen = vec![false; c.names.len()]; for j in h.jobs.values().flatten().filter(|j| wide.overlap(j.start, j.end) > 0.0) { seen[(c.of)(j)] = true; } seen };
+        out.push_str("<p class=\"legend\">Cores claimed by ");
+        for (i, name) in c.names.iter().enumerate().filter(|(i, _)| seen[*i]) { let _ = write!(out, "<span>{}{}</span>", look::swatch(c.colors[i]), esc(name)); }
+        let _ = write!(out, "<span>{}used</span><span><i class=\"held\"></i>held</span><span><i class=\"held idle\"></i>held but idle</span></p>", look::swatch("var(--fg)"));
+    }
+    let times: String = [small.from, (small.from + small.to) / 2.0, small.to].iter().map(|&t| format!("<b>{}</b>", esc(&look::moment(t)).replacen(", ", "<br>", 1))).collect();
     let sort = |i: usize, word: &str| {
         let (on, next) = (view.sort == i, view.with(|v| { v.down = if v.sort == i { !v.down } else { SORTS[i].1 }; v.sort = i; }));
         format!("<a href=\"{next}\"{}>{word}{}</a>", if on { " class=\"on\"" } else { "" }, if !on { "" } else if view.down { " ↓" } else { " ↑" })
     };
     let press_head = if press { "<th class=\"plain\"></th>" } else { "" };
-    let _ = write!(out, "<table class=\"boxes\"><thead><tr><th>{}</th><th>{}</th><th class=\"plain\">Over the range</th><th class=\"plain\">Claimed / used</th><th>{}</th><th>{}</th><th class=\"plain\">Memory free</th><th class=\"plain\">Graphics card</th><th class=\"plain\">Held or wrong</th><th class=\"plain\">Read</th>{press_head}</tr></thead><tbody>", sort(3, "Box"), sort(0, "Cores"), sort(1, "Load"), sort(2, "Jobs"));
-    let span = if press { 11 } else { 10 };
+    let held_col = nodes.iter().filter(|n| !view.hide.iter().any(|h| h == n.name)).any(|n| !n.holds().is_empty() || sopt(n.row, "probe_error").is_some());
+    let held_head = if held_col { "<th class=\"plain\">Held or wrong</th>" } else { "" };
+    let _ = write!(out, "<table class=\"boxes\"><thead><tr><th>{}</th><th>{}</th><th style=\"flex-basis:100%;order:1\">Over the range<span style=\"display:flex;justify-content:space-between;gap:6px;white-space:normal;font-weight:400\">{times}</span></th><th class=\"plain\">In use / may grow to</th><th>{}</th><th>{}</th><th class=\"plain\">Memory free</th><th class=\"plain\">Graphics card</th>{held_head}<th class=\"plain\">Read</th>{press_head}</tr></thead><tbody>", sort(3, "Box"), sort(0, "Cores"), sort(1, "Load"), sort(2, "Jobs"));
+    let span = if press { 11 } else { 10 } - if held_col { 0 } else { 1 };
     for n in in_order(&nodes, view).iter().filter(|n| !view.hide.iter().any(|h| h == n.name)) {
         let past = history.as_ref().ok().zip(colours.as_ref()).map(|(h, c)| (h, c, history_name(n, &nodes, h)));
         let chart = match &past { None => unread(), Some((_, _, None)) => "<em>not in the history</em>".into(), Some((h, c, Some((name, _)))) => spark(h, &small, name, c, n.budget(), view.signed_in) };
-        out.push_str(&row(n, view, &chart, press));
+        out.push_str(&row(n, view, &chart, in_use(n, &nodes, read), press, held_col));
         if view.open.iter().any(|o| o == n.name) {
             let body = match &past {
                 None => "<p class=\"sub\">No history to chart; the reason is above.</p>".into(),
@@ -484,13 +517,7 @@ fn boxes(doc: &Value, view: &View, history: &Result<std::sync::Arc<History>, Str
         }
     }
     out.push_str("</tbody></table>");
-    out.push_str(r#"<p class="sub">Cores are what the build runner hands out on a box, fewer than its threads, which Load counts. Claimed can pass them: it lends again what a job claims and does not use.</p>"#);
-    if let (Some(c), Ok(h)) = (&colours, history) {
-        let seen: Vec<bool> = { let mut seen = vec![false; c.names.len()]; for j in h.jobs.values().flatten().filter(|j| wide.overlap(j.start, j.end) > 0.0) { seen[(c.of)(j)] = true; } seen };
-        out.push_str("<p class=\"legend\">Cores claimed by ");
-        for (i, name) in c.names.iter().enumerate().filter(|(i, _)| seen[*i]) { let _ = write!(out, "<span>{}{}</span>", look::swatch(c.colors[i]), esc(name)); }
-        let _ = write!(out, "<span>{}used</span><span><i class=\"held\"></i>held</span><span><i class=\"held idle\"></i>held but idle</span></p>", look::swatch("var(--fg)"));
-    }
+    out.push_str(r#"<p class="sub">Cores are what the build runner hands out on a box, fewer than its threads, which Load counts. In use is the box's own count of the cores its jobs keep busy. May grow to adds up how wide those jobs may go: it keeps no core from a job that waits, so it can pass what the box has. “None seen” is a box that reported no graphics card.</p>"#);
     out
 }
 
@@ -530,12 +557,12 @@ fn queue(doc: &Value, view: &View) -> String {
     out
 }
 
-/// Who holds a box: the name fab sends beside an account's id, the id then on hover. An answer with no name (an older
-/// fab, and the history's past holds) leaves an account's id, after words that say so. A visitor who is not signed in gets
-/// no account's name: crate::signed takes it off.
 fn holder_said(view: &View, holder: &str, name: Option<&str>) -> String {
-    if let Some(name) = name { return format!("<code title=\"{}\">{}</code>", esc(holder), esc(name)); }
-    if holder.starts_with("prn_") { format!("an account{} <small><code>{}</code></small>", if view.signed_in { " with no name here" } else { "" }, esc(holder)) } else { format!("<code>{}</code>", esc(holder)) }
+    if let Some(name) = name {
+        let title = if holder.starts_with("prn_") { String::new() } else { format!(" title=\"{}\"", esc(holder)) };
+        return format!("<code{title}>{}</code>", esc(name));
+    }
+    if holder.starts_with("prn_") { format!("an account{}", if view.signed_in { " with no name here" } else { "" }) } else { format!("<code>{}</code>", esc(holder)) }
 }
 
 /// Why a box is held, in words; a kind this does not know is shown as it is.

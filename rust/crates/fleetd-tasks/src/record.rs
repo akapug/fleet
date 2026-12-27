@@ -101,6 +101,7 @@ const CLOSED_HOT_FIELDS: &[&str] = &[
     "close_proposal", "closed_on_word", "labels", "p0_because", "scope",
     "second_time", "reasks", "reask_days", "due_truth", "scale_task",
     "review_finding_key", "after_freed", "after_begun",
+    "reopened_wrong_end", "wrong_end_reopens",
 ];
 
 fn has_friction_cause_ref(row: &Row) -> bool {
@@ -134,9 +135,19 @@ fn slim_closed_row(row: &Row) -> Row {
         }
         let row_at = f(row, "at");
         let closed_at = row.get("closed").and_then(|c| c.get("at")).and_then(Value::as_f64);
-        if let Some(cat) = closed_at.filter(|cat| row_at != Some(*cat)) {
+        let owed_look = row
+            .get("closed")
+            .and_then(|c| c.get("look"))
+            .filter(|l| l.get("state").and_then(Value::as_str) == Some(crate::close_proposal::ENDED_LOOK_OWED));
+        let keep_at = closed_at.filter(|cat| row_at != Some(*cat));
+        if keep_at.is_some() || owed_look.is_some() {
             let mut closed_min = Row::new();
-            closed_min.insert("at".into(), Value::from(cat));
+            if let Some(cat) = keep_at {
+                closed_min.insert("at".into(), Value::from(cat));
+            }
+            if let Some(look) = owed_look {
+                closed_min.insert("look".into(), look.clone());
+            }
             out.insert("closed".into(), Value::Object(closed_min));
         }
     }
@@ -170,8 +181,8 @@ struct Fold {
     #[serde(serialize_with = "in_order")]
     placed: HashSet<String>,
     claimed_at: HashMap<String, f64>,
-    /// When each open row's words were written (`owner_wait::written`).
-    words_at: HashMap<String, Written>,
+    /// When each open row's card last read differently (`owner_wait::written`).
+    card_at: HashMap<String, Written>,
     reports: HashMap<String, (String, String)>,
     /// Active sweep ordered-rest hand-offs (`id -> (from_seat, to_lead)`), updated incrementally on every
     /// custody revision (`handoff::is_custody_ev`) so `handoff::return_rested_rows` never re-reads
@@ -260,7 +271,7 @@ impl Fold {
             }
         }
         if closed(&row) {
-            self.words_at.remove(&id);
+            self.card_at.remove(&id);
             let status_open = status_word(&row).is_some_and(|w| OPEN_STATUSES.contains(&w));
             let is_goal = s(&row, "kind") == "goal" || id.starts_with("goal/");
             if !status_open && !is_goal {
@@ -278,9 +289,9 @@ impl Fold {
                 }
             }
         } else {
-            let before = self.records.get(&id).zip(self.words_at.get(&id));
-            let words_at = owner_wait::written(&row, before);
-            self.words_at.insert(id.clone(), words_at);
+            let before = self.records.get(&id).zip(self.card_at.get(&id));
+            let card_at = owner_wait::written(&row, before);
+            self.card_at.insert(id.clone(), card_at);
         }
         self.cold.remove(&id);
         self.cold_next.remove(&id);
@@ -593,6 +604,24 @@ impl Record {
         }
         Ok(Some(row.clone()))
     }
+
+    /// Rehydrate a batch of rows from `follow.jsonl` in a single open, sorted by file offset.
+    pub(crate) fn full_batch(&self, ids: &[&str]) -> Result<Vec<Option<Row>>, String> {
+        let mut out: Vec<Option<Row>> = vec![None; ids.len()];
+        let mut cold_locs: Vec<(usize, crate::union::ColdLoc, &str)> = Vec::new();
+        for (idx, &id) in ids.iter().enumerate() {
+            let Some(row) = self.fold.records.get(id) else { continue };
+            if let Some(loc) = self.fold.cold.get(id).copied() {
+                cold_locs.push((idx, loc, id));
+            } else {
+                out[idx] = Some(row.clone());
+            }
+        }
+        for (idx, full) in crate::union::read_cold_rows_from_file(self.ledger.path(), &cold_locs)? {
+            out[idx] = Some(full);
+        }
+        Ok(out)
+    }
     pub fn ids(&self) -> impl Iterator<Item = &String> { self.fold.records.keys() }
     pub fn records(&self) -> impl Iterator<Item = &Row> { self.fold.records.values() }
 
@@ -602,11 +631,11 @@ impl Record {
 
     pub fn claimed_at(&self, id: &str) -> Option<f64> { self.fold.claimed_at.get(id).copied() }
 
-    /// `row` with the time of its words beside them, as [`owner_wait::last_asked`] reads them. A row the record holds no time
+    /// `row` with the time of its card beside it, as [`owner_wait::last_asked`] reads it. A row the record holds no time
     /// for, or a routed one, stays as it is.
-    pub fn time_words(&self, row: &mut Row) {
+    pub fn time_card(&self, row: &mut Row) {
         if s(row, "state").is_empty() { return; }
-        if let Some(at) = self.fold.words_at.get(s(row, "id")).filter(|at| at.iter().any(Option::is_some)) {
+        if let Some(at) = self.fold.card_at.get(s(row, "id")).and_then(|at| *at) {
             row.insert(owner_wait::WRITTEN.into(), serde_json::json!(at));
         }
     }
@@ -892,12 +921,12 @@ fn said(path: &Path, fault: Fault) -> String {
 }
 
 fleetd_infra::heap_opaque!(HistorySlot);
-fleetd_infra::heap_size!(Fold; records, cold, cold_next, history, placed, claimed_at, words_at, reports, rest_handoffs, history_evicted, history_fronts);
+fleetd_infra::heap_size!(Fold; records, cold, cold_next, history, placed, claimed_at, card_at, reports, rest_handoffs, history_evicted, history_fronts);
 
 impl Record {
     /// The task record's fold split into two readings so the latest-row table and the bounded history
     /// index are measured apart:
-    /// - `records_owner`: `records`, `cold`, `cold_next`, `placed`, `claimed_at`, `words_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
+    /// - `records_owner`: `records`, `cold`, `cold_next`, `placed`, `claimed_at`, `card_at`, `reports`, `rest_handoffs` under `union::CENSUS_BOUND`.
     /// - `history_owner`: `history`, `history_fronts`, `history_evicted` under
     ///   `tasks.record_history_max_rows`/`tasks.record_history_max_bytes`.
     pub fn census(
@@ -917,7 +946,7 @@ impl Record {
             .saturating_add(self.fold.cold_next.heap_bytes())
             .saturating_add(self.fold.placed.heap_bytes())
             .saturating_add(self.fold.claimed_at.heap_bytes())
-            .saturating_add(self.fold.words_at.heap_bytes())
+            .saturating_add(self.fold.card_at.heap_bytes())
             .saturating_add(self.fold.reports.heap_bytes())
             .saturating_add(self.fold.rest_handoffs.heap_bytes()) as u64;
         let records = Reading::new(records_owner, records_source, crate::union::CENSUS_BOUND)

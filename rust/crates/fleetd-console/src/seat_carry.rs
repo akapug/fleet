@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 const CARRY_WINDOW_S: f64 = 24.0 * 3600.0;
+const PLUGIN_MATCH_WINDOW_S: f64 = 120.0;
 const CARRY_SCORES_TAIL_BYTES: usize = 4 << 20;
 const CARRY_TAIL_PROBE_BYTES: usize = 64;
 const CARRY_OPTIN_CACHE_MAX: usize = 16;
@@ -18,11 +19,13 @@ const CARRY_SCORES_CACHE_MAX: usize = 16;
 #[derive(Clone, Debug)]
 struct CarryScore {
     scored_at: f64,
+    session_id: String,
     status: String,
     reason: String,
     owner_kept: u64,
     owner_total: u64,
     owner_drop: bool,
+    over_budget: bool,
     safety_bad: bool,
     /// The row holds both owner-word counts: without them 0/0 is no reading.
     counted: bool,
@@ -100,11 +103,13 @@ fn fold_score_lines(
         let witness_ok = safety.and_then(|s| s.get("witness_verified")).and_then(Value::as_bool).unwrap_or(true);
         let score = CarryScore {
             scored_at,
+            session_id: str_opt(&obj, "session_id").unwrap_or("").to_owned(),
             status: obj.get("status").and_then(Value::as_str).unwrap_or("").to_owned(),
             reason: obj.get("reason").and_then(Value::as_str).unwrap_or("").to_owned(),
             owner_kept,
             owner_total,
             owner_drop: owner_kept < owner_total,
+            over_budget,
             safety_bad: over_budget || !witness_ok,
             counted: ["owner_words_kept", "owner_words_total"]
                 .iter()
@@ -457,7 +462,7 @@ fn state_is_down_intent(state: &str) -> bool {
         .any(|s| state.trim().eq_ignore_ascii_case(s))
 }
 
-/// Real Memory carry verdict: - red: last compaction missed (or owner words dropped / unsafe), corrupt/symlinked carry file, or a Claude harness seat not opted in to power-compaction; - yellow (amber): degraded (one path only — hook delivered while carry plugin missed), or opted in with no carry file written for this live session yet; - green: last compaction delivered, or opted in with a live carry file for this session; - unknown (faint): powercompact store not read; - green + standing (N/A, does not apply): the seat's harness has no memory carry mechanism.
+/// Real Memory carry verdict: - red: last compaction missed (or owner words dropped / unsafe), corrupt/symlinked carry file, or a Claude harness seat not opted in to power-compaction; - yellow (amber): degraded (one path only — hook delivered while carry plugin missed, or carry plugin delivered full owner words inline while hook carry was incomplete), or opted in with no carry file written for this live session yet; - green: last compaction delivered, or opted in with a live carry file for this session; - unknown (faint): powercompact store not read; - green + standing (N/A, does not apply): the seat's harness has no memory carry mechanism.
 pub(crate) fn eval_carry(
     seat: &str,
     rec: &Map<String, Value>,
@@ -477,6 +482,7 @@ pub(crate) fn eval_carry(
     let optin_map = optin_state.unwrap_or(None);
 
     let mut plugin_miss: Option<(String, Option<u64>, Option<f64>)> = None;
+    let mut plugin_delivered: Option<(u64, u64, f64)> = None;
     let mut carry_file_age: Option<u64> = None;
     let mut consumed_age: Option<u64> = None;
     if let Some(sid) = sid {
@@ -484,11 +490,28 @@ pub(crate) fn eval_carry(
         match read_json_doc(&plugin_path, max_bytes) {
             Ok(Some(doc)) => {
                 let miss = str_opt(&doc, "miss").unwrap_or("");
-                let at_s = doc.get("at").and_then(Value::as_f64).map(|ms| if ms >= 1e12 { ms / 1000.0 } else { ms });
+                let skipped = str_opt(&doc, "skipped").unwrap_or("");
+                let at_s = doc
+                    .get("at")
+                    .and_then(Value::as_f64)
+                    .filter(|t| t.is_finite())
+                    .map(|ms| if ms >= 1e12 { ms / 1000.0 } else { ms });
                 let age = at_s.map(|t| (snap.now - t).max(0.0) as u64);
                 let fresh = age.is_none_or(|a| (a as f64) <= CARRY_WINDOW_S);
                 if fresh && !miss.is_empty() {
                     plugin_miss = Some((miss.chars().take(120).collect(), age, at_s));
+                } else if fresh && miss.is_empty() && skipped.is_empty() {
+                    let same_session = doc.get("session").and_then(Value::as_str).is_none_or(|s| s == sid);
+                    let carry_cut = doc.get("carry_cut").and_then(Value::as_bool);
+                    let inline = doc.get("owner_words_inline").and_then(Value::as_u64);
+                    let total = doc.get("owner_words_total").and_then(Value::as_u64);
+                    if let (true, Some(false), Some(inline), Some(total), Some(at)) =
+                        (same_session, carry_cut, inline, total, at_s)
+                    {
+                        if total > 0 && inline >= total {
+                            plugin_delivered = Some((inline, total, at));
+                        }
+                    }
                 }
             }
             Ok(None) => {}
@@ -502,7 +525,7 @@ pub(crate) fn eval_carry(
                 }
             }
             Ok(false) => {}
-            Err(why) => return badge("red", format!("memory carry file unreadable: {why}")),
+            Err(why) => return badge("red", format!("memory file unreadable: {why}")),
         }
         let manifest_path = snap.pc_dir.join(format!("{sid}.manifest.json"));
         match read_json_doc(&manifest_path, max_bytes) {
@@ -534,6 +557,21 @@ pub(crate) fn eval_carry(
         let age = Some((snap.now - sc.scored_at).max(0.0) as u64);
         let status_ok = matches!(sc.status.as_str(), "ok" | "stale");
         if !status_ok || sc.owner_drop || sc.safety_bad {
+            let same_session = sid.is_some_and(|s| sc.session_id.is_empty() || sc.session_id == s);
+            if sc.status == "incomplete" && !sc.over_budget && same_session {
+                if let Some((inline, total, plugin_at)) = plugin_delivered {
+                    if (sc.scored_at - plugin_at).abs() <= PLUGIN_MATCH_WINDOW_S {
+                        let reason = if sc.reason.is_empty() { "dropped" } else { &sc.reason };
+                        return badge_aged(
+                            "yellow",
+                            format!(
+                                "one path only: memory carry plugin delivered ({inline}/{total} owner words), hook carry incomplete ({reason})",
+                            ),
+                            age,
+                        );
+                    }
+                }
+            }
             return badge_aged(
                 "red",
                 format!(
@@ -551,7 +589,7 @@ pub(crate) fn eval_carry(
                 return badge_aged(
                     "yellow",
                     format!(
-                        "one path only: hook delivered ({}/{} owner words), plugin missed ({miss})",
+                        "one path only: hook delivered ({}/{} owner words), memory carry plugin missed ({miss})",
                         sc.owner_kept, sc.owner_total,
                     ),
                     age,
@@ -573,7 +611,7 @@ pub(crate) fn eval_carry(
     }
 
     if let Some((miss, age, _)) = plugin_miss {
-        return badge_aged("yellow", format!("carry plugin missed ({miss})"), age);
+        return badge_aged("yellow", format!("memory carry plugin missed ({miss})"), age);
     }
 
     // THE ONE RULE (fleetd_seats::carryoptin::power_compact): a Claude-harness seat carries by default; the opt-in
@@ -586,24 +624,24 @@ pub(crate) fn eval_carry(
         }
         if fleetd_seats::carryoptin::power_compact(entry, harness.as_deref()) {
             if let Some(age) = carry_file_age {
-                return badge_aged_status("green", "opted in; carry file ready for this session", "carry file ready", Some(age));
+                return badge_aged_status("green", "opted in; memory file ready for this session", "memory file ready", Some(age));
             }
             if let Some(age) = consumed_age {
-                return badge_aged_status("green", "opted in; session carry consumed", "carry consumed", Some(age));
+                return badge_aged_status("green", "opted in; memory carry consumed", "memory carry consumed", Some(age));
             }
             if state_is_down_intent(state) {
-                return badge("unknown", "opted in; no active session carry file");
+                return badge("unknown", "opted in; no memory file for a live session");
             }
-            return badge_standing("opted in; no carry file written for this session yet");
+            return badge_standing("opted in; no memory file written for this session yet");
         }
         return badge_carry_na("does not apply: this harness has no memory carry mechanism");
     }
 
     if let Some(age) = carry_file_age {
-        return badge_aged_status("green", "carry file ready for this session", "carry file ready", Some(age));
+        return badge_aged_status("green", "memory file ready for this session", "memory file ready", Some(age));
     }
     if let Some(age) = consumed_age {
-        return badge_aged_status("green", "session carry consumed", "carry consumed", Some(age));
+        return badge_aged_status("green", "memory carry consumed", "memory carry consumed", Some(age));
     }
 
     match rec.get("carry") {
@@ -628,9 +666,9 @@ pub(crate) fn eval_carry(
         // No opt-in file written: the one rule still applies (a Claude-harness seat carries by default).
         if default_carries {
             if state_is_down_intent(state) {
-                badge("unknown", "opted in; no active session carry file")
+                badge("unknown", "opted in; no memory file for a live session")
             } else {
-                badge_standing("opted in; no carry file written for this session yet")
+                badge_standing("opted in; no memory file written for this session yet")
             }
         } else {
             badge_carry_na("does not apply: this harness has no memory carry mechanism")

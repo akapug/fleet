@@ -73,6 +73,14 @@ type Nodes = BTreeMap<String, VecDeque<Arc<Run>>>;
 pub struct Runs<'a> { nodes: Option<&'a Nodes>, per_node: usize, #[cfg(test)] read: &'a std::sync::atomic::AtomicU64 }
 
 impl<'a> Runs<'a> {
+    /// True when this pool holds no runs on any node.
+    pub fn is_empty(self) -> bool { self.nodes.is_none_or(BTreeMap::is_empty) }
+
+    /// The runs on `host`, newest first.
+    pub fn on_node(self, host: &str) -> impl Iterator<Item = &'a WallSample> {
+        self.nodes.and_then(|m| m.get(host)).into_iter().flat_map(move |runs| self.newest(runs))
+    }
+
     /// Each node with its runs, newest first.
     pub fn by_node(self) -> impl Iterator<Item = (&'a str, impl Iterator<Item = &'a WallSample>)> {
         self.nodes.into_iter().flatten().map(move |(host, runs)| (host.as_str(), self.newest(runs)))

@@ -12,14 +12,17 @@ Run two coding agents and you become the messenger. You copy context from one to
 - **They talk to each other.** A message wakes an idle agent.
 - **They stay out of each other's way.** Each job gets its own folder, its own branch and one owner.
 - **Your tests decide.** They run on the change merged with the newest `main`. If they fail, `main` doesn't move.
-- **Your words survive.** When Claude Code shortens a long conversation, Fleet puts back what you typed. One agent gains this too.
+- **Your words survive.** When Claude Code shortens a long conversation, Fleet puts back what you typed. You get this with one agent too.
 - **You decide what only you can.** Questions for you wait on one page, with the answers to choose from.
+- **Your own things stay yours.** Your skills, tool servers, rules and settings live beside Fleet, not inside it, so an update leaves them as they were: [where they go](docs/your-own-additions.md).
 
-You need Linux x86-64 or an Apple silicon Mac, Git, and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes a passing change to your remote's `main` without asking** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
+You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes a passing change to your remote's `main` without asking** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
 
 ## Quickstart
 
-You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), [Claude Code](https://code.claude.com/docs/en/setup), and a Git project whose remote `main` you can push to without typing a password.
+You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), [Claude Code](https://code.claude.com/docs/en/setup), and a Git repository with at least one commit, whose remote `main` you can push to without typing a password.
+
+A model on your own server works too, in Claude Code (step 4) or [in OpenCode](docs/which-agent-runs-best-where.md#opencode-with-your-own-model-server).
 
 **1. Install.** Paste the three `export` lines it prints into both terminals.
 
@@ -46,18 +49,20 @@ fleet settings set seats.pane_host tmux --because "I use tmux"
 fleet projects add "$PWD" --name app
 ```
 
-**4. Start an agent.** Fleet calls a named agent a *seat*. The ending `-claude` picks Claude Code. If `add` names a command you still have to run, run it.
+**4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). `--approve-start` lets the agent trust this folder and work without asking. If `add` names a command you still have to run, run it.
 
 ```sh
-fleet seat add app-claude
+fleet seat add app-claude --approve-start
 ```
+
+**Is your model on a server of your own?** Then name it here, in place of the line above: Fleet does not hand on `ANTHROPIC_BASE_URL` or a key from your terminal. The server must speak Anthropic's Messages API. Put its key alone in a file (`printf 'none' > ~/model-key` if it takes none). For a Qwen model that the server lists as `MODEL`, run `fleet seat add app-qwen --harness claude-native --family qwen --model MODEL --endpoint http://127.0.0.1:8000 --token-file ~/model-key --project app --room app --approve-start`. The address has no `/v1` at its end, and on another computer it must begin with `https`. From here on, write `app-qwen` for `app-claude`.
 
 ```sh
 fleet seat spawn app-claude --first-turn 'Run "fleet seat boot-brief". Then read this project and post in the app room what it does and one small thing worth fixing.'
 tmux attach -t seat-app-claude
 ```
 
-`boot-brief` tells the agent its name, its room and how to hear messages. Trust the folder if it asks, and type `/login`, once: an agent has its own sign-in. Then press Ctrl-b and d to leave; it keeps working. Its answer appears in the browser under **Chat**.
+`boot-brief` tells the agent its name, its room and how to hear messages. It has settings of its own: if it says `Not logged in`, type `/login`, sign in once and send it that first message again. Then press Ctrl-b and d to leave; it keeps working. Its answer appears in the browser under **Chat**. A line there from `bones` is Fleet's own timers and checks, not a person.
 
 **5. Give it the job.** A message wakes it. `[ACT]` keeps this one open until the agent answers. A *lane* is a folder and branch of its own.
 
@@ -73,13 +78,21 @@ Next: [install guide](docs/install.md), if the agent sits idle or you want other
 
 ## How a change gets in
 
-To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your test command on the result and pushes if it passes; without a test command no tests run. `fleet land undo NAME WHY` takes the change out again. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and another maker's model reads it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md). A public remote needs one allowance, once: `fleet settings set judge.outward_allowed --add OWNER/REPO --because "why"`. `fleet projects add` asks the same itself, and a refusal names the exact target.
+To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your test command on the result and pushes if it passes; without a test command no tests run. `fleet land undo NAME WHY` takes the change out again. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and where your agents come from more than one maker, another maker's model is asked to read it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md). A public remote needs one allowance, once: `fleet settings set judge.outward_allowed --add OWNER/REPO --because "why"`. `fleet projects add` asks the same itself, and a refusal names the exact target.
+
+**For many agents at once there is a second way.** A change goes in after a quick look at the merge, the tests run behind `main`, and a change that breaks one is looked for and usually taken out by itself. In Fleet's own repository:
+
+| | 14 to 20 December, tests first | 25 December, tests behind |
+|---|---|---|
+| Commits on `main` in a day | 242 to 334 | 1,359 |
+
+The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing test for 881 of 1,440 minutes. Over our seven projects 1,484 changes landed in that time, half within 34 seconds of asking, and 47 went out again. These are counts of changes, not of quality. [How it works, how we counted, what it cost and when not to use it](docs/landing-at-scale.md).
 
 ## What else is different
 
 - **An agent outlives its session.** A seat keeps its name, messages and unfinished work when you restart it or give it another model.
 - **Models from different makers work as equals.** Claude, Gemini, GPT, Grok and a Qwen on your own graphics card share the rooms, the tasks and the way into `main`, and check each other's work. [Which agent runs best where](docs/which-agent-runs-best-where.md).
-- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links.
+- **Working skills included.** Thirty-eight skills for building, fixing, reviewing, melding, climbing a number ([/hillclimb](contrib/cultures/arc/skills/hillclimb/SKILL.md), [/inference-optimisation](contrib/cultures/arc/skills/inference-optimisation/SKILL.md)), and auditing ship in [contrib/cultures/arc/skills](contrib/cultures/README.md): run `(set -e; hub="$HOME/.fleet/_global/skills-hub"; src="${FLEET_ARTIFACT_ROOT:?}/live/contrib/cultures/arc/skills"; mkdir -p "$hub"; for d in "$src"/*; do test -f "$d/SKILL.md"; dst="$hub/${d##*/}"; [ -e "$dst" ] || [ -L "$dst" ] || ln -s "$d" "$dst"; done)` to add missing skills at the next agent start. This keeps existing files, folders and links. Without Fleet, one line adds 26 of them to Claude Code: `claude plugin install fleet-skills --marketplace akapug/fleet`.
 
 <p align="center">
   <img src="docs/images/question.png" alt="The On you page: an agent's question with two answers" width="70%" />
@@ -96,19 +109,19 @@ To *land* a change is to put it on `main`. An agent commits it and runs `fleet l
 
 ## Security and privacy
 
-- **Agents start with permission prompts off.** They can run any command you can. Fleet's rules stop common accidents, such as a forced push to `main`, but they are not a sandbox. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`.
+- **Agents start with permission prompts off.** They can run any command you can. Fleet's rules stop common accidents, such as a forced push to `main`, but they are not a sandbox. To be asked first in Claude Code: `fleet settings set seat.launch_permission_mode manual --because "ask me first"`. An agent whose own start line names a mode keeps that one.
 - **The server answers only this computer** until you open it to others.
-- **Fleet sends no usage reports about you**, and it starts Claude Code with telemetry off. Your agents still talk to their makers, and Fleet asks those for your quota. [All it sends](docs/security.md#what-leaves-the-machine).
+- **Fleet sends no usage reports about you**, and it starts your agents with Claude Code's telemetry off. Your agents still talk to their makers, and Fleet asks those for your quota. [All it sends](docs/security.md#what-leaves-the-machine).
 - **You can take it out.** `fleet claude-changes` shows what Fleet changes in Claude Code. [Remove it](docs/remove.md) lists every other place it writes.
 
 [More](docs/security.md).
 
 ## Status and limits
 
-This is version 0.1.8. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.9. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
-- On a Mac there is no start at login, and test jobs run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).
+- On a Mac there is no start at login, and the test jobs it runs for itself run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).
 - An agent on another computer can join as a full member, and a test can run on a Mac through Fab. [What we saw of each, and what not](docs/what-we-tested.md#on-another-computer).
 - Without Orca, some quota numbers read `UNKNOWN`.
 

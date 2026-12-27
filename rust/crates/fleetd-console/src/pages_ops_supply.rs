@@ -32,7 +32,13 @@ fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let (lf, sf, qf) = (qopt(query, "light").or_else(|| sopt(doc, "light")).unwrap_or(""), qopt(query, "status").or_else(|| sopt(doc, "showing")).unwrap_or(""), qopt(query, "q").or_else(|| sopt(doc, "q")).unwrap_or(""));
     let needle = qf.to_ascii_lowercase();
     let (total, retired, shelf, lights, statuses) = project_counts(doc, raw);
-    let mut tiles: String = LIGHTS.iter().filter_map(|&c| lights.get(c).map(|&n| tile(&format!("?light={}", qenc(c)), c, &n.to_string(), &format!("{} marked {c}", if n == 1 { "project" } else { "projects" }), matches!(c, "red" | "orange")))).collect();
+    // The red ones are named right under their count.
+    let red: Vec<&str> = raw.iter().filter(|r| proj_light(r).0 == "red" && !bopt(r, "retired") && sopt(r, "status") != Some("shelf")).map(proj_name).collect();
+    let red = match red.len() { 0 => None, n if n <= 6 => Some(red.join(", ")), n => Some(format!("{} and {} more", red[..6].join(", "), n - 6)) };
+    let mut tiles: String = LIGHTS.iter().filter_map(|&c| lights.get(c).map(|&n| {
+        let sub = red.clone().filter(|_| c == "red").unwrap_or_else(|| format!("{} marked {c}", if n == 1 { "project" } else { "projects" }));
+        tile(&format!("?light={}", qenc(c)), c, &n.to_string(), &sub, matches!(c, "red" | "orange"))
+    })).collect();
     let mut st_list: Vec<(&String, &u64)> = statuses.iter().collect();
     st_list.sort_by(|a, b| (a.0 != "active", a.0).cmp(&(b.0 != "active", b.0)));
     for (st, &n) in st_list { tiles.push_str(&tile(&format!("?status={}", qenc(st)), st, &n.to_string(), &format!("{} the scan reads {st}", if n == 1 { "project" } else { "projects" }), false)); }
@@ -58,11 +64,14 @@ fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>
         let mut tot = burn.get("total").and_then(Value::as_object).cloned().unwrap_or_default();
         if let Some(day) = burn.get("day") { tot.insert("day".into(), day.clone()); }
         note.push_str(&format!(r#"<p class="sub">Burn-down: {}; {}.</p>"#, esc(&burndown_scope(burn)), esc(&burndown_line(Some(&Value::Object(tot))))));
+    } else if !listed.iter().any(|r| r.get("burndown").is_some_and(|b| b.is_object())) {
+        note.push_str(r#"<p class="sub">No day counted yet.</p>"#);
     }
     let fab_now = doc.get("fab_now").filter(|f| f.is_object()).map_or_else(String::new, fab_now_html);
     let ship_card = doc.get("ship").filter(|s| s.is_object()).map_or_else(String::new, |s| ship_card_html(s, crate::signed::withheld(data)));
-    let dnote = if door.is_some() { "A project's own link opens its light, team and ship mode here." } else { data.facts.get("no_door").and_then(Value::as_str).unwrap_or("Your door is not serving, so nothing here writes.") };
-    format!(r#"<h1>Projects <small>{total} projects the registry knows, not retired or shelved, {age}; {which}</small></h1>{fab_now}<div class="tiles">{tiles}</div>{note}{form}<div class="nodes">{}</div>{nav}{ship_card}<p class="notice">Basic: each project's light, team, native open work, lanes, newest land and ship mode. Historical story/day/week health is not supplied by the native task list. {dnote}</p>{}"#, if cards.is_empty() { r#"<p class="sub">No project matches.</p>"# } else { &cards }, same_cli(&["fleet projects list", "fleet team KEY", "fleet ship mode --project P --json", "fab task list --all-projects --json"]))
+    // With no door nothing here writes; that is a state, not an excuse, so it alone keeps a notice.
+    let dnote = if door.is_none() { format!(r#"<p class="notice warn">{}</p>"#, esc(data.facts.get("no_door").and_then(Value::as_str).unwrap_or("Your door is not serving, so nothing here writes."))) } else { String::new() };
+    format!(r#"<h1>Projects <small>{total} projects the registry knows, not retired or shelved, {age}; {which}</small></h1>{fab_now}<div class="tiles">{tiles}</div>{note}{form}<div class="nodes">{}</div>{nav}{ship_card}{dnote}{}"#, if cards.is_empty() { r#"<p class="sub">No project matches.</p>"# } else { &cards }, same_cli(&["fleet projects list", "fleet team KEY", "fleet ship mode --project P --json", "fab task list --all-projects --json"]))
 }
 
 fn project_counts(doc: &Value, rows: &[Value]) -> (u64, u64, u64, BTreeMap<String, u64>, BTreeMap<String, u64>) {
@@ -94,9 +103,9 @@ pub(crate) fn proj_light(r: &Value) -> (&str, bool, &str, &str) {
 
 /// How many of a project's lanes an agent holds, in the words Lanes and Projects both say.
 pub(crate) fn lanes_words(held: Option<u64>, total: Option<u64>) -> String {
-    if total == Some(0) { return "no lanes".into(); }
+    if total == Some(0) { return "no branches".into(); }
     let (held, of) = (held.map_or_else(|| "not read".to_owned(), |n| n.to_string()), total.map_or_else(|| "?".to_owned(), |n| n.to_string()));
-    if total == Some(1) { format!("{held} of 1 lane has an agent") } else { format!("{held} of {of} lanes have an agent") }
+    if total == Some(1) { format!("{held} of 1 branch has an agent") } else { format!("{held} of {of} branches have an agent") }
 }
 
 fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: bool) -> String {
@@ -112,7 +121,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
         Some(Value::Object(m)) => match m.get("problem").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             Some("authored team absent") => ("no team authored".into(), None),
             Some(p) => (format!("team: {p}"), None),
-            None => { let v = m.get("v").and_then(Value::as_u64).unwrap_or(0); (format!("{} on the team, v{v}", m.get("members").and_then(Value::as_array).map_or(0, Vec::len)), Some(v)) }
+            None => { let v = m.get("v").and_then(Value::as_u64).unwrap_or(0); (format!("{} on the team", m.get("members").and_then(Value::as_array).map_or(0, Vec::len)), Some(v)) }
         },
         Some(Value::Array(a)) => { let ns: Vec<String> = a.iter().map(val_str).filter(|s| !s.is_empty()).collect(); (format!("{} on the team: {}", ns.len(), ns.join(", ")), None) }
         Some(Value::String(s)) if !s.is_empty() => (s.clone(), None),
@@ -126,7 +135,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
         let counts = |key: &str| uopt(w, key).map_or_else(|| "not read".to_owned(), |n| n.to_string());
         format!("{} to do, {} being built, {} in review{}{}", counts("todo"), counts("building"), counts("review"), more("abandoned", "abandoned"), more("unread", "with no state read"))
     } else { "no open task read".into() };
-    let lane_line = r.get("lanes").filter(|v| v.is_object()).map_or_else(|| "not read on Lanes".into(), |l| lanes_words(uopt(l, "held"), uopt(l, "total")));
+    let lane_line = r.get("lanes").filter(|v| v.is_object()).map_or_else(|| "not read on Branches".into(), |l| lanes_words(uopt(l, "held"), uopt(l, "total")));
     let land_line = if let Some(p) = r.get("land_problem").filter(|v| v.is_object()) { format!("{}: {}", sopt(p, "state").unwrap_or("unknown"), sopt(p, "why").unwrap_or("")) }
         else if let Some(l) = r.get("land").filter(|v| v.is_object()) { format!("landed {} ago", ago_words(iopt(l, "age_s").unwrap_or(0))) } else { "no land on file".into() };
     let ship_line = r.get("ship").filter(|v| v.is_object()).map_or_else(|| sopt(r, "ship_mode").or_else(|| sopt(r, "mode")).unwrap_or("gated, the default").to_owned(), |s| ship_mode_line(Some(s)));
@@ -200,7 +209,8 @@ fn ship_mode_line(mode: Option<&Value>) -> String {
 }
 
 fn burndown_line(b: Option<&Value>) -> String {
-    let Some(b) = b.filter(|v| v.is_object()) else { return "no day counted yet for this project".into() };
+    // "No day counted yet" is said once for the page (draw_projects), never on every card that lacks one.
+    let Some(b) = b.filter(|v| v.is_object()) else { return String::new() };
     let o = uopt(b, "open").unwrap_or(0);
     format!("{o} open problem{} on {}; opened {}, closed {}, net {:+}", if o == 1 { "" } else { "s" }, sopt(b, "day").unwrap_or("?"), uopt(b, "opened").unwrap_or(0), uopt(b, "closed").unwrap_or(0), iopt(b, "net").unwrap_or(0))
 }
@@ -378,7 +388,7 @@ fn pool_tile_value(room: &Value) -> String {
 }
 
 fn capacity_line(cap: &Value, withheld: bool) -> String {
-    let lim = crate::signed::said(withheld, cap, &["limit_why"]).map_or_else(|| uopt(cap, "limit").map_or_else(|| ", no limit".into(), |n| format!(", limit {n}")), |w| format!(", limit UNKNOWN ({w})"));
+    let lim = crate::signed::said(withheld, cap, &["limit_why"]).map_or_else(|| uopt(cap, "limit").map_or_else(|| ", no limit".into(), |n| format!(", limit {n}")), |w| if w == crate::signed::SIGN_IN { ", sign in to see the limit".into() } else { format!(", limit UNKNOWN ({w})") });
     match cap.get("running").and_then(|r| uopt(r, "count")) {
         Some(n) => format!("fleet capacity: {n} running{lim}"),
         None => format!("fleet capacity: how many are running is not counted{}{lim}", cap.get("running").and_then(|r| crate::signed::said(withheld, r, &["why"])).map_or_else(String::new, |w| format!(" ({w})"))),

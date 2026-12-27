@@ -465,7 +465,7 @@ fn read_seat_record_cached(path: &Path) -> Result<Option<Arc<Value>>, ()> {
 /// (`fleetd_seats::record::family_word` over the `seats.name_families` setting: model, upstream model, family,
 /// provider, harness). A native Claude seat's record names no family, and a qwen seat's says `qwen4` where the
 /// owner says qwen; both read their family through this word. None resolves: no `family_word`, never a guess.
-fn read_seat_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+pub(super) fn read_seat_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = req_seat("seat.record", args)?;
     if !fleetd_infra::seat_name::valid_name(seat) {
         return Ok(Value::Null);
@@ -1064,6 +1064,12 @@ pub fn beacon_wake_state_with(
         if beacon_stopped_already_latched(ctx, seat, session) {
             return json!({ "state": "waking", "standing": [] });
         }
+    }
+    // Live-verify the cached waking waiter PID before scanning `.state/beacons/` via `registered_waits`:
+    // when a seat has a stale `.stopped.json` beside an active waiter, every tool boundary otherwise
+    // re-scans `.state/beacons/` and reads `/proc/<pid>/stat` only to discard `standing_pairs`.
+    if fleetd_seats::census::seat_waiter_cached(proc, proc_root, Some(&ctx.global_dir), seat).is_some() {
+        return json!({ "state": "waking", "standing": [] });
     }
     let settings = fleetd_chat::settings::Settings::new(&ctx.global_dir);
     let standing_pairs = fleetd_chat::beacons::registered_waits(&fleetd_chat::beacons::registry_dir(&ctx.global_dir), seat, ctx.now_epoch, proc_root, &settings);

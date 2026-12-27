@@ -1394,6 +1394,20 @@ pub(crate) fn vendor_skills_dir(record: &serde_json::Map<String, Value>, vendor_
     })
 }
 
+/// Codex makes `skills` a folder of its own at its first run (its own skills lie in `skills/.system`), so no link
+/// can stand there and every new Codex agent had none of the hub's skills. There each hub skill is linked by its
+/// own name; a name that is there already stays, whoever made it. -> the hub skills the folder lacks; None: no such
+/// folder.
+// writes: ~/.codex/skills/<skill>: made when missing, never over the user's; shipped seats.vendor_cli_skills_home
+pub fn program_skills_lack(leaf: &Path, hub: &Path, write: bool) -> Option<usize> {
+    if is_link(leaf) || !leaf.join(".system/.codex-system-skills.marker").is_file() { return None; }
+    let skills = fs::read_dir(hub).ok()?.flatten().filter(|e| e.path().join("SKILL.md").is_file());
+    Some(skills.filter(|e| {
+        let at = leaf.join(e.file_name());
+        fs::symlink_metadata(&at).is_err() && !(write && std::os::unix::fs::symlink(hub.join(e.file_name()), &at).is_ok())
+    }).count())
+}
+
 /// Check (and optionally create if absent) a seat home's `skills` symlink (`seatconfig.py` `seat_skills_link`).
 // writes: <claude home>/skills, ~/.gemini/config/skills: made when missing, never over the user's; shipped seats.vendor_cli_skills_home
 pub fn seat_skills_link(
@@ -1433,6 +1447,11 @@ pub fn seat_skills_link(
                 return (SkillsLinkStatus::Ok, "skills resolves to canonical hub".into());
             }
         }
+    }
+    match program_skills_lack(&leaf, hub, write) {
+        Some(0) => return (SkillsLinkStatus::Ok, "each hub skill is linked in the program's own skills folder".into()),
+        Some(n) => return (SkillsLinkStatus::Missing, format!("{n} hub skill(s) not linked in the program's own skills folder")),
+        None => {}
     }
     (SkillsLinkStatus::Noncanonical, "skills is an existing directory, file or noncanonical link; needs user; left untouched".into())
 }
@@ -1487,7 +1506,11 @@ pub fn sync_skills_homes(
                     }
                 }
             }
-            Ok(_) => lines.push(format!("  {label}: skills conflict (left untouched)")),
+            Ok(_) => lines.push(match program_skills_lack(&leaf, hub, apply) {
+                Some(0) => format!("  {label}: skills ok, each linked in the program's own folder"),
+                Some(n) => format!("  {label}: {n} skill link(s) (absent) in the program's own folder"),
+                None => format!("  {label}: skills conflict (left untouched)"),
+            }),
             Err(err) => return Err(Error::unreadable(format!("cannot examine {}: {err}", leaf.display()))),
         }
     }
@@ -1702,6 +1725,26 @@ pub fn render_line(row: &RenderRow) -> String {
     format!("  {:<10} {:<40} {why}", row.action, row.seat)
 }
 
+/// Whether an agent has left the mood list and its totals: archived, retired or gone (the states the Agents page leaves
+/// out too), closed by `fleet seat close`, or a TEST seat somebody stopped. A state that did not read keeps it, and so does
+/// a close that carries a date, which is a wall's rest.
+pub fn left(rest_dir: &Path, seat: &str, record: &serde_json::Map<String, serde_json::Value>, state: &str, now: f64) -> bool {
+    if state.eq_ignore_ascii_case(crate::state::UNKNOWN) {
+        return false;
+    }
+    if SET_ASIDE.iter().any(|word| word.eq_ignore_ascii_case(state)) {
+        return true;
+    }
+    let test = crate::record::is_test_seat(record);
+    if test && record.get("desired_down").is_some_and(|mark| !mark.is_null()) {
+        return true;
+    }
+    match crate::wake::read::rest_record_in(rest_dir, seat) {
+        crate::wake::Reader::Read(rest) => !crate::wake::rest::over(&rest, now) && rest.rest.contains_key(crate::wake::rest::CLOSED) && (test || rest.until.is_none()),
+        _ => false,
+    }
+}
+
 pub fn set_aside_of(global_dir: &Path, seat: &str, verdict: Option<(&str, Option<&str>)>) -> Option<(String, String)> {
     if let Some((state, reason)) = verdict {
         if SET_ASIDE.contains(&state) { return Some((state.to_owned(), reason.unwrap_or("").to_owned())); }
@@ -1862,7 +1905,8 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     if !named { return None; }
     let own = dir.join("notary");
     let key = own.join("box-key.json");
-    let core = notary_home_path(get("notary.core").and_then(Value::as_str).unwrap_or(""), fleet_home);
+    let paths = fleetd_infra::settings_read::ShippedView::fleet(settings);
+    let core = notary_home_path(&paths.text("notary.core"), fleet_home);
     if core.is_empty() || !key.is_file() { return None; }
     // Proxies require a positive periodic interval (>= 5 s); values < 5 (including 0, the
     // non-proxy hook per-entry rollback) fall back to the shipped catalog default (60 s).
@@ -1878,14 +1922,8 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     let mut out = format!("notary:\n  enabled: true\n  core: {}\n  log: {}\n  key: {}\n  box: {}\n  sign-interval-seconds: {seconds}\n",
         yaml_str(&Path::new(&core).join("notary.py").to_string_lossy()), yaml_str(&own.join("notary.jsonl").to_string_lossy()),
         yaml_str(&key.to_string_lossy()), yaml_str(seat));
-    let fabc = notary_home_path(get("notary.fabc").and_then(Value::as_str).unwrap_or(""), fleet_home);
-    let shipped_fabc = notary_home_path(
-        crate::duty::shipped_defaults()
-            .get("notary.fabc")
-            .and_then(Value::as_str)
-            .unwrap_or(""),
-        fleet_home,
-    );
+    let fabc = notary_home_path(&paths.text("notary.fabc"), fleet_home);
+    let shipped_fabc = notary_home_path(&fleetd_infra::settings_read::fleet_default_text("notary.fabc"), fleet_home);
     let client_root = own.join("fabd-client");
     let has_root_cfg = ["fabd-client.json", "witness.json", "client.json"]
         .iter()
@@ -1893,10 +1931,7 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     let has_seat_key = ["id_ed25519", "identity"]
         .iter()
         .any(|name| client_root.join(name).is_file());
-    let witness_root = notary_home_path(
-        get("notary.witness_client_root").and_then(Value::as_str).unwrap_or(""),
-        fleet_home,
-    );
+    let witness_root = notary_home_path(&paths.text("notary.witness_client_root"), fleet_home);
     let has_witness_host = get("notary.witness_host")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty());

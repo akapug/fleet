@@ -536,12 +536,26 @@ pub struct EndedFailures {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SiteQueueClass {
+    pub fab_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_oldest_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fab_p95_s: Option<f64>,
+    pub caller_held_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_held_oldest_s: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SiteQueue {
     pub count: usize,
     pub visible: usize,
     pub hidden: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class: Option<SiteQueueClass>,
 }
 
 impl SiteQueue {
@@ -561,6 +575,69 @@ pub enum QueueCoverage {
     Partial(SiteQueue),
     /// `meter.queue` is present but malformed or disagrees with `queued[]`.
     Invalid(String),
+}
+
+fn parse_site_queue_class(
+    q: &serde_json::Map<String, Value>,
+    count: usize,
+    oldest_s: Option<f64>,
+    rows: &[Value],
+) -> Result<Option<SiteQueueClass>, String> {
+    const KEYS: [&str; 5] = [
+        "fab_count", "fab_oldest_s", "fab_p95_s", "caller_held_count", "caller_held_oldest_s",
+    ];
+    if !KEYS.iter().any(|k| q.contains_key(*k)) {
+        return Ok(None);
+    }
+    let parse_usize = |k: &str| {
+        q.get(k)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("meter.queue.{k} missing or invalid"))
+    };
+    let parse_opt_secs = |k: &str, required: bool| -> Result<Option<f64>, String> {
+        match q.get(k) {
+            None | Some(Value::Null) if !required => Ok(None),
+            None | Some(Value::Null) => Err(format!("meter.queue.{k} missing for non-zero count")),
+            Some(v) if required => v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .map(Some)
+                .ok_or_else(|| format!("meter.queue.{k} invalid")),
+            Some(_) => Err(format!("meter.queue.{k} must be null when count is 0")),
+        }
+    };
+    let fab_count = parse_usize("fab_count")?;
+    let caller_held_count = parse_usize("caller_held_count")?;
+    if fab_count.checked_add(caller_held_count) != Some(count) {
+        return Err(format!(
+            "meter.queue.fab_count ({fab_count}) + caller_held_count ({caller_held_count}) != count ({count})"
+        ));
+    }
+    let vis_fab = rows.iter().filter(|r| matches!(queue_hold(r), QueueHold::Fab)).count();
+    let vis_caller = rows.len() - vis_fab;
+    if vis_fab > fab_count || vis_caller > caller_held_count {
+        return Err(format!(
+            "meter.queue class ({fab_count} fab, {caller_held_count} caller-held) contradicts visible rows ({vis_fab} fab, {vis_caller} caller-held)"
+        ));
+    }
+    let fab_oldest_s = parse_opt_secs("fab_oldest_s", fab_count > 0)?;
+    let fab_p95_s = parse_opt_secs("fab_p95_s", fab_count > 0)?;
+    let caller_held_oldest_s = parse_opt_secs("caller_held_oldest_s", caller_held_count > 0)?;
+    if let (Some(p95), Some(oldest)) = (fab_p95_s, fab_oldest_s) {
+        if p95 > oldest {
+            return Err(format!("meter.queue.fab_p95_s ({p95}) exceeds fab_oldest_s ({oldest})"));
+        }
+    }
+    if let Some(site_oldest) = oldest_s {
+        if fab_oldest_s.is_some_and(|w| w > site_oldest) {
+            return Err("meter.queue.fab_oldest_s exceeds oldest_s".into());
+        }
+        if caller_held_oldest_s.is_some_and(|w| w > site_oldest) {
+            return Err("meter.queue.caller_held_oldest_s exceeds oldest_s".into());
+        }
+    }
+    Ok(Some(SiteQueueClass { fab_count, fab_oldest_s, fab_p95_s, caller_held_count, caller_held_oldest_s }))
 }
 
 pub fn queue_coverage(reply: &Value) -> QueueCoverage {
@@ -595,8 +672,12 @@ pub fn queue_coverage(reply: &Value) -> QueueCoverage {
             None => return QueueCoverage::Invalid("meter.queue.oldest_s invalid".into()),
         },
     };
+    let class = match parse_site_queue_class(q, count, oldest_s, rows) {
+        Ok(c) => c,
+        Err(why) => return QueueCoverage::Invalid(why),
+    };
     let hidden = count - visible;
-    let sq = SiteQueue { count, visible, hidden, oldest_s };
+    let sq = SiteQueue { count, visible, hidden, oldest_s, class };
     if hidden == 0 { QueueCoverage::Complete(sq) } else { QueueCoverage::Partial(sq) }
 }
 
@@ -823,12 +904,14 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
     let proven_red = s.queued > 0 && s.oldest_wait_s >= wait_limit_s;
     let unplaced_bar = format!("oldest < {}m", fmt_g(settings.queue_wait_max_min));
     let unplaced_item = if let Some(sq) = s.site_queue.as_ref().filter(|sq| sq.hidden > 0) {
-        let site_oldest = sq.oldest_s.map(|w| format!("site oldest {}; ", ago_words(w))).unwrap_or_default();
-        if proven_red {
+        if let Some(cls) = &sq.class {
+            let site_fab_oldest = cls.fab_oldest_s.unwrap_or(0.0);
+            let fab_red = proven_red || (cls.fab_count > 0 && site_fab_oldest >= wait_limit_s);
+            let idle_site = if cls.fab_count > 0 && s.idle_up > 0 { format!(" while {} node(s) idle", s.idle_up) } else { String::new() };
             StackItem::new(
-                "unplaced jobs", LayerState::Broken,
-                format!("{} queued, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable)",
-                    s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                "unplaced jobs", if fab_red { LayerState::Broken } else { LayerState::Ok },
+                format!("{} queued, oldest {}{idle_site}{pins} (site-wide; {} caller-held of {} site-queued, {} hidden)",
+                    cls.fab_count, ago_words(site_fab_oldest), cls.caller_held_count, sq.count, sq.hidden),
                 unplaced_bar,
             )
         } else if let Some(w) = sq.all_under(wait_limit_s) {
@@ -838,12 +921,22 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
                 unplaced_bar,
             )
         } else {
-            StackItem::new(
-                "unplaced jobs", LayerState::Unmeasured,
-                format!("{} visible unplaced, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable, not charged to fab)",
-                    s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
-                unplaced_bar,
-            )
+            let site_oldest = sq.oldest_s.map(|w| format!("site oldest {}; ", ago_words(w))).unwrap_or_default();
+            if proven_red {
+                StackItem::new(
+                    "unplaced jobs", LayerState::Broken,
+                    format!("{} queued, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable)",
+                        s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                    unplaced_bar,
+                )
+            } else {
+                StackItem::new(
+                    "unplaced jobs", LayerState::Unmeasured,
+                    format!("{} visible unplaced, oldest {}{idle_part}{pins}; {} hidden of {} site-queued ({site_oldest}unclassifiable, not charged to fab)",
+                        s.queued, ago_words(s.oldest_wait_s), sq.hidden, sq.count),
+                    unplaced_bar,
+                )
+            }
         }
     } else if let Some(why) = &s.site_queue_error {
         if proven_red {
@@ -871,9 +964,10 @@ pub fn fab_items(settings: &FabSettings, summary: Option<&FabSummary>, read_at: 
     let site_queue_bar = "site count includes hidden and pinned: never breaks the layer";
     let site_queue_item = if let Some(sq) = &s.site_queue {
         let oldest = sq.oldest_s.filter(|_| sq.count > 0).map(|w| format!("; oldest {}", ago_words(w))).unwrap_or_default();
+        let class_part = sq.class.as_ref().map(|c| format!("; {} fab, {} caller-held", c.fab_count, c.caller_held_count)).unwrap_or_default();
         Some(StackItem::new(
             "site queue", LayerState::Ok,
-            format!("{} site-queued ({} visible, {} hidden{oldest})", sq.count, sq.visible, sq.hidden),
+            format!("{} site-queued ({} visible, {} hidden{class_part}{oldest})", sq.count, sq.visible, sq.hidden),
             site_queue_bar,
         ))
     } else {

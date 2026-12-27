@@ -35,6 +35,7 @@ pub struct Baked {
     pub edit_checks_timeout: u64,
     pub private_name_min_len_in_code: usize,
     pub notes: hooks::Notes,
+    pub land_mains: String,
 }
 
 pub(crate) fn selector(env: &dyn Fn(&str) -> Option<String>) -> Option<&'static str> {
@@ -96,7 +97,8 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
         reference: text("work.commit_notes_ref")?,
         carry: text("work.commit_notes_carry")?,
     };
-    Ok(Baked { allowed, patterns, admit, freeze, catch_up, edit_checks_timeout, private_name_min_len_in_code, notes })
+    let land_mains = std::fs::canonicalize(global.join("land").join("mains")).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
+    Ok(Baked { allowed, patterns, admit, freeze, catch_up, edit_checks_timeout, private_name_min_len_in_code, notes, land_mains })
 }
 
 pub(crate) fn read_following(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -652,6 +654,7 @@ pub fn install(root: &Path, estate: &Path, global: &Path, fab_home: &Path, apply
         catch_up: b.catch_up,
         edit_checks_timeout: b.edit_checks_timeout,
         notes: b.notes,
+        land_mains: b.land_mains,
     };
     let rendered = hooks::render(&subs);
     let mut steps = plan(&hooks_dir, &rendered)?;
@@ -1085,6 +1088,7 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
             catch_up: b.catch_up,
         edit_checks_timeout: b.edit_checks_timeout,
             notes: b.notes,
+            land_mains: b.land_mains,
         },
         audience: audience.clone(),
         admit_id_len,

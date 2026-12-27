@@ -44,16 +44,20 @@ pub fn iso(epoch: f64) -> String {
 
 pub fn ago(seconds: f64) -> String {
     let s = seconds.abs() as u64;
-    let word = match s {
-        0..=119 => format!("{s}s"),
-        120..=7199 => format!("{}m", s / 60),
-        7200..=172_799 => format!("{}h", s / 3600),
-        _ => format!("{}d", s / 86_400),
-    };
     format!(
-        "{word}{}",
+        "{}{}",
+        span(s),
         if seconds >= 0.0 { " ago" } else { " from now" }
     )
+}
+
+pub fn span(seconds: u64) -> String {
+    match seconds {
+        0..=119 => format!("{seconds}s"),
+        120..=7199 => format!("{}m", seconds / 60),
+        7200..=172_799 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86_400),
+    }
 }
 
 #[cfg(test)]

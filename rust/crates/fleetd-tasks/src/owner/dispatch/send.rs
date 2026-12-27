@@ -18,7 +18,7 @@ use fleetd_store::{
     settings::{catalog::Catalog, products::Product, val},
 };
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 fn refused(code: i32, why: &str) -> Say {
@@ -258,6 +258,14 @@ struct Dispatch<'a> {
 }
 
 fn world(root: &Path, product: &Product, repo: &str) -> Option<String> {
+    let name = project_of(root, repo, false)?;
+    let (setting, _) = product.lookup(dispatchaudience::AUDIENCE_KEY, Some(&name))?;
+    val::to_serde(&setting).as_str().map(str::to_owned)
+}
+
+/// A build follows the registered checkout even from a sibling worktree. Audience checks still require
+/// the registered path prefix. Neither accepts a different checkout merely because it shares a remote.
+fn project_of(root: &Path, repo: &str, build: bool) -> Option<String> {
     use fleetd_infra::routeread::common_gitdir;
     let repo = Path::new(repo);
     if !repo.is_absolute() {
@@ -271,6 +279,11 @@ fn world(root: &Path, product: &Product, repo: &str) -> Option<String> {
     )
     .ok()?;
     let fold = registry.fold().ok()?;
+    if build {
+        let found = fleetd_infra::routeread::project_record_of_projects(&path, &val::to_serde(&fold.projects), false)?;
+        let checkout = Path::new(found.record.get("path")?.as_str()?);
+        return (common_gitdir(checkout)? == mine).then_some(found.key);
+    }
     let projects = val::as_map(&fold.projects)?;
     let (name, checkout) = projects
         .iter()
@@ -282,8 +295,7 @@ fn world(root: &Path, product: &Product, repo: &str) -> Option<String> {
     if mine != common_gitdir(&checkout)? {
         return None;
     }
-    let (setting, _) = product.lookup(dispatchaudience::AUDIENCE_KEY, Some(name))?;
-    val::to_serde(&setting).as_str().map(str::to_owned)
+    Some(name.to_owned())
 }
 
 fn audience(t: &Tasks, recipient: &str, product: &Product, repo: Option<&str>) -> Result<(), String> {
@@ -440,6 +452,84 @@ fn seat_record(t: &Tasks, seat: &str) -> Option<serde_json::Map<String, Value>> 
     let domain = t.custody_domain();
     let state = domain.as_ref().map_or(t.root(), |d| d.state_root.as_path());
     fleetd_seats::record::record_read(state, seat).ok().flatten()
+}
+
+/// The seat's `--cwd` writes `worktree`. Its independently set `directory` is not proof of a checkout.
+fn same_repo(record: &Map<String, Value>, repo: &Path) -> bool {
+    let Some(dir) = record.get("worktree").and_then(Value::as_str) else {
+        return false;
+    };
+    let cwd = Path::new(dir);
+    if !cwd.is_absolute() {
+        return false;
+    }
+    let (Some(mine), Some(theirs)) = (
+        fleetd_infra::routeread::common_gitdir(cwd),
+        fleetd_infra::routeread::common_gitdir(repo),
+    ) else {
+        return false;
+    };
+    mine == theirs
+}
+/// Unknown projects pass with a notice.
+fn serves_project(t: &Tasks, sender: &str, recipient: &str, repo: Option<&str>, settings: &Settings) -> Option<Result<(), String>> {
+    let repo_path = Path::new(repo?);
+    let repo_project = project_of(t.root(), repo?, true)?;
+    let record = seat_record(t, recipient)?;
+    let home = record.get("project")?.as_str()?.trim();
+    if home.is_empty() {
+        return None;
+    }
+    if same_repo(&record, repo_path) {
+        return Some(Ok(()));
+    }
+    let row = json!({"project": repo_project});
+    let seat = json!({"name": recipient, "project": home});
+    if crate::actuator::serves_of(&seat, &row, &settings.custody_any_project_seats)
+        || seat_record(t, sender).is_some_and(|r| r.get("project").and_then(Value::as_str) == Some(home))
+    {
+        return Some(Ok(()));
+    }
+    let next = seat_with_room(t, &repo_project, repo_path).map_or_else(
+        || "nobody has room now".to_owned(),
+        |seat| format!("send it to {seat} of {repo_project}, who has room"),
+    );
+    Some(Err(format!("{recipient} is a seat of {home}, not of the repository's project {repo_project}; {next}")))
+}
+
+/// A fresh slots memo's `free` already excludes running helpers.
+fn seat_with_room(t: &Tasks, project: &str, repo: &Path) -> Option<String> {
+    let domain = t.custody_domain();
+    let state = domain.as_ref().map_or(t.root(), |d| d.state_root.as_path());
+    let memo_s = settings_doc(t.root())
+        .get("stopguard.slots_memo_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(300.0);
+    let now = crate::clock::now();
+    let listing = std::fs::read_dir(state.join("seats")).ok()?;
+    for entry in listing.flatten() {
+        let seat = entry.file_name().to_string_lossy().to_string();
+        let Some(seat) = seat.strip_suffix(".json") else { continue };
+        let Some(record) = seat_record(t, seat) else { continue };
+        if record.get("project").and_then(Value::as_str) != Some(project) && !same_repo(&record, repo) {
+            continue;
+        }
+        let (memo, _why, _state) = crate::custodyserve::slots_memo(t.root(), seat, now, memo_s);
+        if memo.as_ref().and_then(|m| m["free"].as_i64()).unwrap_or(0) > 0 {
+            return Some(seat.to_owned());
+        }
+    }
+    None
+}
+
+/// The state root's `settings.json` as a document: an absent file is the empty document, a file that does not read is
+/// the empty document (the door's question, never the settings' fault).
+fn settings_doc(root: &Path) -> Map<String, Value> {
+    fleetd_infra::fs::read_no_follow(&root.join("settings.json"), 16 << 20, false)
+        .ok()
+        .and_then(|(bytes, _)| fleetd_infra::json::decode::<Value>(&bytes).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
 }
 
 /// The authored lead of a seat's project, as the seat register and the project's team name it.
@@ -787,9 +877,8 @@ fn send_as(
     else {
         return Ok(refused(1, "dispatch deadline unavailable"));
     };
-    let bounds = Settings::load(t.root())
-        .map_err(|why| Refusal::with("owner_unavailable", why))?
-        .ledger;
+    let settings = Settings::load(t.root()).map_err(|why| Refusal::with("owner_unavailable", why))?;
+    let bounds = settings.ledger;
     let prior = match a.parent.map(|p| super::lookup(t, p)).transpose() {
         Ok(p) => p,
         Err(why) => return Ok(refused(1, &why)),
@@ -837,6 +926,15 @@ fn send_as(
     if let Err(why) = audience(t, a.recipient, &product, repo) {
         return Ok(refused(1, &why));
     }
+    let project_unknown = if a.kind == "build" {
+        match serves_project(t, sender, a.recipient, repo, &settings) {
+            Some(Err(why)) => return Ok(refused(1, &why)),
+            Some(Ok(())) => false,
+            None => true,
+        }
+    } else {
+        false
+    };
     // A ticket has one stable row even if retargeting later clears its review
     // provenance. Keep the ordinary dispatch id width and indexed lookup.
     let id = match (a.land, repo_id) {
@@ -982,6 +1080,9 @@ fn send_as(
         a.lane,
         short(a.tip)
     ));
+    if project_unknown {
+        say.out("build project unknown: could not match the repository and recipient to registered projects; sent without a project check");
+    }
     if let Some(said) = stays.or_else(|| passed.said()) {
         say.out(&said);
     }
@@ -1216,11 +1317,15 @@ mod tests {
     }
 
     fn ask_at(tasks: &Tasks, tip: &str, repo: &str, words: &[&str]) -> (Say, Vec<Value>) {
+        dispatch_at(tasks, tip, repo, words, "review")
+    }
+
+    fn dispatch_at(tasks: &Tasks, tip: &str, repo: &str, words: &[&str], kind: &str) -> (Say, Vec<Value>) {
         let caller = json!({"name":"seat-a","seat_id":"a","project_id":"p"});
         let request = json!({});
         let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
             roster: &Enrolled, deadline: Instant::now() + Duration::from_secs(10) };
-        let args: Vec<String> = ["send", words[0], "lane/a", "read", "--kind", "review", "--new-work", "--ref", tip, "--repo", repo]
+        let args: Vec<String> = ["send", words[0], "lane/a", "read", "--kind", kind, "--new-work", "--ref", tip, "--repo", repo]
             .iter().chain(&words[1..]).map(|s| s.to_string()).collect();
         let said = run(tasks, &call, &args, None).unwrap();
         let rows = tasks.with_dispatch_rows(Clone::clone).unwrap().into_values().collect();
@@ -1800,5 +1905,61 @@ mod tests {
         assert!(standing_land_read(&read, "seat-a", &tip, Some("/repo")));
         read["status"] = json!("open");
         assert!(!standing_land_read(&read, "seat-a", &tip, Some("/repo")), "an unanswered carried row is a dead ask");
+    }
+
+    #[test]
+    fn a_build_to_a_seat_of_another_project_is_refused_before_anything_is_written() {
+        let (base, tasks) = hub("build-another-project");
+        let root = tasks.root();
+        fs::create_dir_all(root.join(".state")).unwrap();
+        fs::write(root.join(".state/stopguard-slots-seat-lead.json"),
+            json!({"v":1,"at":crate::clock::now(),"seat":"seat-lead","free":1,"running":2}).to_string()).unwrap();
+        let repo = base.join("repos/alpha");
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "feat: a build tip"]);
+        let tip = git_in(&repo, &["rev-parse", "HEAD"]);
+        let linked = base.join("repos/alpha-wt/work");
+        git_in(&repo, &["worktree", "add", "-q", "--detach", linked.to_str().unwrap(), "HEAD"]);
+        let build = |recipient: &str, checkout: &Path| {
+            dispatch_at(&tasks, &tip, checkout.to_str().unwrap(), &[recipient], "build")
+        };
+        // Only the lead's worktree matches. The unrelated --directory setting cannot authorize a build.
+        fs::write(root.join("seats/seat-lead.json"),
+            json!({"family":"claude","model":"fixture","project":"gamma","worktree":linked}).to_string()).unwrap();
+        fs::write(root.join("seats/seat-b.json"),
+            json!({"family":"codex","model":"fixture","project":"beta","directory":linked}).to_string()).unwrap();
+        let settings = root.join("settings.json");
+        fs::write(&settings, json!({"runnext.lend_projects":["alpha=codex:1"]}).to_string()).unwrap();
+        for checkout in [&repo, &linked] {
+            let (said, rows) = build("seat-b", checkout);
+            assert_ne!(said.code, 0, "{checkout:?}: {}", said.stdout());
+            let why = said.stderr();
+            for word in ["seat-b", "beta", "alpha", "seat-lead"] {
+                assert!(why.contains(word), "{why}");
+            }
+            assert!(rows.is_empty(), "a refusal records nothing: {rows:?}");
+        }
+        let (said, rows) = build("seat-lead", &repo);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert!(!said.stdout().contains("project unknown"));
+        assert_eq!(rows.len(), 1);
+        let (said, rows) = build("seat-b", &base);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert!(said.stdout().contains("project unknown"), "{}", said.stdout());
+        assert_eq!(rows.len(), 2);
+        fs::write(&settings, json!({"custody.any_project_seats":["seat-b"]}).to_string()).unwrap();
+        let (said, rows) = build("seat-b", &repo);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 3);
+        fs::write(&settings, "{}").unwrap();
+        fs::write(root.join("seats/seat-a.json"), json!({"family":"claude","project":"beta"}).to_string()).unwrap();
+        let (said, rows) = build("seat-b", &linked);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 4, "the sender belongs to beta");
+        fs::write(root.join("seats/seat-b.json"), json!({"family":"codex","model":"fixture","project":"alpha"}).to_string()).unwrap();
+        let (said, rows) = build("seat-b", &repo);
+        assert_eq!(said.code, 0, "{}", said.stderr());
+        assert_eq!(rows.len(), 5, "an own-project seat needs no worktree");
+        fs::remove_dir_all(base).unwrap();
     }
 }

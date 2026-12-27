@@ -752,12 +752,6 @@ pub(super) struct OwnNames {
 }
 
 impl OwnNames {
-    /// Whether this repository is known as private: no declared non-private audience, no project policy of its own,
-    /// no public or unreadable remote. Never a refusal by itself, only what the rungs may say aloud about it.
-    pub(super) fn private(&self) -> bool {
-        self.disabled_why.is_none()
-    }
-
     /// Whether `needle_lower` is one of this repository's own names (`Ok(why)`), or why it is not (`Err(why)`).
     pub(super) fn reason(&self, needle_lower: &str) -> Result<&'static str, &'static str> {
         if let Some(why) = self.disabled_why {
@@ -1280,11 +1274,13 @@ fn change_names(repo: &Repo, keys: &[String]) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// The e-mail addresses in a line or a path that the push refuses (checks/leak.go leakHitsCore, class EMAIL). The pattern and
+/// The e-mail addresses in a line or a path, which the push refuses unless `leak.push_passes` names them (checks/leak.go leakHitsCore, class EMAIL). The pattern and
 /// the synthetic endings are fleet's own, as they are for the push, whatever settings the project holds.
 struct Addresses {
     patterns: Vec<fleetd_infra::regex::Regex>,
     synthetic: Vec<String>,
+    /// `leak.push_passes` names their class: the push lets them go.
+    push_passes: bool,
 }
 
 impl Addresses {
@@ -1294,7 +1290,8 @@ impl Addresses {
         let patterns = list(&doc["leak"]["patterns"]).iter().filter(|p| p["class"] == "EMAIL")
             .map(|p| fleetd_infra::regex::python(p["regex"].as_str().unwrap_or_default())).collect::<Result<_, _>>()?;
         let synthetic = list(&doc["leak"]["synthetic"]["EMAIL"]).iter().filter_map(|s| s.as_str()).map(str::to_lowercase).collect();
-        Ok(Addresses { patterns, synthetic })
+        let push_passes = list(&doc["leak"]["push_passes"]).iter().any(|class| class == "EMAIL");
+        Ok(Addresses { patterns, synthetic, push_passes })
     }
 
     fn in_text<'t>(&self, text: &'t str) -> Vec<&'t str> {
@@ -1334,7 +1331,7 @@ fn judge(lines: &[(String, usize, String)], names: &[String], needles: &[String]
     let parts = fleetd_release::export::scrub::name_parts(names);
     let addresses = Addresses::shipped().unwrap_or_else(|why| {
         let _ = writeln!(err, "{TAG} e-mail addresses were not looked for: fleet's own pattern does not read ({why})");
-        Addresses { patterns: Vec::new(), synthetic: Vec::new() }
+        Addresses { patterns: Vec::new(), synthetic: Vec::new(), push_passes: false }
     });
     // The allow file holds the addresses its rows admit.
     let open = |path: &str, text: &str| path != p.allow_file
@@ -1370,7 +1367,8 @@ fn judge(lines: &[(String, usize, String)], names: &[String], needles: &[String]
     }
     if !addressed.is_empty() {
         let more = if addressed.len() > ADDRESSES_SAID { format!(" and {} more", addressed.len() - ADDRESSES_SAID) } else { String::new() };
-        let _ = writeln!(err, "{TAG} WARNING, not refused here: an e-mail address in {}{more}. A release with a push scan (checks --pushed) refuses it at the push: write someone@example.invalid, or admit it by an EMAIL row in {} with why",
+        let then = if addresses.push_passes { "The push does not refuse it either" } else { "A release with a push scan (checks --pushed) refuses it at the push" };
+        let _ = writeln!(err, "{TAG} WARNING, not refused here: an e-mail address in {}{more}. {then}: write someone@example.invalid, or admit it by an EMAIL row in {} with why",
             addressed[..addressed.len().min(ADDRESSES_SAID)].join(", "), p.allow_file);
     }
     (refused, admitted_hits)
@@ -1598,7 +1596,7 @@ pub fn range_refuse(repo: &Repo, base: &str, tip: &str, pass: Option<&str>, err:
 /// What the repository's own git config says for `key`, None when it says nothing. A user-wide setting, `git -c` and GIT_CONFIG_*
 /// are not its own; GIT_CONFIG, which turns `--local` into an error git gives every key, is dropped.
 fn own_setting(repo: &Repo, key: &str) -> Result<Option<String>, String> {
-    let said = repo.git_read(&["config", "--local", "--get", key], None, &["GIT_CONFIG"], usize::MAX);
+    let said = repo.git_local(&["config", "--local", "--get", key]);
     match said.rc {
         Some(0) => Ok(Some(said.text().trim_end_matches('\n').to_owned())),
         Some(1) => Ok(None),

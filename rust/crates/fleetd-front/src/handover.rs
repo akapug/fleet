@@ -90,8 +90,8 @@ pub const HOLD_AFTER_GO_RELEASE_MAX: Duration = Duration::from_secs(30);
 const STORE_FIRST_ENV: &str = "FLEETD_HANDOVER_STORE_FIRST";
 const HANDOVER_ENVS: &[&str] = &[STORE_FIRST_ENV, FROM_ENV, PREVIOUS_ENV, PREVIOUS_SHA256_ENV, PREVIOUS_CWD_ENV, PREVIOUS_ARGS_ENV, STORE_WAIT_ENV];
 
-/// How long a next front waits for the identity store once its gate opened: the front it replaces drains for at most
-/// `stop_budget` and exits within [`EXIT_TAIL`] after, and this waits one more [`EXIT_TAIL`] past both, so the two never
+/// How long a next front waits for the identity store once its gate opened: the front it replaces stops for at most
+/// `stop_budget` (its drain of calls under way included) and exits within [`EXIT_TAIL`] after, and this waits one more [`EXIT_TAIL`] past both, so the two never
 /// run out together.
 pub fn store_wait(stop_budget: Duration) -> Duration {
     stop_budget.saturating_add(EXIT_TAIL).saturating_add(EXIT_TAIL)

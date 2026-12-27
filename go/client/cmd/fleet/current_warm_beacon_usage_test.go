@@ -11,7 +11,7 @@ func TestChatWaitUsageTeachesTheWarmBeaconAndKeepsTheOneShotForVendors(t *testin
 	for _, want := range []string{
 		warm,
 		"nothing re-arms per row",
-		"only when the Monitor reports its timeout",
+		"arm the same Monitor again when it reports its timeout, or when a line beside one of your calls asks you to renew it (it replaces the old watch and saves the empty turn a timeout costs)",
 		"beacons.arm_recipes",
 		"a vendor CLI) arms the one-shot: `fleet chat wait --seat S` as a Bash run_in_background task",
 		"re-arm once per wake",

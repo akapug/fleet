@@ -91,8 +91,8 @@ fn read_culture_settings_with_doc(
     read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
 }
 
-pub const FLEET_USAGE: &str = "settings get [KEY] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
-pub const FAB_USAGE: &str = "settings get [KEY] [--project P] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FLEET_USAGE: &str = "settings get [KEY] [--json] | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
+pub const FAB_USAGE: &str = "settings get [KEY] [--project P] [--json] | explain [KEY] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] [--project P] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] [--project P] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace) | revert KEY --because TEXT [--project P]; a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
 
 /// Which layer of the 4-layer lookup (`default -> culture -> override -> project`) supplied a resolved value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,15 +137,23 @@ impl std::fmt::Display for ResolveError {
 
 impl std::error::Error for ResolveError {}
 
+pub fn until_of(source: &str) -> Option<String> {
+    if source.ends_with(" expired)") {
+        return None;
+    }
+    source.split_once(" until ").map(|(_, rest)| rest.to_owned())
+}
+
 impl Resolved {
     /// From the lookup's own `(value, source)`: the layer the source names, and the instant it ends at when the
     /// source carries one that is not a lapsed dose's expired note.
     fn of(key: &str, value: Value, source: String) -> Self {
         let ended = source.ends_with(" expired)");
-        let (base, until) = match source.split_once(" until ") {
-            Some((base, rest)) if !ended => (base.to_owned(), Some(rest.to_owned())),
-            _ => (source.trim_end_matches(" expired)").to_owned(), None),
+        let base = match source.split_once(" until ") {
+            Some((base, _)) if !ended => base.to_owned(),
+            _ => source.trim_end_matches(" expired)").to_owned(),
         };
+        let until = until_of(&source);
         Self {
             key: key.to_owned(),
             value: val::to_serde(&value),
@@ -349,36 +357,43 @@ impl Product {
         let root = Some(self.state_root.as_path());
         let tag = |base: String, until: Option<String>| match until { Some(u) => format!("{base} until {u}"), None => base };
 
-        // 2. Own host override (`<global>/settings.json`) — loaded first so keyed project/sibling overrides can resolve culture beneath.
+        // 2. Own host override (`<global>/settings.json`) — loaded first so keyed/delta project/sibling overrides can resolve beneath.
         let own_owned;
         let own_doc = match pre {
             Some(l) => l.own.as_deref(),
             None => { own_owned = read_file_shared(&self.own_path).0; own_owned.as_deref() }
         };
-        let pick_valid = |doc: &Value, base: String| {
+        let pick_valid = |doc: &Value, base: String, over_host: bool| {
             let (raw, until) = self.pick_from_doc(doc, canon, entry, now)?;
-            let (v, by_word) = self.keyed(canon, entry, &raw, own_doc, pre, now);
-            catalog::value_error(canon, &v, entry, root).is_none().then(|| (v, tag(format!("{base}{by_word}"), until)))
+            let (v, suffix) = self.resolve_words(entry, &raw, || {
+                if over_host {
+                    self.lookup_with_layers(canon, None, pre, now)
+                } else {
+                    self.beneath_override(canon, entry, own_doc, pre, now)
+                }
+            });
+            catalog::value_error(canon, &v, entry, root).is_none().then(|| (v, tag(format!("{base}{suffix}"), until)))
         };
 
         // 1. Project layer (fab only, when project is requested)
         let p_owned;
         let proj_pair = match (pre, project) {
-            (Some(l), _) => l.project.as_ref().and_then(|(p, d)| d.as_deref().map(|v| (*p, v))),
+            (Some(l), Some(_)) => l.project.as_ref().and_then(|(p, d)| d.as_deref().map(|v| (*p, v))),
+            (Some(_), None) => None,
             (None, Some(proj)) => { p_owned = self.project_override_path(proj).and_then(|p| read_file_shared(&p).0); p_owned.as_deref().map(|d| (proj, d)) }
             (None, None) => None,
         };
         if let Some((proj, doc)) = proj_pair {
-            if let Some(hit) = pick_valid(doc, format!("project {proj} override")) { return Some(hit); }
+            if let Some(hit) = pick_valid(doc, format!("project {proj} override"), true) { return Some(hit); }
         }
 
         let ended = own_doc.and_then(|doc| timed::expired_note(doc, canon, now)).unwrap_or_default();
         let named = |(v, src): (Value, String)| (v, format!("{src}{ended}"));
         if let Some(doc) = own_doc {
             if let Some((raw, until)) = self.pick_from_doc(doc, canon, entry, now) {
-                let (v, by_word) = self.keyed(canon, entry, &raw, Some(doc), pre, now);
+                let (v, suffix) = self.resolve_words(entry, &raw, || self.beneath_override(canon, entry, Some(doc), pre, now));
                 match catalog::value_error(canon, &v, entry, root) {
-                    None => return Some(named((v, tag(format!("override{by_word}"), until)))),
+                    None => return Some(named((v, tag(format!("override{suffix}"), until)))),
                     Some(why) => self.record_refusal_once(canon, &v, &why),
                 }
             }
@@ -392,26 +407,25 @@ impl Product {
                 None => { other_owned = self.other_path.as_deref().and_then(|p| read_file_shared(p).0); other_owned.as_deref() }
             };
             if let Some(doc) = other_doc {
-                if let Some(hit) = pick_valid(doc, format!("{} override", self.other_name.unwrap_or("other"))) { return Some(named(hit)); }
+                if let Some(hit) = pick_valid(doc, format!("{} override", self.other_name.unwrap_or("other")), false) { return Some(named(hit)); }
             }
         }
 
         self.beneath_override(canon, entry, own_doc, pre, now).map(named)
     }
 
-    fn keyed(
+    fn resolve_words(
         &self,
-        canon: &str,
         entry: &Value,
         value: &Value,
-        own_doc: Option<&Value>,
-        pre: Option<&PreloadedLayers<'_>>,
-        now: f64,
+        beneath: impl FnOnce() -> Option<(Value, String)>,
     ) -> (Value, String) {
-        if entry.get("keyed") == Some(&Value::Bool(true)) {
-            if let Some((base, source)) = self.beneath_override(canon, entry, own_doc, pre, now) {
-                if let Some(merged) = catalog::keyed_merge(entry, &base, value) {
-                    return (merged, format!(" by word over {source}"));
+        let needs_beneath = entry.get("keyed") == Some(&Value::Bool(true))
+            || (entry.get("type").and_then(Value::as_str) == Some("words") && catalog::delta_parts(value).is_some());
+        if needs_beneath {
+            if let Some((base, source)) = beneath() {
+                if let Some((merged, kind)) = catalog::resolve_words_override(entry, &base, value) {
+                    return (merged, format!(" by {kind} over {source}"));
                 }
             }
         }
@@ -645,7 +659,16 @@ impl Product {
             return None;
         }
         let owned = val::to_serde(doc.as_deref()?);
-        owned.as_object().and_then(|map| resolve_in_map(map, key, Self::now_secs()))
+        let got = owned.as_object().and_then(|map| resolve_in_map(map, key, Self::now_secs()))?;
+        if let Some(canon) = self.cat.resolve_key(key) {
+            if let Some(base) = self.cat.default_of(canon).and_then(val::as_list) {
+                let base_words: Option<Vec<String>> = base.iter().map(|v| v.as_str().map(str::to_owned)).collect();
+                if let Some(merged) = base_words.as_deref().and_then(|b| fleetd_infra::settings_keyed::resolve_delta(b, &got)) {
+                    return Some(serde_json::Value::Array(merged.into_iter().map(serde_json::Value::String).collect()));
+                }
+            }
+        }
+        Some(got)
     }
 
     /// A project name that escapes its root is refused, never read as none.
@@ -705,6 +728,38 @@ impl Product {
             Some(_) => "  fabd alone reads it, from its own settings; a value in this host's override does nothing".to_string(),
             None => format!("  this host reads {} ({})", val::repr_py(&val), self.source_said(canon, None, &src)),
         });
+        if self.cat.fabd_reads(canon).is_none() && kind == "words" && entry.get("keyed") != Some(&Value::Bool(true)) {
+            let (own_doc, _) = read_file_shared(&self.own_path);
+            let is_whole_list = own_doc
+                .as_deref()
+                .and_then(|doc| self.pick_from_doc(doc, canon, entry, Self::now_secs()))
+                .is_some_and(|(raw, _)| val::as_list(&raw).is_some());
+            if is_whole_list {
+                let default_words: Vec<&str> = val::as_list(default)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let live_words: Vec<&str> = val::as_list(&val)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let hidden: Vec<&str> = default_words
+                    .iter()
+                    .copied()
+                    .filter(|w| !live_words.contains(w))
+                    .collect();
+                if !hidden.is_empty() {
+                    lines.push(format!(
+                        "  whole-list override hides {} of {} default words: {}",
+                        hidden.len(),
+                        default_words.len(),
+                        hidden.join(", ")
+                    ));
+                }
+            }
+        }
         if self.cat.read_at_start(canon) {
             lines.push("  read at start: changes take effect on the next restart".to_string());
         }
@@ -806,15 +861,25 @@ impl Product {
                     lines.push(format!("{k} = {} ({src}; default {})", val::repr_py(&v), val::repr_py(def)));
                     continue;
                 }
-                if let Some(v) = tv.value {
+                if let Some(raw) = tv.value {
+                    let (v, is_delta) = if catalog::delta_parts(&raw).is_some() {
+                        let base = self.beneath_override(k, entry, Some(&doc), None, now).map(|(b, _)| b);
+                        match base.as_ref().and_then(|b| catalog::resolve_words_override(entry, b, &raw)) {
+                            Some((merged, _)) => (merged, true),
+                            None => (raw, false),
+                        }
+                    } else {
+                        (raw, false)
+                    };
                     if let Some(err) = catalog::value_error(k, &v, entry, Some(&self.state_root)) {
                         lines.push(format!("{k}: REFUSED ({err}); the default stands"));
                     } else {
                         let def = entry.get("default").unwrap_or(&Value::Null);
+                        let base_tag = if is_delta { "override by delta" } else { "override" };
                         let tag = match tv.until {
                             _ if self.cat.fabd_reads(k).is_some() => "DEAD override: fabd alone reads this key, from its own settings".to_string(),
-                            Some(u) => self.source_said(k, None, &format!("override until {u}")),
-                            None => "override".to_string(),
+                            Some(u) => self.source_said(k, None, &format!("{base_tag} until {u}")),
+                            None => base_tag.to_string(),
                         };
                         lines.push(format!(
                             "{k} = {} ({tag}; default {})",
@@ -862,9 +927,13 @@ impl Product {
     fn history_lines_impl(&self, key: Option<&str>, last: Option<usize>, json: bool) -> Vec<String> {
         let key = key.map(|k| k.trim_end_matches(['.', '*'])).filter(|k| !k.is_empty());
         let under = key.map(|k| format!("{k}."));
+        enum JsonRow {
+            Inline(Value),
+            Lazy { path: PathBuf, default_prod: String, item: Box<super::changes_cache::HistoryItem> },
+        }
         // (ts, text_line, json_row, a read back): a `readback` row is written when a watched dial starts a trial
         // and when it is read back, beside the change it measures; it is shown and counted, never as a write.
-        let mut rows: Vec<(String, Option<String>, Option<Value>, bool)> = Vec::new();
+        let mut rows: Vec<(String, Option<String>, Option<JsonRow>, bool)> = Vec::new();
         let mut read_ledger = |path: &Path, default_prod: &str| {
             match super::changes_cache::load(path) {
                 Ok(super::changes_cache::LedgerRead::Cached(cached)) => {
@@ -875,7 +944,16 @@ impl Product {
                             }
                         }
                         if json {
-                            rows.push((item.ts.clone(), None, Some(item.to_json(default_prod)), item.readback));
+                            rows.push((
+                                item.ts.clone(),
+                                None,
+                                Some(JsonRow::Lazy {
+                                    path: path.to_path_buf(),
+                                    default_prod: default_prod.to_string(),
+                                    item: Box::new(item.clone()),
+                                }),
+                                item.readback,
+                            ));
                         } else {
                             rows.push((item.ts.clone(), Some(item.format_line(default_prod)), None, item.readback));
                         }
@@ -926,9 +1004,9 @@ impl Product {
                     [old_v, new_v] => Some((old_v.clone(), new_v.clone())),
                     _ => None,
                 });
-                let (change_from, change_to) = match &change_pair {
-                    Some((old_v, new_v)) => (val::repr_py(old_v), val::repr_py(new_v)),
-                    None => (String::new(), String::new()),
+                let (has_change, short_change) = match &change_pair {
+                    Some((old_v, new_v)) => (true, super::changes_cache::short_change_of(old_v, new_v)),
+                    None => (false, String::new()),
                 };
                 let item = super::changes_cache::HistoryItem {
                     key: rkey.to_string(),
@@ -939,13 +1017,16 @@ impl Product {
                     who: who.to_string(),
                     why: why.to_string(),
                     until,
-                    change_from,
-                    change_to,
+                    has_change,
+                    short_change,
+                    change_from: None,
+                    change_to: None,
                     project: project.map(str::to_string),
-                    change: change_pair,
+                    line_at: 0,
+                    line_len: 0,
                 };
                 if json {
-                    read.push((ts, None, Some(item.to_json(prod)), readback));
+                    read.push((ts, None, Some(JsonRow::Inline(item.to_json(prod, change_pair.as_ref(), None))), readback));
                 } else {
                     read.push((ts, Some(item.format_line(prod)), None, readback));
                 }
@@ -962,7 +1043,32 @@ impl Product {
                 Some(n) if n < rows.len() => rows.len() - n,
                 _ => 0,
             };
-            let items: Vec<Value> = rows.into_iter().skip(start).filter_map(|r| r.2).collect();
+            let mut open_files: HashMap<PathBuf, Option<fs::File>> = HashMap::new();
+            let items: Vec<Value> = rows
+                .into_iter()
+                .skip(start)
+                .filter_map(|r| match r.2? {
+                    JsonRow::Inline(v) => Some(v),
+                    JsonRow::Lazy { path, default_prod, item } => {
+                        let file = if item.has_change {
+                            open_files
+                                .entry(path.clone())
+                                .or_insert_with(|| {
+                                    let mut opts = fs::OpenOptions::new();
+                                    opts.read(true);
+                                    // fail-open-allow: settings history --json omits change values if the ledger disappears mid-read
+                                    fleetd_infra::fs::open_no_follow(&path, &mut opts, true)
+                                        .ok()
+                                        .filter(|f| f.metadata().is_ok_and(|m| m.is_file()))
+                                })
+                                .as_ref()
+                        } else {
+                            None
+                        };
+                        Some(item.to_json(&default_prod, None, file))
+                    }
+                })
+                .collect();
             return vec![val::dumps_compact(&Value::Array(items))];
         }
         let total = rows.len();

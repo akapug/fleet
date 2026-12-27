@@ -754,6 +754,12 @@ pub fn seat_skills_link_check(
         }
     }
 
+    match fleetd_seats::home::program_skills_lack(&leaf_path, &hub, false) {
+        Some(0) => return Check::say(SKILLS_MISSING_NAME, OK, "each hub skill is linked in the program's own skills folder"),
+        Some(n) => return Check::new(SKILLS_MISSING_NAME, FAULT, format!("{n} hub skill(s) not linked in the program's own skills folder"), SKILLS_MISSING_REMEDY, None),
+        None => {}
+    }
+
     let detail = "skills is an existing directory, file or noncanonical link; needs user; left untouched";
     if record.get("harness").and_then(Value::as_str) == Some("vendor-cli") {
         Check::new(

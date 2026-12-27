@@ -32,12 +32,19 @@ pub struct Bad {
     gone: BTreeSet<u64>,
     /// By whom, since when, and why; until the change is out, or has landed again with its repair.
     named: BTreeMap<ChangeId, (String, u64, String)>,
+    /// Named undos whose caller asked `--read-first`.
+    named_read_first: BTreeSet<ChangeId>,
 }
 
 impl Bad {
     /// The changes named to go out that are still on main: by whom, since when, and why.
     pub fn named(&self) -> &BTreeMap<ChangeId, (String, u64, String)> {
         &self.named
+    }
+
+    /// Whether the pending named undo for `change` asked `--read-first`.
+    pub fn is_read_first(&self, change: &ChangeId) -> bool {
+        self.named_read_first.contains(change)
     }
 
     pub fn follow(&mut self, log: &dyn Log) -> Result<(), Fault> {
@@ -56,7 +63,10 @@ impl Bad {
                     self.seq.insert(l.place.commit.clone(), e.seq);
                     match &l.undoes {
                         Some(change) => self.goes(change, e.seq),
-                        None => drop(self.named.remove(&l.change)),
+                        None => {
+                            self.named.remove(&l.change);
+                            self.named_read_first.remove(&l.change);
+                        }
                     }
                     self.landed.insert(e.seq, LandedRef::from_entry(e).expect("Event::Landed"));
                     self.landed_ms.insert(e.seq, e.at_ms);
@@ -65,11 +75,17 @@ impl Bad {
                     let by = self.seq.get(commit).copied().unwrap_or(u64::MAX);
                     self.goes(change, by);
                 }
-                Event::Stays { change, by, why, .. } if is_withdrawal(by, why) => drop(self.named.remove(change)),
-                Event::Stays { change, by, since_ms, why } => {
+                Event::Stays { change, by, why, .. } if is_withdrawal(by, why) => {
+                    self.named.remove(change);
+                    self.named_read_first.remove(change);
+                }
+                Event::Stays { change, by, since_ms, why, read_first } => {
                     // A machine notice (e.g. repair-forward) is tracked by its red test. One that is out already is no longer to go.
                     if !crate::engine::is_own_word(by) && self.landed.iter().any(|(n, l)| l.change == *change && l.undoes.is_none() && !self.gone.contains(n)) {
                         self.named.insert(change.clone(), (by.clone(), *since_ms, why.clone()));
+                        if *read_first {
+                            self.named_read_first.insert(change.clone());
+                        }
                     }
                 }
                 Event::Listed { place, reads, guards, gone } => {
@@ -97,6 +113,7 @@ impl Bad {
     /// The newest landing of the change before this entry is out of main.
     fn goes(&mut self, change: &ChangeId, before: u64) {
         self.named.remove(change);
+        self.named_read_first.remove(change);
         self.gone.extend(self.landed.range(..before).rev().find(|(_, l)| l.change == *change && l.undoes.is_none()).map(|(n, _)| *n));
     }
 

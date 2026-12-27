@@ -135,7 +135,7 @@ const ls=()=>{
 on("visibilitychange",ls);
 if(pn())refresh=pull;
 const voice=()=>{if(!voice.on&&$(".room[data-voice]")){voice.on=1;import("/console_voice.js").catch(()=>{voice.on=0})}};
-const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();ls();wr();voice();wide();};
+const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();ls();wr();voice();wide();if($("form[data-seat]"))import("/console_box.js");};
 on("swapped",rd);
 let wrOn;
 function wr(){
@@ -181,13 +181,6 @@ on("click",ev=>{
   const p=cl(ev.target,".rx-pill");
   if(p){const r=cl(p,A);if(r&&rm())rx(r,ds(p).emoji);return;}
   if(!cl(ev.target,"button")&&cl(ev.target,".meta"))sb(cl(ev.target,RA));
-});
-// Reply on the agent's newest answer: his words go to its lane, with the line they answer quoted above them.
-on("click",ev=>{
-  const a=cl(ev.target,".exchanges .reply,.answer .reply")&&cl(ev.target,"article"),t=tx();
-  if(!a||!t)return;
-  t.value="> "+$(".txt",a).textContent.trim().split("\n")[0].slice(0,200)+"\n"+t.value;
-  t.focus();
 });
 bar.onclick=ev=>{
   const e=cl(ev.target,"button")?.textContent,row=cl(bar,"article");
@@ -253,6 +246,17 @@ const seen=async ev=>{
   else{delete ds(r).unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
 };
 for(const k of["pointerdown","keydown","wheel","touchmove"])on(k,seen,cap);
+// task/357: one press for the tab he has open — the whole tab as seen up to the drawing of this page, then the list
+// draws again so the counts are gone without a reload. A word that comes after the drawing stays new.
+on("click",async ev=>{
+  const b=cl(ev.target,"[data-markall]");
+  if(!b||!ev.isTrusted)return;
+  ev.preventDefault();
+  const why=await send("chat/read",{tab:ds(b).tab,drawn:Number(ds(b).drawn)});
+  if(why){say("Not marked as seen: "+why);return;}
+  b.remove();
+  await pull();
+});
 // What the page before this one was told of the message that opened this room.
 if(sessionStorage.said){say("",sessionStorage.said);delete sessionStorage.said;}
 }

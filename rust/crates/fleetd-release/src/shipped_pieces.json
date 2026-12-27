@@ -621,6 +621,7 @@
         "fleet store retract",
         "fleet store retire",
         "fleet store revise",
+        "fleet store share",
         "fleet store supersede",
         "fleet store warrant",
         "fleet store whispers",

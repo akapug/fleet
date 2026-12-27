@@ -1,6 +1,6 @@
 # Stop or remove Fleet
 
-**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number.
+**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number. A later `fab` command starts it again.
 
 **Installed with `--service`?** Remove the two services before you delete Fleet's folders. Otherwise they stay behind and try to start a program that is gone. These lines stop them, turn off their start at login and delete their files, with any change you made through `systemctl --user edit`:
 
@@ -23,20 +23,25 @@ systemctl --user daemon-reload
 | `~/.gemini/antigravity-cli/settings.json` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
 | `~/.codex/config.toml` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
 | `~/.grok/trusted_folders.toml` | an agent of that program starts: its project folder is marked as trusted | delete your agents' folders from the list |
-| `~/.gemini/config/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.gemini/config/skills` if it is a link into `~/.fleet` |
-| `~/.codex/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.codex/skills` if it is a link into `~/.fleet` |
-| `~/.claude/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills | `rm ~/.claude/skills` if it is a link into `~/.fleet` |
+| `~/.gemini/config/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills; where Codex made that folder itself, one link a skill inside it | `rm ~/.gemini/config/skills` if it is a link into `~/.fleet`, else `find ~/.gemini/config/skills -maxdepth 1 -lname '*/.fleet/*' -delete` |
+| `~/.codex/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills; where Codex made that folder itself, one link a skill inside it | `rm ~/.codex/skills` if it is a link into `~/.fleet`, else `find ~/.codex/skills -maxdepth 1 -lname '*/.fleet/*' -delete` |
+| `~/.claude/skills` | an agent of that program starts, and at each upgrade, only where you have no `skills` there: a link to Fleet's skills; where Codex made that folder itself, one link a skill inside it | `rm ~/.claude/skills` if it is a link into `~/.fleet`, else `find ~/.claude/skills -maxdepth 1 -lname '*/.fleet/*' -delete` |
 | `~/.codex/AGENTS.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
 | `~/.qwen/QWEN.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
 | `~/.config/opencode/AGENTS.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
 | `~/.devin/AGENTS.md` | each upgrade and `fleet seat supervise --render-guides`: only the block between the file's `tool guide` marks | delete the lines between its `tool guide: begin` and `tool guide: end` mark lines |
-| `<project>/.git/config` | `fleet projects add --apply`, and each lane an agent claims | `fleet projects forget NAME --apply` before you remove Fleet; after it `git config --unset fab.trunkRef; git config --unset fab.trunkRemote` in the project; `git branch -D lane/NAME` takes a lane's lines out with its branch |
+| `<project>/.git/config` | `fleet projects add --apply`, and each lane an agent claims | `fleet projects forget NAME --apply` before you remove Fleet: it takes its lines `fab.trunkRef` and `fab.trunkRemote` out, or puts back what stood there before; `git branch -D lane/NAME` takes a lane's lines out with its branch |
 | `~/.config/orca/claude-profiles/*` | only once you turn `precompute.force_all_homes` on, then every few minutes, in each Claude account Orca keeps, also one that no agent of yours uses: one flag in its `.claude.json` | nothing: it is Claude Code's own cache, and Claude Code fetches it again (to stop it: `precompute.force_all_homes`) |
 | `~/.trash` | cleanup moves old logs and finished work here; they are deleted only once you turn on `trash.reap_apply` | look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run (to stop it: `gcloop.enabled`) |
 | `<mount>/.fleet-trash` | the same cleanup, for a file on another disk or mount: the folder is at the top of that mount | look through it, then delete it (to stop it: `gcloop.enabled`) |
 | `~/corpus-archive` | only when you run `fleet corpus backup`: copies of your agents' transcripts and your own | delete it if you do not want the copies |
 | `~/.cache/fleet/config-backups` | Fleet changes a settings file of an agent program: copies of the file as it was before | delete it if you do not want the copies |
 | `~/.local/bin/agent` | only when it is a broken link into `~/.grok`: it then leads to Grok's own `agent` again | nothing: it is Grok's link (to stop it: `incidents.effects_enabled`) |
+
+**Did you connect other computers?** Undo that before you remove Fleet, while its server still runs:
+
+- An agent of another computer that you let in: `fleet seat guest leave SEAT` takes its line out of your `~/.ssh/authorized_keys`. On that computer `~/.local/share/fleet-seat/bin/fleet seat-off` takes its setup off, if it made one.
+- A computer that runs your tests: `fab node remove NAME` takes Fab's folder and its line in `authorized_keys` off that computer.
 
 Notes about sent messages in `$XDG_RUNTIME_DIR/fleet-chat-intents` are gone after a restart.
 

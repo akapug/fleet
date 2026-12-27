@@ -1,7 +1,7 @@
 //! `fleet seat relaunch`'s stop-first: the seat's old process ends before its new one starts, so a seat never runs twice.
 
 use crate::census::Census;
-use crate::host::{BoxClock, HostError, PaneHost, Settings, Stopped};
+use crate::host::{BoxClock, BoxWait, HostError, PaneHost, Settings, Stopped};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -12,8 +12,10 @@ pub const ENTER: &str = "\r";
 
 /// How the old process is ended.
 pub enum Stop<'a> {
-    /// `--now`: Escape, then the family's exit text, each once the box holds no person's draft.
-    Interrupt { exit_text: &'a str },
+    /// `--now`: Escape, then the family's exit text, each once the box holds no person's draft. `keep`: somebody asked for
+    /// this restart by name, so a box that does not read lets it go on, the last screen kept in that file. None: such a
+    /// box ends it ([`BOX_UNREAD`]).
+    Interrupt { exit_text: &'a str, keep: Option<&'a Path> },
     /// `--no-drain`: its pane's process is ended, and its tab kept where the host can.
     Close,
     /// `fleet seat stop` and `close`: as [`Stop::Close`] for half the bound, then the pane is closed.
@@ -295,6 +297,22 @@ fn past_a_held_box(seat: &str) -> String {
     format!("`fleet seat relaunch {seat} --no-drain` ends its pane's process instead, with what its box holds")
 }
 
+/// What a restart nobody asked for by name ends on ([`Stop::Interrupt`]). NOT KNOWN IS NOT EMPTY: its exit went
+/// into a box fleet could not read, and what a person had half typed there would have gone with the program.
+pub const BOX_UNREAD: &str = "its input box did not read, so whether a person's line stands in it is not known";
+
+/// The screen of `handle` kept in `file` (private: it may show anything), the newest over the last; what the answer says of it.
+fn keep_screen(host: &dyn PaneHost, handle: &str, file: &Path, lines: usize) -> String {
+    let kept = host.tail(handle, lines).map_err(|e| e.to_string()).and_then(|screen| {
+        if screen.trim().is_empty() { return Err("the screen read blank".to_owned()); }
+        fleetd_infra::fs::replace_atomic(file, screen.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
+    });
+    match kept {
+        Ok(_) => format!("the box could not be read; the last screen is kept in {}", file.display()),
+        Err(why) => format!("the box could not be read, and nothing could be kept ({why})"),
+    }
+}
+
 /// What a stop refused by its `still` says: the seat may be stopped only between turns, and it no longer reads so.
 pub const TURN_STARTED: &str = "a turn started, or its turn did not read, at its stop";
 
@@ -547,7 +565,7 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
     let mut deadline = (clock.now)() + exit_s;
     let mut escalate = false;
     match how {
-        Stop::Interrupt { exit_text } => {
+        Stop::Interrupt { exit_text, keep } => {
             // NO EXIT GOES WHERE ITS DIALOG CANNOT BE READ: fit a narrow pane before Escape/exit_text so `--now`
             // never strands a seat deaf at an unreadable exit dialog with no relaunch queue record.
             if !bounds.dialog.is_empty() {
@@ -562,16 +580,28 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             }
             let why = format!("`fleet seat relaunch {seat} --now`");
             let box_deadline = (clock.now)() + bounds.draft_wait_s.max(0.0);
-            let held = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, &typed))?;
-            if let Some(held) = held {
+            let mut screen = None;
+            let mut box_free = |typed: &mut Vec<String>, clock: &mut BoxClock<'_>| -> Result<Option<String>, String> {
+                let found = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, typed))?;
+                Ok(match (found, keep) {
+                    (BoxWait::Empty, _) => None,
+                    (BoxWait::Held(held), _) => Some(held),
+                    (BoxWait::Unread, None) => Some(format!("{BOX_UNREAD}, and nobody asked for this restart by name (`fleet seat relaunch {seat} --now \"WHY\"` goes on and keeps the last screen)")),
+                    (BoxWait::Unread, Some(file)) => {
+                        // Before the first key that ends anything: the Escape may hand the box more, never take from this.
+                        if screen.is_none() { typed.push(screen.insert(keep_screen(host, &handle, file, bounds.tail_lines)).clone()); }
+                        None
+                    }
+                })
+            };
+            if let Some(held) = box_free(&mut typed, clock)? {
                 return Err(format!("{verb}: {seat}: {held}; nothing was typed into it, nothing was stopped and nothing was started. Ask again once the box is empty; {}", past_a_held_box(seat)));
             }
             still()?;
             host.send(&handle, ESCAPE, false).map_err(|e| refused_key(e, &typed))?;
             typed.push("Escape".to_owned());
             (clock.sleep)(bounds.settle_s.max(0.0));
-            let held = crate::host::wait_empty(host, &handle, box_deadline - (clock.now)(), &why, DRAFT_WAIT, bounds.presence_settle_s, clock).map_err(|e| refused_key(e, &typed))?;
-            if let Some(held) = held {
+            if let Some(held) = box_free(&mut typed, clock)? {
                 return Err(format!("{verb}: {seat} was sent Escape, and then {held}; its exit was not typed, nothing was stopped and nothing was started; {}", past_a_held_box(seat)));
             }
             host.send(&handle, exit_text, true).map_err(|e| refused_key(e, &typed))?;

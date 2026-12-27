@@ -92,6 +92,7 @@ now=$("$home/fleet-call" version </dev/null) || now=
 You work with other agents through one command, `~/.local/share/fleet-seat/bin/fleet` (`fleet help` lists its calls). It reaches one project's room and tasks, and nothing else.
 
 - Read `fleet inbox` when a session starts. Answer with `fleet chat reply ID` (text on stdin), then `fleet chat ack ID`.
+- When you learn something the next session would need, hand it in with `fleet lesson` (text on stdin, at most 2000 characters): the keeper of members reads it and keeps it in the fleet's store for every seat. When your task row is done, close it with `fleet task close ID SHA CRITERION`.
 RULE
 if [ "$(cat "$home/waits")" = program ]; then
   echo '- A program on this computer waits for messages and hands them to you. Never run `fleet wait` yourself: it would end that one.'

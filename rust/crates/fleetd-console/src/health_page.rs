@@ -52,6 +52,27 @@ fn ms(v: Option<f64>) -> String { v.map_or_else(|| "not measured".into(), |ms| i
 fn strings<'a>(m: &'a Map<String, Value>, k: &str) -> Vec<&'a str> {
     m.get(k).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
 }
+/// Collapse repeated signed-out live-service lines into one bullet with its count so the list stays aligned with the banner
+/// count without repeating the exact same line twice.
+fn collapse_hidden(lines: &[String]) -> Vec<String> {
+    let hidden = format!("the live service: {SIGN_IN}");
+    let n = lines.iter().filter(|l| **l == hidden).count();
+    if n <= 1 { return lines.to_vec(); }
+    let mut out = Vec::with_capacity(lines.len() - n + 1);
+    let mut placed = false;
+    for l in lines {
+        if *l == hidden {
+            if !placed {
+                out.push(format!("the live service ({n} checks): {SIGN_IN}"));
+                placed = true;
+            }
+        } else {
+            out.push(l.clone());
+        }
+    }
+    out
+}
+
 /// The first lines as list items; the rest in a folded detail so nothing is dropped off the page.
 fn items(lines: &[String]) -> String {
     let mut out: String = lines.iter().take(LINES_MAX).map(|l| format!("<li>{l}</li>")).collect();
@@ -157,7 +178,7 @@ impl<'a> Ops<'a> {
         let signals: Vec<(String, String, String)> = [
             ("pane host", pane.0, pane.1),
             ("seats", seats, format!("{} of {owed} owed seats are not proven up", trouble.len())),
-            ("listeners", "GREEN", format!("{working} working, {listening} listening, {put_down} put down on purpose")),
+            ("listeners", "GREEN", format!("{working} burning, {listening} idle, {put_down} put down on purpose")),
             ("families", "UNKNOWN", unbound.to_owned()),
             ("shared checkout", "UNKNOWN", unbound.to_owned()),
         ].into_iter().map(|(a, b, c)| (a.to_owned(), b.to_owned(), c)).collect();
@@ -329,11 +350,11 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
     let _ = write!(out, "<p class=\"ask\"><b>For you:</b> {}</p>", match &ask {
         Some(a) => format!("{}{}. Agents never restart it. <a href=\"{PATH}?tab=orca\">What runs what</a>", esc(a), behind_since(ops)),
         None if ready.is_none() => "not known until the agents' records read.".to_owned(),
-        None => "nothing.".to_owned(),
+        None => "nothing on this page.".to_owned(),
     });
     // A line each, also where the words are off: the count above is the count of these.
     for (head, lines) in [("Wrong", &wrong), ("Not known", &dark)] {
-        if !lines.is_empty() { let _ = write!(out, "<h2>{head}</h2><ul class=\"lines\">{}</ul>", items(lines)); }
+        if !lines.is_empty() { let _ = write!(out, "<h2>{head}</h2><ul class=\"lines\">{}</ul>", items(&collapse_hidden(lines))); }
         if head == "Wrong" {
             let tab_fails: Vec<String> = [
                 ("host_readings", "speed", "Speed"),
@@ -343,7 +364,7 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
                 (n > 0).then(|| format!("<a href=\"{PATH}?tab={tab}\">{n} on {label}</a>"))
             }).collect();
             if !tab_fails.is_empty() {
-                let _ = write!(out, "<p class=\"notice warn\">Other tabs also report FAIL (not counted in the live-service figure above): {}.</p>", tab_fails.join(", "));
+                let _ = write!(out, "<p class=\"notice warn\">Other tabs also show failed checks (not in the count above): {}.</p>", tab_fails.join(", "));
             }
         }
     }
@@ -392,7 +413,7 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         let over = p.zip(limit).is_none_or(|(p, l)| p > l);
         tile(&Tile { id: "", href: &speed_tab, lab, big: ms(p), sub, tone: if over { "warn" } else { "" } })
     };
-    tiles.push_str(&gauge("Hook speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency"));
+    tiles.push_str(&gauge("Agent check speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency"));
     tiles.push_str(&gauge("Chat page speed", "chat_page_p95_ms", "chat_page_samples", "chat_p95_ms", "chat page latency"));
     let lost = uopt(g, "unanswered_calls");
     if !above(NO_ANSWER) { tiles.push_str(&tile(&Tile {
@@ -406,7 +427,7 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         sub: format!("{} calls, {} refused", num(g, "total_calls"), num(g, "refused_calls")),
         tone: if up.is_none() { "warn" } else { "" },
     }));
-    if let Some(ka) = data.facts.get("chat_key_audit").filter(|v| v.is_object() && sopt(v, "status") != Some("none_yet")) {
+    if let Some(ka) = data.facts.get("chat_key_audit").filter(|v| v.is_object() && sopt(v, "status") != Some("none_yet") && sopt(v, "status") != Some("ok")) {
         let ka_status = sopt(ka, "status").unwrap_or("unread");
         let big = match ka_status {
             "ok" | "degraded" | "stale" => uopt(ka, "missing_recent").map_or_else(|| "not read".into(), |n| n.to_string()),
@@ -432,7 +453,7 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
         tiles.push_str(&tile(&Tile {
             id: "chat-key-audit",
             href: PATH,
-            lab: "Keyed posts missing",
+            lab: "Chat posts missing",
             big,
             sub,
             tone: if ka_status == "ok" { "" } else { "warn" },
@@ -509,7 +530,7 @@ fn groups(down: &[Down]) -> Vec<Group> {
 
 /// What a signal is called on the page.
 fn signal_name(key: &str) -> &str {
-    match key { "pane host" => "Agent windows", "seats" => "Agents", "listeners" => "At work", "families" => "Model families", "shared checkout" => "Shared code folder", other => other }
+    match key { "pane host" => "Agent windows", "seats" => "Agents", "listeners" => "Burning or idle", "families" => "Model families", "shared checkout" => "Shared code folder", other => other }
 }
 
 /// A signal in words a stranger can read. The check's own words (crate::seats_readiness) stay in ?format=json; words this
@@ -607,11 +628,11 @@ fn agents(ops: &Ops<'_>, query: &Map<String, Value>) -> String {
                 let why = Column::of("Why", all.iter().map(|g| Some(g.reason.as_str())));
                 let _ = write!(out, "<h2>Not confirmed running <small>{}, by reason</small></h2>{}<table><tr>{}</tr>", r.down.len(), why.line(), why.row(vec!["<th>Agents</th>", "<th>State</th>", "<th>Why</th>", "<th>Who</th>"], 2).concat());
                 for g in all {
-                    let named = |who: &[String]| esc(&who.iter().map(|w| if g.state.is_empty() || g.state == "unknown" { w.clone() } else { format!("{w} ({})", g.state) }).collect::<Vec<_>>().join(", "));
+                    let named = |who: &[String]| esc(&who.iter().map(|w| if g.state.is_empty() || g.state == "unknown" { w.clone() } else { format!("{w} ({})", fleetd_seats::state::shown(&g.state)) }).collect::<Vec<_>>().join(", "));
                     let who = if g.who.len() <= NAMES_MAX { named(&g.who) } else { format!("<details><summary>{} names</summary>{}</details>", g.who.len(), named(&g.who)) };
                     let cells = vec![
                         format!("<td data-l=\"Agents\" class=\"num\">{}</td>", g.who.len()),
-                        format!("<td data-l=\"State\">{}</td>", pill(if is_proven_down(&g.state) { "bad" } else { "warn" }, if g.state.is_empty() { "no record" } else { &g.state })),
+                        format!("<td data-l=\"State\">{}</td>", pill(if is_proven_down(&g.state) { "bad" } else { "warn" }, if g.state.is_empty() { "no record" } else { fleetd_seats::state::shown(&g.state) })),
                         format!("<td data-l=\"Why\">{}</td>", esc(&clip(&g.reason, 300))),
                         format!("<td data-l=\"Who\">{who}</td>"),
                     ];
@@ -640,7 +661,7 @@ fn agents(ops: &Ops<'_>, query: &Map<String, Value>) -> String {
 /// A claim as a person says it: a lane is its name and its project.
 fn claim_said(what: &str) -> String {
     match what.strip_prefix("worktree:").and_then(|lane| lane.split_once(':')) {
-        Some((project, lane)) => format!("<code>{}</code> <small>a lane of {}</small>", esc(lane), esc(project)),
+        Some((project, lane)) => format!("<code>{}</code> <small>a branch of {}</small>", esc(lane), esc(project)),
         None => format!("<code>{}</code>", esc(what)),
     }
 }
@@ -743,11 +764,12 @@ fn speed(data: &PageData) -> String {
     let notes: Vec<String> = strings(&data.facts, "notes").iter().map(|n| esc(n)).collect();
     if !notes.is_empty() { let _ = write!(out, "<ul class=\"lines\">{}</ul>", items(&notes)); }
     let row = |k: &str, v: String| format!("<dt>{k}</dt><dd>{}</dd>", esc(&v));
+    let frames = match uopt(g, "refused_frames") { Some(0) => String::new(), _ => row("Frames refused", num(g, "refused_frames")) };
     let _ = write!(out, "<div class=\"two\"><div><h2>Fleet's service</h2><dl>{}{}{}{}{}{}</dl></div><div><h2>Console</h2><dl>{}{}{}{}</dl></div></div>",
         row("Up", uopt(g, "uptime_s").map_or_else(|| "not read".into(), |s| age_m_dh(s as f64))),
         row("Calls", num(g, "total_calls")), row("Refused", num(g, "refused_calls")),
         row("Unanswered", format!("{} (limit {})", num(g, "unanswered_calls"), num(bars, "unanswered_max"))),
-        row("Connections that said nothing", num(g, "silent_dials")), row("Frames refused", num(g, "refused_frames")),
+        row("Connections that said nothing", num(g, "silent_dials")), frames,
         row("Pages drawn", num(con, "draws")), row("Middle draw", ms(fopt(con, "median_build_ms"))),
         row("Listener refusals", num(con, "listener_refusals")), row("Listens on", format!("{}:{}", sopt(con, "bind").unwrap_or("not read"), num(con, "port"))));
     for (title, key) in [("Unanswered calls", "unanswered"), ("Refused frames", "refused")] {

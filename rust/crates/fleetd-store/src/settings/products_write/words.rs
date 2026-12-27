@@ -3,15 +3,17 @@
 
 //! And what keeps one writer of a list from losing another's words.
 
-use super::{edit_words, emptied, val, Expected, Product, SetOpts, Value, WordEdit, WriteErr, WriteResult};
+use super::{edit_words, emptied, val, Expected, Product, SetOpts, Value, WordEdit, WordEditMode, WriteErr, WriteResult};
 use super::super::{catalog, swings, timed};
 use std::collections::BTreeMap;
 
 /// A word edit of a list that a live `--until` write holds: the list until its end and after it. The end stays as it was.
 pub(super) struct UnderEnd {
-    /// The override until the end, and as it stands after it (None: none, the key follows its default).
+    /// The raw override until the end, and as it stands after it (None: none, the key follows its default).
     pub live: Value,
     pub after: Option<Value>,
+    /// The resolved effective list after the end, for diff-only write checks and display.
+    pub after_resolved: Option<Value>,
     /// What the key stood to read after the end before this edit, for diff-only write checks on `after`.
     pub prior: Value,
     pub until: String,
@@ -19,7 +21,11 @@ pub(super) struct UnderEnd {
 
 impl UnderEnd {
     pub fn said(&self) -> String {
-        let after = self.after.as_ref().map_or("the value with no override".to_owned(), val::repr_py);
+        let after = self
+            .after_resolved
+            .as_ref()
+            .or(self.after.as_ref())
+            .map_or("the value with no override".to_owned(), val::repr_py);
         format!("  the list keeps its end, {}; from then it reads {after}", self.until)
     }
 }
@@ -86,7 +92,7 @@ impl Product {
     }
 
     /// The list `canon` reads with no override in the file this write changes (the host's for a project).
-    fn words_beneath(&self, canon: &str, entry: &Value, project: Option<&str>, now: f64) -> Value {
+    pub(super) fn words_beneath(&self, canon: &str, entry: &Value, project: Option<&str>, now: f64) -> Value {
         let reads = if project.is_some() { self.lookup_at(canon, None, now).map(|(v, _)| v) } else { self.shipped(canon, entry, now) };
         reads.unwrap_or(Value::Array(vec![]))
     }
@@ -112,6 +118,7 @@ impl Product {
         }
         let beneath = self.words_beneath(canon, entry, opts.project, now);
         let keyed = entry.get("keyed") == Some(&Value::Bool(true));
+        let resolve = |raw: &Value| catalog::resolve_words_override(entry, &beneath, raw).map_or_else(|| raw.clone(), |(v, _)| v);
         // Each word where it changes something: one the list holds already, or does not hold, leaves that list as it is.
         let each = |raw: Option<&Value>| -> Option<Value> {
             let none = Value::Array(vec![]);
@@ -120,9 +127,15 @@ impl Product {
             for (add, word) in edit.drop.iter().map(|w| (false, w)).chain(edit.add.iter().map(|w| (true, w))) {
                 let one = std::slice::from_ref(word);
                 let one = if add { WordEdit { add: one, drop: &[] } } else { WordEdit { add: &[], drop: one } };
-                let reads = held.as_ref().map_or_else(|| beneath.clone(), |raw| catalog::keyed_merge(entry, &beneath, raw).unwrap_or_else(|| raw.clone()));
-                let rows = keyed.then(|| (&beneath, held.as_ref().unwrap_or(&none)));
-                if let Ok(next) = edit_words(canon, &reads, rows, &one) {
+                let reads = held.as_ref().map_or_else(|| beneath.clone(), &resolve);
+                let mode = if keyed {
+                    WordEditMode::Keyed { beneath: &beneath, raw: held.as_ref().unwrap_or(&none) }
+                } else if held.as_ref().is_some_and(|r| catalog::delta_parts(r).is_none()) {
+                    WordEditMode::Whole
+                } else {
+                    WordEditMode::Delta { beneath: &beneath, raw: held.as_ref() }
+                };
+                if let Ok(next) = edit_words(canon, &reads, mode, &one) {
                     held = Some(next);
                     changed = true;
                 }
@@ -134,9 +147,13 @@ impl Product {
         if live.is_none() && after.is_none() {
             return Ok(None);
         }
-        let prior_effective = prior.as_ref().unwrap_or(&beneath).clone();
+        let prior_effective = prior.as_ref().map_or_else(|| beneath.clone(), &resolve);
+        let after = after.or(prior).filter(|v| {
+            !catalog::delta_parts(v).is_some_and(|(a, d)| a.is_empty() && d.is_empty())
+        });
+        let after_resolved = after.as_ref().map(&resolve);
         let live = live.or_else(|| raw.cloned()).unwrap_or(beneath);
-        Ok(Some(UnderEnd { live, after: after.or(prior), prior: prior_effective, until: end }))
+        Ok(Some(UnderEnd { live, after, after_resolved, prior: prior_effective, until: end }))
     }
 
     /// Refuse a person's whole-list write that would take out words another writer put on `canon`, or their end. The
@@ -151,7 +168,7 @@ impl Product {
         }
         let Some((old, _)) = self.lookup_at(canon, opts.project, now) else { return Ok(()) };
         let beneath = self.words_beneath(canon, entry, opts.project, now);
-        let reads = |raw: &Value| strs(&catalog::keyed_merge(entry, &beneath, raw).unwrap_or_else(|| raw.clone()));
+        let reads = |raw: &Value| strs(&catalog::resolve_words_override(entry, &beneath, raw).map_or_else(|| raw.clone(), |(v, _)| v));
         let (had, has, said) = (strs(&old), reads(value), strs(value));
         if had == has {
             return Ok(());

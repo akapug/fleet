@@ -51,6 +51,19 @@ pub fn friction_task_op(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> 
     Arc::new(move |verb: &str, args: Vec<String>| door.call(verb, args))
 }
 
+pub fn comment_row(global: &Path, state_root: &Path, tasks: Arc<Tasks>) -> fleetd_seats::moodsub::CommentRow {
+    let door = LandTasks { global: global.to_path_buf(), state_root: state_root.to_path_buf(), tasks, identities: OnceLock::new() };
+    Arc::new(move |id: &str, text: &str| {
+        if id.is_empty()
+            || id.starts_with('-')
+            || id.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        {
+            return Err(format!("invalid task id: {id:?}"));
+        }
+        door.call("comment", vec![id.to_owned(), text.to_owned()]).map(|_| ())
+    })
+}
+
 impl LandTasks {
     fn settings(&self) -> crate::settings::Settings {
         crate::settings::Settings::load(&self.global).unwrap_or_else(|_| crate::settings::Settings::defaults())
@@ -135,6 +148,10 @@ impl TaskDoor for LandTasks {
 
     fn state(&self, id: &str) -> Option<String> {
         self.tasks.state_of(id).ok().flatten()
+    }
+
+    fn row_project(&self, id: &str) -> Option<String> {
+        self.tasks.row_strict(id).ok().flatten().and_then(|row| fleetd_tasks::commitproof::tagged_project(&row))
     }
 
     /// The land meter's daily dead-seat sweep (`fleetd_tasks::handoff::dead_seat_sweep`), run as the administrator key
@@ -365,6 +382,18 @@ mod hardening_tests {
         std::fs::write(&ledger, format!("{open}\n{closed}\n{{corrupt\n")).unwrap();
         let err = door.row_state(&dir, "task/5").unwrap().unwrap_err();
         assert!(err.contains("do not decode"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// danger: refusal: flag-like or whitespace task ids must be rejected before task.comment
+    #[test]
+    fn hardening_comment_row_rejects_flag_like_or_empty_task_id() {
+        let dir = temp_dir("comment-id");
+        let commenter = comment_row(&dir, &dir, Arc::new(Tasks::open(&dir)));
+        for bad in ["--close", "-h", "", "task/1 --close"] {
+            let err = commenter(bad, "mood: @a1 rated 3/5 (slow)").unwrap_err();
+            assert!(err.contains("invalid task id"), "{bad:?} -> {err}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -15,15 +15,16 @@ use fleetd_infra::duty::Roster;
 use serde_json::{json, Map, Value};
 use std::path::Path;
 
-pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
-pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
+pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
+pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
 pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]";
 
-const GOAL_FLAGS: [Flag; 30] = [
+const GOAL_FLAGS: [Flag; 31] = [
     Flag("--do", "do", Arity::Value),
     Flag("--where", "where", Arity::Value),
     Flag("--takes", "takes", Arity::Value),
     Flag("--if-not", "if_not", Arity::Value),
+    Flag("--tried", "tried", Arity::Value),
     Flag("--due", "due", Arity::Value),
     Flag("--recheck", "recheck", Arity::Value),
     Flag("--check", "check", Arity::Value),
@@ -125,11 +126,17 @@ fn done(mut say: Say, what: &str, held_what: &str, got: Result<Row, Stop>, notes
             }
         }
         Err(Stop::No(why)) => return say.fail(1, &format!("{what}: {why}")),
-        Err(Stop::Same(line)) => return say_lines(Say::default(), [line]),
+        Err(Stop::Same(line)) => {
+            let mut out = say_lines(Say::default(), [line]);
+            if out.lines().iter().any(|l| l.contains("NOT closed")) {
+                out.code = 2;
+            }
+            return out;
+        }
         Err(Stop::Held { rid, why, qa }) => {
             let label = if qa.is_empty() { "held" } else { qa.as_str() };
             let (command, who) = verbs::qa_remedy(&rid);
-            say.err(&format!("{held_what}: {rid} is {label}, NOT closed: {why}; {who}: `{command}`"));
+            return say.fail(2, &format!("{held_what}: {rid} is {label}, NOT closed: {why}; {who}: `{command}`"));
         }
     }
     say
@@ -448,6 +455,23 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
     let one_task = task_word.is_some();
     if on("force") && one_task && fields.contains_key("owner") && !(listed || dry || on("clear") || fields.contains_key("done") || fields.contains_key("abandon")) {
         return step_forced(t, task_word.as_deref().unwrap(), &fields, by, roster).unwrap_or_else(|e| Say::default().fail(3, &format!("fleet step: {e}")));
+    }
+    if one_task && (fields.contains_key("done") || fields.contains_key("abandon") || fields.contains_key("clear")) {
+        let rid = task_word.as_deref().unwrap();
+        let native_row = t
+            .with_record(|r| { r.refresh()?; Ok(r.full(rid).ok().flatten()) })
+            .unwrap_or(None);
+        if let Ok(st) = Settings::load(t.root()) {
+            if let Ok(rows) = t.union_rows(&st) {
+                if crate::legacy::pick(native_row.as_ref(), rows.get(rid)) == crate::legacy::Home::Legacy {
+                    if fields.contains_key("abandon") && !fields.contains_key("done") {
+                        let why = verbs::flag(&fields, "abandon").unwrap_or("");
+                        return abandon_routed(t, &st, &rows, rid, why, by, dry, as_json, say);
+                    }
+                    return say.fail(1, &format!("fleet step: {rid} lives in a routed ledger; end it with: fab task close {rid} \"<why>\""));
+                }
+            }
+        }
     }
     let (out, state_change) = t.with_record(|r| {
         r.refresh()?;
@@ -1307,20 +1331,111 @@ fn slowed(r: &mut Record, rid: &str, words: &str, by: &str) -> Result<Row, Stop>
 }
 
 /// Whether `by` may end the task row `rec` as no longer needed.
-fn may_abandon(r: &Record, rec: &Row, by: &str) -> Result<(), String> {
+fn may_abandon_row(root: &Path, settings: &Settings, rec: &Row, by: &str) -> Result<(), String> {
     use crate::resident::{ownerwait, values};
     let rid = s(rec, "id");
-    if crate::owner::owner_names(&r.settings).contains(&by.trim().to_lowercase()) {
+    if crate::owner::owner_names(settings).contains(&by.trim().to_lowercase()) {
         return Ok(());
     }
-    if ownerwait::is_owner_ask(rec, &ownerwait::Knobs::of(&values(r.root())).label) {
+    if ownerwait::is_owner_ask(rec, &ownerwait::Knobs::of(&values(root)).label) {
         let late = if crate::duetruth::owes_cause(rec, now()) { " --cause WORD" } else { "" };
         return Err(format!("{rid} is the owner's own ask, so only he ends it: his words close it, fab task close {rid} 'owner-withdrawn \"<quote>\"'{late}"));
     }
-    if !crate::handoff::may_move(r.root(), &r.settings, rec, by) {
+    if !crate::handoff::may_move(root, settings, rec, by) {
         return Err(format!("only {rid}'s owner seat, its project's lead or the integrator may end it as no longer needed; put the reason to them: fab task comment {rid} TEXT"));
     }
     Ok(())
+}
+
+fn may_abandon(r: &Record, rec: &Row, by: &str) -> Result<(), String> {
+    may_abandon_row(r.root(), &r.settings, rec, by)
+}
+
+/// Abandon a routed legacy ledger row in the ledger that holds it (`status: "abandoned"`, never `"done"`, with who, when,
+/// and why). Called outside the native record lock so the union lock is never taken inside the record lock.
+#[allow(clippy::too_many_arguments)]
+fn abandon_routed(
+    t: &Tasks,
+    st: &Settings,
+    rows: &crate::union::Rows,
+    rid: &str,
+    why: &str,
+    by: &str,
+    dry: bool,
+    as_json: bool,
+    say: Say,
+) -> Say {
+    let why = field(why);
+    if why.is_empty() {
+        return say.fail(1, "fleet step: abandon needs the reason");
+    }
+    let paths = match crate::union::Paths::of(st) {
+        Ok(p) => p,
+        Err(e) => return say.fail(3, &format!("fleet step: {e}")),
+    };
+    let (ledger, held) = match crate::legacy::home(rows, &paths, rid) {
+        Ok(h) => h,
+        Err(e) => return say.fail(1, &format!("fleet step: {e}")),
+    };
+    let home_project = rows.homes.get(&held).cloned();
+    let ts = now();
+    let build = |prev: &Row| -> Result<Option<Row>, String> {
+        let status = s(prev, "status");
+        if status == "abandoned" {
+            return Ok(None);
+        }
+        if !crate::legacy::open(prev) {
+            return Err(format!("{held} is already {status}"));
+        }
+        let mut check = prev.clone();
+        if verbs::tagged_project(&check).is_none() {
+            if let Some(proj) = home_project.as_deref() {
+                check.insert("project".into(), json!(proj));
+            }
+        }
+        may_abandon_row(t.root(), st, &check, by)?;
+        let mut row = crate::legacy::derived(prev, ts);
+        for (k, v) in [
+            ("status", json!("abandoned")),
+            ("closed_reason", json!(why)),
+            ("closed_by", json!(by)),
+            ("closed_at", json!(ts)),
+            ("closed_actor_source", json!("fab")),
+            ("closed_actor_error", Value::Null),
+        ] {
+            row.insert(k.into(), v);
+        }
+        Ok(Some(row))
+    };
+    if dry {
+        let prev = match rows.full(&held) {
+            Ok(Some(row)) => row,
+            Ok(None) => return say.fail(1, &format!("fleet step: no routed record {held}")),
+            Err(e) => return say.fail(2, &format!("fleet step: routed task union UNKNOWN: {e}")),
+        };
+        let got = match build(&prev) {
+            Ok(Some(row)) => Ok(row),
+            Ok(None) => Err(Stop::Same(said(&held, "abandoned"))),
+            Err(e) => Err(Stop::No(e)),
+        };
+        return preview(say, &ledger.display().to_string(), got, as_json);
+    }
+    let mut written: Option<Row> = None;
+    match t.legacy_amend(st, &ledger, &held, |prev| {
+        let next = build(prev)?;
+        written = next.clone();
+        Ok(next)
+    }) {
+        Ok(true) => {
+            if let Some(row) = written.as_ref() {
+                let from = rows.get(&held).map(|r| s(r, "status")).unwrap_or("open");
+                crate::owner::asks::notify_owner_ask_task_state(t.root(), t.chat.as_ref(), row, from, "abandoned", by, &why);
+            }
+            say_lines(say, [format!("{held} close [abandoned]; {why} kept")])
+        }
+        Ok(false) => say_lines(say, [said(&held, "abandoned")]),
+        Err(e) => say.fail(1, &format!("fleet step: {e}")),
+    }
 }
 
 pub(crate) fn close(
@@ -1775,5 +1890,152 @@ mod take_census_tests {
         // A forced move proposes what it would write and names the command that commits it, as `fleet step --owner --force` does.
         assert!(said.contains("seat-new") && said.contains("--force"), "the answer names neither the new holder nor the move that commits it: {said}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod step_union_tests {
+    use super::*;
+    use fleetd_infra::duty::{Call, Duty, Refusal};
+
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    struct Everyone;
+    impl Roster for Everyone {
+        fn known(&self, _: &str) -> Option<bool> { Some(true) }
+        fn with_authorized(&self, _: &Value, _: &str, f: &mut dyn FnMut()) -> Result<(), Refusal> { f(); Ok(()) }
+    }
+
+    /// A routed-union estate: the native record empty, one old-ledger row (`devp/18`) in its own ledger, routed by
+    /// the route index — the shape `fab task show` prints as a routed task union row. The project is registered with
+    /// its lead so the lead's close settles instead of parking as a proposal.
+    fn estate(tag: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::var_os("TASKS_TEST_TMP").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let root = base.join(format!("g5-step-union-{tag}-{}-{}", std::process::id(), NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("fab/_global")).unwrap();
+        std::fs::create_dir_all(root.join("fab/devp")).unwrap();
+        std::fs::write(root.join("settings.json"), json!({"tasks.fab_home": root.join("fab")}).to_string()).unwrap();
+        let bounds = Settings::from_values(&Map::new()).unwrap().ledger;
+        let mut fleet = crate::ledger::Ledger::open(root.join("fab/_global/tasks.jsonl"), bounds).unwrap();
+        let _held = fleet.lock().unwrap();
+        fleet.append(&json!({"id": "task/1", "kind": "task", "status": "open", "title": "native"}).as_object().unwrap().clone()).unwrap();
+        let row = json!({"id": "devp/18", "status": "in_progress", "title": "helm cred bridge", "project": "dev", "owner": "ds4flash",
+            "criteria": ["the row is ended and leaves every list"], "refs": ["rust/crates/fleetd-tasks/src/goals.rs"]});
+        let ledger = root.join("fab/devp/tasks.jsonl");
+        let mut member = crate::ledger::Ledger::open(ledger.clone(), bounds).unwrap();
+        let _held = member.lock().unwrap();
+        member.append(&row.as_object().unwrap().clone()).unwrap();
+        let routes = json!({"schema": 1, "kind": "fab-ledger-routes", "projects": {"dev": {
+            "prefix": "devp", "keep_numbers": true, "org": "dev", "ledger": ledger.display().to_string(),
+            "aliases": {}, "archive": null, "switched": null, "proof": null,
+        }}});
+        let index = root.join("fab/_global/ledger-routes.json");
+        std::fs::write(&index, routes.to_string()).unwrap();
+        std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let repo = root.join("repo");
+        std::fs::write(root.join("registry.json"), json!({"projects": {"dev": {"name": "dev", "path": repo}}}).to_string()).unwrap();
+        std::fs::write(root.join("registry-authored.json"), json!({"version": 1, "projects": {"dev": {"path": repo,
+            "team": {"v": 1, "members": [{"seat": "lead-seat", "family": "claude", "role": "lead"}]}}}}).to_string()).unwrap();
+        std::fs::canonicalize(&root).unwrap()
+    }
+
+    fn close_row(t: &Tasks) -> (i64, String, String) {
+        let caller = json!({"name": "lead-seat", "seat_id": "lead-seat", "principal_id": "lead-seat"});
+        let r = t
+            .call(&Call {
+                op: "task.close",
+                request: json!({"args": ["devp/18", "owner-withdrawn \"the owner took it back\""]}).as_object().unwrap(),
+                caller: Some(&caller),
+                roster: &Everyone,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            })
+            .expect("fab task close runs");
+        (r["exit"].as_i64().unwrap_or(-1), r["stdout"].as_str().unwrap_or("").to_owned(), r["stderr"].as_str().unwrap_or("").to_owned())
+    }
+
+    #[test]
+    fn step_on_a_routed_union_row_names_fab_task_close() {
+        // 1. --done still refuses naming `fab task close`, which closes the row in its own ledger.
+        {
+            let root = estate("done");
+            let t = Tasks::open(&root);
+            let say = crate::goals::step(&t, &["devp/18".to_owned(), "--done".to_owned(), "probe".to_owned()], Some("lead-seat"), &Everyone);
+            let (exit, stdout, stderr) = close_row(&t);
+            let said = format!("{}{}", say.lines().join("\n"), say.notes().join("\n"));
+            assert_ne!(say.code, 0, "done: step must not end a routed row: {said}");
+            assert!(!said.contains("no follow-through record"), "done: the step door still claims the row holds no record: {said}");
+            assert!(said.contains("fab task close devp/18"), "done: the refusal must name the door that ends the row: {said}");
+            assert_eq!(exit, 0, "done: the door the refusal names must end the row: {stdout}{stderr}");
+            let ledger: String = std::fs::read_to_string(root.join("fab/devp/tasks.jsonl")).unwrap();
+            let last: Value = serde_json::from_str(ledger.lines().last().expect("the ledger keeps its row")).unwrap();
+            assert_eq!(last.get("status").and_then(Value::as_str), Some("closed"), "done: the routed row closes in its own ledger: {ledger}");
+            let native_text = std::fs::read_to_string(root.join("follow.jsonl")).unwrap_or_default();
+            assert!(!native_text.contains("devp/18"), "done: no native copy is minted: {native_text}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 2. --abandon by a stranger is refused; by its owner reads abandoned with who, when, why, and stays readable.
+        {
+            let root = estate("abandon-owner");
+            let t = Tasks::open(&root);
+            let denied = crate::goals::step(&t, &["devp/18".to_owned(), "--abandon".to_owned(), "obsolete".to_owned()], Some("stranger-seat"), &Everyone);
+            let denied_said = format!("{}{}", denied.lines().join("\n"), denied.notes().join("\n"));
+            assert_ne!(denied.code, 0, "stranger must be refused: {denied_said}");
+            assert!(denied_said.contains("owner seat"), "stranger refusal names who may end it: {denied_said}");
+            let ledger_before: String = std::fs::read_to_string(root.join("fab/devp/tasks.jsonl")).unwrap();
+            let last_before: Value = serde_json::from_str(ledger_before.lines().last().unwrap()).unwrap();
+            assert_eq!(last_before.get("status").and_then(Value::as_str), Some("in_progress"), "stranger refusal leaves row open");
+
+            let ok = crate::goals::step(&t, &["devp/18".to_owned(), "--abandon".to_owned(), "obsolete old row".to_owned()], Some("ds4flash"), &Everyone);
+            assert_eq!(ok.code, 0, "owner abandon must succeed: {:?} {:?}", ok.lines(), ok.notes());
+            let ok_out = ok.lines().join("\n");
+            assert!(ok_out.contains("[abandoned]") && ok_out.contains("obsolete old row") && !ok_out.contains("already abandoned"), "first write must not say already abandoned: {ok_out}");
+            let repeat = crate::goals::step(&t, &["devp/18".to_owned(), "--abandon".to_owned(), "obsolete old row".to_owned()], Some("ds4flash"), &Everyone);
+            assert!(repeat.code == 0 && repeat.lines().join("\n").contains("already abandoned"), "repeat is idempotent: {:?}", repeat.lines());
+            let ledger: String = std::fs::read_to_string(root.join("fab/devp/tasks.jsonl")).unwrap();
+            let last: Value = serde_json::from_str(ledger.lines().last().unwrap()).unwrap();
+            assert_eq!(last.get("status").and_then(Value::as_str), Some("abandoned"), "routed row reads abandoned, never done: {ledger}");
+            assert_eq!(last.get("closed_by").and_then(Value::as_str), Some("ds4flash"));
+            assert_eq!(last.get("closed_reason").and_then(Value::as_str), Some("obsolete old row"));
+            assert!(last.get("closed_at").and_then(Value::as_f64).is_some_and(|at| at > 0.0));
+            let native_text = std::fs::read_to_string(root.join("follow.jsonl")).unwrap_or_default();
+            assert!(!native_text.contains("devp/18"), "abandon: no native copy is minted: {native_text}");
+
+            let caller = json!({"name": "ds4flash", "seat_id": "ds4flash", "principal_id": "ds4flash"});
+            let shown = t.call(&Call {
+                op: "task.show",
+                request: json!({"args": ["devp/18"]}).as_object().unwrap(),
+                caller: Some(&caller),
+                roster: &Everyone,
+                deadline: std::time::Instant::now() + std::time::Duration::from_secs(30),
+            }).expect("fab task show reads abandoned routed row");
+            let stdout = shown["stdout"].as_str().unwrap_or("");
+            assert_eq!(shown["exit"].as_i64(), Some(0), "row stays readable: {shown}");
+            assert!(stdout.contains("[abandoned]") && stdout.contains("obsolete old row"), "show prints abandoned + reason: {stdout}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        // 3. --abandon by project lead succeeds; owner-ask routed row is refused for both owner and lead.
+        {
+            let root = estate("abandon-lead-and-owner-ask");
+            let bounds = Settings::from_values(&Map::new()).unwrap().ledger;
+            let ledger_path = root.join("fab/devp/tasks.jsonl");
+            let mut member = crate::ledger::Ledger::open(ledger_path.clone(), bounds).unwrap();
+            let _held = member.lock().unwrap();
+            member.append(&json!({"id": "devp/19", "status": "open", "title": "owner wish", "project": "dev", "owner": "ds4flash", "labels": ["owner-ask"]}).as_object().unwrap().clone()).unwrap();
+            drop(_held);
+
+            let t = Tasks::open(&root);
+            let lead_ok = crate::goals::step(&t, &["devp/18".to_owned(), "--abandon".to_owned(), "lead cleanup".to_owned()], Some("lead-seat"), &Everyone);
+            assert_eq!(lead_ok.code, 0, "project lead abandon must succeed: {:?} {:?}", lead_ok.lines(), lead_ok.notes());
+
+            let ask_denied = crate::goals::step(&t, &["devp/19".to_owned(), "--abandon".to_owned(), "try drop".to_owned()], Some("lead-seat"), &Everyone);
+            let ask_said = format!("{}{}", ask_denied.lines().join("\n"), ask_denied.notes().join("\n"));
+            assert_ne!(ask_denied.code, 0, "owner-ask routed row must be refused: {ask_said}");
+            assert!(ask_said.contains("owner's own ask"), "owner-ask refusal explains why: {ask_said}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

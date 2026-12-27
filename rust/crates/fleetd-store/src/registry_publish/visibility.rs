@@ -43,11 +43,12 @@ pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
     if Path::new(name).file_name() != Some(name.as_ref()) {
         return Err("expected a visibility filename under the fab state directory".into());
     }
-    let seconds = |key, default| settings.lookup(key, None).and_then(|(v, _)| val::as_i64(&v))
-        .and_then(|n| u64::try_from(n).ok()).unwrap_or(default);
-    let ttl = seconds("judge.visibility_private_ttl_s", DAY).min(DAY);
-    let cadence = seconds("judge.visibility_refresh_s", DAY / 2).min(ttl / 2);
-    let deadline = Deadline::after(Duration::from_secs(seconds("judge.visibility_deadline_s", 120))).ok_or("invalid deadline")?;
+    let seconds = |key| settings.lookup(key, None).and_then(|(v, _)| val::as_i64(&v))
+        .and_then(|n| u64::try_from(n).ok())
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64(key));
+    let ttl = seconds("judge.visibility_private_ttl_s").min(DAY);
+    let cadence = seconds("judge.visibility_refresh_s").min(ttl / 2);
+    let deadline = Deadline::after(Duration::from_secs(seconds("judge.visibility_deadline_s"))).ok_or("invalid deadline")?;
     let state = fab.join("_global/.state");
     create_private_dirs(&state).map_err(|_| "cannot create visibility state directory")?;
     let _lock = LockGuard::try_exclusive(&state.join("repo-visibility.lock")).map_err(|_| "visibility lock unavailable")?;

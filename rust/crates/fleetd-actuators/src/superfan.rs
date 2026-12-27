@@ -82,37 +82,40 @@ impl Settings {
         Self { values }
     }
 
-    fn bool(&self, key: &str, def: bool) -> bool {
-        self.values.get(key).and_then(Value::as_bool).unwrap_or(def)
+    fn bool(&self, key: &str) -> bool {
+        self.values
+            .get(key)
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool(key))
     }
 
-    fn str(&self, key: &str, def: &str) -> String {
+    fn str(&self, key: &str) -> String {
         self.values
             .get(key)
             .and_then(Value::as_str)
             .map(str::to_string)
-            .unwrap_or_else(|| def.to_string())
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text(key))
     }
 
-    fn i64(&self, key: &str, def: i64) -> i64 {
+    fn i64(&self, key: &str) -> i64 {
         self.values
             .get(key)
             .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-            .unwrap_or(def)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_i64(key))
     }
 
-    fn f64(&self, key: &str, def: f64) -> f64 {
+    fn f64(&self, key: &str) -> f64 {
         self.values
             .get(key)
             .and_then(|v| if v.is_boolean() { None } else { v.as_f64() })
             .filter(|v| v.is_finite())
-            .unwrap_or(def)
+            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64(key))
     }
 
-    fn words(&self, key: &str, def: &[&str]) -> Vec<String> {
+    fn words(&self, key: &str) -> Vec<String> {
         match self.values.get(key).and_then(Value::as_array) {
             Some(arr) => arr.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-            None => def.iter().map(|s| (*s).to_string()).collect(),
+            None => fleetd_infra::settings_read::fleet_default_words(key),
         }
     }
 }
@@ -210,7 +213,7 @@ fn entry_error(entry: &Entry) -> Option<String> {
 fn load_registry(global: &Path, st: &Settings) -> (BTreeMap<String, Entry>, Vec<String>) {
     let mut entries = shipped_registry();
     let mut problems = Vec::new();
-    let overlay = global.join(st.str("superfan.overlay_file", "superfan-overlay.json"));
+    let overlay = global.join(st.str("superfan.overlay_file"));
     match read_regular(&overlay) {
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(doc) => {
@@ -249,7 +252,7 @@ fn load_registry(global: &Path, st: &Settings) -> (BTreeMap<String, Entry>, Vec<
 fn pick_components(entries: &BTreeMap<String, Entry>, st: &Settings) -> (Vec<String>, Vec<String>) {
     let mut out = Vec::new();
     let mut problems = Vec::new();
-    for name in st.words("superfan.components", &["landfast/trunk", "fab hosts"]) {
+    for name in st.words("superfan.components") {
         if entries.contains_key(&name) {
             out.push(name);
         } else {
@@ -266,15 +269,15 @@ fn state_dir(global: &Path) -> PathBuf {
 }
 
 fn state_path(global: &Path, st: &Settings) -> PathBuf {
-    state_dir(global).join(st.str("superfan.state_file", "superfan-state.json"))
+    state_dir(global).join(st.str("superfan.state_file"))
 }
 
 fn outcomes_path(global: &Path, st: &Settings) -> PathBuf {
-    state_dir(global).join(st.str("superfan.outcomes_file", "superfan-outcomes.jsonl"))
+    state_dir(global).join(st.str("superfan.outcomes_file"))
 }
 
 fn heartbeat_path(global: &Path, st: &Settings) -> PathBuf {
-    state_dir(global).join(st.str("superfan.heartbeat_file", "superfan-heartbeat.jsonl"))
+    state_dir(global).join(st.str("superfan.heartbeat_file"))
 }
 
 fn bare_name(key: &str, val: &str) -> Result<String, String> {
@@ -287,9 +290,9 @@ fn bare_name(key: &str, val: &str) -> Result<String, String> {
 
 fn writable_names(st: &Settings) -> Result<BTreeSet<String>, String> {
     let mut out = BTreeSet::new();
-    let sf = bare_name("superfan.state_file", &st.str("superfan.state_file", "superfan-state.json"))?;
-    let of = bare_name("superfan.outcomes_file", &st.str("superfan.outcomes_file", "superfan-outcomes.jsonl"))?;
-    let hf = bare_name("superfan.heartbeat_file", &st.str("superfan.heartbeat_file", "superfan-heartbeat.jsonl"))?;
+    let sf = bare_name("superfan.state_file", &st.str("superfan.state_file"))?;
+    let of = bare_name("superfan.outcomes_file", &st.str("superfan.outcomes_file"))?;
+    let hf = bare_name("superfan.heartbeat_file", &st.str("superfan.heartbeat_file"))?;
     out.insert(sf);
     for ledger in [of, hf] {
         out.insert(format!("{ledger}.chain"));
@@ -372,12 +375,12 @@ fn red_episodes(verdicts: &[Value], start: f64, end: f64) -> (f64, f64) {
 // ------------------------------------------------------------------ readers
 
 fn gather_landfast_trunk(ctx: &Ctx, st: &Settings) -> Value {
-    let window_s = st.f64("superfan.window_s", 21600.0);
+    let window_s = st.f64("superfan.window_s");
     let mut unknown = Vec::<String>::new();
     let mut unknown_projects = Vec::<String>::new();
     let repo = ["land.meter.repo", "keeper_lag.repo"]
         .into_iter()
-        .map(|key| st.str(key, ""))
+        .map(|key| st.str(key))
         .find(|named| !named.is_empty())
         .or_else(|| ctx.land.release_home.as_ref().map(|home| home.to_string_lossy().into_owned()))
         .unwrap_or_default();
@@ -395,7 +398,7 @@ fn gather_landfast_trunk(ctx: &Ctx, st: &Settings) -> Value {
         Ok(main) => {
             let (red_s, covered_s) = red_episodes(&main.verdicts, since, ctx.now);
             let covered_days = covered_s / DAY_S;
-            let cap = st.f64("land.red_minutes_cap_per_day", 60.0);
+            let cap = st.f64("land.red_minutes_cap_per_day");
             let per_day = if covered_days > 0.0 {
                 Some((red_s / 60.0) / covered_days.max(1.0))
             } else {
@@ -440,13 +443,13 @@ fn gather_landfast_trunk(ctx: &Ctx, st: &Settings) -> Value {
 }
 
 fn gather_fab_hosts(ctx: &mut Ctx, st: &Settings) -> Value {
-    let window_s = st.f64("superfan.window_s", 21600.0);
+    let window_s = st.f64("superfan.window_s");
     let mut unknown = Vec::<String>::new();
-    let cap = st.i64("superfan.fab_output_bytes", 1_048_576).max(1024) as usize;
-    let timeout = st.i64("superfan.fab_timeout_s", 120).max(1) as u64;
+    let cap = st.i64("superfan.fab_output_bytes").max(1024) as usize;
+    let timeout = st.i64("superfan.fab_timeout_s").max(1) as u64;
     let cli = {
-        let v = st.str("forge.fab_cli", "");
-        if v.is_empty() { "fab".to_string() } else { v }
+        let v = st.str("forge.fab_cli");
+        if v.is_empty() { fleetd_infra::settings_read::fleet_default_text("forge.fab_cli") } else { v }
     };
     let argv = vec![cli.clone(), "capacity".into(), "--json".into()];
     let fail = |unknown: Vec<String>| {
@@ -484,7 +487,7 @@ fn gather_fab_hosts(ctx: &mut Ctx, st: &Settings) -> Value {
         unknown.push("the census carries no nodes list".into());
         return fail(unknown);
     };
-    let stuck_after = st.f64("superfan.stuck_queue_s", 3600.0);
+    let stuck_after = st.f64("superfan.stuck_queue_s");
     let site_queued: Vec<&Value> = doc
         .get("queued")
         .and_then(Value::as_array)
@@ -560,11 +563,11 @@ fn gather_fab_hosts(ctx: &mut Ctx, st: &Settings) -> Value {
 // ------------------------------------------------------------------ judge & router HTTP
 
 fn judge_base(st: &Settings) -> Option<String> {
-    let port = st.i64("superfan.router_port", 0);
+    let port = st.i64("superfan.router_port");
     if port <= 0 || port > 65535 {
         return None;
     }
-    Some(format!("http://{}:{port}", st.str("superfan.router_host", "127.0.0.1")))
+    Some(format!("http://{}:{port}", st.str("superfan.router_host")))
 }
 
 const ANSWER_SHAPE: &str = r#"{"anomaly": <true|false>, "headline": "<one short line>", "evidence": ["<what in the digest shows it>", ...]}"#;
@@ -658,7 +661,7 @@ fn key_seat_record(state_root: &Path, seat: &str) -> Result<Map<String, Value>, 
 /// Whose proxy should listen where the judge is called: the seat whose client key the call carries, and the port its own
 /// proxy config names (fleetd-seats `proxy::proxy_port`, the reader a seat's start probes with) when that is another one.
 fn who_should_listen(state_root: &Path, st: &Settings, port: u16) -> String {
-    let seat = st.str("superfan.router_key_seat", "");
+    let seat = st.str("superfan.router_key_seat");
     if seat.is_empty() {
         return "superfan.router_key_seat names no seat whose proxy should listen there".into();
     }
@@ -672,7 +675,7 @@ fn who_should_listen(state_root: &Path, st: &Settings, port: u16) -> String {
 }
 
 fn resolve_router_key(global: &Path, state_root: &Path, st: &Settings, notes: &mut Vec<String>) -> Option<String> {
-    let key_ref = st.str("superfan.router_key_ref", "");
+    let key_ref = st.str("superfan.router_key_ref");
     if !key_ref.is_empty() {
         return match crate::secrets_cli::read_secret(global, state_root, &key_ref) {
             Ok(secret) => Some(secret),
@@ -682,7 +685,7 @@ fn resolve_router_key(global: &Path, state_root: &Path, st: &Settings, notes: &m
             }
         };
     }
-    let seat = st.str("superfan.router_key_seat", "");
+    let seat = st.str("superfan.router_key_seat");
     if seat.is_empty() {
         return None;
     }
@@ -750,11 +753,11 @@ fn post_router_json(
     if judge_base(st).is_none() {
         return Err("its endpoint is unconfigured (superfan.router_port=0), so no model call was made".into());
     }
-    let host = st.str("superfan.router_host", "127.0.0.1");
-    let port = st.i64("superfan.router_port", 0) as u16;
-    let provider = st.str("superfan.provider", "openrouter");
-    let answer_cap = st.i64("superfan.answer_bytes", 262_144).max(1024) as usize;
-    let timeout = Duration::from_secs(st.i64("superfan.model_timeout_s", 60).max(1) as u64);
+    let host = st.str("superfan.router_host");
+    let port = st.i64("superfan.router_port") as u16;
+    let provider = st.str("superfan.provider");
+    let answer_cap = st.i64("superfan.answer_bytes").max(1024) as usize;
+    let timeout = Duration::from_secs(st.i64("superfan.model_timeout_s").max(1) as u64);
 
     let key = resolve_router_key(global, state_root, st, notes);
     if host.is_empty()
@@ -823,8 +826,8 @@ fn post_router_json(
 }
 
 fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, notes: &mut Vec<String>) -> Result<String, String> {
-    let model = st.str("superfan.model", "or-free");
-    let budget = st.i64("superfan.answer_budget", 700).max(1);
+    let model = st.str("superfan.model");
+    let budget = st.i64("superfan.answer_budget").max(1);
     let mut body_doc = json!({
         "model": model,
         "max_tokens": budget,
@@ -843,7 +846,7 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
             }
         }
     }
-    let at = format!("{}:{}", st.str("superfan.router_host", "127.0.0.1"), st.i64("superfan.router_port", 0) as u16);
+    let at = format!("{}:{}", st.str("superfan.router_host"), st.i64("superfan.router_port") as u16);
     Err(format!("the answer of {at} {}", fleetd_infra::ownerwords::NO_TEXT))
 }
 
@@ -907,7 +910,7 @@ fn thinking_off(body: &mut Value) {
 
 pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) -> Result<String, String> {
     let mut st = Settings::load(global);
-    let timeout_s = st.i64("superfan.model_timeout_s", 60).max(READER_SECONDS) as u64;
+    let timeout_s = st.i64("superfan.model_timeout_s").max(READER_SECONDS) as u64;
     let mut parts = route.splitn(3, ':');
     let kind = parts.next().unwrap_or("");
     match kind {
@@ -949,7 +952,7 @@ pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) ->
             }
             // A local reader thinks before it writes: at superfan's own 700 tokens (sized for a one-line verdict) it ran out
             // before its first word and the answer "carried no text block".
-            let budget = st.i64("superfan.answer_budget", 700).max(READER_BUDGET);
+            let budget = st.i64("superfan.answer_budget").max(READER_BUDGET);
             st.values.insert("superfan.answer_budget".into(), Value::from(budget));
             st.values.insert("superfan.model_timeout_s".into(), Value::from(timeout_s));
             let mut notes = Vec::new();
@@ -1015,8 +1018,8 @@ pub fn ask_step_in_route(
                 .map(str::trim)
                 .filter(|m| !m.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| st.str("superfan.model", "or-free"));
-            let timeout_s = st.i64("superfan.model_timeout_s", 60).max(1);
+                .unwrap_or_else(|| st.str("superfan.model"));
+            let timeout_s = st.i64("superfan.model_timeout_s").max(1);
             st.values.insert("superfan.model_timeout_s".into(), Value::from(timeout_s));
             let body_doc = step_in_messages_body(&model, system, user, max_tokens);
             let mut notes = Vec::new();
@@ -1178,7 +1181,7 @@ fn post_and_record(
     ctx: &mut Ctx,
     st: &Settings,
 ) {
-    let room = st.str("chat.alerts_room", "alerts");
+    let room = st.str("chat.alerts_room");
     if let Err(e) = (ctx.post)(&room, text) {
         ctx.note(format!("post failed for {component}: {e}"));
     }
@@ -1206,7 +1209,7 @@ fn emit(anomalies: &[(String, Verdict, String)], ctx: &mut Ctx, st: &Settings, a
             return vec!["  POST SUPPRESSED: the noise cap could not be read".into()];
         }
     };
-    let cap = st.i64("superfan.noise_cap_per_day", 3).max(0) as usize;
+    let cap = st.i64("superfan.noise_cap_per_day").max(0) as usize;
     let room = cap.saturating_sub(spent);
     let split = room.min(anomalies.len());
     let (head, folded) = anomalies.split_at(split);
@@ -1260,7 +1263,7 @@ fn run_controls(
                         "[{SENDER}] RED: the positive control for {name} judged NORMAL — this watcher's gate is broken \
                          and its verdicts are worth nothing until it is fixed."
                     );
-                    let room = st.str("chat.alerts_room", "alerts");
+                    let room = st.str("chat.alerts_room");
                     if let Err(e) = (ctx.post)(&room, &text) {
                         ctx.note(format!("control RED post failed: {e}"));
                     }
@@ -1275,7 +1278,7 @@ fn run_controls(
 }
 
 fn run_pass(ctx: &mut Ctx, st: &Settings, apply: bool, only: Option<&[String]>) -> Vec<String> {
-    if !st.bool("superfan.enabled", false) {
+    if !st.bool("superfan.enabled") {
         return vec![format!("{SENDER}: off (superfan.enabled=false): nothing is gathered, judged or posted")];
     }
     let (entries, mut problems) = load_registry(ctx.global, st);
@@ -1475,7 +1478,7 @@ fn status_lines(global: &Path, st: &Settings, now: f64) -> Vec<String> {
             }
         }
     }
-    let sw = if st.bool("superfan.enabled", false) { "on" } else { "off (superfan.enabled=false)" };
+    let sw = if st.bool("superfan.enabled") { "on" } else { "off (superfan.enabled=false)" };
     let mut head = format!("{SENDER}: {sw}, {} watcher(s) recorded", shipped.len());
     if !stale.is_empty() {
         head.push_str(&format!(", {} stale (not a watcher this tree ships)", stale.len()));

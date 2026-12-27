@@ -106,6 +106,42 @@ pub fn recorded_area(global_dir: &Path, state_root: &Path, seat: &str) -> Result
     Ok(record.as_ref().and_then(area_word).map(str::to_owned))
 }
 
+/// The record field naming which of its role's rights ([`ROLE_GRANTS`]) somebody gave this seat with one explicit word:
+/// `--with-rights` on `fleet seat add` or `fleet seat set --role` writes them, `fleet seat set --drop-right` strikes one.
+/// An empty list is a role recorded without rights; no field is a role nobody has decided about.
+pub const ROLE_RIGHTS: &str = "role_rights";
+
+/// A seat's recorded role, as the seat-key check reads it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Role {
+    /// The role word ([`role_word`]).
+    pub word: String,
+    /// [`ROLE_RIGHTS`]: None when the record says nothing of them.
+    pub rights: Option<Vec<String>>,
+}
+
+/// [`ROLE_RIGHTS`] of a record; a value that is no list gives nothing.
+pub(crate) fn role_rights(record: &Map<String, Value>) -> Option<Vec<String>> {
+    record.get(ROLE_RIGHTS).filter(|v| !v.is_null())
+        .map(|v| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect())
+}
+
+/// The [`Role`] a record names, None when it names none.
+pub(crate) fn role_of(record: &Map<String, Value>) -> Option<Role> {
+    role_word(record).map(|word| Role { word, rights: role_rights(record) })
+}
+
+/// [`role_of`] `seat`'s record, read as [`recorded_role`] reads it.
+pub fn recorded_role_rights(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<Role>, String> {
+    let record = crate::duty::register_at(global_dir, state_root).peek_map(seat).map_err(|e| format!("{seat}'s record does not read: {e}"))?;
+    Ok(record.as_ref().and_then(role_of))
+}
+
+/// The one command that gives `seat` the rights of the role `word`.
+pub(crate) fn with_rights_command(seat: &str, word: &str) -> String {
+    format!("`fleet seat set {seat} --role {word} --with-rights`")
+}
+
 fn peek_seat_map(global_dir: &Path, state_root: &Path, seat: &str) -> Result<Option<Map<String, Value>>, String> {
     let mut record = crate::duty::register_at(global_dir, state_root)
         .peek_map(seat)
@@ -212,8 +248,9 @@ pub struct Check<'a> {
     pub setting: &'a dyn Fn(&str) -> Value,
     /// The other node a seat's record names, None when it names this box or none ([`recorded_node`]).
     pub node: &'a dyn Fn(&str) -> Result<Option<String>, String>,
-    /// The role word a seat's record names, None when it names none ([`recorded_role`]).
-    pub role: &'a dyn Fn(&str) -> Result<Option<String>, String>,
+    /// The role a seat's record names and which of its rights were given with it, None when it names none
+    /// ([`recorded_role_rights`]).
+    pub role: &'a dyn Fn(&str) -> Result<Option<Role>, String>,
     /// `seats.move_front_ready_s`'s catalog bounds.
     pub ready_bounds: (f64, f64),
     /// The front's socket, for the stamp (absent when the caller names none).
@@ -497,7 +534,8 @@ impl Check<'_> {
         }
         self.grant_scoped(seat, &public, &plan, budget)?;
         let with = if minted { " with a key minted for it" } else { "" };
-        Ok(Outcome::Done(format!("ENROLLED {seat} as {role}{with}; its own key proved session.whoami; no runtime files changed")))
+        let not_given = plan.not_given(seat, &[]).map(|line| format!("\n{line}")).unwrap_or_default();
+        Ok(Outcome::Done(format!("ENROLLED {seat} as {role}{with}; its own key proved session.whoami; no runtime files changed{not_given}")))
     }
 
     fn await_key(&mut self, seat: &str, key: &Path, budget: &Budget) -> (&'static str, String) {
@@ -577,33 +615,21 @@ impl Check<'_> {
 
     fn plan(&self, seat: &str) -> Result<Plan, String> {
         let named = name_grants(self.setting, &self.global_dir, &self.fab_global, seat)?;
-        let mut roles = vec![named.role.to_owned()];
-        if let Some(word) = (self.role)(seat)?.filter(|w| !roles.contains(w)) {
-            roles.push(word);
-        }
-        let map = (self.setting)(ROLE_GRANTS);
-        let mut caps = named.caps;
-        for word in &roles {
-            for cap in role_grants(Some(&map), word).map_err(|e| e.to_string())? {
-                if !caps.iter().any(|c| c == cap) {
-                    caps.push(cap.to_owned());
-                }
-            }
-        }
-        Ok(Plan { role: named.role, roles, caps, lead_of: named.lead_of })
+        plan_of(named, (self.role)(seat)?, &(self.setting)(ROLE_GRANTS))
     }
 
-    /// A held key against what its roles give: the re-derive a role change needs, the census without `--apply`. What the
-    /// roles give and the key lacks is granted through `fleet seat grant` (a lead's `settings.scoped_set` through
-    /// identity.grant); what the key holds beyond them is named and left granted, never revoked (`fleetc identity-revoke`
-    /// ends a key, and a new one is enrolled with its roles' set). A key holding exactly its roles' set is only held.
+    /// A held key against what it is owed ([`plan_of`]): the re-derive a role change needs, the census without `--apply`.
+    /// What it is owed and lacks is granted through `fleet seat grant` (a lead's `settings.scoped_set` through
+    /// identity.grant). What its role would bring and nobody gave is never granted here, and named when nobody has decided
+    /// about it. What the key holds beyond its roles is named and left granted: only `fleet seat set --drop-right` takes one
+    /// right, and `fleetc identity-revoke` ends a key. A key holding exactly its set is only held.
     fn regrant(&mut self, seat: &str, public: &str, plan: &Plan, budget: &Budget) -> Result<Outcome, String> {
         let words = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect() };
         let preview = self.seat_grant(seat, &plan.caps, true, budget)?;
         let (held, missing) = (words(&preview["held"]), words(&preview["added"]));
         let scoped_owed = plan.lead_of.is_some() && !held.iter().any(|c| c == SCOPED_SET);
         let beyond: Vec<&str> = held.iter().map(String::as_str)
-            .filter(|c| !plan.caps.iter().any(|o| o == c) && !(plan.lead_of.is_some() && *c == SCOPED_SET)).collect();
+            .filter(|c| !plan.caps.iter().chain(&plan.withheld).any(|o| o == c) && !(plan.lead_of.is_some() && *c == SCOPED_SET)).collect();
         let named = plan.named();
         let mut lines = Vec::new();
         let granted = !missing.is_empty() || scoped_owed;
@@ -620,9 +646,10 @@ impl Check<'_> {
             }
         }
         if !beyond.is_empty() {
-            lines.push(format!("BEYOND ROLE {seat} ({named}) holds {} that its roles do not give; left as granted (`fleetc identity-revoke --name {seat}` ends the key)",
+            lines.push(format!("BEYOND ROLE {seat} ({named}) holds {} that its roles do not give; left as granted (`fleet seat set {seat} --drop-right RIGHT --why TEXT` takes one, `fleetc identity-revoke --name {seat}` ends the key)",
                 beyond.join(", ")));
         }
+        lines.extend(plan.not_given(seat, &held));
         if lines.is_empty() {
             return Ok(Outcome::Held(format!("ENROLLED already: {seat}; it holds what its roles ({named}) give, and its runtime files are as they were")));
         }
@@ -712,13 +739,52 @@ struct Plan {
     roles: Vec<String>,
     /// Every capability those give that identity.add and `fleet seat grant` may give, in order, each once.
     caps: Vec<String>,
+    /// What its record's role would bring and nobody gave with it ([`ROLE_RIGHTS`]): never granted by the pass.
+    withheld: Vec<String>,
+    /// Whether its record says which rights were given with its role.
+    decided: bool,
     /// The authored project that proves it a lead (or member), whose `settings.scoped_set` identity.grant gives.
     lead_of: Option<String>,
+}
+
+/// A name earns its base through [`name_grants`]. Only the record's role can add [`ROLE_RIGHTS`],
+/// even when the record and the enrolment role use the same word.
+fn plan_of(named: NameGrants, role: Option<Role>, words: &Value) -> Result<Plan, String> {
+    // Validate the whole map even when no record role matches.
+    let gives = role_grants(Some(words), role.as_ref().map_or("", |r| r.word.as_str())).map_err(|e| e.to_string())?;
+    let (mut caps, mut withheld) = (named.caps, Vec::new());
+    let mut roles = vec![named.role.to_owned()];
+    let mut decided = true;
+    if let Some(role) = role {
+        for cap in gives {
+            if caps.iter().any(|c| c == cap) { continue; }
+            let given = role.rights.as_ref().is_some_and(|r| r.iter().any(|c| c == cap));
+            if given { &mut caps } else { &mut withheld }.push(cap.to_owned());
+        }
+        decided = role.rights.is_some();
+        if role.word != named.role { roles.push(role.word); }
+    }
+    Ok(Plan { role: named.role, roles, caps, withheld, decided, lead_of: named.lead_of })
+}
+
+/// The rights `seat`'s key has by its name, whatever its record's role: the pass gives each back, so none is taken alone.
+pub(crate) fn name_rights(setting: &dyn Fn(&str) -> Value, global_dir: &Path, fab_global: &Path, seat: &str) -> Result<Vec<String>, String> {
+    let plan = plan_of(name_grants(setting, global_dir, fab_global, seat)?, None, &setting(ROLE_GRANTS))?;
+    Ok(plan.owed().into_iter().map(str::to_owned).collect())
 }
 
 impl Plan {
     fn named(&self) -> String {
         self.roles.join(", ")
+    }
+
+    /// The line naming what its role would bring that nobody gave and `held` lacks, with the command that gives it.
+    fn not_given(&self, seat: &str, held: &[String]) -> Option<String> {
+        if self.decided { return None; }
+        let lacks: Vec<&str> = self.withheld.iter().filter(|c| !held.contains(c)).map(String::as_str).collect();
+        let word = self.roles.last().filter(|_| !lacks.is_empty())?;
+        Some(format!("NOT GIVEN {seat} ({}) {}: its role would bring them and nobody gave them with it; {} gives them",
+            self.named(), lacks.join(", "), with_rights_command(seat, word)))
     }
 
     /// Everything it is owed, for a line: [`Plan::caps`], then `settings.scoped_set` when a team proves it a lead.
@@ -800,19 +866,7 @@ pub(crate) fn ensure_local_seat_key(
         .flatten()
         .unwrap_or_else(|| global_dir.to_path_buf());
     let named = name_grants(&get, global_dir, &fab_global, seat)?;
-    let mut roles = vec![named.role.to_owned()];
-    if let Some(word) = role_word(record).filter(|w| !roles.contains(w)) {
-        roles.push(word);
-    }
-    let role_map = get(ROLE_GRANTS);
-    let mut caps = named.caps;
-    for word in &roles {
-        for cap in role_grants(Some(&role_map), word).map_err(|e| e.to_string())? {
-            if !caps.iter().any(|c| c == cap) {
-                caps.push(cap.to_owned());
-            }
-        }
-    }
+    let plan = plan_of(named, role_of(record), &get(ROLE_GRANTS))?;
 
     // Verify admin key and identity store BEFORE minting a new key file on disk.
     let admin_path = state_root.join("admin-key.json");
@@ -845,8 +899,8 @@ pub(crate) fn ensure_local_seat_key(
     req.insert("kind".into(), json!("seat"));
     req.insert("name".into(), json!(seat));
     req.insert("public_key".into(), json!(public));
-    req.insert("role".into(), json!(named.role));
-    req.insert("capabilities".into(), json!(caps));
+    req.insert("role".into(), json!(plan.role));
+    req.insert("capabilities".into(), json!(plan.caps));
 
     store
         .write(|opened| {

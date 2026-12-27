@@ -1,8 +1,3 @@
-//! THE CLASS: a row's start hung on an hour somebody guessed, and "waits for" was text no program read. `fab task add|update
-//! --after` lists what the row waits for: rows (`task/N`) and commits that must be in the live version (`live:SHA`). While the
-//! row carries `after` and no `after_freed`, the one block reader (`fleetd_bones::row_block::after_wait`) holds it for every
-//! seat: the starter, the offer, the mover and the idle-seat pass alike. No comment lifts it.
-//!
 //!   tick `after-free`  every `tasks.after.look_s`: each held row all of whose items have ENDED is stamped `after_freed`, and the
 //!   starter is woken for the row's owner at once (event `task.freed`), its own clock left as it is.
 //!
@@ -14,7 +9,7 @@
 //! `liveseen` takes. A blocker nobody can read has not ended.
 
 use super::offer::RowMap;
-use super::{mount_row_watch, row_ended, values, Rows};
+use super::{mount_row_watch, row_ended, tell_once, values, Rows, Tell};
 use fleetd_bones::clock::Outcome;
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
@@ -34,6 +29,7 @@ pub type Free = Arc<dyn Fn(&str, f64) -> Result<(), String> + Send + Sync>;
 pub struct Binds {
     pub rows: Rows,
     pub free: Free,
+    pub tell: Tell,
 }
 
 /// The items `row` waits for, as written.
@@ -53,10 +49,18 @@ pub(crate) fn ended(row: &Map<String, Value>) -> bool {
         })
 }
 
+/// An `at:STAMP` item's instant, epoch seconds, when `STAMP` is one stamp this reads ([`crate::clock::parse_stamp`]).
+pub(crate) fn at_instant(item: &str) -> Option<f64> {
+    crate::clock::parse_stamp(item.strip_prefix("at:")?)
+}
+
 /// How `item` of a waiting row reads now, for `fab task show`.
 pub(crate) fn state_of(item: &str, row_of: &dyn Fn(&str) -> Option<Map<String, Value>>) -> String {
     if item.starts_with("live:") {
         return "not live yet".into();
+    }
+    if let Some(at) = at_instant(item) {
+        return if crate::clock::now() >= at { "ended".into() } else { format!("waits until {}", crate::clock::iso(at)) };
     }
     match row_of(item) {
         None => "unknown".into(),
@@ -97,7 +101,11 @@ pub(crate) fn asked(
     let (mut items, mut repo) = (Vec::new(), None);
     let mut unknown = Vec::new();
     for word in words.iter().map(|w| w.trim()) {
-        let item = if let Some(sha) = word.strip_prefix("live:") {
+        let item = if let Some(stamp) = word.strip_prefix("at:") {
+            let at = crate::clock::parse_stamp(stamp)
+                .ok_or_else(|| format!("--after {word}: want a stamp this reads, as 2026-12-27T09:00 or 2026-12-27"))?;
+            format!("at:{}", crate::clock::iso(at))
+        } else if let Some(sha) = word.strip_prefix("live:") {
             let Some((full, at)) = full_sha(sha) else {
                 return Err(format!("--after {word}: no such commit in the checkout this was asked from"));
             };
@@ -112,7 +120,7 @@ pub(crate) fn asked(
             }
             word.to_owned()
         } else {
-            return Err(format!("--after {word}: want a full row id (task/N) or live:SHA"));
+            return Err(format!("--after {word}: want a full row id (task/N), live:SHA or at:STAMP"));
         };
         if !items.contains(&item) {
             items.push(item);
@@ -148,7 +156,7 @@ pub fn waiting(row: &Map<String, Value>) -> bool {
 }
 
 /// The open rows that wait and whose items have all ended; `is_live` answers for a `live:` commit of a repository.
-pub(crate) fn freeable(rows: &RowMap, is_live: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
+pub(crate) fn freeable(rows: &RowMap, now: f64, is_live: &dyn Fn(&str, &str) -> bool) -> Vec<String> {
     let mut out = Vec::new();
     for (id, row) in rows {
         let items = items_of(row);
@@ -158,6 +166,8 @@ pub(crate) fn freeable(rows: &RowMap, is_live: &dyn Fn(&str, &str) -> bool) -> V
         let repo = row.get("after_repo").and_then(Value::as_str).unwrap_or("");
         let done = items.iter().all(|item| match item.strip_prefix("live:") {
             Some(sha) => !repo.is_empty() && is_live(repo, sha),
+            // An `at:STAMP` item has ended when its moment has come: the hold ends by itself.
+            None if item.starts_with("at:") => at_instant(item).is_some_and(|at| now >= at),
             None => rows.get(*item).is_some_and(|b| ended(b)),
         });
         if done {
@@ -232,7 +242,7 @@ pub(crate) fn freed_line(rows: &RowMap, now: f64, because: &dyn Fn(&str, &Map<St
 /// Mount the tick.
 pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
     let global = global.to_path_buf();
-    let Binds { rows, free } = binds;
+    let Binds { rows, free, tell } = binds;
     let poster = bones.poster();
     let look = |global: &Path| crate::settings::number(&values(global), LOOK_S, LOOK_S_DEFAULT, 1.0, 1_000_000.0).unwrap_or(LOOK_S_DEFAULT);
     mount_row_watch(
@@ -240,23 +250,33 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
         TICK,
         "each open task row that waits for rows or live commits is stamped free once all of them have ended, so the starter takes it at its next look",
         look(&global),
-        move |_root, now, _told| {
+        move |_root, now, told| {
             let look_s = look(&global);
             let rows = match rows() {
                 Ok(r) => r,
                 Err(why) => return (look_s, Outcome::Failed(format!("the task rows did not read ({why})"))),
             };
-            let due = freeable(&rows, &|repo, sha| is_live(&global, repo, sha));
+            let due = freeable(&rows, now, &|repo, sha| is_live(&global, repo, sha));
             let stamp = |id: &String| {
                 free(id, now)?;
                 let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
                 poster.post(FREED, id, serde_json::json!({"seat": owner}))
             };
             let failed: Vec<String> = due.iter().filter_map(|id| stamp(id).err().map(|why| format!("{id}: {why}"))).collect();
-            match (due.is_empty(), failed.is_empty()) {
+            let fyi_failed: Vec<String> = due.iter().filter_map(|id| {
+                let owner = rows.get(id).and_then(|row| row.get("owner")).and_then(Value::as_str).unwrap_or("");
+                if owner.is_empty() {
+                    return None;
+                }
+                let key = format!("after-free/{id}");
+                let text = format!("[FYI] {id} is free: BLOCKER ended");
+                tell_once(&tell, told, owner, &text, key, id).err()
+            }).collect();
+            let all_failed = failed.into_iter().chain(fyi_failed).collect::<Vec<_>>();
+            match (due.is_empty(), all_failed.is_empty()) {
                 (true, _) => (look_s, Outcome::Unchanged),
                 (false, true) => (look_s, Outcome::Changed),
-                (false, false) => (look_s, Outcome::Failed(failed.join("; "))),
+                (false, false) => (look_s, Outcome::Failed(all_failed.join("; "))),
             }
         },
     )
@@ -281,15 +301,25 @@ mod tests {
             "task/4": {"state": "open", "after": ["task/1", "task/2"]},
             "task/5": {"state": "open", "after": ["task/9"]},
             "task/6": {"state": "open", "after": [format!("live:{sha}")], "after_repo": "/r"},
+            "task/7": {"state": "open", "after": ["at:2099-12-26T00:00:00Z"]},
+            "task/8": {"state": "open", "after": ["at:not-a-stamp"]},
         });
         let none = |_: &str, _: &str| false;
-        assert!(freeable(&rows(all.clone()), &none).is_empty(), "a comment, a proposal with no commit and a missing row end nothing");
+        let now = 1_800_000_000.0;
+        assert!(freeable(&rows(all.clone()), now, &none).is_empty(), "a comment, a proposal with no commit and a missing row end nothing");
+        assert!(freeable(&rows(all.clone()), now, &none).is_empty(), "an at: moment still ahead, and a stamp no one can read, hold their rows");
         all["task/1"]["state"] = json!("done");
-        assert_eq!(freeable(&rows(all.clone()), &none), ["task/3"]);
+        assert_eq!(freeable(&rows(all.clone()), now, &none), ["task/3"]);
         all["task/2"]["close_proposal"]["reason"] = json!(format!("landed {sha}: the line shows"));
-        assert_eq!(freeable(&rows(all.clone()), &none), ["task/3", "task/4"]);
+        assert_eq!(freeable(&rows(all.clone()), now, &none), ["task/3", "task/4"]);
         all["task/3"]["after_freed"] = json!(5.0);
-        assert_eq!(freeable(&rows(all), &|repo, got| repo == "/r" && got == sha), ["task/4", "task/6"]);
+        all["task/7"]["after"] = json!(["at:2000-01-01T00:00:00Z"]);
+        all["task/9"] = json!({"state": "open"});
+        assert_eq!(
+            freeable(&rows(all), now, &|repo, got| repo == "/r" && got == sha),
+            ["task/4", "task/6", "task/7"],
+            "an at: hold ends by itself at its moment"
+        );
     }
 
     #[test]

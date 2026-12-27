@@ -12,6 +12,10 @@ use std::path::PathBuf;
 /// The mark file's suffix beside the room's log.
 pub const SUFFIX: &str = ".owner-read";
 
+/// task/357: the "all seen up to the drawing" file's suffix beside a private lane's log — one small object
+/// `{"at": epoch seconds}`, mode 600, no setting. Nothing else moves it; his own word in the lane never clears it.
+pub const ALL_SEEN_SUFFIX: &str = ".lane-seen";
+
 const MARK_MAX_BYTES: u64 = 4096;
 
 /// The mark's object, read without following a symlink and only up to `MARK_MAX_BYTES`; anything else is no mark.

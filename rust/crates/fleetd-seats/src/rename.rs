@@ -1,10 +1,11 @@
 //! 1. **chat** — the enrolled identity's label, its roster row and the chat files keyed by the name, under the
-//! SEAT's own identity (duty 9). Already done (`chat_done`) when the label is already the new name; 2. **record** —
-//! `<state root>/seats/<seat>.json`, moved whole (record half); 3. **lineage** — `<global>/.state/actors.json`: the
-//! old name an alias of the new (record half); 4. **key** — the seat's key file linked under the new name in
-//! `seats.key_dir`. The old name's link stays for a live process, whose `FLEETD_KEY_FILE` names it; when the seat
-//! rests and the duty's census proves no process under the old name, nothing will read it again, so it goes once
-//! the new link stands. The agent key follows the same rule;
+//!    SEAT's own identity (duty 9). Already done (`chat_done`) when the label is already the new name;
+//! 2. **record** — `<state root>/seats/<seat>.json`, moved whole (record half);
+//! 3. **lineage** — `<global>/.state/actors.json`: the old name an alias of the new (record half);
+//! 4. **key** — the seat's key file linked under the new name in `seats.key_dir`. The old name's link stays for a
+//!    live process, whose `FLEETD_KEY_FILE` names it; when the seat rests and the duty's census proves no process
+//!    under the old name, nothing will read it again, so it goes once the new link stands. The agent key follows
+//!    the same rule;
 //!
 //! The seat's FACE stays with its key (`<global>/.state/faces.json`, crate::identity). The namespace binds the face with its
 //! holder's name (`face.binding` pair), so the plan refuses a new name that looks like another holder's of the same face, and
@@ -329,6 +330,7 @@ impl<'a> Rename<'a> {
                 "{new} can never be an enrolled identity's label: the identity store takes a letter or digit first, then up to 127 of [A-Za-z0-9._:/@-] (identity::valid_label, seatauth.py:64)"
             )));
         }
+        if let Some(why) = record::owner_name_refusal(self.global_dir, new) { return Err(PlanStop::Refused(why)); }
         if !self.manage
             && self.who.to_lowercase() != old.to_lowercase()
             && self.who.to_lowercase() != new.to_lowercase()

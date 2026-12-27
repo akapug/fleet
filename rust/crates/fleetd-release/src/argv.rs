@@ -5,6 +5,7 @@
 
 use crate::door::Channel;
 use crate::follow::BreakGlassRequest;
+use fleetd_infra::breakglass::UNPROVED;
 use crate::ReleaseError;
 use fleetd_infra::argv::{
     self, Arity, FlagSpec, Grammar, NextValue, Parsed, Positionals, Repeat, Terminator,
@@ -115,7 +116,8 @@ pub enum ParsedReleaseCommand {
     /// All of it: `--channel` named the follower that puts releases live: its own record, not the door's estate.
     FollowerStatus,
     FollowBreakGlass(BreakGlassRequest),
-    FollowHandRollback { target_sha: String, actor: String, reason: String },
+    /// `proof`: what proved `actor` (fleetd_infra::breakglass::Proof), here nothing yet.
+    FollowHandRollback { target_sha: String, actor: String, reason: String, proof: String },
     /// The candidate of the next public release (daily.rs).
     Daily,
     /// Which releases are proved, and the proofs that are owed (proofs.rs).
@@ -155,7 +157,7 @@ pub enum ParsedReleaseCommand {
     DoorGc { channel: Channel, dry_run: bool, force: bool, scheduled: bool, #[serde(default)] apply: bool, #[serde(default)] follower: GcFollower },
     DoorDrainCalls,
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
-    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String },
+    DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String, proof: String },
     DoorRollbackHold { channel: Channel, target_sha: Option<String>, reason: Option<String>, expires_at: Option<u64>, clear: bool },
     DoorForkWatch { channel: Channel, forks_per_sec: Option<String> },
     DoorSettingCanaryOpen {
@@ -213,6 +215,9 @@ pub fn parse_release_argv(args: &[String]) -> Result<ParsedReleaseCommand, Relea
 
 /// [`parse_release_argv`] where the follower's channel word is `channel`.
 pub fn parse_release_argv_for(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, ReleaseError> {
+    if args.iter().take_while(|w| w.as_str() != "--").any(|w| matches!(w.as_str(), "--help" | "-h" | "help")) {
+        return Err(ReleaseError::Help(USAGE.to_owned()));
+    }
     let Some(head) = args.first().map(String::as_str) else {
         return Err(ReleaseError::Usage(USAGE.to_owned()));
     };
@@ -262,6 +267,7 @@ fn parse_follow(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, 
             target_sha,
             actor: flag_value(&parsed, "--actor").unwrap_or_default(),
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
+            proof: UNPROVED.to_owned(),
         });
     }
 
@@ -284,6 +290,7 @@ fn parse_follow(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, 
             reason: flag_value(&parsed, "--reason").unwrap_or_default(),
             ttl_secs,
             now: has_flag(&parsed, "--now"),
+            proof: None,
         }));
     }
 
@@ -519,6 +526,7 @@ fn parse_door(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, Re
                 target_sha: (*target_sha).to_owned(),
                 actor: flag_value(&parsed, "--actor").unwrap_or_default(),
                 reason: flag_value(&parsed, "--reason").unwrap_or_default(),
+                proof: UNPROVED.to_owned(),
             })
         }
         "rollback-hold" => Ok(ParsedReleaseCommand::DoorRollbackHold {

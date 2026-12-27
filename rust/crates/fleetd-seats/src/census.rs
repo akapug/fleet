@@ -1810,6 +1810,27 @@ fn remove_waiter_hint(key: &WaiterKey) {
     }
 }
 
+/// Fast-path check of the already-cached positive waiter PID hint for `seat`: live-verifies the single
+/// cached PID (zero `/proc` directory listing, zero beacon registry scan) and evicts the hint if the
+/// waiter has exited. Callers can short-circuit before scanning `.state/beacons/` when this returns `Some`.
+pub fn seat_waiter_cached(
+    proc: &dyn ProcFs,
+    scope_root: &std::path::Path,
+    global_dir: Option<&std::path::Path>,
+    seat: &str,
+) -> Option<(i32, u64)> {
+    let key = (scope_root.to_path_buf(), own_fleet_home(global_dir).map(std::path::Path::to_path_buf), seat.to_ascii_lowercase());
+    let cached = waiter_hint_cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.entries.get(&key).map(|(_, h)| h.clone()))?;
+    if verify_waiter_hint(proc, global_dir, seat, &cached) {
+        return Some((cached.pid, cached.starttime));
+    }
+    remove_waiter_hint(&key);
+    None
+}
+
 /// Live-verified waiter lookup that:
 /// 1. Checks the previously discovered positive PID hint (4 single-PID reads).
 /// 2. Live-verifies any caller-supplied `candidate_pids` (e.g. from `.state/beacons/` registry)
@@ -1831,17 +1852,10 @@ pub fn seat_waiter_with_hints<F>(
 where
     F: FnOnce() -> WalkOptions,
 {
-    let key = (scope_root.to_path_buf(), own_fleet_home(global_dir).map(std::path::Path::to_path_buf), seat.to_ascii_lowercase());
-    let cached = waiter_hint_cache()
-        .lock()
-        .ok()
-        .and_then(|g| g.entries.get(&key).map(|(_, h)| h.clone()));
-    if let Some(hint) = cached {
-        if verify_waiter_hint(proc, global_dir, seat, &hint) {
-            return Ok(Some((hint.pid, hint.starttime)));
-        }
-        remove_waiter_hint(&key);
+    if let Some(hit) = seat_waiter_cached(proc, scope_root, global_dir, seat) {
+        return Ok(Some(hit));
     }
+    let key = (scope_root.to_path_buf(), own_fleet_home(global_dir).map(std::path::Path::to_path_buf), seat.to_ascii_lowercase());
     for &(pid, starttime) in candidate_pids {
         let hint = WaiterHint { pid, starttime, mains: Vec::new() };
         if verify_waiter_hint(proc, global_dir, seat, &hint) {

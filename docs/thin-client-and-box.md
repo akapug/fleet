@@ -7,8 +7,7 @@ You can run Fleet in two layouts:
 
 Both layouts work with **[Orca](https://github.com/stablyai/orca)**, **[herdr](https://github.com/herdrdev/herdr)**, or **[tmux](https://github.com/tmux/tmux)**.
 
-**Looking ahead to 0.2:** in 0.1.x, the thin client uses the browser console together with Orca, herdr, or tmux (over SSH) when you want to watch or type in an agent's terminal. In 0.2, the browser console alone will be enough on the thin client.
-
+The thin client uses the browser console together with Orca, herdr, or tmux (over SSH) when you want to watch or type in an agent's terminal.
 ## The six combinations
 
 Memory numbers below are **proportional set size (PSS)**—real physical RAM per process after dividing shared pages evenly (explained in the next section).
@@ -34,7 +33,7 @@ On a 24 GB Linux laptop connected as a thin client to an always-on box, a read-o
 - **Browser tabs that are not Fleet (named apart):** often `5,000–7,100+ MiB` PSS across dozens of tabs (often `12,000–15,000+ MiB` if summed by RSS).
 - **Desktop and OS services (named apart):** about `2,900–3,000 MiB` PSS.
 
-On the always-on box, `fleetd`, `fabd`, and any model proxies carry the server workload while coding agents run beside them. Keeping agents, builds, and daemons off the laptop keeps a 24 GB thin client responsive all day.
+On the always-on box, `fleetd`, `fabd`, and any model proxies carry the server workload while coding agents run beside them. Keeping agents, builds, and daemons off the laptop leaves the laptop's memory to your browser and editor.
 
 ## Layout A: Laptop only
 
@@ -71,7 +70,7 @@ Use this when an always-on Linux box (a workstation, home server, or desktop on 
 
 Run all Fleet and Fab commands on the always-on box—**do not install `fleetd` or `fabd` on the thin client**.
 
-1. Install Fleet on the box (`sh install --service` on Linux so `fleetd` and `fabd` start at login; see the [install guide](install.md)), register your project, and run `fab init-local`.
+1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local`.
 2. Choose the window host that runs on the box:
    - **Orca:** default; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
    - **herdr:** start herdr on the box, then run:
@@ -96,7 +95,7 @@ fab nodes
 
 ### 2. Expose the console to your thin client over Tailscale
 
-Put both machines on the same [Tailscale](https://tailscale.com) network (see [More than one machine](more-machines.md#1-put-both-machines-on-tailscale)). Replace **A** with the box's `tailscale ip -4` address, **LAPTOP** with your thin client's `tailscale ip -4` address, and **YOU@EXAMPLE.COM** with your Tailscale login.
+Put both machines on the same [Tailscale](https://tailscale.com) network (see [Read the console from your laptop](other-computers.md#read-the-console-from-your-laptop)). Replace **A** with the box's `tailscale ip -4` address, **LAPTOP** with your thin client's `tailscale ip -4` address, and **YOU@EXAMPLE.COM** with your Tailscale login.
 
 Run these on the always-on box:
 
@@ -116,7 +115,7 @@ Keep Fab worker machines and shared boxes in `console.worker_devices`, and enrol
 
 Restart `fleetd` on the box (for a login service, `systemctl --user restart fleet-fleetd-current.service`).
 
-For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert`, `console.tls_key`, and `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. See [section 6 of More than one machine](more-machines.md#6-read-the-console-from-your-laptop) for every detail.
+For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert`, `console.tls_key`, and `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. See [section 6 of More than one machine](other-computers.md#read-the-console-from-your-laptop) for every detail.
 
 ### 3. Connect from the thin client
 

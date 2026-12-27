@@ -500,6 +500,27 @@ fn worktree_checkout(dot: &Path) -> Result<Option<std::path::PathBuf>, String> {
     Ok(proven.then(|| common.parent().map(Path::to_path_buf)).flatten())
 }
 
+/// The calling client's working directory (`client.cwd`), the same field [`home_room`] rooms by.
+fn client_cwd(req: &Map<String, Value>) -> Option<&str> {
+    req.get("client").and_then(|c| c.get("cwd")).and_then(Value::as_str).filter(|c| !c.is_empty())
+}
+
+fn cite_root(r: &Reader, req: &Map<String, Value>, room: &str) -> Option<std::path::PathBuf> {
+    if let Some(cwd) = client_cwd(req) {
+        if let Ok(Some(root)) = git_root(cwd) {
+            return Some(root);
+        }
+    }
+    for (real, project) in minted_projects(r.root).iter() {
+        if room_from_project(project).as_deref() == Some(room) {
+            if let Ok(Some(root)) = git_root(real) {
+                return Some(root);
+            }
+        }
+    }
+    std::env::current_dir().ok()
+}
+
 /// ops.py _home_room: the room a caller gets when it names none. Err names a checkout marker that
 /// did not read: UNKNOWN, never a guessed home room.
 pub fn home_room(r: &Reader, client: Option<&Value>) -> Result<String, String> {
@@ -1232,8 +1253,8 @@ pub fn read_answer(
     let full = flag(req, "full");
     let mut stop = total;
     let runs = ack_runs(&selected);
-    let cwd = std::env::current_dir().ok();
-    let mut cites = CitationNotes::new(cwd.as_deref());
+    let cite_at = cite_root(r, req, &room);
+    let mut cites = CitationNotes::new(cite_at.as_deref());
     let owed = reads_short(r, req).then(|| Owed::of(r, &room, &room_path, session));
     let shortened = std::cell::RefCell::new(BTreeSet::new());
     let render = |run: &[(usize, &Row)]| {

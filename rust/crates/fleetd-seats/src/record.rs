@@ -731,11 +731,12 @@ impl Register {
     }
 
     /// A record a read imported from a renamed seat's old folder under that folder's own former name: the folder's
-    /// facts, no seat of its own. All four must hold, each tied to the folder's own identity: - the record is the
-    /// folder's own: `seat` is its `directory`'s name (a seat renamed on from it carries that folder and its import
-    /// facts under another name, and is the live seat); - no start has touched the record since its import; - the
-    /// folder's mark names another seat; - the rename lineage reads `seat` as a former name of another seat
-    /// ([`current_names`]).
+    /// facts, no seat of its own. All four must hold, each tied to the folder's own identity:
+    /// - the record is the folder's own: `seat` is its `directory`'s name (a seat renamed on from it carries that
+    ///   folder and its import facts under another name, and is the live seat);
+    /// - no start has touched the record since its import;
+    /// - the folder's mark names another seat;
+    /// - the rename lineage reads `seat` as a former name of another seat ([`current_names`]).
     ///
     /// A mark or lineage that will not read is no evidence of a rename.
     pub fn renamed_stub(&self, seat: &str, own: &Map) -> bool {
@@ -1893,8 +1894,25 @@ pub(crate) fn adopt_launch(register: &Register, seat: &str, replace: bool, dry_r
     Ok(held)
 }
 
+/// Why no agent may carry `name` on this host ([`fleetd_infra::owner_wait::no_agents_name`]), or None. Settings that do not
+/// read leave the owner's names unknown, and then no name is given out.
+pub fn owner_name_refusal(global_dir: &Path, name: &str) -> Option<String> {
+    check_owner_name(global_dir, name).unwrap_or_else(|why| Some(format!("whether {name} is free is UNKNOWN, the names of the owner did not read ({why})")))
+}
+
+/// Starting a standing record gives out no name. Keep the default reservations even if settings do not read.
+pub(crate) fn standing_owner_name_refusal(global_dir: &Path, name: &str) -> Option<String> {
+    check_owner_name(global_dir, name).unwrap_or_else(|_| fleetd_infra::owner_wait::no_agents_name(None, name))
+}
+
+fn check_owner_name(global_dir: &Path, name: &str) -> Result<Option<String>, Error> {
+    let settings = read_json_file(&global_dir.join("settings.json"))?;
+    Ok(fleetd_infra::owner_wait::no_agents_name(settings.as_ref().and_then(|s| s.get("chat.owner_names")), name))
+}
+
 pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, record: &mut Map, dry_run: bool, replace: bool) -> Result<(), Error> {
     if !valid_name(seat) { return Err(Error::refused(format!("{seat:?} is not a seat name"))); }
+    if let Some(why) = owner_name_refusal(global_dir, seat) { return Err(Error::refused(format!("fleet seat add: {why}"))); }
     let _guard = if dry_run { None } else { register.fence(seat)? };
     match register.add_slot(seat)? {
         AddSlot::Held if !replace => return Err(Error::refused(format!("fleet seat add: {seat} already has a record; --replace overwrites it"))),

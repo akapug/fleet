@@ -107,12 +107,60 @@ enum Fd {
     Var,
 }
 
-/// The quoting a `${...}` body is scanned in. Unquoted, `'...'` and `$'...'` quote. Inside double quotes a `'` is
-/// literal for some operators (`"${x:-'$(cmd)'}"` runs cmd) and quotes for others (`"${x#'$(cmd)'}"` does not).
+/// The quoting a `${...}` or `` `...` `` body is scanned in. Unquoted, `'...'` and `$'...'` quote. Inside double
+/// quotes or an unquoted heredoc, a `'` in `${...}` is literal for some operators (`"${x:-'$(cmd)'}"` runs cmd) and
+/// quotes for others (`"${x#'$(cmd)'}"` does not). Backticks inside double quotes also unescape `\"`; unquoted
+/// heredoc backticks do not.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ctx {
     Bare,
     Dq,
+    Heredoc,
+}
+
+/// Whether a raw heredoc delimiter quotes any character (`'`, `"`, or `\` not followed by `\n`).
+/// A `\<newline>` pair is a POSIX line continuation removed before tokenization, never a quote.
+fn delim_quoted(raw: &[char]) -> bool {
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i] {
+            '\'' | '"' => return true,
+            '\\' => {
+                if raw.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Unescape a `` `...` `` command substitution body as POSIX/bash does before parsing it:
+/// `\` removes itself before `$`, `` ` ``, `\` (and `"` when inside double quotes), and `\<newline>` is dropped.
+fn unescape_backtick(chars: &[char], in_dq: bool) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            if let Some(&next) = chars.get(i + 1) {
+                if next == '\n' {
+                    i += 2;
+                    continue;
+                }
+                if matches!(next, '$' | '`' | '\\') || (in_dq && next == '"') {
+                    out.push(next);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 fn group_prefix(word: &Word) -> bool {
@@ -591,6 +639,14 @@ impl<'o, 'e> Reader<'o, 'e> {
         self.s.get(i).copied()
     }
 
+    /// Skip any `\<newline>` line continuations starting at `i`.
+    fn skip_cont(&self, mut i: usize) -> usize {
+        while starts(&self.s, i, "\\\n") {
+            i += 2;
+        }
+        i
+    }
+
     fn nested(&mut self, body: Vec<char>, origin: &'static str, host: Option<String>, base_line: usize) -> Step<()> {
         if self.local_routes && origin != "shell-c" {
             return Ok(());
@@ -665,7 +721,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 i = self.dq_region(i + 1, false)?;
                 continue;
             }
-            if starts(&self.s, i, "$'") || starts(&self.s, i, "${") {
+            if c == '$' && matches!(self.at(self.skip_cont(i + 1)), Some('\'' | '{')) {
                 // A fresh unquoted context: `$'\''` and `${x:-')'}` hold no quote or paren of their own.
                 i = self.expansion(i, Ctx::Bare, false)?;
                 continue;
@@ -731,46 +787,48 @@ impl<'o, 'e> Reader<'o, 'e> {
             '`' => {
                 let j = self.close_backtick(k + 1)?;
                 if read {
-                    let inner = slice(&self.s, k + 1, j).replace("\\`", "`");
-                    self.nested(inner.chars().collect(), "subst", None, self.line_at(k))?;
+                    let inner = unescape_backtick(&self.s[k + 1..j], ctx == Ctx::Dq);
+                    self.nested(inner, "subst", None, self.line_at(k))?;
                 }
                 Ok(j + 1)
             }
-            '$' => match self.at(k + 1) {
-                Some('(') => self.dollar_paren(k, read),
-                Some('{') => Ok(self.param_end(k + 2, ctx, read)? + 1),
-                Some('\'') if ctx == Ctx::Bare => {
-                    ansi_c(&self.s, k + 2)
+            '$' => {
+                let after_dollar = self.skip_cont(k + 1);
+                match self.at(after_dollar) {
+                    Some('(') => self.dollar_paren_at(k, after_dollar, read),
+                    Some('{') => Ok(self.param_end(after_dollar + 1, ctx, read)? + 1),
+                    Some('\'') if ctx == Ctx::Bare => ansi_c(&self.s, after_dollar + 1)
                         .map(|(_, end)| end)
-                        .ok_or_else(|| Stop::Unfinished("quote", self.line_at(k)))
+                        .ok_or_else(|| Stop::Unfinished("quote", self.line_at(k))),
+                    Some('\'') => {
+                        // Inside double quotes bash's reading of `$'` in an expansion is not pinned down here.
+                        self.mark_unread("quote in expansion", k);
+                        Ok(k + 1)
+                    }
+                    _ => Ok(k + 1),
                 }
-                Some('\'') => {
-                    // Inside double quotes bash's reading of `$'` in an expansion is not pinned down here.
-                    self.mark_unread("quote in expansion", k);
-                    Ok(k + 1)
-                }
-                _ => Ok(k + 1),
-            },
+            }
             _ => Ok(k + 1),
         }
     }
 
-    /// `$(...)` or `$((...))` at `k`: the index just past its close, reading what it runs when `read`. As bash does,
-    /// `$((` is arithmetic only when the paren it opens closes right before the final one (`$((1+2))`); else
-    /// (`$((cmd) ; cmd2)`) it is a substitution whose first command is a subshell.
-    fn dollar_paren(&mut self, k: usize, read: bool) -> Step<usize> {
-        let end = self.matching_paren(k + 2)?;
+    /// `$(...)` or `$((...))` starting at `$` (`k`) whose `(` is at `open`: the index just past its close, reading
+    /// what it runs when `read`. As bash does, `$((` is arithmetic only when the paren it opens closes right before
+    /// the final one (`$((1+2))`); else (`$((cmd) ; cmd2)`) it is a substitution whose first command is a subshell.
+    fn dollar_paren_at(&mut self, k: usize, open: usize, read: bool) -> Step<usize> {
+        let end = self.matching_paren(open + 1)?;
         if !read {
             return Ok(end + 1);
         }
-        let arith = starts(&self.s, k, "$((")
-            && end > k + 3
+        let second = self.skip_cont(open + 1);
+        let arith = self.at(second) == Some('(')
+            && end > second + 1
             && self.s[end - 1] == ')'
-            && self.matching_paren(k + 3).ok() == Some(end - 1);
+            && self.matching_paren(second + 1).ok() == Some(end - 1);
         if arith {
-            self.arith(k + 3, end - 1)?;
+            self.arith(second + 1, end - 1)?;
         } else {
-            let body = self.s[(k + 2).min(end)..end].to_vec();
+            let body = self.s[(open + 1).min(end)..end].to_vec();
             self.nested(body, "subst", None, self.line_at(k))?;
         }
         Ok(end + 1)
@@ -857,32 +915,33 @@ impl<'o, 'e> Reader<'o, 'e> {
     /// The expansion at `$` in a word, in quoting context `ctx`: its text goes to `parts`; true when it is dynamic.
     fn dollar(&mut self, parts: &mut String, ctx: Ctx) -> Step<bool> {
         let i = self.i;
-        let nxt = self.at(i + 1);
+        let after_dollar = self.skip_cont(i + 1);
+        let nxt = self.at(after_dollar);
         if nxt == Some('(') {
-            let end = self.dollar_paren(i, true)?;
+            let end = self.dollar_paren_at(i, after_dollar, true)?;
             push_slice(parts, &self.s, i, end);
             self.i = end;
             return Ok(true);
         }
         if nxt == Some('{') {
             // `${V:-$(cmd)}` and its kin run what is inside: read it, to the expansion's real close.
-            let j = self.param_end(i + 2, ctx, true)?;
-            let name = slice(&self.s, i + 2, j);
+            let j = self.param_end(after_dollar + 1, ctx, true)?;
+            let name = slice(&self.s, after_dollar + 1, j);
             self.i = j + 1;
             return Ok(self.settle(&name, i, j + 1, parts));
         }
         if nxt.is_some_and(ascii_name_start) {
-            let mut end = i + 2;
+            let mut end = after_dollar + 1;
             while end < self.n && ascii_name(self.s[end]) {
                 end += 1;
             }
             self.i = end;
-            let name = slice(&self.s, i + 1, end);
+            let name = slice(&self.s, after_dollar, end);
             return Ok(self.settle(&name, i, end, parts));
         }
         if nxt.is_some_and(|c| one_of(c, "@*#?!$-0123456789")) {
-            push_slice(parts, &self.s, i, i + 2);
-            self.i = i + 2;
+            push_slice(parts, &self.s, i, after_dollar + 1);
+            self.i = after_dollar + 1;
             return Ok(true);
         }
         parts.push('$');
@@ -909,9 +968,9 @@ impl<'o, 'e> Reader<'o, 'e> {
         }
     }
 
-    fn backticked(&mut self, j: usize) -> Step<()> {
-        let inner = slice(&self.s, self.i + 1, j).replace("\\`", "`");
-        self.nested(inner.chars().collect(), "subst", None, self.line_at(self.i))
+    fn backticked(&mut self, j: usize, in_dq: bool) -> Step<()> {
+        let inner = unescape_backtick(&self.s[self.i + 1..j], in_dq);
+        self.nested(inner, "subst", None, self.line_at(self.i))
     }
 
     fn word(&mut self) -> Step<Word> {
@@ -969,7 +1028,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                             literal_prefix = Some(parts.clone());
                         }
                         let j = self.close_backtick(self.i + 1)?;
-                        self.backticked(j)?;
+                        self.backticked(j, true)?;
                         push_slice(&mut parts, &self.s, self.i, j + 1);
                         dynamic = true;
                         self.i = j + 1;
@@ -989,15 +1048,16 @@ impl<'o, 'e> Reader<'o, 'e> {
                     }
                 }
                 self.i += 2;
-            } else if c == '$' && self.at(self.i + 1) == Some('\'') {
+            } else if c == '$' && self.at(self.skip_cont(self.i + 1)) == Some('\'') {
                 // ANSI-C quoting: `$'git' push` runs git, so the word is its decoded text.
-                let (text, end) = ansi_c(&self.s, self.i + 2)
+                let open = self.skip_cont(self.i + 1);
+                let (text, end) = ansi_c(&self.s, open + 1)
                     .ok_or_else(|| Stop::Unfinished("quote", self.line_at(self.i)))?;
                 parts.push_str(&text);
                 self.i = end;
-            } else if c == '$' && self.at(self.i + 1) == Some('"') {
+            } else if c == '$' && self.at(self.skip_cont(self.i + 1)) == Some('"') {
                 // A locale string (`$"..."`) reads as the double-quoted string it translates.
-                self.i += 1;
+                self.i = self.skip_cont(self.i + 1);
             } else if c == '$' {
                 if any_expansion_at(&self.s, self.i) {
                     if literal_prefix.is_none() {
@@ -1012,7 +1072,7 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
                 split = true;
                 let j = self.close_backtick(self.i + 1)?;
-                self.backticked(j)?;
+                self.backticked(j, false)?;
                 push_slice(&mut parts, &self.s, self.i, j + 1);
                 dynamic = true;
                 self.i = j + 1;
@@ -1064,10 +1124,27 @@ impl<'o, 'e> Reader<'o, 'e> {
         for (command, (delim, strip, literal, stdin)) in std::mem::take(&mut self.pending_docs) {
             let body_start = self.i;
             let mut at = self.i;
+            // Unquoted, bash joins `\<newline>` before it looks for the closing word: the pieces read so far, and where
+            // their line starts.
+            let mut joined: Vec<char> = Vec::new();
+            let mut joined_at = None;
             let body_end = loop {
                 let nl = find_char(&self.s, '\n', at);
                 let line_end = nl.unwrap_or(self.n);
-                let line = &self.s[at..line_end];
+                let mut line = &self.s[at..line_end];
+                let start = joined_at.unwrap_or(at);
+                if !literal && line.iter().rev().take_while(|&&c| c == '\\').count() % 2 == 1 {
+                    if let Some(nl) = nl {
+                        joined.extend_from_slice(&line[..line.len() - 1]);
+                        joined_at = Some(start);
+                        at = nl + 1;
+                        continue;
+                    }
+                }
+                if joined_at.take().is_some() {
+                    joined.extend_from_slice(line);
+                    line = &joined;
+                }
                 let probe = if strip {
                     let mut k = 0;
                     while k < line.len() && line[k] == '\t' {
@@ -1078,10 +1155,11 @@ impl<'o, 'e> Reader<'o, 'e> {
                     line
                 };
                 if chars_eq_str(probe, &delim) {
-                    let end = if at > body_start { at - 1 } else { body_start };
+                    let end = if start > body_start { start - 1 } else { body_start };
                     at = nl.map_or(self.n, |nl| nl + 1);
                     break end;
                 }
+                joined.clear();
                 match nl {
                     None => {
                         self.mark_unread("heredoc", body_start.saturating_sub(1));
@@ -1094,6 +1172,23 @@ impl<'o, 'e> Reader<'o, 'e> {
                 }
             };
             self.i = at;
+            // Without a quoted delimiter bash runs the substitutions in the body, whoever reads it.
+            let mut k = body_start;
+            while !literal && k < body_end {
+                k = match self.s[k] {
+                    '\\' => k + 2,
+                    // A `$` at the body's end, and `$'`, are plain text here.
+                    '$' if self.skip_cont(k + 1) >= body_end || self.at(self.skip_cont(k + 1)) == Some('\'') => k + 1,
+                    _ => match self.expansion(k, Ctx::Heredoc, true) {
+                        Ok(next) if next <= body_end => next,
+                        Ok(_) | Err(Stop::Unfinished(_, _)) => {
+                            self.mark_unread("heredoc", k);
+                            break;
+                        }
+                        Err(stop) => return Err(stop),
+                    },
+                };
+            }
             // Only the here-document that holds descriptor 0 once every redirection is done is what the command reads.
             if let (Some(command), true) = (command, stdin) {
                 let mut body = String::new();
@@ -1329,13 +1424,16 @@ impl<'o, 'e> Reader<'o, 'e> {
                     return Ok(());
                 }
                 if starts(&self.s, self.i, "<<") {
-                    let strip = starts(&self.s, self.i, "<<-");
-                    self.i += if strip { 3 } else { 2 };
+                    self.i += 2;
+                    let after_op = self.skip_cont(self.i);
+                    let strip = self.at(after_op) == Some('-');
+                    if strip {
+                        self.i = after_op + 1;
+                    }
                     self.space();
                     let raw_start = self.i;
                     let delim = self.word()?;
-                    let raw = slice(&self.s, raw_start, self.i);
-                    let literal = raw.contains(['\'', '"', '\\']);
+                    let literal = delim_quoted(&self.s[raw_start..self.i]);
                     docs.push((delim.text, strip, literal, false));
                     self.fd_set(fd, 0, Src::Doc(docs.len() - 1));
                     return Ok(());
@@ -1391,8 +1489,14 @@ impl<'o, 'e> Reader<'o, 'e> {
     }
 
     fn space(&mut self) {
-        while self.i < self.n && one_of(self.s[self.i], " \t") {
-            self.i += 1;
+        while self.i < self.n {
+            if one_of(self.s[self.i], " \t") {
+                self.i += 1;
+            } else if starts(&self.s, self.i, "\\\n") {
+                self.i += 2;
+            } else {
+                break;
+            }
         }
     }
 

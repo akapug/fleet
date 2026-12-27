@@ -45,3 +45,4 @@ table.act td:first-child code{overflow-wrap:break-word}
 .moment{font-size:var(--t-md)}
 .steps{display:inline-flex;flex-wrap:wrap;gap:0 14px;margin-right:10px;font-size:var(--t-sm);color:var(--mut)}
 @media (max-width:760px){.legend a{padding:7px 0}.view :is(a,b),.steps a{padding:6px 3px}.steps{display:flex;align-items:center;gap:0 3px;margin:0}}
+@media (max-width:760px){path.m{stroke:var(--mut)!important}i.m{background:var(--mut)!important}}

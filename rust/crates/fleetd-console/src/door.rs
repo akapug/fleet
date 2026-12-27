@@ -727,6 +727,10 @@ impl OwnerAuthority for OwnerDoor {
         Some(device_cookie(&token, self.settings.device_ttl_s))
     }
 
+    fn valid_device_cookie(&self, token: &str, binding: &str) -> bool {
+        self.sessions.valid_bound(token, binding)
+    }
+
     fn renew_device_cookie(&self, token: &str, binding: &str) -> Option<String> {
         self.sessions.renew_bound(token, binding).ok()?
             .then(|| device_cookie(token, self.settings.device_ttl_s))
@@ -1034,7 +1038,14 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         | "/api/owner/store/reject" => &["id"],
         "/api/decisions/file" => &["title"],
         "/api/owner/chat" | "/api/owner/chat/open" => &["room", "text"],
-        "/api/owner/chat/read" => &["room"],
+        "/api/owner/chat/read" => {
+            // task/357: one room's mark, or the whole open tab up to the drawing of the page (`tab` + `drawn`).
+            if payload.get("tab").is_some() {
+                req_str(payload, "tab")?;
+                return req_key(payload, "drawn", "drawn is required: the time the page was drawn");
+            }
+            &["room"]
+        }
         "/api/owner/meld/open" => {
             req_str(payload, "topic")?;
             let seats_ok = match payload.get("seats") {

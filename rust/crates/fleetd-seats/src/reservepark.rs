@@ -541,6 +541,8 @@ pub struct Watch {
     /// The planner's api-credit verdict for the seats a `fallback_of=` key names (module doc, THE FALLBACK). None: unbound
     /// here, so no fallback park is written or ended.
     pub gates: Option<CreditGates>,
+    /// The rests of agents with nothing left to do, looked at on this clock (crate::nothingleft). None: unbound here.
+    pub left: Option<crate::nothingleft::Watch>,
     pub why: Option<String>,
 }
 
@@ -564,7 +566,7 @@ impl Watch {
         let names = register.names().map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for name in names {
-            let Ok(Some(rec)) = register.get_map(&name) else { continue };
+            let Ok(Some(rec)) = self.duty.cached_seat_record(&register, &name) else { continue };
             if rec.get("error").is_some_and(|v| !v.is_null()) || rec.get("archived").and_then(Value::as_bool) == Some(true) {
                 continue;
             }
@@ -663,12 +665,34 @@ impl Watch {
 
 impl Pass for Watch {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
+        let out = self.park(now);
+        if let Some(left) = &self.left {
+            let whys: Vec<String> = self.why.take().into_iter()
+                .chain(fleetd_bones::clock::note_spent("nothingleft", || left.look(now))).collect();
+            self.why = (!whys.is_empty()).then(|| whys.join("; "));
+        }
+        out
+    }
+
+    fn why(&self) -> Option<String> {
+        self.why.clone()
+    }
+}
+
+impl Watch {
+    fn park(&mut self, now: f64) -> Vec<Emitted> {
         let s = self.seams.setting.clone();
         if !on(&s, "bones.reserve_park.enabled") {
             self.why = None;
             return Vec::new();
         }
-        let read = self.record().and_then(|r| Ok((r, (self.readings)()?, self.seats()?)));
+        let read = fleetd_bones::clock::note_spent("park_record", || self.record())
+            .and_then(|r| {
+                // Read in the original's order and short-circuit: a readings error never pays the seat walk.
+                let states = fleetd_bones::clock::note_spent("modes_readings", || (self.readings)())?;
+                let seats = fleetd_bones::clock::note_spent("seat_register", || self.seats())?;
+                Ok((r, states, seats))
+            });
         let ((mut rested, mut unread), states, seats) = match read {
             Ok(got) => got,
             Err(e) => {
@@ -699,7 +723,7 @@ impl Pass for Watch {
                 .filter(|(_, e)| park_of(e) == FALLBACK).map(|(name, _)| (name.clone(), Gate::Unread("fallback reader unbound".into()))).collect(),
             Some(read) => {
                 let names: Vec<_> = seats.iter().map(|s| s.name.clone()).collect();
-                read(&names, now).unwrap_or_else(|e| {
+                fleetd_bones::clock::note_spent("fallback_gates", || read(&names, now)).unwrap_or_else(|e| {
                     whys.push(format!("api-credit fallback did not read ({e}): no park is ended"));
                     names.into_iter().map(|name| (name, Gate::Unread(e.clone()))).collect()
                 })
@@ -711,17 +735,25 @@ impl Pass for Watch {
             Ok((v, _)) => Reader::Read(crate::state::proven_stopped(v.state)),
             Err(e) => Reader::Unknown(e),
         };
-        let (reserve, fallback) = plan(&states, &gates, &seats, &rested, &current, now, &spends, &wake, &stopped);
+        let (reserve, fallback) = fleetd_bones::clock::note_spent("park_plan", || {
+            plan(&states, &gates, &seats, &rested, &current, now, &spends, &wake, &stopped)
+        });
         // A pool or a key that holds the seat now, or a rest record that does not read: no second look starts it.
         let stays: BTreeSet<String> = reserve.iter().chain(&fallback).filter(|s| matches!(s.0, Act::Rest | Act::Hold)).map(|s| s.1.clone()).collect();
-        self.apply(reserve, RESERVE, &states, &gates, &mut rested, &global, now, &mut out, &mut whys);
-        self.apply(fallback, FALLBACK, &states, &gates, &mut rested, &global, now, &mut out, &mut whys);
+        fleetd_bones::clock::note_spent("park_apply_reserve", || {
+            self.apply(reserve, RESERVE, &states, &gates, &mut rested, &global, now, &mut out, &mut whys)
+        });
+        fleetd_bones::clock::note_spent("park_apply_fallback", || {
+            self.apply(fallback, FALLBACK, &states, &gates, &mut rested, &global, now, &mut out, &mut whys)
+        });
         // A key that does not read starts nothing: its seat waits as it is. A pool's meter that does not read keeps no seat
         // down whose park has ended.
         let (held, ask): (Vec<_>, Vec<_>) = waiting.into_iter().filter(|(seat, _)| !rested.contains_key(seat))
             .partition(|(seat, _)| stays.contains(seat) || matches!(gates.get(seat), Some(Gate::Unread(_))));
         whys.extend(held.iter().map(|(seat, _)| format!("{seat} not started: its pool or its key holds it, or does not read")));
-        for seat in self.seams.look_again(&self.duty, ask, &mut rested, now, &mut whys) {
+        for seat in fleetd_bones::clock::note_spent("park_relaunch_look", || {
+            self.seams.look_again(&self.duty, ask, &mut rested, now, &mut whys)
+        }) {
             if !rested.contains_key(&seat) { rested.extend(woken(&gates, &seat, now)); }
         }
         rested.extend(held);
@@ -731,23 +763,20 @@ impl Pass for Watch {
         self.why = (!whys.is_empty()).then(|| whys.join("; "));
         out
     }
-
-    fn why(&self) -> Option<String> {
-        self.why.clone()
-    }
 }
 
 fn query(state: &ReserveParkState, _args: &[String], _now: f64) -> Vec<String> {
     state.query()
 }
 
-pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<CreditGates>) -> Result<(), String> {
+pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, seams: Seams, gates: Option<CreditGates>, left: Option<crate::nothingleft::Doors>) -> Result<(), String> {
     let state = Arc::new(Mutex::new(ReserveParkState::default()));
     crate::bodies::project(bones, "reserve-park", "seats parked at their pool's hard reserve until a reading shows room (capacity.hard_reserve)",
                            Arc::clone(&state), query)?;
     let (global, setting) = (duty.fleet_global().to_path_buf(), seams.setting.clone());
     let readings = Box::new(move || readings(&global, &setting));
-    let watch = Watch { duty, seams: seams.clone(), readings, gates, why: None };
+    let left = left.map(|doors| crate::nothingleft::Watch { duty: Arc::clone(&duty), seams: seams.clone(), doors });
+    let watch = Watch { duty, seams: seams.clone(), readings, gates, left, why: None };
     bones.mount(TICK, mount_of(watch, seams.setting, state))
 }
 
@@ -883,7 +912,7 @@ mod tests {
             ("capacity.hard_reserve", json!(["zai=15"])),
             ("capacity.hard_reserve_page", json!(page_target)),
         ]);
-        let seams = Seams { setting, relaunch: None, tell, rows: None, lands: None };
+        let seams = Seams { setting, relaunch: None, tell, rows: None, lands: None, stood_down: None };
         let readings = Box::new(|| {
             Ok(BTreeMap::from([(
                 "zai".to_owned(),
@@ -895,6 +924,7 @@ mod tests {
             seams,
             readings,
             gates: None,
+            left: None,
             why: None,
         }
     }
@@ -1005,7 +1035,7 @@ mod tests {
         let after_readings = calls.load(Ordering::Relaxed);
         assert!(after_readings <= 4, "readings must not re-fold settings per entry: {after_readings}");
 
-        let seams = Seams { setting: Arc::clone(&setting), relaunch: None, tell: None, rows: None, lands: None };
+        let seams = Seams { setting: Arc::clone(&setting), relaunch: None, tell: None, rows: None, lands: None, stood_down: None };
         let g = base.join("g");
         let s_read = Arc::clone(&setting);
         let mut watch = Watch {
@@ -1013,6 +1043,7 @@ mod tests {
             seams,
             readings: Box::new(move || readings(&g, &s_read)),
             gates: None,
+            left: None,
             why: None,
         };
         let before_tick = calls.load(Ordering::Relaxed);

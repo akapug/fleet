@@ -53,6 +53,7 @@ struct Bar {
     hits: i64,
     seats: i64,
     retry_s: i64,
+    repeats_bar: i64,
     pain_seats: i64,
     pain_priority: String,
     window_s: i64,
@@ -86,6 +87,7 @@ impl Bar {
             hits: int("frictionpilot.hits_bar", 10),
             seats: int("frictionpilot.seats_bar", 3),
             retry_s: int("frictionpilot.retry_s", 1800),
+            repeats_bar: int("frictionpilot.repeats_bar", 10),
             pain_seats: int("frictionpilot.pain_seats_bar", 3),
             pain_priority: text("frictionpilot.pain_priority", "P1"),
             window_s: int("frictionpilot.window_s", 86_400),
@@ -170,12 +172,21 @@ impl State {
     }
 }
 
+/// One refusal in a cause: when, by which seat, in which folder (rawcwd), and which check (facts.checks).
+#[derive(Clone, Default)]
+struct Hit {
+    at: f64,
+    seat: String,
+    lane: String,
+    checks: String,
+}
+
 #[derive(Default)]
 struct Cause {
     key: String,
     guard: String,
     reason: Option<String>,
-    hits: Vec<(f64, String)>,
+    hits: Vec<Hit>,
     events: BTreeMap<String, (f64, i64)>,
     whys: Vec<(f64, String)>,
     examples: Vec<(f64, String, String)>,
@@ -187,9 +198,18 @@ struct Judged {
     lines: i64,
     seats: Vec<String>,
     retried: i64,
+    /// The single check with the most repeats among these hits: (check, repeats, hits), for the filed text.
+    top_check: Option<(String, i64, i64)>,
     crossing: bool,
     priority: String,
     why: String,
+}
+
+fn top_check_words(j: &Judged) -> String {
+    match &j.top_check {
+        Some((check, repeats, hits)) => format!(" Largest single check: {check} ({repeats} of {hits})."),
+        None => String::new(),
+    }
 }
 
 fn names_remedy(text: &str) -> bool {
@@ -270,6 +290,10 @@ struct CachedRefusalRow {
     reason: Option<String>,
     why: Option<String>,
     event: Option<String>,
+    #[serde(default)]
+    lane: String,
+    #[serde(default)]
+    checks: String,
 }
 
 impl CachedRefusalRow {
@@ -280,6 +304,8 @@ impl CachedRefusalRow {
             + self.reason.as_ref().map_or(0, String::len)
             + self.why.as_ref().map_or(0, String::len)
             + self.event.as_ref().map_or(0, String::len)
+            + self.lane.len()
+            + self.checks.len()
     }
 }
 
@@ -437,6 +463,13 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
                 .filter(|s| !s.is_empty())
                 .map(|id| format!("row|{id}"))
         });
+        let lane = row.get("rawcwd").and_then(Value::as_str).unwrap_or("").to_owned();
+        let checks = row
+            .get("facts")
+            .and_then(|f| f.get("checks"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         entry.rows.push(CachedRefusalRow {
             at,
             guard,
@@ -445,6 +478,8 @@ fn scan_autopilot_file(path: &Path, settings: &Settings, out: &mut Vec<CachedRef
             reason: (!reason_tok.is_empty()).then_some(reason_tok),
             why,
             event,
+            lane,
+            checks,
         });
     })?;
     entry.cursor.stamp = post_stamp;
@@ -606,7 +641,7 @@ fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: 
             }
             None => {
                 cause.events.insert(event, (r.at, 1));
-                cause.hits.push((r.at, r.seat.clone()));
+                cause.hits.push(Hit { at: r.at, seat: r.seat.clone(), lane: r.lane.clone(), checks: r.checks.clone() });
             }
         }
     }
@@ -634,7 +669,7 @@ fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: 
                 reason: Some(slug.clone()),
                 ..Cause::default()
             });
-            cause.hits.push((at, seat.clone()));
+            cause.hits.push(Hit { at, seat: seat.clone(), ..Hit::default() });
             let snippet: String = blocker.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
             cause.examples.push((at, seat.clone(), snippet));
         }
@@ -658,44 +693,56 @@ fn collect_causes(rows: &[CachedRefusalRow], checkins: &[Value], now: f64, bar: 
             reason: None,
             ..Cause::default()
         });
-        cause.hits.push((at, seat));
+        cause.hits.push(Hit { at, seat, ..Hit::default() });
     }
     for cause in out.values_mut() {
-        cause.hits.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        cause.hits.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
     }
     out
 }
 
 fn judge_cause(cause: Option<&Cause>, now: f64, bar: &Bar) -> Judged {
     let window_s = bar.window_s as f64;
-    let hits: Vec<(f64, &str)> = cause
-        .map(|c| {
-            c.hits
-                .iter()
-                .filter(|(at, _)| now - window_s < *at && *at <= now)
-                .map(|(at, s)| (*at, s.as_str()))
-                .collect()
-        })
+    let hits: Vec<&Hit> = cause
+        .map(|c| c.hits.iter().filter(|h| now - window_s < h.at && h.at <= now).collect())
         .unwrap_or_default();
     let seats: Vec<String> = hits
         .iter()
-        .filter(|(_, s)| !s.is_empty())
-        .map(|(_, s)| (*s).to_owned())
+        .filter(|h| !h.seat.is_empty())
+        .map(|h| h.seat.clone())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut last: BTreeMap<&str, f64> = BTreeMap::new();
+    // The key of a repeat is seat, cause (this map), the folder of the refusal and facts.checks when the row holds them;
+    // a row without them has empty strings and counts as it did before (seat and cause alone).
+    let mut last: BTreeMap<(&str, &str, &str), f64> = BTreeMap::new();
     let mut retried = 0_i64;
-    for &(at, seat) in &hits {
-        if !seat.is_empty() {
-            if let Some(&prev) = last.get(seat) {
-                if at - prev <= bar.retry_s as f64 {
-                    retried += 1;
-                }
+    let mut per_check: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+    for h in &hits {
+        let repeated = if !h.seat.is_empty() {
+            let k = (h.seat.as_str(), h.lane.as_str(), h.checks.as_str());
+            let was = last.get(&k).is_some_and(|prev| h.at - prev <= bar.retry_s as f64);
+            last.insert(k, h.at);
+            was
+        } else {
+            false
+        };
+        if repeated {
+            retried += 1;
+        }
+        if !h.checks.is_empty() {
+            let e = per_check.entry(h.checks.as_str()).or_insert((0, 0));
+            e.1 += 1;
+            if repeated {
+                e.0 += 1;
             }
-            last.insert(seat, at);
         }
     }
+    let top_check = per_check
+        .iter()
+        .max_by(|a, b| a.1.cmp(b.1).then(a.0.cmp(b.0)))
+        .filter(|(_, (repeats, _))| *repeats > 0)
+        .map(|(check, (repeats, hits))| ((*check).to_owned(), *repeats, *hits));
     let key = cause.map_or("", |c| c.key.as_str());
     let reason = cause.and_then(|c| c.reason.as_deref()).unwrap_or("").to_ascii_lowercase();
     let lines = cause
@@ -736,20 +783,26 @@ fn judge_cause(cause: Option<&Cause>, now: f64, bar: &Bar) -> Judged {
             lines,
             seats: seats.clone(),
             retried,
+            top_check: None,
             crossing: seats.len() as i64 >= bar.pain_seats,
             priority: bar.pain_priority.clone(),
             why: format!("{} seats named it in check-ins", seats.len()),
         };
     }
     let once = seats.len() as i64 >= bar.seats && why.is_empty();
+    let p0_repeats = match &top_check {
+        Some((_, repeats, hits)) => *repeats >= bar.repeats_bar && *repeats * 2 >= *hits,
+        None => retried >= bar.repeats_bar,
+    };
     Judged {
         hits: hit_count,
         weighted: hit_count,
         lines,
         seats: seats.clone(),
         retried,
+        top_check,
         crossing: !key.starts_with("checkin|") && (hit_count >= bar.hits || seats.len() as i64 >= bar.seats),
-        priority: if repeated || remedy_less > 0 { "P0".to_owned() } else { "P1".to_owned() },
+        priority: if p0_repeats || remedy_less > 0 { "P0".to_owned() } else { "P1".to_owned() },
         why: if once {
             format!("{} seats met it, none twice within {} min", seats.len(), bar.retry_s / 60)
         } else {
@@ -759,7 +812,7 @@ fn judge_cause(cause: Option<&Cause>, now: f64, bar: &Bar) -> Judged {
 }
 
 fn hit_rate(cause: Option<&Cause>, lo: f64, hi: f64) -> f64 {
-    let n = cause.map(|c| c.hits.iter().filter(|(at, _)| lo <= *at && *at < hi).count()).unwrap_or(0);
+    let n = cause.map(|c| c.hits.iter().filter(|h| lo <= h.at && h.at < hi).count()).unwrap_or(0);
     ((n as f64) * 86_400.0 / (hi - lo).max(1.0) * 100.0).round() / 100.0
 }
 
@@ -816,7 +869,7 @@ fn cause_note(cause: &Cause, j: &Judged, now: f64, bar: &Bar) -> String {
     }
     let why_part = if j.why.is_empty() { String::new() } else { format!(" {}: {}.", j.priority, j.why) };
     format!(
-        "Filed by fleet's friction autopilot (fleet friction autopilot): cause {} crossed its bar at {} with {} signals (weighted {}, {} ledger rows) by {} seat(s) in the last 24h, {} of them a seat meeting it again within {} min.{why_part} The friction ledger records a refusal and cannot tell what the seat did next; all outcomes stay UNKNOWN until independent evidence names each refusal. A cause row's closure does not prove individual outcomes. Fix the cause. {} When this row closes the autopilot records the hit rate, and if the rate has not fallen {} h later the cause gets a new row citing this one. If this is a guard correctly stopping mistakes, close this row with a reason that starts '{GUARD_CORRECT}:' and the cause is retired. Refusals: `fleet friction --seat`.",
+        "Filed by fleet's friction autopilot (fleet friction autopilot): cause {} crossed its bar at {} with {} signals (weighted {}, {} ledger rows) by {} seat(s) in the last 24h, {} of them a seat meeting it again within {} min.{}{why_part} The friction ledger records a refusal and cannot tell what the seat did next; all outcomes stay UNKNOWN until independent evidence names each refusal. A cause row's closure does not prove individual outcomes. Fix the cause. {} When this row closes the autopilot records the hit rate, and if the rate has not fallen {} h later the cause gets a new row citing this one. If this is a guard correctly stopping mistakes, close this row with a reason that starts '{GUARD_CORRECT}:' and the cause is retired. Refusals: `fleet friction --seat`.",
         cause.key,
         epoch_ts_f64(now),
         j.hits,
@@ -825,6 +878,7 @@ fn cause_note(cause: &Cause, j: &Judged, now: f64, bar: &Bar) -> String {
         j.seats.len(),
         j.retried,
         bar.retry_s / 60,
+        top_check_words(j),
         ladder_line(cause),
         bar.settle_s / 3600
     )
@@ -978,7 +1032,7 @@ impl<'a> Pass<'a> {
             refs.push(format!("{MOOD_REF}{slug}"));
             kind = Some("mood");
         }
-        let owner = Some(steward(self.global_dir, self.bar, key)).filter(|s| !s.is_empty());
+        let owner = Some(steward(self.global_dir, self.bar, key, self.causes.get(key))).filter(|s| !s.is_empty());
         let payload = json!({
             "cause": cause_ref,
             "kind": kind,
@@ -1045,12 +1099,14 @@ impl<'a> Pass<'a> {
     }
 
     fn push_event(&mut self, key: &str, kind: &str, ident: &str, body: String) {
+        let steward = steward(self.global_dir, self.bar, key, self.causes.get(key));
         self.events.push(json!({
             "component": COMPONENT,
             "key": key,
             "kind": kind,
             "ident": ident,
             "body": body,
+            "steward": steward,
             "more": Value::Null,
             "project": Value::Null,
             "push": false,
@@ -1222,7 +1278,7 @@ impl<'a> Pass<'a> {
         if let Some(last_at) = self
             .causes
             .get(key)
-            .and_then(|c| c.hits.iter().filter(|(at, _)| *at <= self.now).map(|(at, _)| *at).reduce(f64::max))
+            .and_then(|c| c.hits.iter().filter(|h| h.at <= self.now).map(|h| h.at).reduce(f64::max))
         {
             let prev = e.get("last_hit_at").and_then(Value::as_f64).unwrap_or(0.0);
             e.insert("last_hit_at".into(), json!(last_at.max(prev)));
@@ -1325,19 +1381,20 @@ impl<'a> Pass<'a> {
         let new = self
             .causes
             .get(key)
-            .map(|c| c.hits.iter().filter(|(at, _)| since < *at && *at <= self.now).count())
+            .map(|c| c.hits.iter().filter(|h| since < h.at && h.at <= self.now).count())
             .unwrap_or(0);
         if new == 0 || self.now - since < self.bar.bump_every_s as f64 || !self.room(1) {
             return;
         }
         let Some(cause) = self.causes.get(key) else { return };
         let note = format!(
-            "{new} more signals since {}: {} in the last 24h by {} seat(s), {} of them a seat meeting it again within {} min.",
+            "{new} more signals since {}: {} in the last 24h by {} seat(s), {} of them a seat meeting it again within {} min.{}",
             epoch_ts_f64(since),
             j.hits,
             j.seats.len(),
             j.retried,
-            self.bar.retry_s / 60
+            self.bar.retry_s / 60,
+            top_check_words(j)
         );
         let prio = e.get("priority").and_then(Value::as_str).unwrap_or(&j.priority).to_owned();
         let history = history_of(e);
@@ -1375,7 +1432,7 @@ impl<'a> Pass<'a> {
             let new = self
                 .causes
                 .get(key)
-                .map(|c| c.hits.iter().filter(|(at, _)| since < *at && *at <= self.now).count())
+                .map(|c| c.hits.iter().filter(|h| since < h.at && h.at <= self.now).count())
                 .unwrap_or(0);
             if new == 0 || !self.room(1) {
                 return None;
@@ -1616,11 +1673,52 @@ fn pass_lines(rep: &Map<String, Value>, bar: &Bar, verbose: bool) -> Vec<String>
     out
 }
 
-/// Who is told of the cause `key`: a refusal is the keeper's of the guards, a pain the keeper's of the program it names; else
-/// the steward the settings name.
-fn steward(global_dir: &Path, bar: &Bar, key: &str) -> String {
-    let about = key.strip_prefix("pain|").unwrap_or("rust/crates/fleetd-hooks/src/hubcost.rs");
-    fleetd_seats::realms::keeper_of(global_dir, None, &[about]).unwrap_or_else(|| bar.steward_seat.clone())
+fn push_ask(asks: &mut Vec<String>, ask: &str) {
+    let ask = ask.trim().trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\'' | '`'));
+    if ask.len() > 2 && !ask.contains("://") && !asks.iter().any(|a| a == ask) {
+        asks.push(ask.to_owned());
+    }
+}
+
+fn cause_text(cause: &Cause) -> String {
+    let mut text = format!("{} {}", cause.guard, cause.reason.as_deref().unwrap_or(""));
+    for (_, why) in cause.whys.iter().rev().take(6) {
+        text.push(' ');
+        text.push_str(why);
+    }
+    for (_, _, snippet) in cause.examples.iter().rev().take(5) {
+        text.push(' ');
+        text.push_str(snippet);
+    }
+    text
+}
+
+fn cause_asks(key: &str, cause: Option<&Cause>) -> Vec<String> {
+    let mut asks = Vec::new();
+    if let Some(slug) = key.strip_prefix("pain|") {
+        push_ask(&mut asks, slug);
+    }
+    if let Some(cause) = cause {
+        let text = cause_text(cause);
+        for token in text.split_whitespace() {
+            let token = token.trim_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '/' | '-' | '_' | '.')));
+            if token.contains('/') {
+                push_ask(&mut asks, token);
+            }
+        }
+        for word in fleetd_seats::realms::words(&text) {
+            push_ask(&mut asks, &word);
+        }
+    }
+    push_ask(&mut asks, key.strip_prefix("pain|").unwrap_or("rust/crates/fleetd-hooks/src/hubcost.rs"));
+    asks
+}
+
+fn steward(global_dir: &Path, bar: &Bar, key: &str, cause: Option<&Cause>) -> String {
+    let asks = cause_asks(key, cause);
+    let root = fleetd_seats::duty::project_repo_from_global(global_dir, &bar.project).ok().flatten();
+    let ask_refs: Vec<&str> = asks.iter().map(String::as_str).collect();
+    fleetd_seats::realms::keeper_of(global_dir, root.as_deref(), &ask_refs).unwrap_or_else(|| bar.steward_seat.clone())
 }
 
 fn announce_owed(global_dir: &Path, events: Vec<Value>, bar: &Bar, poster: Option<&RoomPoster>) -> Vec<Value> {
@@ -1630,9 +1728,12 @@ fn announce_owed(global_dir: &Path, events: Vec<Value>, bar: &Bar, poster: Optio
     let mut still_owed = Vec::new();
     for ev in events {
         let mut body = ev.get("body").and_then(Value::as_str).unwrap_or("").to_owned();
-        let steward = steward(global_dir, bar, ev.get("key").and_then(Value::as_str).unwrap_or_default());
-        if !steward.is_empty() && !body.contains(&format!("@{steward}")) {
-            body = format!("@{steward} {body}");
+        // The seat the filing's own lookup named rides on the event; an event owed from before it did asks by key alone.
+        let seat = ev.get("steward").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| {
+            steward(global_dir, bar, ev.get("key").and_then(Value::as_str).unwrap_or_default(), None)
+        });
+        if !seat.is_empty() && !body.contains(&format!("@{seat}")) {
+            body = format!("@{seat} {body}");
         }
         let key = format!(
             "frictionpilot:{}:{}",

@@ -1165,11 +1165,13 @@ where H: FnOnce(&[String]) -> (BTreeSet<String>, Vec<String>) {
         say(&format!("prune: removed releases/{name} ({size} bytes; live {}, previous {})", head_chars(&live, 12), head_chars(prev_s, 12)));
         removed += 1;
     }
-    if apply {
-        for name in stale {
+    for name in stale {
+        if apply {
             remove_sealed(&releases.join(&name)).map_err(|e| format!("prune: removing leftover {name}: {e}"))?;
             say(&format!("prune: removed leftover releases/{name}"));
-        }
+        } else { say(&format!("prune: would remove leftover releases/{name}")); }
+    }
+    if apply {
         say(&format!("prune: {removed} of {} release(s) removed, {} kept", names.len(), names.len() - removed));
     } else { say(&format!("prune: dry run over {} release(s); nothing removed", names.len())); }
     Ok(0)
@@ -2063,6 +2065,33 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, 
     Ok(Owed::Drain { min_s, held })
 }
 
+/// Where the fabd beside the front takes a domain admin's call, and the token of one (fabd_node.admin_token, under
+/// fabd_node.root unless absolute).
+fn admin_door(conf: &Conf) -> Result<(PathBuf, Option<String>), crate::client_cli::AdminRefusal> {
+    let root = Path::new(conf_str(conf, "fabd_node.root"));
+    let tok = Path::new(conf_str(conf, "fabd_node.admin_token"));
+    let tok = if tok.is_absolute() { tok.to_path_buf() } else { root.join(tok) };
+    let token = read_text_opt(&tok).map_err(|e| crate::client_cli::AdminRefusal { exit: 1, code: None, said: format!("reading {}: {e}", tok.display()) })?
+        .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    Ok((root.join("state/run/fabd.sock"), token))
+}
+
+/// Ask fabd to add one project for its first test (admin.project.onboard, server.rs op_member_onboard). `seat` is the
+/// member the front proved (fleetd-land right.rs member_of) and `box_root` the box's shared fab client root, whose login
+/// gets the four rights of a test there. The op is fixed here, so a caller can ask fabd for nothing else by this way.
+/// Whether the project is new; Err is what fabd, or the way to it, said.
+pub fn onboard_member_project(fleet_home: &Path, box_root: &Path, project: &str, seat: &str, reserved_prefix: &str) -> Result<bool, String> {
+    let conf = load_settings(fleet_home)?;
+    let key = box_root.join("id_ed25519.pub");
+    let text = read_text_opt(&key).map_err(|e| format!("reading {}: {e}", key.display()))?.unwrap_or_default();
+    let login = text.split_whitespace().take(2).collect::<Vec<_>>().join(" ");
+    if login.is_empty() { return Err(format!("the box has no shared fab login ({} is not there). Next: an admin enrolls one", key.display())); }
+    let (sock, token) = admin_door(&conf).map_err(|r| r.said)?;
+    let body = Map::from_iter([("project", project), ("seat", seat), ("login", login.as_str()), ("reserved_prefix", reserved_prefix)].map(|(k, v)| (k.to_owned(), json!(v))));
+    let answer = crate::client_cli::admin_rpc(&sock, token, "admin.project.onboard", body).map_err(|r| r.said)?;
+    Ok(answer["onboarded"] == true || answer["result"]["onboarded"] == true)
+}
+
 /// One admin.dispatch call to the fabd this pass restarts (its lease is the one a
 /// rollback takes): `pause` fences fabd's dispatch until the lease lapses (fabd.rollback_pause_ttl_s) or `not_after_ms`,
 /// `renew` extends it, `resume` lifts it. A pause's `reason` rides in each queued job's reason beside the id, so the
@@ -2070,11 +2099,7 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, 
 /// is safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to fabd_node.ready_s:
 /// one lost call left dispatch paused until the next pass, or sent a restart under the jobs its drain waited for.
 fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not_after_ms: u64) -> Result<Value, crate::client_cli::AdminRefusal> {
-    let root = Path::new(conf_str(conf, "fabd_node.root"));
-    let tok = Path::new(conf_str(conf, "fabd_node.admin_token"));
-    let tok = if tok.is_absolute() { tok.to_path_buf() } else { root.join(tok) };
-    let token = read_text_opt(&tok).map_err(|e| crate::client_cli::AdminRefusal { exit: 1, code: None, said: format!("reading {}: {e}", tok.display()) })?
-        .map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    let (sock, token) = admin_door(conf)?;
     let mut body = Map::new();
     body.insert("action".into(), json!(action));
     body.insert("pause_id".into(), json!(id));
@@ -2082,7 +2107,7 @@ fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not
     if let Some(r) = reason { body.insert("reason".into(), json!(r)); }
     let until = Instant::now() + Duration::from_secs(conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64);
     loop {
-        match crate::client_cli::admin_rpc(&root.join("state/run/fabd.sock"), token.clone(), "admin.dispatch", body.clone()) {
+        match crate::client_cli::admin_rpc(&sock, token.clone(), "admin.dispatch", body.clone()) {
             Err(lost) if lost.exit == 94 && Instant::now() < until => thread::sleep(Duration::from_millis(500)),
             said => return said,
         }
@@ -3183,6 +3208,12 @@ mod fabd_node_hardening_tests {
         fs::create_dir_all(root.join("releases").join(&live_name)).unwrap();
         symlink(format!("releases/{live_name}"), root.join("tree")).unwrap();
         symlink(&victim, root.join("releases").join(".prune-evil-1")).unwrap();
+        // What an earlier prune left half removed goes too, and the dry run names it (danger: lost-data).
+        let leftover = root.join("releases").join(".prune-old-2");
+        fs::create_dir_all(&leftover).unwrap();
+        let mut dry = Vec::new();
+        prune_with_holders(&root, 1, false, |_| (BTreeSet::new(), Vec::new()), &mut |l| dry.push(l.to_owned())).unwrap();
+        assert!(leftover.is_dir() && dry.contains(&"prune: would remove leftover releases/.prune-old-2".to_owned()), "{dry:?}");
 
         let rc = prune_with_holders(
             &root,
@@ -3194,6 +3225,7 @@ mod fabd_node_hardening_tests {
         .expect("prune must not fail or follow a .prune-* symlink");
         assert_eq!(rc, 0);
         assert!(victim.join("keep.txt").exists(), "victim dir must remain untouched");
+        assert!(!leftover.exists(), "the leftover the dry run named is gone");
     }
 
     #[test]

@@ -1140,6 +1140,7 @@ fn open_page_with_timeout(cdp: &mut CdpClient, url: &str, timeout: Duration) -> 
     // A CDP timeout leaves next_id already incremented; a late reply to the first id is ignored.
     // fill_buf_until keeps any partial frame. Retry once unless the redirect path already completed.
     if matches!(&nav, Err(e) if e.contains("cdp read timed out")) && !(st.status != 0 && st.loaded) {
+        st = CdpPageState::default();
         nav = cdp.call("Page.navigate", json!({"url": url}), timeout, &mut |ev| st.observe(ev));
     }
     // The browser says at once when a page gets no answer. Otherwise a load event before the answer is the prior page's.
@@ -2586,17 +2587,23 @@ mod hardening_tests {
             };
             let first = read_client_text(&mut s);
             assert_eq!(first["method"].as_str(), Some("Page.navigate"));
-            // Ignore the first Page.navigate: do not answer, so the client's CDP read times out.
+            // Emit first-try events before ignoring the first Page.navigate so the client's CDP read times out;
+            // the retry must reset CdpPageState so none of these leak into the second try.
+            send_ws(&mut s, &json!({"method": "Runtime.exceptionThrown", "params": {}}));
+            send_ws(&mut s, &json!({"method": "Runtime.consoleAPICalled", "params": {"type": "error"}}));
+            send_ws(&mut s, &json!({"method": "Network.loadingFailed", "params": {"canceled": false}}));
+            send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 500}}}));
             let second = read_client_text(&mut s);
             assert_eq!(second["method"].as_str(), Some("Page.navigate"));
             let id = second["id"].as_u64().unwrap();
-            send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 200}}}));
             send_ws(&mut s, &json!({"id": id, "result": {"frameId": "F1"}}));
+            send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 0.5}}));
+            send_ws(&mut s, &json!({"method": "Network.responseReceived", "params": {"type": "Document", "response": {"status": 200}}}));
             send_ws(&mut s, &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1.0}}));
         });
         let mut cdp = CdpClient::connect(port, "/devtools/page/T1").unwrap();
         let st = open_page_with_timeout(&mut cdp, "http://127.0.0.1/chat/beta", Duration::from_millis(400)).unwrap();
-        assert_eq!((st.status, st.loaded, st.page_errors), (200, true, 0));
+        assert_eq!((st.status, st.loaded, st.page_errors, st.console_errors, st.failed_requests), (200, true, 0, 0, 0));
         server.join().unwrap();
     }
 }

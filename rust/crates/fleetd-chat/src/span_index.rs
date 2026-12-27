@@ -1107,6 +1107,125 @@ pub(crate) fn visit_receipt(path: &Path, ids: &[String], mut visit: impl FnMut(&
     Ok(())
 }
 
+/// Result of resolving an exact row id or unique >=4-char prefix within one room.
+pub(crate) enum IdResolve {
+    Found(String),
+    Ambiguous,
+    NotFound,
+}
+
+/// Resolve an exact row id or unique `>=4`-char prefix in `path` using the incremental span index
+/// without parsing the whole room via `rows::read_checked`.
+pub(crate) fn resolve_id_or_prefix_path(path: &Path, id: &str) -> Result<IdResolve> {
+    if id.is_empty() {
+        return Ok(IdResolve::NotFound);
+    }
+    let Some(res) = with_synced(path, |_file, h, tail| {
+        if h.by_id.contains_key(id)
+            || h.raw_obj_by_id.contains_key(id)
+            || tail.chat_row.as_ref().and_then(|t| t.id.as_deref()) == Some(id)
+            || tail.raw_obj.as_ref().is_some_and(|(tid, _)| tid == id)
+        {
+            return Ok(IdResolve::Found(id.to_owned()));
+        }
+        if id.len() < 4 {
+            return Ok(IdResolve::NotFound);
+        }
+        let mut hit: Option<String> = None;
+        let all_ids = h
+            .by_id
+            .keys()
+            .map(Box::as_ref)
+            .chain(h.raw_obj_by_id.keys().map(Box::as_ref))
+            .chain(tail.chat_row.as_ref().and_then(|t| t.id.as_deref()))
+            .chain(tail.raw_obj.as_ref().map(|(tid, _)| tid.as_str()));
+        for cand in all_ids {
+            if !cand.starts_with(id) {
+                continue;
+            }
+            match &hit {
+                None => hit = Some(cand.to_owned()),
+                Some(prev) if prev == cand => {}
+                Some(_) => return Ok(IdResolve::Ambiguous),
+            }
+        }
+        Ok(match hit {
+            Some(found) => IdResolve::Found(found),
+            None => IdResolve::NotFound,
+        })
+    })?
+    else {
+        return Ok(IdResolve::NotFound);
+    };
+    Ok(res)
+}
+
+/// Look up the target row for `post::owner_react` (last row whose id equals or starts with `row_id`)
+/// and its current toggle state (`on`) by reading only the target span and `h.react_ords` spans.
+/// Returns `Ok(None)` when the room contains non-`ChatRow` raw objects so the caller can fall back
+/// to `rows::read_checked`.
+pub(crate) fn owner_react_target_and_state_path(
+    path: &Path,
+    row_id: &str,
+    emoji: &str,
+    who: &str,
+) -> Result<Option<Option<(crate::render::Row, bool)>>> {
+    if row_id.is_empty() {
+        return Ok(Some(None));
+    }
+    let Some(res) = with_synced(path, |file, h, tail| {
+        if h.raw_obj_count > 0 || tail.has_raw_obj || tail.raw_obj.is_some() {
+            return Ok(None);
+        }
+        let mut best: Option<RowSpan> = None;
+        if let Some(t) = &tail.chat_row {
+            if t.id.as_deref().is_some_and(|id| id == row_id || id.starts_with(row_id)) {
+                best = Some(t.span);
+            }
+        }
+        if best.is_none() {
+            for (cand, pos) in &h.by_id {
+                if cand.as_ref() == row_id || cand.starts_with(row_id) {
+                    let span = h.spans[pos.last as usize];
+                    if best.is_none_or(|b| span.at > b.at) {
+                        best = Some(span);
+                    }
+                }
+            }
+        }
+        let Some(target_span) = best else {
+            return Ok(Some(None));
+        };
+        let Some(target) = read_json_obj_at(file, target_span)? else {
+            return Ok(None);
+        };
+        let tts = target.get("ts").cloned().unwrap_or(serde_json::Value::Null);
+        let tfrom = target.get("from").cloned().unwrap_or(serde_json::Value::Null);
+        let mut on = false;
+        let react_spans = h
+            .react_ords
+            .iter()
+            .map(|&ord| h.spans[ord as usize])
+            .chain(tail.chat_row.iter().filter(|t| t.is_react).map(|t| t.span));
+        for span in react_spans {
+            if let Some(r) = read_json_obj_at(file, span)? {
+                if r.get("react").and_then(serde_json::Value::as_str) == Some(emoji)
+                    && r.get("from").and_then(serde_json::Value::as_str) == Some(who)
+                    && r.get("tts") == Some(&tts)
+                    && r.get("tfrom") == Some(&tfrom)
+                {
+                    on = !crate::render::truthy(r.get("un"));
+                }
+            }
+        }
+        Ok(Some(Some((target, on))))
+    })?
+    else {
+        return Ok(Some(None));
+    };
+    Ok(res)
+}
+
 /// Find the LAST JSON-object row with string `"id" == id`, used by `postop::Poster::echo`
 /// to resolve a reply's single parent without scanning the whole room.
 pub(crate) fn find_last_obj_by_id_path(

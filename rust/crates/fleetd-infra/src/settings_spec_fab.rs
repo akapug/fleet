@@ -169,6 +169,16 @@ pub const JOB_SANDBOX_HOME_KEEP: SettingSpec = SettingSpec {
     scope: SpecScope::Host,
 };
 
+pub const JOB_SERVICE_IDLE_HELD_S: SettingSpec = SettingSpec {
+    key: "job.service_idle_held_s",
+    product: Product::Fab,
+    kind: SpecKind::int(60, 0, 86_400),
+    cadence: ReadCadence::Live,
+    doc: "Seconds without output or CPU after which a job that serves (it wrote service to $FAB_JOB_SCRATCH/expect) is ended while its node waits for its jobs to end: a drain, a maintain or a whole booking that drains (0 = never).",
+    was: &[],
+    scope: SpecScope::Host,
+};
+
 pub const JOB_SILENCE_BUSY_CPU_S: SettingSpec = SettingSpec {
     key: "job.silence_busy_cpu_s",
     product: Product::Fab,
@@ -299,7 +309,29 @@ pub const PLACEMENT_RANK_TIE_MARGIN: SettingSpec = SettingSpec {
     scope: SpecScope::Host,
 };
 
+pub const PLACEMENT_TIMING_PATIENCE_S: SettingSpec = SettingSpec {
+    key: "placement.timing_patience_s",
+    product: Product::Fab,
+    kind: SpecKind::int(300, 0, 86_400),
+    cadence: ReadCadence::Live,
+    doc: "Seconds a quiet-node job or a land gate waits for a calm node before it starts on a loaded one and says so.",
+    was: &[],
+    scope: SpecScope::Host,
+};
+
+pub const PLACEMENT_TIMING_MAX_LOAD_PER_THREAD: SettingSpec = SettingSpec {
+    key: "placement.timing_max_load_per_thread",
+    product: Product::Fab,
+    kind: SpecKind::number(0.7, 0.01, 100.0),
+    cadence: ReadCadence::Live,
+    doc: "Load per thread within which a node is quiet enough for a quiet-node job: the busier of its busy cores and its 1-minute load.",
+    was: &[],
+    scope: SpecScope::Host,
+};
+
 pub const ALL: &[&SettingSpec] = &[
+    &PLACEMENT_TIMING_PATIENCE_S,
+    &PLACEMENT_TIMING_MAX_LOAD_PER_THREAD,
     &JOB_SANDBOX,
     &JOB_SANDBOX_NETWORK,
     &PLACEMENT_ADMIT_IO_PRESSURE_MAX_PCT,
@@ -313,6 +345,7 @@ pub const ALL: &[&SettingSpec] = &[
     &CI_SHELL_COMPILER_USE,
     &JOB_SANDBOX_HIDE,
     &JOB_SANDBOX_HOME_KEEP,
+    &JOB_SERVICE_IDLE_HELD_S,
     &JOB_SILENCE_BUSY_CPU_S,
     &JOB_SILENCE_DECLARED_MAX_S,
     &JOB_SILENCE_S,

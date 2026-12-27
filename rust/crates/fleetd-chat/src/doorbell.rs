@@ -7,7 +7,7 @@ use crate::cursor;
 use crate::deliverable::{hold_row, pair_fyi, pair_row};
 use crate::delivery;
 use crate::error::{ChatError, Result};
-use crate::names::{names_match, owner_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, SERVICE_HEADER};
+use crate::names::{names_match, owner_header, scrub_cut, MAX_BYTES, OWNER_HEADER, PEER_HEADER, PHONE_MARK, SERVICE_HEADER};
 use crate::needs_act;
 use crate::render::{launder, py_str, truthy, whole_command, Row};
 use crate::rows::read_checked;
@@ -275,7 +275,7 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
             }
         }
         let rendered = scrub_cut(text, MAX_BYTES).0;
-        for hdr in ["", PEER_HEADER, SERVICE_HEADER] {
+        for hdr in ["", PEER_HEADER, SERVICE_HEADER, &format!("{PHONE_MARK} ")] {
             if let Some(rel) = line[head_len..].find(&format!(": {hdr}{rendered}")) {
                 let (body, whole) = body_cut(settings, text, rid, None);
                 return (format!("{}{body}", &line[..head_len + rel + 2 + hdr.len()]), whole);
@@ -317,15 +317,16 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
         "lead": lead, "start": ev.start, "held_at": now,
     }));
     if whole && row.get("id").is_some_and(|v| truthy(Some(v))) { entry.insert("whole".into(), json!(true)); }
+    let pair_q = pair_row(settings, row, &ev.room, names) && needs_act::has_question_or_ask(mstr_or(row, "text", ""));
     // chat.wake_coalesce_s 0 holds nothing, so nothing is quiet either.
-    let quiet = settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
-    let is_fyi = quiet || !truthy(row.get("react"))
+    let quiet = !pair_q && settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
+    let is_fyi = quiet || (!pair_q && !truthy(row.get("react"))
         && (if pair_row(settings, row, &ev.room, names) { pair_fyi(settings, row, names) } else { !needs_act::needs_act(settings, row, names) }
-            || needs_act::named_report(settings, row, &ev.room, names));
+            || needs_act::named_report(settings, row, &ev.room, names)));
     if quiet { entry.insert("quiet".into(), json!(true)); }
     if is_fyi { entry.insert("fyi".into(), json!(true)); }
     else if kind == "addressed" && pointed(settings, row, names) { entry.insert("pointed".into(), json!(true)); }
-    if hold_row(settings, row, names) { entry.insert("hold".into(), json!(true)); }
+    if hold_row(settings, row, &ev.room, names) { entry.insert("hold".into(), json!(true)); }
     if needs_act::never_waits(row, &ev.room) { entry.insert("nowait".into(), json!(true)); }
     st.unrung.push(entry);
     trim_front(&mut st.unrung, settings.usize("beacon_doorbell.keep"));

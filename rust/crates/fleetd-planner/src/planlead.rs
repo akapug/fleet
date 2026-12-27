@@ -125,6 +125,7 @@ pub struct Pair {
 pub struct Match {
     pub pairs: Vec<Pair>,
     pub handoffs: Vec<(Option<String>, String)>,
+    pub dropped_looks: Vec<String>,
 }
 
 pub struct Group {
@@ -183,9 +184,6 @@ struct Kept {
     moved_told: f64,
     /// Donor rows the last mover look left with their holder because they waited on settle time or a live lane.
     move_waited: Vec<crate::rowmove::Waited>,
-    /// Since when every look has refused every row it judged, and the reason its keeper was last told.
-    stuck_since: Option<f64>,
-    stuck_said: Option<String>,
     closes_told: BTreeMap<String, String>,
 }
 
@@ -201,7 +199,6 @@ fn read_state(root: &Path) -> Kept {
            offered: times("offered"), starved: times("starved"), asked: times("asked"),
            moved: crate::rowmove::read_moves(&doc), moved_told: doc["moved_told"].as_f64().unwrap_or_default(),
            move_waited: crate::rowmove::read_waited(&doc),
-           stuck_since: doc["stuck_since"].as_f64(), stuck_said: doc["stuck_said"].as_str().map(str::to_owned),
            closes_told: doc.get("closes_told").and_then(Value::as_object).into_iter().flatten()
                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned()))).collect() }
 }
@@ -214,13 +211,30 @@ fn write_state(root: &Path, kept: &Kept) {
     let doc = json!({"v": 1, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
                      "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told,
                      "move_waited": crate::rowmove::waited_doc(&kept.move_waited),
-                     "stuck_since": kept.stuck_since, "stuck_said": kept.stuck_said, "closes_told": kept.closes_told});
+                     "closes_told": kept.closes_told});
     let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
 }
 
 #[allow(clippy::too_many_arguments)] // the seats, the two reads, the settings, the judge, the clock, the recent set, the lineage and the carried read: one argument each
 pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[Value]>, s: &Settings, clear: &crate::rowmove::Clear, n: usize, now: f64,
                    recent: &BTreeSet<String>, seat_aliases: &BTreeMap<String, String>, carried: &CarriedMap) -> Match {
+    match_pairs_with_looks(seats, held, queued, &[], s, clear, n, now, recent, seat_aliases, carried)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn match_pairs_with_looks(
+    seats: &[SeatRoom],
+    held: Option<&[Value]>,
+    queued: Option<&[Value]>,
+    look_owed: &[Value],
+    s: &Settings,
+    clear: &crate::rowmove::Clear,
+    n: usize,
+    now: f64,
+    recent: &BTreeSet<String>,
+    seat_aliases: &BTreeMap<String, String>,
+    carried: &CarriedMap,
+) -> Match {
     let th = crate::board::thresholds(s);
     let priorities = s.words("tasks.priorities");
     let work_default = s.text("tasks.work_default");
@@ -232,6 +246,7 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     };
     let offerable = |row: &Value| !row_id(row).is_empty()
         && !recent.contains(row_id(row))
+        && row.as_object().is_none_or(|m| fleetd_tasks::resident::offer::is_waiting(m, now).is_none())
         && clear.why_not_offer(row, now).is_none();
     let carried_of = |seat: &str| -> Option<&BTreeSet<String>> {
         match carried.get(seat) {
@@ -280,6 +295,8 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     const PER_SEAT: usize = 2;
     let mut out = Match::default();
     let mut donors = BTreeMap::new();
+    let mut could_start = BTreeSet::new();
+    let mut pass: Option<crate::board::StartablePass<'_>> = None;
     let mut spare = BTreeMap::new();
     let mut free = Vec::new();
     for seat in seats {
@@ -289,9 +306,29 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
         } else { 0 };
         if places > 0 { free.push(seat); }
         let held_n = held.map(|_| held_count.get(seat.name.as_str()).copied().unwrap_or(0));
-        let excess = crate::board::handoff_rows(seat.running, seat.room, held_n, &th, seat.cap.is_none(), seat.posture);
+        // Raw custody first: the startable rows are some of the held ones, so a seat with no raw excess has none.
+        let mut excess = crate::board::handoff_rows(seat.running, seat.room, held_n, None, &th, seat.cap.is_none(), seat.posture);
+        let mut could = 0i64;
+        if let (true, Some(project)) = (excess > 0, seat.project.as_deref()) {
+            let pass = pass.get_or_insert_with(|| {
+                let rows = held.unwrap_or_default().iter().filter_map(|row| row.as_object());
+                crate::board::StartablePass::new(clear.root(), fleetd_tasks::finished::Finished::of(
+                    clear.root(), rows, now, std::time::Duration::from_secs(30), None))
+            });
+            let project = pass.canonical(project);
+            for row in held.unwrap_or_default() {
+                let Some(map) = row.as_object().filter(|_| owner(row) == Some(seat.name.as_str())) else { continue };
+                if !carried_of(&seat.name).is_some_and(|rows| rows.contains(row_id(row)))
+                    && pass.may_begin(map, &seat.name, &project, seat.family.as_deref(), s, now)
+                {
+                    could_start.insert(row_id(row));
+                    could += 1;
+                }
+            }
+            excess = crate::board::handoff_rows(seat.running, seat.room, held_n, Some(could), &th, seat.cap.is_none(), seat.posture);
+        }
         if excess > 0 {
-            donors.insert(seat.name.as_str(), (seat, places, excess));
+            donors.insert(seat.name.as_str(), (seat, places, excess, could));
         } else if let (_, _, Some(room)) = crate::board::load_verdict(seat.running, seat.room, held_n, &th, seat.cap.is_none(), seat.cap, seat.posture) {
             spare.insert(seat.name.as_str(), room);
         }
@@ -299,9 +336,9 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     // Reserve each donor's own ranked picks before a wider peer gets first choice. Offer no
     // more than the excess, even if several peers have room. Only same-project rows can move.
     let transfers: Vec<_> = waiting.iter().copied().filter(|row| {
-        let Some((seat, keep, left)) = owner(row).and_then(|who| donors.get_mut(who)) else { return false };
+        let Some((seat, keep, left, _)) = owner(row).and_then(|who| donors.get_mut(who)) else { return false };
         let Some(project) = seat.project.as_deref() else { return false };
-        if crate::rowmove::row_project(row) != Some(project) { return false; }
+        if crate::rowmove::row_project(row) != Some(project) || !could_start.contains(row_id(row)) { return false; }
         if *keep > 0 { *keep -= 1; return false; }
         if *left == 0 || !in_scope(row) || clear.why_not(row, now, None).is_some() || clear.ran(seats, row_id(row)).is_some() { return false; }
         *left -= 1;
@@ -312,6 +349,32 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
     let tier = teammate_families(s);
     let tier_first = |seat: &SeatRoom| s.flag("runnext.tier_fill") && always_on(&tier, seat);
     free.sort_by(|a, b| tier_first(b).cmp(&tier_first(a)).then_with(|| b.room.cmp(&a.room)).then_with(|| a.name.cmp(&b.name)));
+    for r in look_owed {
+        if let Some(line) = r.as_object().and_then(|m| fleetd_tasks::close_proposal::look_drop_line(m, now)) {
+            out.dropped_looks.push(line);
+        }
+    }
+    let mut look_queue: Vec<&Value> = look_owed
+        .iter()
+        .filter(|r| {
+            let id = row_id(r);
+            !id.is_empty()
+                && !recent.contains(id)
+                && r.as_object().is_some_and(|m| {
+                    fleetd_tasks::close_proposal::provisional_look_owed_at(m, now)
+                        && fleetd_tasks::close_proposal::look_event_ready_with_aliases(m, Some(seat_aliases))
+                })
+                && !carried.values().any(|read| match read {
+                    CarriedRead::Rows(rows) => rows.contains(id),
+                    CarriedRead::Unread(_) => true,
+                })
+        })
+        .collect();
+    look_queue.sort_by(|a, b| {
+        let ta = a.as_object().map_or(0.0, fleetd_tasks::close_proposal::look_ready_at);
+        let tb = b.as_object().map_or(0.0, fleetd_tasks::close_proposal::look_ready_at);
+        ta.total_cmp(&tb).then_with(|| row_id(a).cmp(row_id(b)))
+    });
     let mut left = n;
     let mut used_rows: BTreeSet<String> = BTreeSet::new();
     let mut per_seat: BTreeMap<&str, usize> = BTreeMap::new();
@@ -330,6 +393,12 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
             let h = held_count.get(seat.name.as_str()).copied().unwrap_or(0);
             let places = seat.room.unwrap_or_default();
             let fits = |row: &&Value| crate::rowmove::row_project(row) == seat.project.as_deref() && !used_rows.contains(row_id(row));
+            let is_urgent = |r: &Value| {
+                r.get("priority")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("P0") || p.eq_ignore_ascii_case("P1"))
+            };
             let own = waiting.iter().copied().filter(fits).find(|r| {
                 owner(r) == Some(seat.name.as_str())
                     && clear
@@ -349,7 +418,42 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                         )
                         .is_none()
             });
-            let (row, why) = if let Some(row) = own {
+            let look_first = if own.is_some_and(is_urgent) {
+                None
+            } else {
+                seat.family.as_deref().and_then(|sf| {
+                    look_queue.iter().copied().filter(fits).find(|r| {
+                        let look = r.get("closed").and_then(|c| c.get("look"));
+                        let closer = look
+                            .and_then(|l| l.get("by"))
+                            .and_then(Value::as_str)
+                            .or_else(|| r.get("closed").and_then(|c| c.get("by")).and_then(Value::as_str))
+                            .unwrap_or("");
+                        let closer_fam = look.and_then(|l| l.get("family")).and_then(Value::as_str).unwrap_or("");
+                        !closer_fam.is_empty()
+                            && !fleetd_infra::seatfamily::same_eyes(sf, closer_fam)
+                            && (closer.is_empty()
+                                || !fleetd_bones::seat_passes::lifecycle::same_seat(closer, &seat.name, seat_aliases))
+                    })
+                })
+            };
+            let (row, why) = if let Some(row) = own.filter(|r| is_urgent(r)) {
+                (row, format!("its held row ({h} held, {} running, {places} helpers free)", num(seat.running)))
+            } else if let Some(row) = look_first {
+                let closer = row
+                    .get("closed")
+                    .and_then(|c| c.get("look"))
+                    .and_then(|l| l.get("by"))
+                    .and_then(Value::as_str)
+                    .or_else(|| row.get("closed").and_then(|c| c.get("by")).and_then(Value::as_str))
+                    .unwrap_or("another seat");
+                let ev = row.as_object().and_then(fleetd_tasks::close_proposal::look_event);
+                let why = match ev {
+                    Some(ev) => format!("ended, look owed by {closer}, event came: {ev} (oldest first, another family look)"),
+                    None => format!("ended, look owed by {closer} (oldest first, another family look)"),
+                };
+                (row, why)
+            } else if let Some(row) = own {
                 (row, format!("its held row ({h} held, {} running, {places} helpers free)", num(seat.running)))
             } else if let Some(project) = seat.project.as_deref() {
                 let room = spare.entry(seat.name.as_str()).or_default();
@@ -359,9 +463,9 @@ pub fn match_pairs(seats: &[SeatRoom], held: Option<&[Value]>, queued: Option<&[
                 } else if *room > 0 {
                     let Some(row) = transfers.iter().copied().filter(fits).find(|r| clear.tier_brief_stop_move(r, seat.family.as_deref()).is_none()) else { continue };
                     let Some(from) = owner(row) else { continue };
-                    let (donor, _, _) = donors[from];
+                    let (donor, _, _, could) = donors[from];
                     if named.insert(from) {
-                        out.handoffs.push((donor.project.clone(), format!("{from} holds {} rows ({} running, {} free)",
+                        out.handoffs.push((donor.project.clone(), format!("{from} holds {} rows ({} running, {} free, {could} could start now)",
                             held_count[from], num(donor.running), num(donor.room))));
                     }
                     *room -= 1;
@@ -711,7 +815,7 @@ const BRIEF_ID: &str = "brief:";
 /// Loaded seat rooms, seat register, and (when no row moved) open task rows shared between `move_rows` and `compose`.
 type MoveReuse = (Vec<SeatRoom>, BTreeMap<String, crate::capacity::Seat>, Option<Vec<Value>>);
 
-pub fn dry_moves(root: &Path, now: f64) -> Result<Vec<String>, String> {
+pub fn dry_moves(root: &Path, now: f64, fill: fleetd_tasks::resident::lanefill::Read) -> Result<Vec<String>, String> {
     let s = Settings::load(root).map_err(|why| format!("the settings did not read: {why}"))?;
     let facts = crate::usagefold::fresh_seat_facts(root, now);
     if facts.is_empty() {
@@ -732,11 +836,7 @@ pub fn dry_moves(root: &Path, now: f64) -> Result<Vec<String>, String> {
     let statuses = s.words("capacity.held_statuses");
     let rows = tasks.select(|pick| pick(&|r| crate::board::open_status(r, &statuses)))?;
     let moves: Arc<Mutex<Vec<String>>> = Arc::default();
-    let (told, facts_of) = (Arc::clone(&moves), facts.clone());
-    let fill: fleetd_tasks::resident::lanefill::Read = Arc::new(move |seat: &str, _| {
-        let n = facts_of.get(seat).map_or(0, free);
-        json!({"seat": seat, "free": n, "under": n > 0, "rows": []})
-    });
+    let told = Arc::clone(&moves);
     let hand: crate::rowmove::Hand = Arc::new(move |row: &Value, to: &str, _: &str| {
         let from = owner(row).unwrap_or("nobody");
         told.lock().map_err(|_| "the list is poisoned")?.push(format!("{} {from} -> {to}: {}", row_id(row), row_title(row, "")));
@@ -755,9 +855,6 @@ pub fn dry_moves(root: &Path, now: f64) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// How long the mover refuses every row before its keeper is told.
-const STUCK_S: f64 = 3600.0;
-
 pub struct Tick {
     root: PathBuf,
     reads: Reads,
@@ -769,6 +866,7 @@ pub struct Tick {
     quiet_why: Option<String>,
     move_unheard: Vec<String>,
     pub move_waited: Vec<crate::rowmove::Waited>,
+    pub last_cases: (u64, u64),
     pub last: Option<(bool, String)>,
 }
 
@@ -779,7 +877,7 @@ impl Tick {
         let kept = read_state(root);
         let move_waited = kept.move_waited.clone();
         Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept,
-               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), move_waited, last: None }
+               skipped_unset_said: false, quiet: false, quiet_why: None, move_unheard: Vec::new(), move_waited, last_cases: (0, 0), last: None }
     }
 
     pub fn every_s(&self, s: &Settings) -> f64 {
@@ -791,6 +889,14 @@ impl Tick {
     }
 
     pub fn poll(&mut self, s: &Settings, at: f64) -> Option<bool> {
+        // The list's helper counts have a longer budget than the spawn door's, whose 0.7 s stands inside a 2 s hook: a
+        // cold read of 800 transcripts took 2 s on a loaded hub and left that seat unread, so never offered.
+        crate::census::with_count_budget(s.number("runnext.count_budget_s").unwrap_or(10.0), || {
+            fleetd_tasks::resident::lanefill::with_pass_scope(|| self.fire(s, at))
+        })
+    }
+
+    fn fire(&mut self, s: &Settings, at: f64) -> Option<bool> {
         let start = *self.start.get_or_insert(at);
         let project = s.text("runnext.plan_project");
         let tick_seat = s.text("runnext.tick_seat");
@@ -815,10 +921,9 @@ impl Tick {
             self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
             let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
             let waited_before = self.kept.move_waited.clone();
-            let stuck_before = (self.kept.stuck_since, self.kept.stuck_said.clone());
             let (move_look, reused) = self.move_rows(s, at);
             self.check_tier_brief_floor(s, at);
-            if !move_look.moved.is_empty() || self.kept.move_waited != waited_before || stuck_before != (self.kept.stuck_since, self.kept.stuck_said.clone()) {
+            if !move_look.moved.is_empty() || self.kept.move_waited != waited_before {
                 write_state(&self.root, &self.kept);
             }
             let starved_before = self.kept.starved.clone();
@@ -879,13 +984,112 @@ impl Tick {
         due.then_some(sent)
     }
 
+    fn poll_event(&mut self, s: &Settings, at: f64, freed: &std::collections::BTreeSet<String>) -> Option<bool> {
+        let start = *self.start.get_or_insert(at);
+        let project = s.text("runnext.plan_project");
+        let tick_seat = s.text("runnext.tick_seat");
+        if s.number("runnext.tick_s").unwrap_or(3600.0) <= 0.0 {
+            return None;
+        }
+        if project.trim().is_empty() && tick_seat.trim().is_empty() {
+            return None;
+        }
+        if at - start < s.number("runnext.tick_first_s").unwrap_or(600.0) {
+            return None;
+        }
+
+        // Judge only the freed rows, not all rows.
+        let repeat_s = s.number("runnext.pair_repeat_s").unwrap_or(43_200.0).max(0.0);
+        self.kept.offered.retain(|_, when| repeat_s > 0.0 && at - *when < repeat_s);
+        let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
+        let waited_before = self.kept.move_waited.clone();
+
+        // Read all rows but filter to only the freed ones for the move judgment.
+        let (move_look, reused) = self.move_rows_filtered(s, at, freed);
+        self.check_tier_brief_floor(s, at);
+        if !move_look.moved.is_empty() || self.kept.move_waited != waited_before {
+            write_state(&self.root, &self.kept);
+        }
+
+        let starved_before = self.kept.starved.clone();
+        let mut wrote = false;
+        let polled = match self.compose(s, at, &recent, reused) {
+            Ok(rows) => {
+                self.sent = true;
+                self.quiet = false;
+                self.quiet_why = None;
+                let (told, sent) = self.send(s, &rows, at);
+                if sent.0 {
+                    // Do NOT set kept.last_sent: the clock for all other rows stays where it stood.
+                    for id in told {
+                        if let Some(row) = id.strip_prefix(MOVED_ID) {
+                            self.kept.moved_told = at;
+                            if let Some(m) = self.kept.moved.get_mut(row) {
+                                m.told = true;
+                            }
+                        } else if let Some(seat) = id.strip_prefix(STARVED_ID) {
+                            self.kept.asked.insert(seat.to_owned(), at);
+                        } else if let Some(rest) = id.strip_prefix(CLOSES_ID) {
+                            if let Some((gkey, sig)) = rest.rsplit_once(':') {
+                                self.kept.closes_told.insert(gkey.to_owned(), sig.to_owned());
+                            }
+                        } else if repeat_s > 0.0 {
+                            self.kept.offered.insert(id, at);
+                        }
+                    }
+                    write_state(&self.root, &self.kept);
+                    wrote = true;
+                }
+                Some(sent.0)
+            }
+            Err(why) => {
+                self.quiet = true;
+                if self.quiet_why.as_deref() != Some(why.as_str()) {
+                    eprintln!("planlead: {why}; the lead's row stays quiet");
+                    self.quiet_why = Some(why.clone());
+                }
+                Some(false)
+            }
+        };
+
+        if !self.move_waited.is_empty() {
+            let waited: Vec<String> = self.move_waited.iter()
+                .map(|w| format!("{} stays with {}: {}", w.id, w.from, w.why))
+                .collect();
+            // Note: we don't append to polled.1.1 here since we're not using the last field for events.
+            let _ = &waited;
+        }
+
+        if !wrote && self.kept.starved != starved_before {
+            write_state(&self.root, &self.kept);
+        }
+
+        polled
+    }
+
     /// The seats with the free helper places the board counts, and the seat register: each seat's memo under its measured ceiling,
     /// 0 for one that is walled, resting or stopped. The pairs, the free seats, the hand-offs and the move all read this number.
     fn rooms(&self, s: &Settings, at: f64) -> Result<(Vec<SeatRoom>, BTreeMap<String, crate::capacity::Seat>), String> {
-        let doc = self.reads.seats.as_ref().map_or_else(|| json!({"state": "UNKNOWN", "why": "no seat read is bound"}), |f| f(at));
+        let doc = match &self.reads.seats {
+            Some(f) => {
+                let (doc, spent) = fleetd_bones::clock::Spent::of(|| f(at));
+                if let Some(bytes) = spent.read {
+                    fleetd_bones::clock::note_read("seat_rooms", bytes);
+                }
+                doc
+            }
+            None => json!({"state": "UNKNOWN", "why": "no seat read is bound"}),
+        };
         let mut seats = seat_rooms(&doc, &fleetd_seats::duty::role_trait_rows(&self.root))?;
-        let register = crate::capacity::read_register_with_front(&self.root, s).map_err(|why| format!("the seat register did not read: {why}"))?;
-        let bounds = PlaceBounds::load(&self.root, s, at);
+        let (register, spent) = fleetd_bones::clock::Spent::of(|| crate::capacity::read_register_with_front(&self.root, s));
+        if let Some(bytes) = spent.read {
+            fleetd_bones::clock::note_read("seat_register", bytes);
+        }
+        let register = register.map_err(|why| format!("the seat register did not read: {why}"))?;
+        let (bounds, spent) = fleetd_bones::clock::Spent::of(|| PlaceBounds::load(&self.root, s, at));
+        if let Some(bytes) = spent.read {
+            fleetd_bones::clock::note_read("place_bounds", bytes);
+        }
         for seat in seats.iter_mut() {
             if register
                 .get(&seat.name)
@@ -906,13 +1110,15 @@ impl Tick {
     fn carried_map(&self, seats: &[SeatRoom], _at: f64) -> CarriedMap {
         let mut out = CarriedMap::new();
         let Some(carried) = &self.reads.carried else { return out };
-        for seat in seats {
-            let read = match carried(&seat.name) {
-                Ok(rows) => CarriedRead::Rows(rows),
-                Err(why) => CarriedRead::Unread(why),
-            };
-            out.insert(seat.name.clone(), read);
-        }
+        fleetd_tasks::resident::lanefill::with_pass_scope(|| {
+            for seat in seats {
+                let read = match carried(&seat.name) {
+                    Ok(rows) => CarriedRead::Rows(rows),
+                    Err(why) => CarriedRead::Unread(why),
+                };
+                out.insert(seat.name.clone(), read);
+            }
+        });
         out
     }
 
@@ -963,8 +1169,67 @@ impl Tick {
         );
         self.move_waited = look.waited.clone();
         self.kept.move_waited = look.waited.clone();
-        self.say_stuck(s, &look, at);
+        self.last_cases = ((look.moved.len() + look.refused.len()) as u64, look.moved.len() as u64);
         let reused_rows = look.moved.is_empty().then_some(rows);
+        (look, Some((seats, register, reused_rows)))
+    }
+
+    fn move_rows_filtered(
+        &mut self,
+        s: &Settings,
+        at: f64,
+        freed: &std::collections::BTreeSet<String>,
+    ) -> (crate::rowmove::Look, Option<MoveReuse>) {
+        if s.words("runnext.move_seats").is_empty() && s.words(crate::lend::LEND_PROJECTS_KEY).is_empty() {
+            self.move_unheard.clear();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return (crate::rowmove::Look::default(), None);
+        }
+        let (Some(read), Some(fill), Some(hand)) = (&self.reads.rows, &self.reads.fill, &self.reads.hand) else {
+            self.move_unheard.clear();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return (crate::rowmove::Look::default(), None);
+        };
+        let statuses = s.words("capacity.held_statuses");
+        let (Ok((seats, register)), Ok(all_rows)) = (self.rooms(s, at), read(&|pick| pick(&|r| crate::board::open_status(r, &statuses)))) else {
+            self.move_unheard.clear();
+            self.move_waited.clear();
+            self.kept.move_waited.clear();
+            return (crate::rowmove::Look::default(), None);
+        };
+
+        // Filter to only the freed rows.
+        let rows: Vec<Value> = all_rows.iter()
+            .filter(|r| r.get("id").and_then(|v| v.as_str()).is_some_and(|id| freed.contains(id)))
+            .cloned()
+            .collect();
+
+        let unheard: Vec<String> = s.words("runnext.move_seats").into_iter()
+            .filter(|w| w != crate::rowmove::MEASURED_WORD && !seats.iter().any(|x| x.name == *w) && !register.contains_key(w))
+            .collect();
+        if unheard != self.move_unheard {
+            if !unheard.is_empty() {
+                eprintln!("planlead: runnext.move_seats names nobody: {} (it reads bare seat names; `fleet seat list` has them)", unheard.join(", "));
+            }
+            self.move_unheard = unheard;
+        }
+        let doors = crate::rowmove::Doors { root: &self.root, fill, hand };
+        let look = crate::rowmove::look_report_with(
+            &doors,
+            s,
+            &seats,
+            &rows,
+            &mut self.kept.moved,
+            at,
+            Some(&register),
+            self.reads.lead_of.as_ref(),
+        );
+        self.move_waited = look.waited.clone();
+        self.kept.move_waited = look.waited.clone();
+        self.last_cases = ((look.moved.len() + look.refused.len()) as u64, look.moved.len() as u64);
+        let reused_rows = look.moved.is_empty().then_some(all_rows);
         (look, Some((seats, register, reused_rows)))
     }
 
@@ -980,7 +1245,7 @@ impl Tick {
         if min_pct == 0 {
             return;
         }
-        let lands = self.reads.lands.as_ref().and_then(|f| f().ok());
+        let lands = self.reads.lands.as_ref().map(|f| fleetd_bones::clock::note_spent("lands", || f())).and_then(|f| f.ok());
         let sum = fleetd_tasks::brief::daily_summary(&self.root, at, min_pct, lands.as_deref());
         if !sum.below_floor || fleetd_tasks::brief::alarm_already_sent(&self.root, &sum.day) {
             return;
@@ -988,43 +1253,14 @@ impl Tick {
         let keeper = fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()])
             .or_else(|| self.recipient(s, None).ok());
         let line = format!(
-            "[ACT] tier 2/3 brief share fell under {min_pct}% on {}: {} of {} code jobs ({}%) had a brief ({} had a draft test). Read `fleet capacity board` for the 'needs a brief' list.",
-            sum.day, sum.with_brief, sum.begun, sum.brief_pct.unwrap_or(0), sum.with_draft_test
+            "[ACT] tier 2/3 brief share fell under {min_pct}% on {}: {} of {} code jobs owing a brief ({}%) had one ({} had a draft test; {} begun owed none). Read `fleet capacity board` for the 'needs a brief' list.",
+            sum.day, sum.with_brief, sum.owing, sum.brief_pct.unwrap_or(0), sum.with_draft_test, sum.owing_none
         );
         match (keeper, self.reads.tell.as_ref()) {
             (Some(keeper), Some(tell)) => match tell(&keeper, &line, &format!("tier-brief-floor@{}", sum.day)) {
                 Ok(()) => {
                     let _ = fleetd_tasks::brief::mark_alarm_sent(&self.root, &sum.day, at);
                 }
-                Err(e) => eprintln!("planlead: {line}; the DM to {keeper} was refused: {e}"),
-            },
-            _ => eprintln!("planlead: {line}; no keeper or delivery to tell"),
-        }
-    }
-
-    fn say_stuck(&mut self, s: &Settings, look: &crate::rowmove::Look, at: f64) {
-        if !look.moved.is_empty() {
-            (self.kept.stuck_since, self.kept.stuck_said) = (None, None);
-            return;
-        }
-        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-        for why in look.refused.values() {
-            *counts.entry(why).or_default() += 1;
-        }
-        let Some((why, most)) = counts.into_iter().max_by_key(|(_, n)| *n) else {
-            self.kept.stuck_since = None;
-            return;
-        };
-        let since = *self.kept.stuck_since.get_or_insert(at);
-        if at - since < STUCK_S || self.kept.stuck_said.as_deref() == Some(why) {
-            return;
-        }
-        let keeper = fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()])
-            .or_else(|| self.reads.lead_of.as_ref().and_then(|lead| lead(&s.text("runnext.plan_project")).ok()));
-        let line = format!("the row mover moved 0, refused {}, {most} of them for one reason: {why}", look.refused.len());
-        match (keeper, self.reads.tell.as_ref()) {
-            (Some(keeper), Some(tell)) => match tell(&keeper, &line, &format!("row-mover-stuck@{}", at as i64)) {
-                Ok(()) => self.kept.stuck_said = Some(why.to_owned()),
                 Err(e) => eprintln!("planlead: {line}; the DM to {keeper} was refused: {e}"),
             },
             _ => eprintln!("planlead: {line}; no keeper or delivery to tell"),
@@ -1057,12 +1293,26 @@ impl Tick {
         let held = match reused_rows {
             Some(rows) => Some(rows),
             None => self.reads.rows.as_ref()
-                .map_or_else(|| Err("duty 8's task fold is not bound".to_owned()),
-                             |read| read(&|pick| pick(&|r| crate::board::open_status(r, &statuses))))
+                .map(|read| {
+                    let (got, spent) = fleetd_bones::clock::Spent::of(|| read(&|pick| pick(&|r| crate::board::open_status(r, &statuses))));
+                    if let Some(bytes) = spent.read {
+                        fleetd_bones::clock::note_read("held_rows", bytes);
+                    }
+                    got
+                })
+                .unwrap_or_else(|| Err("duty 8's task fold is not bound".to_owned()))
                 .map_err(|why| unread.push(format!("held rows UNKNOWN ({why})"))).ok(),
         };
-        let pull = self.reads.pull.as_ref()
-            .map_or_else(|| json!({"state": "UNKNOWN", "why": "no task fold is bound (duty 8's pull)"}), |p| p(usize::MAX));
+        let pull = match &self.reads.pull {
+            Some(p) => {
+                let (got, spent) = fleetd_bones::clock::Spent::of(|| p(usize::MAX));
+                if let Some(bytes) = spent.read {
+                    fleetd_bones::clock::note_read("pull", bytes);
+                }
+                got
+            }
+            None => json!({"state": "UNKNOWN", "why": "no task fold is bound (duty 8's pull)"}),
+        };
         let queued = if pull["state"] == "ok" {
             Some(pull["items"].as_array().cloned().unwrap_or_default())
         } else {
@@ -1118,7 +1368,12 @@ impl Tick {
             (Some(held), Some(queued), Some(register), Some(clear)) => self.idle_lines(s, at, (&seats, register), clear, held, queued, &closing, &seat_aliases, &carried),
             _ => Vec::new(),
         };
-        let m = clear.as_ref().map_or_else(Match::default, |clear| match_pairs(&seats, held.as_deref(), queued.as_deref(), s, clear, n, at, &skip, &seat_aliases, &carried));
+        let look_owed = self.reads.rows.as_ref()
+            .and_then(|read| read(&|pick| pick(&fleetd_tasks::close_proposal::provisional_look_owed)).ok())
+            .unwrap_or_default();
+        let m = clear.as_ref().map_or_else(Match::default, |clear| {
+            match_pairs_with_looks(&seats, held.as_deref(), queued.as_deref(), &look_owed, s, clear, n, at, &skip, &seat_aliases, &carried)
+        });
         let briefs = match (held.as_deref(), finished.as_ref()) {
             (Some(rows), Some(finished)) => self.needs_brief_lines(s, at, &seats, register.as_ref(), rows, recent, finished),
             _ => Vec::new(),
@@ -1130,10 +1385,15 @@ impl Tick {
             return Err(quiet(&unread));
         }
         let says = crate::rooms::ReaderSays::new(|| crate::usageread::reader_says(s, at));
-        let rooms = crate::pools::read_pools(&s.path(&self.root, "planner.pace_record"), at,
-                                             s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
-                                             s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says))
-            .map(|pools| crate::offboard::drop_pools(pools, s).0.into_iter().map(|p| {
+        let (rooms, pools_spent) = fleetd_bones::clock::Spent::of(|| {
+            crate::pools::read_pools(&s.path(&self.root, "planner.pace_record"), at,
+                                     s.number("planner.pace_record_max_bytes").unwrap_or_default() as u64,
+                                     s.number("vendorread.max_age_s").unwrap_or(2400.0), Some(&says))
+        });
+        if let Some(bytes) = pools_spent.read {
+            fleetd_bones::clock::note_read("pools", bytes);
+        }
+        let rooms = rooms.map(|pools| crate::offboard::drop_pools(pools, s).0.into_iter().map(|p| {
                 // The pool's own reason for an UNKNOWN room (crate::pools `Pool::why`), which the digest names.
                 let mut room = p.room;
                 if let Some(why) = p.why {
@@ -1141,7 +1401,10 @@ impl Tick {
                 }
                 room
             }).collect());
-        let digest = self.reads.digest.as_ref().map_or_else(|| json!({"state": "UNKNOWN", "why": "actuator receipts are not bound"}), |d| d());
+        let digest = match &self.reads.digest {
+            Some(d) => fleetd_bones::clock::note_spent("digest", || d()),
+            None => json!({"state": "UNKNOWN", "why": "actuator receipts are not bound"}),
+        };
         let stale = self.stale_targets(s, &m.pairs);
         let mut groups: BTreeMap<Option<String>, GroupLines> = BTreeMap::new();
         for p in &m.pairs {
@@ -1269,6 +1532,9 @@ impl Tick {
             }
             let Some(who) = owner(row) else { continue };
             let Some(fam) = fams.get(&who.to_ascii_lowercase()) else { continue };
+            if seats.iter().any(|seat| seat.name.eq_ignore_ascii_case(who) && seat.live != Some(true)) {
+                continue;
+            }
             if fleetd_tasks::brief::policy_for_family(Some(fam), &tier_words) != fleetd_tasks::brief::Policy::Brief {
                 continue;
             }
@@ -1297,7 +1563,7 @@ impl Tick {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let makers = self.reads.makers.as_ref().map(|f| f(&ids)).unwrap_or_default();
+        let makers = self.reads.makers.as_ref().map(|f| fleetd_bones::clock::note_spent("makers", || f(&ids))).unwrap_or_default();
         candidates.sort_by(|a, b| b.age_s.total_cmp(&a.age_s));
         candidates
             .into_iter()
@@ -1346,6 +1612,7 @@ impl Tick {
             let project = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
             seat.live == Some(true) && seat.room.unwrap_or_default() > 0
                 && project.is_some_and(|p| projects.is_empty() || projects.iter().any(|w| w == p))
+                && !project.is_some_and(|p| fleetd_tasks::health::quiet(&self.root, p, at))
                 && always_on(&tier, seat) && !seat.no_offers
                 && match_pairs(std::slice::from_ref(*seat), Some(held), Some(queued), s, clear, 1, at, closing, aliases, carried).pairs.is_empty()
         }).collect();
@@ -1432,7 +1699,8 @@ impl Tick {
             return BTreeMap::new();
         }
         let paths: Vec<String> = read.iter().flat_map(|p| p.cites.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
-        let cited = match self.reads.trunk.as_ref().map_or_else(|| Err("no trunk read is bound".to_owned()), |t| t(&paths)) {
+        let cited = match self.reads.trunk.as_ref().map(|t| fleetd_bones::clock::note_spent("trunk", || t(&paths)))
+            .unwrap_or_else(|| Err("no trunk read is bound".to_owned())) {
             Ok(cited) => cited,
             Err(why) => return read.into_iter().map(|p| (p.id.clone(), Err(format!("cited paths UNKNOWN ({why})")))).collect(),
         };
@@ -1477,7 +1745,11 @@ impl Tick {
 
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let s = match Settings::load(&self.root) {
+        let (s, settings_spent) = fleetd_bones::clock::Spent::of(|| Settings::load(&self.root));
+        if let Some(bytes) = settings_spent.read {
+            ctx.note_read("settings_load", bytes);
+        }
+        let s = match s {
             Ok(s) => s,
             Err(why) => {
                 ctx.wake_in(Duration::from_secs(60));
@@ -1485,7 +1757,25 @@ impl Body for Tick {
             }
         };
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+
+        self.last_cases = (0, 0);
+        let woken = ctx.trigger.starts_with("event:");
+        if woken {
+            let freed: std::collections::BTreeSet<String> = ctx.events().iter().map(|e| e.key.clone()).collect();
+            let polled = fleetd_tasks::resident::lanefill::with_pass_scope(|| self.poll_event(&s, now, &freed));
+            ctx.cases(self.last_cases.0, self.last_cases.1);
+            let every = self.every_s(&s);
+            let clamped = if every.is_finite() { every.clamp(60.0, 86_400.0) } else { 3600.0 };
+            ctx.wake_in(fleetd_infra::time::safe_duration_secs(clamped));
+            return match polled {
+                Some(true) => Outcome::Changed,
+                Some(false) => Outcome::Unchanged,
+                None => Outcome::Unchanged,
+            };
+        }
+
         let polled = self.poll(&s, now);
+        ctx.cases(self.last_cases.0, self.last_cases.1);
         let every = self.every_s(&s);
         let clamped = if every.is_finite() { every.clamp(60.0, 86_400.0) } else { 3600.0 };
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(clamped));
@@ -1654,9 +1944,9 @@ mod hardening_w3_tests {
         let no_brief = fleetd_tasks::brief::BriefCheck {
             read_only: false, has_wrong: false, has_cause_file_line: false, has_input_path: false,
             has_must_not_change: false, has_test_or_cmd: false, has_when_to_ask: false, has_draft_test: false,
-            self_brief_ignored: false,
+            has_same_shape: false, self_brief_ignored: false,
         };
-        fleetd_tasks::brief::record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/9201", &no_brief).unwrap();
+        fleetd_tasks::brief::record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/9201", &no_brief, true).unwrap();
         let told = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
         let told_c = Arc::clone(&told);
         let tick = Tick::new(&dir, Reads {
@@ -1672,6 +1962,57 @@ mod hardening_w3_tests {
         let dms = told.lock().unwrap();
         assert_eq!(dms.len(), 1, "below-80% floor alarm fires once per day: {dms:?}");
         assert!(dms[0].1.contains("under 80%"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_next_surfaces_oldest_look_owed_first_for_another_family() {
+        let dir = std::env::temp_dir().join(format!("g5-15459-look-next-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Settings::load(&dir).unwrap();
+        let clear = crate::rowmove::Clear::of(&dir, &s).unwrap();
+        let now = 1_800_000_000.0;
+        let same_fam = SeatRoom {
+            name: "peer-gem".into(), project: Some("project-a".into()),
+            room: Some(2), running: Some(0), parked: None, cap: Some(2),
+            live: Some(true), family: Some("gemini".into()), no_offers: false, posture: crate::board::LoadPosture::open(),
+        };
+        let other_fam = SeatRoom {
+            name: "rev-codex".into(), project: Some("project-a".into()),
+            room: Some(2), running: Some(0), parked: None, cap: Some(2),
+            live: Some(true), family: Some("codex".into()), no_offers: false, posture: crate::board::LoadPosture::open(),
+        };
+        let mk_owed = |id: &str, at: f64| json!({
+            "id": id, "kind": "task", "state": "done", "project": "project-a", "title": id,
+            "closed": {"look": {"state": "ended, look owed", "by": "seat-gem", "family": "gemini", "at": at, "due_by": at + 86_400.0}}
+        });
+        let open_row = json!({"id": "task/9300", "kind": "task", "state": "open", "owner": "rev-codex", "project": "project-a", "title": "open", "created": now, "due": now + 3600.0});
+        let looks = [mk_owed("task/9302", now - 100.0), mk_owed("task/9301", now - 500.0)];
+        let m_same = match_pairs_with_looks(&[same_fam], Some(&[]), Some(&[]), &looks, &s, &clear, 2, now, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert!(m_same.pairs.is_empty(), "same-family seat must not be paired for look owed: {:?}", m_same.pairs);
+        let m_other = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), &looks, &s, &clear, 2, now, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert_eq!(m_other.pairs[0].id, "task/9301", "oldest look-owed row must come first for another family: {:?}", m_other.pairs);
+        assert!(m_other.pairs[0].why.contains("ended, look owed by seat-gem"), "must name closer from slimmed look.by: {:?}", m_other.pairs[0].why);
+        let p1 = json!({"id": "task/9309", "kind": "task", "state": "open", "owner": "rev-codex", "project": "project-a", "priority": "P1", "title": "urgent", "created": now, "due": now + 3600.0});
+        let m_p1 = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&p1)), Some(&[]), &looks, &s, &clear, 2, now, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert_eq!((m_p1.pairs[0].id.as_str(), m_p1.pairs[1].id.as_str()), ("task/9309", "task/9301"), "P1 held must precede owed looks: {:?}", m_p1.pairs);
+        let ev = "waits for next real account switch";
+        let ev_row = json!({"id": "task/9310", "kind": "task", "state": "done", "project": "project-a", "title": "switch",
+            "closed": {"by": "seat-gem", "at": now, "look": {"state": "ended, look owed", "by": "seat-gem", "family": "gemini", "at": now, "due_by": now + 30.0 * 86_400.0, "look_event": ev}}});
+        // Event-waiting row must NEVER be paired or starve own P2 work before "EVENT CAME: ..." or closer SEEN:.
+        let m_29 = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_row), &s, &clear, 2, now + 29.0 * 86_400.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert!(m_29.pairs.len() == 1 && m_29.pairs[0].id == "task/9300" && m_29.dropped_looks.is_empty(), "{:?}", m_29.pairs);
+        let mut ev_came = ev_row.clone();
+        ev_came["comments"] = json!([{"by": "seat-gem", "at": now + 100.0, "text": "note\nevent came: switched to acct2"}]);
+        let m_came = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_came), &s, &clear, 2, now + 200.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert!(m_came.pairs[0].id == "task/9310" && m_came.pairs[0].why.contains(ev), "{:?}", m_came.pairs);
+        let mut ev_seen = ev_row.clone();
+        ev_seen["comments"] = json!([{"by": "seat-gem", "at": now + 100.0, "text": "SEEN: I ran `fleet q switch`, it said \"wall rest ended\""}]);
+        let m_seen = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(std::slice::from_ref(&open_row)), Some(&[]), std::slice::from_ref(&ev_seen), &s, &clear, 2, now + 200.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert_eq!(m_seen.pairs[0].id, "task/9310", "ending agent SEEN unlocks look pairing: {:?}", m_seen.pairs);
+        let m_30 = match_pairs_with_looks(std::slice::from_ref(&other_fam), Some(&[]), Some(&[]), std::slice::from_ref(&ev_row), &s, &clear, 2, now + 30.0 * 86_400.0, &BTreeSet::new(), &BTreeMap::new(), &Default::default());
+        assert!(m_30.pairs.is_empty() && m_30.dropped_looks.len() == 1 && m_30.dropped_looks[0].contains(ev), "{:?}", m_30.dropped_looks);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

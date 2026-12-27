@@ -3,7 +3,7 @@
 //! Main itself stays the truth about what is on main. A part that swaps the head and dies before it appends finds, at its
 //! next start, a commit on main that the log does not name, and appends it then.
 
-use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
+use crate::kinds::{Answer, Because, Change, ChangeId, Check, Fault, Landed, LineCounts, NAMED_CHOSEN, NoneOwed, Oid, Place, Proof, Refusal, TestId, Through, Touched, Waited};
 use fleetd_infra::fs::LockGuard;
 use ruzstd::decoding::StreamingDecoder;
 use serde::{Deserialize, Serialize};
@@ -95,7 +95,14 @@ pub enum Event {
     Line(Line),
     /// The change was named to go out at `since_ms` and is on main. Written before the first try, so that no process, however
     /// new, takes it for good, and once more with the reason where it can not go out.
-    Stays { change: ChangeId, by: String, since_ms: u64, why: String },
+    Stays {
+        change: ChangeId,
+        by: String,
+        since_ms: u64,
+        why: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        read_first: bool,
+    },
 }
 
 pub(crate) fn is_zero(n: &u64) -> bool {
@@ -846,6 +853,10 @@ struct WireLanded {
     undoes: Option<ChangeId>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unread: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lines: Option<LineCounts>,
+    #[serde(default, skip_serializing_if = "crate::kinds::none_of_it")]
+    reader_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1295,6 +1306,8 @@ pub(crate) fn whole(line: &[u8], catalog: &Catalog, strange: &mut dyn FnMut(&str
                 waited: w.waited,
                 undoes: w.undoes,
                 unread: w.unread,
+                lines: w.lines,
+                reader_ms: w.reader_ms,
             }))
         } else if let Some(w) = decoded.event.listed {
             let reads = catalog.decode_reads(w.reads, w.digests, w.read_runs)?;
@@ -1833,6 +1846,8 @@ fn lines(n: usize, rows: &[Entry], catalog: &mut Catalog, compact_write: bool, c
                     waited: l.waited.clone(),
                     undoes: l.undoes.clone(),
                     unread: l.unread,
+                    lines: l.lines,
+                    reader_ms: l.reader_ms,
                 });
                 serde_json::to_writer(&mut lines, &Row { seq, at_ms: e.at_ms, event: wire }).map_err(|e| Fault(e.to_string()))?;
             }
@@ -2157,7 +2172,7 @@ mod tests {
             let (at, first) = (n * APART_MS, (n - 1) * 20);
             let listed: Vec<u64> = (first..first + TESTS).collect();
             let chosen: Vec<TestId> = listed.iter().rev().take(600).map(|t| test(*t)).collect();
-            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen, asked_at_ms: at, waited: vec![], undoes: None, unread: false, none_owed: None };
+            let landed = Landed { chosen, ..Landed::plain(ChangeId(format!("c{n}")), "a".into(), place(n), at) };
             events.push((at, Event::Landed(landed.kept())));
             events.push((at, Event::Listed { place: place(n), reads: listed.iter().map(|t| (test(*t), reads(n))).collect(), guards: vec![], gone: (first.saturating_sub(20)..first).map(test).collect() }));
             events.extend(listed.iter().map(|&t| {
@@ -2226,7 +2241,7 @@ mod tests {
         };
         for n in 1..=8 {
             let at_ms = n * 3 * HOUR;
-            let landed = Landed { change: ChangeId(format!("c{n}")), author: "a".into(), place: place(n), touched: Touched::default(), chosen: vec![], asked_at_ms: at_ms, waited: vec![], undoes: None, unread: false, none_owed: None };
+            let landed = Landed::plain(ChangeId(format!("c{n}")), "a".into(), place(n), at_ms);
             let reads = |t: u64| Some(format!("{:064x}", if t.is_multiple_of(2) { n } else { 1 }));
             both(at_ms, vec![Event::Landed(landed), Event::Listed { place: place(n), reads: (0..TESTS).filter(|t| n == 1 || t.is_multiple_of(2)).map(|t| (test(t), reads(t))).collect(), guards: vec![], gone: vec![] }]);
             // Two are red: one from the second head to the third, one since the seventh. A tenth is asked at the first head only.
@@ -2382,14 +2397,14 @@ mod tests {
 
         // 1. Seed a legacy prefix (as an older engine wrote before upgrade).
         let legacy_log = Rows::open_legacy(&path).unwrap();
-        let touched_other = Touched { paths: ["other/unique_trigger.rs".into()].into(), parts: ["other-crate".into()].into(), dangers: Default::default(), unnamed: 0 };
+        let touched_other = Touched { paths: ["other/unique_trigger.rs".into()].into(), parts: ["other-crate".into()].into(), ..Touched::default() };
         legacy_log
             .append_all(
                 100,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed::plain(ChangeId("c1".into()), "alice".into(), p1.clone(), 100)),
                     Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-                    Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed { touched: touched_other.clone(), chosen: vec![t2.clone(), t1.clone()], ..Landed::plain(ChangeId("c2".into()), "bob".into(), p2.clone(), 100) }),
                     Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
                     test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
                     test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -2432,7 +2447,7 @@ mod tests {
             .append_all(
                 200,
                 vec![
-                    Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false, none_owed: None }),
+                    Event::Landed(Landed { chosen: vec![t3.clone(), t1.clone()], ..Landed::plain(ChangeId("c3".into()), "carol".into(), p3.clone(), 200) }),
                     test_proof(&t1, &p3, Answer::Passed, "d1", "box-b", "j2", 200),
                     test_proof(&t2, &p3, Answer::Passed, "d2", "box-b", "j2", 200),
                     test_proof(&t3, &p3, Answer::Passed, "d3", "box-b", "j2", 200),
@@ -2510,18 +2525,7 @@ mod tests {
 
         // Head 1: initial landing + 1,000-test catalog listing + initial greens for the 2 tests that will go red on head 2.
         let h1 = place(1);
-        let land1 = Landed {
-            change: ChangeId("c1".into()),
-            author: "neon".into(),
-            place: h1.clone(),
-            touched: Touched::default(),
-            chosen: vec![],
-            asked_at_ms: 100,
-            waited: vec![],
-            undoes: None,
-            unread: false,
-            none_owed: None,
-        };
+        let land1 = Landed::plain(ChangeId("c1".into()), "neon".into(), h1.clone(), 100);
         let catalog_reads: Vec<(TestId, Option<String>)> = (0..1000).map(|t| (test(t), Some(digest(t, 1)))).collect();
         let listed1 = Event::Listed { place: h1.clone(), reads: catalog_reads.clone(), guards: vec![], gone: vec![] };
         let seed_green = |t: usize| Proof {
@@ -2558,23 +2562,11 @@ mod tests {
         // 733 passing tests + 2 failing tests + types + secrets.
         let h2 = place(2);
         let chosen: Vec<TestId> = (0..733).map(|i| test((i * 17 + 3) % 998)).collect();
-        let land2 = Landed {
-            change: ChangeId("lane/rung3d-bench-1223".into()),
-            author: "fleet-demodc".into(),
-            place: h2.clone(),
-            touched: Touched {
+        let land2 = Landed { touched: Touched {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
-                dangers: Default::default(),
-                unnamed: 0,
-            },
-            chosen: chosen.clone(),
-            asked_at_ms: 200,
-            waited: vec![],
-            undoes: None,
-            unread: false,
-            none_owed: None,
-        };
+                ..Touched::default()
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demofc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),
@@ -2774,18 +2766,7 @@ mod tests {
         let log = Rows::open(&path).unwrap();
         let p2 = place(2);
         log.append_all(40, vec![
-            Event::Landed(Landed {
-                change: ChangeId("new-c2".into()),
-                author: "bob".into(),
-                place: p2.clone(),
-                touched: Touched::default(),
-                chosen: vec![t1.clone(), t2.clone()],
-                asked_at_ms: 40,
-                waited: vec![],
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            }),
+            Event::Landed(Landed { chosen: vec![t1.clone(), t2.clone()], ..Landed::plain(ChangeId("new-c2".into()), "bob".into(), p2.clone(), 40) }),
             Event::Answered(Proof {
                 check: Check::Test(t1.clone()),
                 place: p2.clone(),
@@ -2854,9 +2835,9 @@ mod tests {
         let compact_path = dir.join("compact.jsonl");
 
         let phase_a = vec![
-            Event::Landed(Landed { change: ChangeId("c1".into()), author: "alice".into(), place: p1.clone(), touched: Touched::default(), chosen: vec![], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
+            Event::Landed(Landed::plain(ChangeId("c1".into()), "alice".into(), p1.clone(), 100)),
             Event::Listed { place: p1.clone(), reads: vec![(t1.clone(), Some("d1".into())), (t2.clone(), Some("d2".into())), (t3.clone(), Some("d3".into()))], guards: vec![], gone: vec![] },
-            Event::Landed(Landed { change: ChangeId("c2".into()), author: "bob".into(), place: p2.clone(), touched: Touched::default(), chosen: vec![t2.clone(), t1.clone()], asked_at_ms: 100, waited: vec![], undoes: None, unread: false, none_owed: None }),
+            Event::Landed(Landed { chosen: vec![t2.clone(), t1.clone()], ..Landed::plain(ChangeId("c2".into()), "bob".into(), p2.clone(), 100) }),
             Event::Line(Line::Listed { commit: p2.commit.clone(), reads: vec![(t1.clone(), Some("d1".into()))], guards: vec![], gone: vec![] }),
             test_proof(&t1, &p2, Answer::Passed, "d1", "box-a", "j1", 100),
             test_proof(&t2, &p2, Answer::Passed, "d2", "box-a", "j1", 100),
@@ -2878,7 +2859,7 @@ mod tests {
 
         // Append Phase B delta (uses catalog indices from Phase A + PassedBatch that clears t3's RED).
         let phase_b = vec![
-            Event::Landed(Landed { change: ChangeId("c3".into()), author: "carol".into(), place: p3.clone(), touched: Touched::default(), chosen: vec![t3.clone(), t1.clone()], asked_at_ms: 200, waited: vec![], undoes: None, unread: false, none_owed: None }),
+            Event::Landed(Landed { chosen: vec![t3.clone(), t1.clone()], ..Landed::plain(ChangeId("c3".into()), "carol".into(), p3.clone(), 200) }),
             test_proof(&t1, &p3, Answer::Passed, "d1", "box-a", "j2", 200),
             test_proof(&t2, &p3, Answer::Passed, "d2", "box-a", "j2", 200),
             test_proof(&t3, &p3, Answer::Passed, "d3", "box-a", "j2", 200),
@@ -3033,18 +3014,7 @@ mod tests {
         // 10 heads x 1,000 single-row Passed appends = 10,000 single-row writes (alternating append and 1-element append_all).
         for head in 1..=10u64 {
             let p = test_place(10, head);
-            let land = Event::Landed(Landed {
-                change: ChangeId(format!("c{head}")),
-                author: "neon".into(),
-                place: p.clone(),
-                touched: Touched::default(),
-                chosen: vec![],
-                asked_at_ms: head * 10_000,
-                waited: vec![],
-                undoes: None,
-                unread: false,
-                none_owed: None,
-            });
+            let land = Event::Landed(Landed::plain(ChangeId(format!("c{head}")), "neon".into(), p.clone(), head * 10_000));
             compact.append(head * 10_000, land.clone()).unwrap();
             legacy.append(head * 10_000, land).unwrap();
             let job = format!("job_head_{head}");
@@ -3121,12 +3091,7 @@ mod tests {
         };
 
         // Phase 1: old legacy rows (6 hours old) -> many individual Answered rows.
-        let legacy_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
-            change: ChangeId("c1".into()), author: "a".into(), place: p1.clone(), touched: Touched::default(),
-            chosen: vec![], asked_at_ms: HOUR, waited: vec![], undoes: None,
-        unread: false,
-        none_owed: None,
-        }))
+        let legacy_events: Vec<Event> = std::iter::once(Event::Landed(Landed::plain(ChangeId("c1".into()), "a".into(), p1.clone(), HOUR)))
         .chain(std::iter::once(Event::Listed {
             place: p1.clone(),
             reads: tests.iter().zip(&digests).map(|(t, d)| (t.clone(), Some(d.clone()))).collect(),
@@ -3143,21 +3108,13 @@ mod tests {
             let mut h = log.lock();
             (h.short, h.fold_at) = (10_000, 10_000);
         }
-        let h2_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
-            change: ChangeId("c2".into()), author: "b".into(), place: p2.clone(), touched: Touched::default(),
-            chosen: tests[..20].to_vec(), asked_at_ms: 4 * HOUR, waited: vec![], undoes: None, unread: false,
-            none_owed: None,
-        }))
+        let h2_events: Vec<Event> = std::iter::once(Event::Landed(Landed { chosen: tests[..20].to_vec(), ..Landed::plain(ChangeId("c2".into()), "b".into(), p2.clone(), 4 * HOUR) }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p2, if i == 5 { Answer::Failed } else { Answer::Passed }, &digests[i], "box", "j2", 4 * HOUR)))
         .collect();
         push_oracle(4 * HOUR, &h2_events);
         log.append_all(4 * HOUR, h2_events).unwrap();
 
-        let h3_events: Vec<Event> = std::iter::once(Event::Landed(Landed {
-            change: ChangeId("c3".into()), author: "c".into(), place: p3.clone(), touched: Touched::default(),
-            chosen: tests[..20].to_vec(), asked_at_ms: 8 * HOUR, waited: vec![], undoes: None, unread: false,
-            none_owed: None,
-        }))
+        let h3_events: Vec<Event> = std::iter::once(Event::Landed(Landed { chosen: tests[..20].to_vec(), ..Landed::plain(ChangeId("c3".into()), "c".into(), p3.clone(), 8 * HOUR) }))
         .chain((0..120).map(|i| test_proof(&tests[i], &p3, Answer::Passed, &digests[i], "box", "j3", 8 * HOUR)))
         .collect();
         push_oracle(8 * HOUR, &h3_events);
@@ -3355,18 +3312,7 @@ mod tests {
         seed_log
             .append(
                 100 * DAY_MS,
-                Event::Landed(Landed {
-                    change: ChangeId("c1".into()),
-                    author: "a".into(),
-                    place: p.clone(),
-                    touched: Touched::default(),
-                    chosen: vec![],
-                    asked_at_ms: 100 * DAY_MS,
-                    waited: vec![],
-                    undoes: None,
-                    unread: false,
-                    none_owed: None,
-                }),
+                Event::Landed(Landed::plain(ChangeId("c1".into()), "a".into(), p.clone(), 100 * DAY_MS)),
             )
             .unwrap();
         drop(seed_log);
@@ -3429,7 +3375,7 @@ mod tests {
         let old_p = test_place(901, 1);
         let old_t = test_id("thinned_check");
         {
-            let log_check = Rows::open_keeping(&path, 0).unwrap();
+            let log_check = Rows::open(&path).unwrap();
             log_check
                 .append_all(
                     10 * DAY_MS,

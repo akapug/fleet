@@ -17,6 +17,22 @@ const OWN: &[&str] = &["placement.", "job.", "node.", "fabd."];
 /// Whether fabd takes `key` from the file: its own, and none the fab node door writes from a fleet setting.
 pub fn takes(key: &str) -> bool { OWN.iter().any(|p| key.starts_with(p)) && crate::fabd_node::door_setting(key).is_none() }
 
+fn shipped_fab_words(key: &str) -> Option<Vec<String>> {
+    let catalog = fleetd_infra::json::compiled_in(fleetd_infra::tree_text!(include_str!(
+        "../../fleetd-store/src/settings/shipped_fab.json"
+    )));
+    let entry = catalog.get("keys")?.get(key)?;
+    if entry.get("type").and_then(Value::as_str) != Some("words") {
+        return None;
+    }
+    entry
+        .get("default")?
+        .as_array()?
+        .iter()
+        .map(|w| w.as_str().map(str::to_owned))
+        .collect()
+}
+
 /// The values the file holds for fabd now, timed ones by the clock, each as fabd.json's policy would write it. Err: the
 /// file is there and does not read.
 pub fn read(cfg: &FabConfig) -> Result<BTreeMap<String, Result<Value, String>>, String> {
@@ -26,7 +42,17 @@ pub fn read(cfg: &FabConfig) -> Result<BTreeMap<String, Result<Value, String>>, 
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let now = fleetd_infra::settings_until::until_view(&doc, crate::now_ms() as f64 / 1000.0);
+    let mut now = fleetd_infra::settings_until::until_view(&doc, crate::now_ms() as f64 / 1000.0);
+    for (k, v) in now.iter_mut() {
+        if !takes(k) {
+            continue;
+        }
+        if let Some(base) = shipped_fab_words(k) {
+            if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, v) {
+                *v = Value::Array(merged.into_iter().map(Value::String).collect());
+            }
+        }
+    }
     Ok(now.into_iter().filter(|(k, _)| takes(k)).map(|(k, v)| {
         let v = if k != crate::job_kinds::TABLE_KEY { Ok(v) } else {
             v.as_array().ok_or_else(|| "must be a list of rows".to_owned())

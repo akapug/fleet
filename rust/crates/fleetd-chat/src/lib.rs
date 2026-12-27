@@ -27,6 +27,7 @@ pub mod boundary;
 pub mod chat_read;
 pub mod chat_verbs;
 mod citations;
+mod citeanchor;
 mod citenote;
 pub mod cursor;
 pub mod deafwake;

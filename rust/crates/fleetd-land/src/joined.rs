@@ -98,6 +98,10 @@ pub fn wait_confirm_head(
     }
 }
 
+fn no_command(answer: &Answer) -> bool {
+    matches!(answer, Answer::NotAnswered(why) if why == crate::far::NO_COMMAND)
+}
+
 /// So many suspects are named in the line that says main is red.
 const NAMED: usize = 8;
 
@@ -156,7 +160,8 @@ impl Builds {
                     }
                 }
                 Event::Answered(p) if matches!(p.check, Check::Types(_)) => {
-                    self.on = true;
+                    // "No command" says that nobody checks types here, not that somebody does.
+                    self.on |= !no_command(&p.answer);
                     if p.answer == Answer::Failed {
                         self.red_word = Some(self.red_word.map_or(e.at_ms, |was| was.max(e.at_ms)));
                     }
@@ -180,6 +185,13 @@ impl Builds {
     fn answered(&mut self, n: usize, p: &Proof) {
         let Check::Types(parts) = &p.check else { return };
         match p.answer {
+            // Nothing will ever answer for these parts: they owe nothing, or every head after them waits for good.
+            _ if no_command(&p.answer) => {
+                self.owed.retain(|(at, part)| *at > n || !parts.contains(part));
+                self.red.retain(|part, at| *at > n || !parts.contains(part));
+                self.settled(n);
+                return;
+            }
             Answer::NotAnswered(_) => return,
             Answer::Passed => {
                 self.owed.retain(|(at, part)| *at > n || !parts.contains(part));
@@ -378,6 +390,8 @@ mod tests {
             undoes: None,
             unread: false,
             none_owed: None,
+            reader_ms: 0,
+            lines: None,
         }
     }
     fn types_proof(n: usize, parts: &[&str], answer: Answer) -> Proof {

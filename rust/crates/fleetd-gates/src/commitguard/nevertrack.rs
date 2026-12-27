@@ -88,6 +88,25 @@ fn head_files_holding(repo: &Repo, needle: &str) -> Option<usize> {
     (out.rc == Some(0)).then(|| out.text().lines().filter(|l| !l.trim().is_empty()).count())
 }
 
+/// Whether this repository is KNOWN AS private, by the one reading `rail_private_name::own_names_at` makes before it
+/// will call a name the repository's own: an audience of LOCAL or TEAM, or none at all, and no remote whose address
+/// this fleet knows to be public. Where the reading cannot be made the repository is NOT known private, and the
+/// per-file line stays exactly as it was — the quieting is a note, never a door.
+fn known_private(repo: &Repo) -> bool {
+    let said = repo.git_local(&["config", "--local", "--get", "fab.audience"]);
+    let private = match said.rc {
+        Some(0) => ["LOCAL", "TEAM"].iter().any(|a| said.text().trim().eq_ignore_ascii_case(a)),
+        Some(1) => true,
+        _ => false,
+    };
+    if !private {
+        return false;
+    }
+    let remotes = repo.git_local(&["config", "--local", "--get-regexp", r"^remote\..*\.(push)?url$"]);
+    matches!(remotes.rc, Some(0 | 1))
+        && !remotes.text().lines().filter_map(|l| l.split_once(' ')).any(|(_, url)| crate::commitguard::hostpath::known_public(repo, url))
+}
+
 /// This repository's stamp of the day the quieted line for `needle_index` last printed (its git common dir, so every
 /// work tree of one repository shares it, and each needle gets its own stamp). None where the repo has no git dir.
 fn quiet_stamped_today(repo: &Repo, needle_index: usize) -> Option<PathBuf> {
@@ -847,13 +866,14 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
     // The QUIETING, and only the note it quiets: a needle already standing in many files of HEAD of a private
     // repository speaks once for the commit, at most once a day for the repository. Every refusal below is untouched.
     let note_files = pre_existing_note_files(repo);
+    let quietable = known_private(repo);
     let counted: RefCell<BTreeMap<usize, Option<usize>>> = RefCell::new(BTreeMap::new());
     let said: RefCell<BTreeSet<usize>> = RefCell::new(BTreeSet::new());
-    // The note for a needle HEAD already carries: the per-file line, or — in a private repository where that needle
+    // The note for a needle HEAD already carries, in a repository known as private: the per-file line, or — where that
     // holds in more than `note_files` files of HEAD — the one line for the needle, said once a day. None where the
     // day's line is already said, or where the repository cannot be stamped.
-    let quiet_note = |i: usize, needle: &str, private: bool, row: String| -> Option<String> {
-        if !private { return Some(row); }
+    let quiet_note = |i: usize, needle: &str, row: String| -> Option<String> {
+        if !quietable { return Some(row); }
         let Some(files) = *counted.borrow_mut().entry(i).or_insert_with(|| head_files_holding(repo, needle)) else { return Some(row) };
         if files <= note_files { return Some(row); }
         if !said.borrow_mut().insert(i) { return None; }
@@ -899,7 +919,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                         let row = format!("{rel} — its PATH carries private needle #{i} of {shown}");
                         violations.push(row);
                         notes.push(format!("{rel} — needle #{i}: not own name ({why})"));
-                    } else if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its PATH carries private needle #{i} of {shown}{pre}")) {
+                    } else if let Some(row) = quiet_note(i, needle, format!("{rel} — its PATH carries private needle #{i} of {shown}{pre}")) {
                         notes.push(row);
                     }
                 }
@@ -959,7 +979,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                     let prior = prior.get_or_insert_with(|| parents.iter().filter_map(|p| parent_blob(repo, p, rel)).collect());
                     let mine = private_needle_count(&own.hide(&full, needle), needle);
                     if mine <= prior.iter().map(|b| private_needle_count(&own.hide(b, needle), needle)).max().unwrap_or(0) {
-                        if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) on a line this commit edits, no more often than a parent's copy already does{pre}")) {
+                        if let Some(row) = quiet_note(i, needle, format!("{rel} — its staged CONTENT carries private needle #{i} of {shown} ({kind}-shaped) on a line this commit edits, no more often than a parent's copy already does{pre}")) {
                             notes.push(row);
                         }
                         continue;
@@ -971,8 +991,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
                 }
                 notes.push(format!("{rel} — needle #{i}: not own name ({not_own_why})"));
             } else if contains(&full_low, &nb) {
-                let own = own_names.get_or_insert_with(|| super::rail_private_name::own_names_at(repo, None, parents.first().map(String::as_str)));
-                if let Some(row) = quiet_note(i, needle, own.private(), format!("{rel} — its staged CONTENT carries private needle #{i} of {shown}{pre}")) {
+                if let Some(row) = quiet_note(i, needle, format!("{rel} — its staged CONTENT carries private needle #{i} of {shown}{pre}")) {
                     notes.push(row);
                 }
             }
@@ -1422,6 +1441,38 @@ mod tests {
         let (rc, said) = run_nt(&repo);
         assert_eq!(rc, 1, "a needle NEW in a file must still refuse: {said}");
         assert!(said.contains("ADDED BY THIS COMMIT") && !said.contains("zorbl"), "{said}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn known_private_matches_local_and_team_and_rejects_world_public_and_survives_git_config_env() {
+        let (root, mut repo) = nt_scratch("known-private");
+        nt_env(&mut repo, &root);
+        let git = |args: &[&str]| assert!(repo.git(args).ok(), "git {args:?}: {}", repo.git(args).err_text());
+        std::fs::create_dir_all(root.join("home/_global")).unwrap();
+
+        // No audience and no remotes: private.
+        assert!(known_private(&repo), "unset audience with no remote is private");
+
+        // LOCAL and TEAM audiences are private, even when GIT_CONFIG is set in the environment.
+        for aud in ["LOCAL", "TEAM", "local", "team"] {
+            git(&["config", "--local", "fab.audience", aud]);
+            assert!(known_private(&repo), "fab.audience={aud} must be private");
+            let mut with_git_config = repo.clone();
+            with_git_config.env.push(("GIT_CONFIG".into(), "/dev/null".into()));
+            assert!(known_private(&with_git_config), "fab.audience={aud} must survive GIT_CONFIG env");
+        }
+
+        // WORLD (or any non-LOCAL/TEAM) audience is NOT private.
+        git(&["config", "--local", "fab.audience", "WORLD"]);
+        assert!(!known_private(&repo), "fab.audience=WORLD must not be private");
+
+        // Known public remote is NOT private even with fab.audience=TEAM.
+        git(&["config", "--local", "fab.audience", "TEAM"]);
+        git(&["remote", "add", "origin", "https://github.com/example/zorblpub.git"]);
+        std::fs::write(root.join("home/_global/settings.json"), r#"{"judge.public_repos":["example/zorblpub"]}"#).unwrap();
+        assert!(!known_private(&repo), "known public remote must not be private");
 
         let _ = std::fs::remove_dir_all(&root);
     }

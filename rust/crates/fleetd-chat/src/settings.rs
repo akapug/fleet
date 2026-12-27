@@ -112,6 +112,14 @@ impl Settings {
         let row = catalog().get(key).unwrap_or_else(|| panic!("duty 9 reads {key}, which no catalog defines"));
         let default = row.get("default").cloned().unwrap_or(Value::Null);
         match self.overrides().get(key) {
+            Some(v) if row.get("type").and_then(Value::as_str) == Some("words") => {
+                if let Some(base) = default.as_array().and_then(|a| a.iter().map(|w| w.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()) {
+                    if let Some(merged) = fleetd_infra::settings_keyed::resolve_delta(&base, v) {
+                        return Value::Array(merged.into_iter().map(Value::String).collect());
+                    }
+                }
+                if admissible(row, v) { v.clone() } else { default }
+            }
             Some(v) if admissible(row, v) => v.clone(),
             _ => default,
         }

@@ -108,6 +108,7 @@ pub(crate) struct Saved {
     pub branch: String,
     pub sha: String,
     pub pushed: bool,
+    pub push_refused: Option<String>,
     files: usize,
 }
 
@@ -608,13 +609,13 @@ fn save(git: &Git, a: &Ask<'_>, was: &Was, found: &Changes) -> Result<Snapshot, 
     let template = a.settings.get(BRANCH_KEY).and_then(Value::as_str).filter(|t| t.contains("{seat}")).unwrap_or(BRANCH_DEFAULT);
     let named = template.replace("{seat}", a.seat);
     let sha = match earlier(git, was, &named, &steps, &base)? {
-        Some((branch, sha)) => Saved { branch, sha, pushed: false, files: found.paths.len() },
+        Some((branch, sha)) => Saved { branch, sha, pushed: false, push_refused: None, files: found.paths.len() },
         None => {
             let sha = if steps.is_empty() { was.head.clone() } else { commits(git, was, &scratch.0.join("room"), &steps, a.seat)? };
             let stamp: String = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.format_utc_seconds().chars().filter(char::is_ascii_alphanumeric).collect();
             let branch = named.replace("{stamp}", &stamp);
             git.raw(top, &["update-ref", &format!("refs/heads/{branch}"), &sha, &"0".repeat(was.head.len())], How { door: true, ..How::default() })?;
-            Saved { branch, sha, pushed: false, files: found.paths.len() }
+            Saved { branch, sha, pushed: false, push_refused: None, files: found.paths.len() }
         }
     };
     let index = fleetd_infra::fs::read_regular(&index).map_err(|e| format!("the saved index does not read ({e})"))?;
@@ -733,7 +734,13 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
         Ok(Done::Moved(sha)) => {
             let held = match &saved {
                 Some(s) => {
-                    let place = if s.pushed { format!("saved on branch {}, pushed to {remote},", s.branch) } else { format!("kept on local branch {}, not pushed (untracked files are in it),", s.branch) };
+                    let place = if s.pushed {
+                        format!("saved on branch {}, pushed to {remote},", s.branch)
+                    } else if let Some(why) = &s.push_refused {
+                        format!("saved on branch {}, on this machine only, because the push was refused: {why},", s.branch)
+                    } else {
+                        format!("kept on local branch {}, not pushed (untracked files are in it),", s.branch)
+                    };
                     format!(" Everything it held ({}) is {place} at {}: the commit named staged is what was staged, the one named working tree is every file.", plural(s.files, "changed file"), &s.sha[..s.sha.len().min(12)])
                 }
                 None => " It held no uncommitted change.".to_owned(),
@@ -750,7 +757,7 @@ pub(crate) fn refresh(a: &Ask<'_>) -> Said {
     let row = json!({
         "seat": a.seat, "path": top.to_string_lossy(), "base": short, "behind": seen.behind, "branch": seen.branch,
         "state": match state { State::Refreshed => "refreshed", State::Waits | State::Held => "waits", _ => "kept" }, "why": why,
-        "saved": saved.as_ref().map(|s| json!({"branch": s.branch, "sha": s.sha, "pushed": s.pushed, "files": s.files})),
+        "saved": saved.as_ref().map(|s| json!({"branch": s.branch, "sha": s.sha, "pushed": s.pushed, "push_refused": s.push_refused, "files": s.files})),
     });
     if state != State::Held { seattree::record_row(a.global_dir, row.clone()); }
     Said { state, line, since: seen.since, unfetched: !seen.fetched, row }
@@ -899,9 +906,10 @@ fn act(a: &Ask<'_>, git: &Git, h: &Home, seen: &mut Seen, saved: &mut Option<Sav
         proven(git, top, &kept.sha, &found.paths)?;
         // An untracked file is a seat's own note, and others may read the remote: it never leaves this machine.
         if found.untracked.is_empty() {
-            git.raw(top, &["push", "--quiet", "--no-follow-tags", &h.remote, &format!("refs/heads/{branch}:refs/heads/{branch}")], How { door: true, ..How::default() })
-                .map_err(|why| format!("its snapshot was not pushed ({why})"))?;
-            kept.pushed = true;
+            match git.raw(top, &["push", "--quiet", "--no-follow-tags", &h.remote, &format!("refs/heads/{branch}:refs/heads/{branch}")], How { door: true, ..How::default() }) {
+                Ok(_) => kept.pushed = true,
+                Err(why) => kept.push_refused = Some(why),
+            }
         }
         // The save and the push took time: only the home that was saved is moved.
         busy()?;

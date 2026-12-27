@@ -117,10 +117,10 @@ pub fn tally_saiddone(items: &BTreeMap<String, PromiseItem>, since: f64) -> Said
     }
 }
 
-pub fn saiddone_due_text(turns: i64, sentence: &str, width: usize) -> String {
+pub fn saiddone_due_text(said: Option<&str>, sentence: &str, width: usize) -> String {
     format!(
-        "[fleet said-versus-done] {} turns ago you said: \"{}\"; no act in that turn or since has started it. Start it, hand it to a seat, or say it is dropped.",
-        turns,
+        "[fleet said-versus-done] you said{}: \"{}\"; no act in that turn or since has started it. Start it, hand it to a seat, or say it is dropped.",
+        said.map_or_else(|| " earlier".to_owned(), |when| format!(" at {when}")),
         clip_str(sentence, width)
     )
 }

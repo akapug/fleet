@@ -3,7 +3,9 @@ package fabd
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -148,11 +150,7 @@ func git(repo string, check bool, env map[string]string, args ...string) (string
 	err = cmd.Run()
 	if err != nil {
 		if check {
-			msg := strings.TrimSpace(stderr.String())
-			if r := []rune(msg); len(r) > 300 {
-				msg = string(r[:300])
-			}
-			return "", fmt.Errorf("fab: git %s failed: %s", args[0], msg)
+			return "", gitFailed(args[0], stderr.String())
 		}
 	}
 	// check=False ignores the exit status but still returns stdout, as
@@ -217,6 +215,27 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 	if err := RefuseFleetHome(at.top); err != nil {
 		return "", "", err
 	}
+	tip, tree, err = readFolder(repo, at, how...)
+	var gone goneError
+	if !errors.As(err, &gone) {
+		return tip, tree, err
+	}
+	var send Sending
+	if len(how) > 0 {
+		send = how[0]
+	}
+	// The list and the add are taken again together, so what is sent stood there at one moment.
+	send.say(fmt.Sprintf("%q went away while this folder was read: reading it once more, whole", gone.name))
+	if tip, tree, err = readFolder(repo, at, how...); err != nil {
+		return "", "", fmt.Errorf("%w. Files in this folder come and go while it is read; a room of one's own"+
+			" (fab work claim NAME) does not have this", err)
+	}
+	return tip, tree, nil
+}
+
+// readFolder is the index as it stands, every untracked file git does not ignore, and a commit of the result when
+// that tree is not HEAD's. A file that goes away while it is read ends it with a goneError.
+func readFolder(repo string, at head, how ...Sending) (tip, tree string, err error) {
 	headSHA, gitdir := at.commit, at.gitdir
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
@@ -247,7 +266,7 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := git(repo, true, env, append([]string{"add", "-A", "--", ":/", SnapshotExclude}, out...)...); err != nil {
+	if err := addAll(repo, at.top, index, out); err != nil {
 		return "", "", err
 	}
 	tree, err = git(repo, true, env, "write-tree")
@@ -267,6 +286,47 @@ func snapshotAt(repo string, at head, how ...Sending) (tip, tree string, err err
 		return "", "", err
 	}
 	return tip, tree, nil
+}
+
+// addNamed finds the file git's add names when it cannot read one.
+var addNamed = regexp.MustCompile(`(?m)(?:unable to stat|unable to index file) '(.+)'|open\("(.+)"\):`)
+
+// goneError is an add that ended on a file which is not there any more: the folder changed while it was read.
+type goneError struct {
+	name string
+	err  error
+}
+
+func (e goneError) Error() string { return e.err.Error() }
+
+// addAll is the snapshot's one add, everything but what specs keep out. LC_ALL=C: the file is read out of git's words,
+// all of them, since warnings before the fatal line would push it past the part an error shows.
+func addAll(repo, top, index string, specs []string) error {
+	cmd := exec.Command("git", append([]string{"-C", repo, "add", "-A", "--", ":/", SnapshotExclude}, specs...)...)
+	cmd.Env = gitEnv(map[string]string{"GIT_INDEX_FILE": index, "LC_ALL": "C"})
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if cmd.Run() == nil {
+		return nil
+	}
+	words := stderr.String()
+	failed := gitFailed("add", words)
+	for _, hit := range addNamed.FindAllStringSubmatch(words, -1) {
+		name := hit[1] + hit[2]
+		if _, err := os.Lstat(filepath.Join(top, name)); errors.Is(err, fs.ErrNotExist) {
+			return goneError{name: name, err: failed}
+		}
+	}
+	return failed
+}
+
+// gitFailed is client.py's "fab: git <args0> failed: <stderr[:300]>".
+func gitFailed(verb, stderr string) error {
+	msg := strings.TrimSpace(stderr)
+	if r := []rune(msg); len(r) > 300 {
+		msg = string(r[:300])
+	}
+	return fmt.Errorf("fab: git %s failed: %s", verb, msg)
 }
 
 // stampOf is the author and committer of rev, as the environment commit-tree reads, so a commit made from rev's

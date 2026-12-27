@@ -57,6 +57,43 @@ pub fn record(estate: &Path, repo: &Path) -> io::Result<()> {
     }
 }
 
+/// Remove `repo`'s guard record (`<estate>/guarded/<id>` and `<estate>/guarded-text/<id>`), plus any
+/// link in `<estate>/guarded` whose target resolves to `repo`. Missing records are a clean no-op.
+pub fn unrecord(estate: &Path, repo: &Path) -> io::Result<bool> {
+    let mut removed = false;
+    let mut ids = std::collections::BTreeSet::new();
+    ids.insert(id(repo));
+    match std::fs::read_dir(estate.join(GUARDED)) {
+        Ok(rows) => {
+            for row in rows {
+                let row = row?;
+                let target = match std::fs::read_link(row.path()) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                if target == repo || std::fs::canonicalize(&target).ok().as_deref() == Some(repo) {
+                    if let Some(name) = row.file_name().to_str() {
+                        ids.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    for key in ids {
+        for sub in [GUARDED, WRITTEN] {
+            match std::fs::remove_file(estate.join(sub).join(&key)) {
+                Ok(()) => removed = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(removed)
+}
+
 fn id(repo: &Path) -> String { crate::crypto::sha256_hex(repo.as_os_str().as_bytes())[..16].to_owned() }
 
 /// Record the hooks just installed in `repo`, each by its door and its text.

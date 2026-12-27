@@ -282,9 +282,11 @@ func followViaEvery(b *Binding, project, jobID string, quiet bool, see func(map[
 			noteNews = true
 		}
 		if note := Str(job["placement_note"]); note != "" && note != saidNote {
-			errLine("job %s: %s", jobID, note)
+			if said := quietNote(note, quiet); said != "" {
+				errLine("job %s: %s", jobID, said)
+				noteNews = true
+			}
 			saidNote = note
-			noteNews = true
 		}
 		changed := line != lastLine
 		lastLine = line
@@ -751,4 +753,12 @@ func pageFollow(b, waits *Binding, project, jobID string, offset int64, out, err
 			fmt.Fprintf(errOut, "fab: "+format+"\n", args...)
 		}
 	}), nil
+}
+
+func quietNote(note string, quiet bool) string {
+	if !quiet || !strings.HasPrefix(note, "no cores named:") {
+		return note
+	}
+	_, rest, _ := strings.Cut(note, "--cores N asks for more")
+	return strings.TrimPrefix(rest, "; ")
 }

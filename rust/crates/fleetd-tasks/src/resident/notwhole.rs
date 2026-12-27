@@ -47,7 +47,7 @@ impl Knobs {
     pub fn of(v: &Map<String, Value>) -> Self {
         let num = |k: &str, d: f64| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(d);
         Self {
-            page: v.get(PAGE).and_then(Value::as_bool).unwrap_or(true),
+            page: v.get(PAGE).and_then(Value::as_bool).unwrap_or(false), // as the catalogue ships it: an off that equals the default is stored as nothing
             grace_s: num(GRACE_S, GRACE_S_DEFAULT).max(0.0),
             look_s: num(LOOK_S, LOOK_S_DEFAULT).max(1.0),
         }
@@ -113,26 +113,68 @@ pub fn began_stale_rows(
     rows: &BTreeMap<String, Arc<Map<String, Value>>>,
     now: f64,
 ) -> Result<Vec<Stale>, String> {
+    super::lanefill::with_pass_scope(|| began_stale_rows_inner(root, rows, now))
+}
+
+fn began_stale_rows_inner(
+    root: &std::path::Path,
+    rows: &BTreeMap<String, Arc<Map<String, Value>>>,
+    now: f64,
+) -> Result<Vec<Stale>, String> {
     let settings = values(root);
     let mut out = Vec::new();
     let mut failed = Vec::new();
+    let pass_started = std::time::Instant::now();
     let grants = match crate::custody::read_grants_raw(root) {
         Ok(g) => Some(g),
         Err(why) => { failed.push(format!("grants did not read ({why})")); None }
     };
+    let index = grants.as_ref().map(super::lanefill::GrantTaskIndex::from_grants);
+    if std::env::var("NOTWHOLE_PHASE_TIMING").is_ok() {
+        eprintln!("phase: read_grants_raw+index took {:.2} s", pass_started.elapsed().as_secs_f64());
+    }
+    let build_started = std::time::Instant::now();
+    let pass_index = match grants.as_ref() {
+        Some(g) => match super::rowclock::PassIndex::build(root, rows, &settings, g, now) {
+            Ok(ix) => Some(ix),
+            Err(why) => { failed.push(format!("the pass index did not read ({why})")); None }
+        },
+        None => None,
+    };
+    if std::env::var("NOTWHOLE_PHASE_TIMING").is_ok() {
+        eprintln!("phase: PassIndex::build took {:.2} s", build_started.elapsed().as_secs_f64());
+    }
+    // The standing-lane cache is one for the whole pass, so a lane several rows hold is read once (its git is
+    // cached by key, never per row).
+    let mut standing = super::lanefill::StandingLaneCache::default();
+    let judge_started = std::time::Instant::now();
     for (id, row) in rows {
         if row_ended(row) { continue; }
         let state = row.get("state").and_then(Value::as_str).unwrap_or("").trim();
         if !matches!(state, "active" | "in_progress") { continue; }
         let priority = row.get("priority").and_then(Value::as_str);
         let Some(cutoff) = super::rowclock::began_cutoff(&settings, priority, now) else { continue };
-        match super::rowclock::started_with_grants(root, None, row, Some(cutoff), grants.as_ref()) {
+        let row_started = std::time::Instant::now();
+        let judged = match (&pass_index, index.as_ref()) {
+            (Some(ix), Some(ixg)) => ix.judge(root, row, Some(cutoff), ixg, &mut standing),
+            _ => super::rowclock::started_with_grants(root, None, row, Some(cutoff), index.as_ref()),
+        };
+        if std::env::var("NOTWHOLE_ROW_TIMING").is_ok() {
+            let took = row_started.elapsed().as_secs_f64();
+            if took > 0.2 {
+                eprintln!("slow row {id}: {:.2} s", took);
+            }
+        }
+        match judged {
             Ok(super::rowclock::Began::Stands(_)) => {}
             Ok(super::rowclock::Began::Left(left)) => {
                 out.push(Stale { id: id.clone(), owner: row.get("owner").and_then(Value::as_str).unwrap_or("").to_owned(), left });
             }
             Err(why) => failed.push(format!("{id}: began did not read ({why})")),
         }
+    }
+    if std::env::var("NOTWHOLE_PHASE_TIMING").is_ok() {
+        eprintln!("phase: build+grants then judge loop took {:.2} s", judge_started.elapsed().as_secs_f64());
     }
     if failed.is_empty() { Ok(out) } else { Err(failed.join("; ")) }
 }

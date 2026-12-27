@@ -1,4 +1,5 @@
 use super::*;
+use fleetd_infra::roomstatus::{Kept, CLEAN_HOLD};
 use super::relaunch::start_release;
 
 const START_USAGE: &str = "usage: fleet seat start <seat> [--model M] [--effort LEVEL] [--cwd DIR] [--room R] [--test [--test-until T] [--test-for TEXT]] [--print] [--dry-run] [-- claude args]";
@@ -993,6 +994,8 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
     } else if let Some(cmd) = record.get("agent_cmd").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
         // A `sh -c LINE` takes every later word inside LINE: the resume words, any explicit --model not already in
         // `agent_cmd`, and the seat's launch_flags splice in after the program word, each flag shell-quoted.
+        let carried: Vec<String> = [cmd.to_owned()].into_iter().chain(launch_words.iter().cloned()).collect();
+        let more = vendor_args(&settings_map, record, &carried)?.iter().map(|w| crate::recipe::quote(w)).collect::<Vec<_>>().join(" ");
         let mut spliced = vendor_resume.clone().unwrap_or_default();
         if let Some(m) = flags.get("--model").copied().map(str::trim).filter(|m| !m.is_empty()) {
             let model_file_cli = record.get("cli").and_then(Value::as_str) == Some("opencode");
@@ -1009,7 +1012,11 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             spliced.push_str(&launch_shell);
         }
         let cli_word = record.get("cli").and_then(Value::as_str).or_else(|| crate::recipe::program_row(record).and_then(|f| f.cli));
-        let line = if spliced.is_empty() { cmd.to_owned() } else { with_resume(cmd, cli_word, &spliced) };
+        let mut line = if spliced.is_empty() { cmd.to_owned() } else { with_resume(cmd, cli_word, &spliced) };
+        // Last, so it stands first beside the program; a start with no `seats.vendor_cli_args` word keeps its line.
+        if !more.is_empty() {
+            line = beside_program(&line, program_word(record), &more, true).unwrap_or_else(|| format!("{line} {more}"));
+        }
         vec!["/bin/sh".to_owned(), "-c".to_owned(), line]
     } else {
         let cli = record.get("cli").and_then(Value::as_str).unwrap_or("claude");
@@ -1022,7 +1029,8 @@ pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
             }
             _ => Vec::new(),
         };
-        std::iter::once(cli.to_owned()).chain(resume_words).chain(model_words).chain(launch_words.iter().cloned()).chain(tail.iter().cloned()).collect()
+        let carried: Vec<String> = launch_words.iter().chain(tail.iter()).cloned().collect();
+        std::iter::once(cli.to_owned()).chain(vendor_args(&settings_map, record, &carried)?).chain(resume_words).chain(model_words).chain(launch_words.iter().cloned()).chain(tail.iter().cloned()).collect()
     };
     if is_claude {
         let rsettings = DutyRecipeSettings { global: &duty.global_dir };
@@ -1341,7 +1349,40 @@ fn first_turn_of(seat: &str, harness: &str, record: &Map<String, Value>, flags: 
     Ok((Some(turn), ride))
 }
 
+fn program_word(record: &Map<String, Value>) -> Option<&str> {
+    record.get("cli").and_then(Value::as_str).filter(|s| !s.is_empty())
+        .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)))
+}
+
+/// The words `seats.vendor_cli_args` adds to every start of a vendor seat's program (`<cli>=<arguments>`, keyed by
+/// [`program_word`]), less each flag (with its values) that
+/// `carried`, the start's own words, already names: the record's line wins, and no flag rides twice.
+fn vendor_args(settings: &Map<String, Value>, record: &Map<String, Value>, carried: &[String]) -> Result<Vec<String>, String> {
+    const KEY: &str = "seats.vendor_cli_args";
+    let Some(cli) = program_word(record) else { return Ok(Vec::new()) };
+    let Some(value) = crate::recipe::keyed(settings, KEY, cli).map_err(|e| e.to_string())? else { return Ok(Vec::new()) };
+    let words = crate::recipe::split_words(&value)
+        .map_err(|why| format!("{KEY}'s {cli:?} word is no shell words ({why}); no session was started"))?;
+    let mut keep = true;
+    Ok(words.into_iter().filter(|word| {
+        if word.starts_with('-') { keep = !names_flag(carried, word.split('=').next().unwrap_or(word)); }
+        keep
+    }).collect())
+}
+
+/// Whether `words`, or a shell line one of them holds (`sh -c LINE`), name `flag`.
+fn names_flag(words: &[String], flag: &str) -> bool {
+    words.iter().any(|word| word.strip_prefix(flag).is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+        || crate::recipe::split_words(word).is_ok_and(|inner| inner.len() > 1 && names_flag(&inner, flag)))
+}
+
 fn with_resume(cmd: &str, cli: Option<&str>, words: &str) -> String {
+    beside_program(cmd, cli, words, false).unwrap_or_else(|| format!("{cmd} {words}"))
+}
+
+/// `words` right after the program word, or None where the line does not name it there. `deep` also reads a line with no
+/// `exec` from its first word, and inside the LINE of a `sh -c LINE` (a word after LINE is the shell's $0).
+fn beside_program(cmd: &str, cli: Option<&str>, words: &str, deep: bool) -> Option<String> {
     // The line's shell words with their byte spans, quotes kept inside a word (`HOME='/a/agy account'` is one word).
     let mut spans: Vec<(usize, usize)> = Vec::new();
     let (mut start, mut quote) = (None::<usize>, None::<char>);
@@ -1356,16 +1397,22 @@ fn with_resume(cmd: &str, cli: Option<&str>, words: &str) -> String {
     }
     if let Some(s) = start { spans.push((s, cmd.len())); }
     let word = |&(s, e): &(usize, usize)| &cmd[s..e];
-    // The program: after `exec`, past `env` and its NAME=VALUE words, a bare word whose file name is the CLI's.
-    let program = cli.filter(|c| !c.is_empty()).and_then(|cli| {
-        let mut it = spans.iter().skip_while(|s| word(s) != "exec").skip(1)
-            .skip_while(|s| word(s) == "env" || (word(s).contains('=') && !word(s).starts_with('-')));
-        it.next().filter(|s| { let w = word(s); !w.contains(['\'', '"', '=']) && w.rsplit('/').next() == Some(cli) }).map(|&(_, e)| e)
-    });
-    match program {
-        Some(end) => format!("{} {words}{}", &cmd[..end], &cmd[end..]),
-        None => format!("{cmd} {words}"),
+    // The program: after `exec` when the line has one, past `env` and its NAME=VALUE words, a bare word whose file name is
+    // the CLI's.
+    let cli = cli.filter(|c| !c.is_empty())?;
+    let from = match spans.iter().position(|s| word(s) == "exec") { Some(at) => at + 1, None if deep => 0, None => return None };
+    let mut rest = spans[from..].iter().skip_while(|s| word(s) == "env" || (word(s).contains('=') && !word(s).starts_with('-')));
+    let program = rest.next()?;
+    let name = word(program);
+    let base = name.rsplit('/').next();
+    if base == Some(cli) && !name.contains(['\'', '"', '=']) {
+        return Some(format!("{} {words}{}", &cmd[..program.1], &cmd[program.1..]));
     }
+    if !deep || !matches!(base, Some("sh" | "bash")) || rest.next().map(word) != Some("-c") { return None; }
+    let body = rest.next()?;
+    let line = crate::recipe::split_words(word(body)).ok()?.pop()?;
+    let line = beside_program(&line, Some(cli), words, true)?;
+    Some(format!("{}{}{}", &cmd[..body.0], crate::recipe::quote(&line), &cmd[body.1..]))
 }
 
 /// The id fleet mints for a fresh start of a family that cannot report its own (opencode2): the family row's shape with
@@ -1687,7 +1734,23 @@ fn standing_room(checkout: &Path, lane: &str) -> Option<PathBuf> {
 /// When a file of `room` that no commit holds last changed (a removed one: its folder); None: the room is clean. Err: it did
 /// not read.
 pub fn room_changed_at(room: &Path) -> Result<Option<f64>, String> {
-    let said = git_at(room, &["--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"])?;
+    changed_at(room, &room_said(room)?)
+}
+
+/// [`room_changed_at`] for a reader that asks every few seconds: git's list of the files is shared and kept
+/// ([`fleetd_infra::roomstatus`]), their times are read now. A list that names none is not kept: a room no commit holds
+/// nothing of goes to the next helper.
+pub fn room_changed_at_kept(room: &Path) -> Result<Option<f64>, String> {
+    static SAID: Kept<String> = Kept::new();
+    let hold = |said: &String| if said.is_empty() { std::time::Duration::ZERO } else { CLEAN_HOLD };
+    changed_at(room, &SAID.get(room, hold, || room_said(room))?)
+}
+
+fn room_said(room: &Path) -> Result<String, String> {
+    git_at(room, &["--no-optional-locks", "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"])
+}
+
+fn changed_at(room: &Path, said: &str) -> Result<Option<f64>, String> {
     let mut last = None::<f64>;
     for name in said.split('\0').filter_map(|line| line.get(3..)) {
         let path = room.join(name);
@@ -1873,28 +1936,90 @@ fn proc_cmdline_text(pid: i64) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-pub fn headless_helper_rows(duty: &SeatsDuty, seat: &str) -> Result<BTreeSet<String>, String> {
-    let own = helper_title(seat, "");
-    let mut rows = BTreeSet::new();
-    for p in seat_helper_panes(duty, seat)? {
-        if let Some(title) = p.title.as_deref() {
-            if let Some(tail) = title.get(own.len()..).map(str::trim).filter(|row| !row.is_empty()) {
-                rows.insert(tail.to_owned());
-                rows.extend(fleetd_infra::taskid::extract_task_ids(tail, true));
-            }
-        }
-        if let Some(cwd) = p.cwd.as_deref() {
-            if let Some(base) = Path::new(cwd).file_name().and_then(|n| n.to_str()) {
-                rows.extend(fleetd_infra::taskid::extract_task_ids(base, true));
-            }
-        }
-        if let Some(pid) = p.leader {
-            if let Some(cmdline) = proc_cmdline_text(pid) {
-                rows.extend(fleetd_infra::taskid::explicit_task_ids(&cmdline));
-            }
-        }
+#[derive(Clone, Debug)]
+pub struct HeadlessSnapshot {
+    panes: Vec<crate::host::Pane>,
+}
+
+impl HeadlessSnapshot {
+    /// Read every living headless pane under `global`/`state_root` once. Err names what did not read.
+    pub fn read(global: &Path, state_root: &Path) -> Result<Self, String> {
+        let hs = DutyHostSettings { global, state_root };
+        let panes = crate::host::host_of(&hs, "headless")
+            .and_then(|host| host.list(None))
+            .map_err(|e| format!("headless pane host: {e}"))?;
+        Ok(Self { panes: panes.into_iter().filter(|p| p.alive).collect() })
     }
-    Ok(rows)
+
+    /// Living headless helpers from this snapshot (optionally filtered to `seat`), oldest last output first.
+    pub fn helpers(&self, seat: Option<&str>) -> Vec<HeadlessHelper> {
+        let mut out: Vec<HeadlessHelper> = Vec::new();
+        for pane in &self.panes {
+            let Some(title) = pane.title.as_deref() else { continue };
+            let Some((pane_seat, row)) = title.split_once(" helper ") else { continue };
+            let (pane_seat, row) = (pane_seat.trim(), row.trim());
+            if pane_seat.is_empty() || row.is_empty() {
+                continue;
+            }
+            if let Some(want) = seat {
+                if !pane_seat.eq_ignore_ascii_case(want) {
+                    continue;
+                }
+            }
+            out.push(HeadlessHelper {
+                handle: pane.handle.clone(),
+                seat: pane_seat.to_owned(),
+                row: row.to_owned(),
+                cwd: pane.cwd.clone(),
+                pid: pane.leader,
+                age_s: pane.last_output_s,
+            });
+        }
+        // Oldest last output FIRST: a helper that has said nothing for an hour is the one a caller most needs to name, and
+        // the one it can end. A helper the host stamped no age stands last, never ahead of one it measured.
+        out.sort_by(|a, b| b.age_s.unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.age_s.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.handle.cmp(&b.handle)));
+        out
+    }
+
+    /// Living headless helpers from this snapshot keyed by task row (`task/N` -> `headless helper <handle> of <seat>`).
+    pub fn helper_owners(&self, seat: Option<&str>) -> BTreeMap<String, String> {
+        let mut owners = BTreeMap::new();
+        for helper in self.helpers(seat) {
+            let words = helper.words();
+            owners.entry(helper.row).or_insert(words);
+        }
+        owners
+    }
+
+    /// Rows (`task/N`) of `seat` worked by living headless helpers in this snapshot (pane title tail, room basename,
+    /// and running `/proc/<pid>/cmdline` brief).
+    pub fn helper_rows(&self, seat: &str) -> BTreeSet<String> {
+        let own = helper_title(seat, "");
+        let of_seat = |title: &str| title.get(..own.len()).is_some_and(|head| head.eq_ignore_ascii_case(&own));
+        let mut rows = BTreeSet::new();
+        for p in self.panes.iter().filter(|p| p.title.as_deref().is_some_and(of_seat)) {
+            if let Some(title) = p.title.as_deref() {
+                if let Some(tail) = title.get(own.len()..).map(str::trim).filter(|row| !row.is_empty()) {
+                    rows.insert(tail.to_owned());
+                    rows.extend(fleetd_infra::taskid::extract_task_ids(tail, true));
+                }
+            }
+            if let Some(cwd) = p.cwd.as_deref() {
+                if let Some(base) = Path::new(cwd).file_name().and_then(|n| n.to_str()) {
+                    rows.extend(fleetd_infra::taskid::extract_task_ids(base, true));
+                }
+            }
+            if let Some(pid) = p.leader {
+                if let Some(cmdline) = proc_cmdline_text(pid) {
+                    rows.extend(fleetd_infra::taskid::explicit_task_ids(&cmdline));
+                }
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1927,48 +2052,11 @@ impl HeadlessHelper {
 
 /// Every LIVING headless helper under `global`/`state_root` (optionally of `seat` only), oldest last output first: a helper that has said nothing is the one a caller most needs to name.
 pub fn headless_helpers(global: &Path, state_root: &Path, seat: Option<&str>) -> Result<Vec<HeadlessHelper>, String> {
-    let hs = DutyHostSettings { global, state_root };
-    let panes = crate::host::host_of(&hs, "headless")
-        .and_then(|host| host.list(None))
-        .map_err(|e| format!("headless pane host: {e}"))?;
-    let mut out: Vec<HeadlessHelper> = Vec::new();
-    for pane in panes.into_iter().filter(|p| p.alive) {
-        let Some(title) = pane.title.as_deref() else { continue };
-        let Some((pane_seat, row)) = title.split_once(" helper ") else { continue };
-        let (pane_seat, row) = (pane_seat.trim(), row.trim());
-        if pane_seat.is_empty() || row.is_empty() {
-            continue;
-        }
-        if let Some(want) = seat {
-            if !pane_seat.eq_ignore_ascii_case(want) {
-                continue;
-            }
-        }
-        out.push(HeadlessHelper {
-            handle: pane.handle.clone(),
-            seat: pane_seat.to_owned(),
-            row: row.to_owned(),
-            cwd: pane.cwd.clone(),
-            pid: pane.leader,
-            age_s: pane.last_output_s,
-        });
-    }
-    // Oldest last output FIRST: a helper that has said nothing for an hour is the one a caller most needs to name, and
-    // the one it can end. A helper the host stamped no age stands last, never ahead of one it measured.
-    out.sort_by(|a, b| b.age_s.unwrap_or(f64::NEG_INFINITY)
-        .partial_cmp(&a.age_s.unwrap_or(f64::NEG_INFINITY))
-        .unwrap_or(std::cmp::Ordering::Equal)
-        .then_with(|| a.handle.cmp(&b.handle)));
-    Ok(out)
+    Ok(HeadlessSnapshot::read(global, state_root)?.helpers(seat))
 }
 
 pub fn headless_helper_owners(global: &Path, state_root: &Path, seat: Option<&str>) -> Result<BTreeMap<String, String>, String> {
-    let mut owners = BTreeMap::new();
-    for helper in headless_helpers(global, state_root, seat)? {
-        let words = helper.words();
-        owners.entry(helper.row).or_insert(words);
-    }
-    Ok(owners)
+    Ok(HeadlessSnapshot::read(global, state_root)?.helper_owners(seat))
 }
 
 pub(super) fn seat_start_verb(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], rest: &[String], mode: StartMode) -> Value {
@@ -2031,16 +2119,34 @@ pub const ALREADY_LIVE: &str = "is already live (its process runs)";
 const LAUNCH_LABEL: &str = "fleet launch";
 
 pub(crate) fn render_guide(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, apply: bool) -> Result<Option<PathBuf>, String> {
+    render_guide_with(duty, &mut None, seat, record, apply)
+}
+
+/// [`render_guide`] reusing one lazily loaded [`GuideRender`] across multiple seats in a single pass
+/// (e.g. `seatdots::Watch::look` remedying `rules` across every live seat).
+pub(crate) fn render_guide_with(
+    duty: &SeatsDuty,
+    shared: &mut Option<GuideRender>,
+    seat: &str,
+    record: &Map<String, Value>,
+    apply: bool,
+) -> Result<Option<PathBuf>, String> {
     let mut record = record.clone();
     record.entry("seat".to_owned()).or_insert_with(|| json!(seat));
-    let render = GuideRender::read(duty, &start_settings_map(&duty.global_dir)?, None, apply)?;
+    let render = match shared {
+        Some(existing) => existing,
+        None => {
+            let loaded = GuideRender::read(duty, &start_settings_map(&duty.global_dir)?, None, apply)?;
+            shared.insert(loaded)
+        }
+    };
     render.render(&record, true)?;
     Ok(render.reads.target(&record)?.map(|t| t.path).filter(|p| p.is_file()))
 }
 
 /// What a guide render reads of the estate, for one start ([`render_guide`]) or for every record of a release's pass
 /// (lifecycle `guides_sync_in`), and the config writer's backups dir.
-pub(super) struct GuideRender {
+pub(crate) struct GuideRender {
     pub(super) reads: crate::guide::Reads,
     /// None is a dry run: a render answers what it would write and touches nothing.
     backups: Option<PathBuf>,
@@ -2266,6 +2372,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         if mode == StartMode::Launch && label != LAUNCH_LABEL && ans.rc == 1 { ans.notes.push(LAUNCH_PANE_NOTE.into()); }
         as_help(full_words, ans).to_value()
     };
+    if let Some(why) = crate::record::standing_owner_name_refusal(&duty.global_dir, &seat) { return reply(CliAnswer::refuse(1, format!("{label}: {why}. No session was started"))); }
     let mut record = match duty.register().get_map(&seat) {
         Ok(Some(rec)) => rec,
         Ok(None) if label == LAUNCH_LABEL => return reply(CliAnswer::refuse(1, format!("fleet launch: unknown seat {} or record UNKNOWN: `fleet seat add` records one", fleetd_infra::text::repr(&seat)))),
@@ -2787,6 +2894,7 @@ mod sandboxed_socket_tests {
         // Run the argv as the seat's own start would, inside the sandbox it asked for.
         let out = std::process::Command::new(&start.argv[0])
             .args(&start.argv[1..])
+            .envs(&start.env)
             .output()
             .unwrap_or_else(|err| panic!("the confined start must run: {}", err));
         let text = format!(
@@ -2795,7 +2903,7 @@ mod sandboxed_socket_tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let saw = std::fs::read_to_string(root.join("live-saw.sock")).unwrap_or_default();
+        let saw = std::fs::read_to_string(root.join("work/live-saw.sock")).unwrap_or_default();
         assert_eq!(saw, sock, "the seat inside the sandbox must see its FLEETD_SOCK: {text}");
         assert!(text.contains("socket-visible"), "the seat inside the sandbox must see the socket {sock}: {text}");
         let _ = std::fs::remove_dir_all(&root);
@@ -2827,10 +2935,12 @@ fn live_confined_start() -> Option<(PathBuf, crate::recipe::Start)> {
     let sock = state_root.join("run").join("fleetd.sock");
     std::fs::write(&sock, b"").unwrap();
     // The seat's own program: it writes what its `FLEETD_SOCK` names, and says whether the sandbox let it see the
-    // socket there. `cli` is a catalog word so `catalog` fills the record; the model is the record's own.
+    // socket there. `cli` is a catalog word so `catalog` fills the record; the model is the record's own. The line
+    // ends in a plain command, as a launch line ends in its program: the start appends the first turn's words to it.
     let cmd = format!(
-        "printf '%s' \"$FLEETD_SOCK\" > {m}; if [ -S \"$FLEETD_SOCK\" ]; then echo socket-visible; fi",
-        m = crate::recipe::quote(&root.join("live-saw.sock").to_string_lossy())
+        "printf '%s' \"$FLEETD_SOCK\" > {m}; [ -e \"$FLEETD_SOCK\" ] && echo socket-visible",
+        // In the work folder: the rest of the test's /tmp is the sandbox's own, and a write there is never seen outside.
+        m = crate::recipe::quote(&work.join("live-saw.sock").to_string_lossy())
     );
     let record = json!({
         "seat": "g5-sandboxed-live", "harness": "vendor-cli", "cli": "opencode", "model": "opencode-free",
@@ -3323,8 +3433,7 @@ mod headless_helper_tests {
             json!({"handle": "pane_b", "title": "seat-m helper slice2", "cwd": "/tmp/repo-wt/t14772-follow", "pid": child_pid, "start": child_born, "log": "/dev/null"}).to_string(),
         ).unwrap();
 
-        let duty = SeatsDuty::new(&global, &state, None);
-        let got = headless_helper_rows(&duty, "seat-m").unwrap();
+        let got = HeadlessSnapshot::read(&global, &state).unwrap().helper_rows("seat-m");
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&root);
@@ -3420,9 +3529,9 @@ mod headless_helper_tests {
         for d in [&global.join("seats"), &state, &wt] { std::fs::create_dir_all(d).unwrap(); }
         let duty = SeatsDuty::new(&global, &state, None);
 
-        // Case 1: live fleet-demodc.json shape (no "cli" field, agent_cmd carries --model gemini-4-neon-high).
+        // Case 1: live fleet-demofc.json shape (no "cli" field, agent_cmd carries --model gemini-4-neon-high).
         let rec_no_cli = json!({
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "harness": crate::recipe::VENDOR_CLI,
             "family": "gemini-agy",
             "model": "gemini-4-neon-high",
@@ -3431,7 +3540,7 @@ mod headless_helper_tests {
         });
         let flags = BTreeMap::from([("--model", "claude-sonnet-5-5-high")]);
         let req = || StartReq { flags: &flags, tail: &[], mode: StartMode::Spawn, inherited: None, exec: false, dry: true, timers: false, helper: true };
-        let (start, _) = build_start(&duty, "fleet-demodc", rec_no_cli.as_object().unwrap(), &wt, req()).expect("build_start succeeds");
+        let (start, _) = build_start(&duty, "fleet-demofc", rec_no_cli.as_object().unwrap(), &wt, req()).expect("build_start succeeds");
         let line = start.argv.last().unwrap();
         assert!(line.contains("--model claude-sonnet-5-5-high"), "must rewrite --model in agent_cmd: {line}");
         assert!(!line.contains("gemini-4-neon-high"), "old model must not remain in agent_cmd: {line}");
@@ -3440,36 +3549,36 @@ mod headless_helper_tests {
         // Case 2: agent_cmd carries no --model flag yet -> must splice --model claude-sonnet-5-5-high.
         let mut rec_bare = rec_no_cli.clone();
         rec_bare["agent_cmd"] = json!("env HOME=/h/acct2 /usr/bin/agy --dangerously-skip-permissions");
-        let (start_bare, _) = build_start(&duty, "fleet-demodc", rec_bare.as_object().unwrap(), &wt, req()).expect("build_start bare succeeds");
+        let (start_bare, _) = build_start(&duty, "fleet-demofc", rec_bare.as_object().unwrap(), &wt, req()).expect("build_start bare succeeds");
         let line_bare = start_bare.argv.last().unwrap();
         assert!(line_bare.contains("--model claude-sonnet-5-5-high"), "must splice --model when absent: {line_bare}");
 
         // Case 3: catalog seat with "cli": "agy" launched as a helper with a 3p Claude model.
         let mut rec_cli = rec_no_cli.clone();
         rec_cli["cli"] = json!("agy");
-        let (start_cli, _) = build_start(&duty, "fleet-demodc", rec_cli.as_object().unwrap(), &wt, req()).expect("agy helper accepts 3p model");
+        let (start_cli, _) = build_start(&duty, "fleet-demofc", rec_cli.as_object().unwrap(), &wt, req()).expect("agy helper accepts 3p model");
         let line_cli = start_cli.argv.last().unwrap();
         assert!(line_cli.contains("--model claude-sonnet-5-5-high"), "cli=agy helper must rewrite --model: {line_cli}");
 
         // Case 4: launch_headless_helper_with_fab_for passes HelperTarget.model through to argv + FLEET_LAUNCH_MODEL.
-        let lane = "helper-fleet-demodc-task-14882";
+        let lane = "helper-fleet-demofc-task-14882";
         let (repo, hwt) = init_repo_with_standing_helper_wt(&user, lane);
         std::fs::write(global.join("settings.json"), json!({"seats.headless_state_root": state}).to_string()).unwrap();
         let agy_stub = write_stub_fab(&user, "agy", "printf 'LAUNCH_MODEL=%s\\n' \"$FLEET_LAUNCH_MODEL\"; printf 'ARG=%s\\n' \"$@\"");
         let helper_rec = json!({
-            "seat": "fleet-demodc",
+            "seat": "fleet-demofc",
             "harness": crate::recipe::VENDOR_CLI,
             "family": "gemini-agy",
             "model": "gemini-4-neon-high",
             "worktree": repo,
             "agent_cmd": format!("env HOME={} {} --dangerously-skip-permissions --model gemini-4-neon-high", user.display(), agy_stub.display()),
         });
-        let rec_path = duty.register().own_path("fleet-demodc");
+        let rec_path = duty.register().own_path("fleet-demofc");
         std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
         std::fs::write(&rec_path, helper_rec.to_string()).unwrap();
         let fab = write_stub_fab(&user, "fab-claim-model", &format!("printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", hwt.display()));
         let target = HelperTarget { model: Some("claude-sonnet-5-5-high".into()), ..Default::default() };
-        let handle = launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, Some(&target), fab.as_os_str())
+        let handle = launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, Some(&target), fab.as_os_str())
             .expect("launch_headless_helper with model succeeds");
         let log_path = state.join("panes").join(format!("{handle}.log"));
         let log = crate::testwait::until("helper model launch output", || {
@@ -3487,7 +3596,7 @@ mod headless_helper_tests {
     fn agy_3p_helper_stops_at_five_hour_wall_and_resumes_after_reset() {
         let user = std::env::temp_dir().join(format!("g5-agy-3p-5h-wall-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&user);
-        let (global, lane) = (user.join("fleet/_global"), "helper-fleet-demodc-task-14882");
+        let (global, lane) = (user.join("fleet/_global"), "helper-fleet-demofc-task-14882");
         let (state, dot_state) = (global.join("fleetd-front"), global.join(".state"));
         let (repo, hwt) = init_repo_with_standing_helper_wt(&user, lane);
         let (a1h, a2h) = (user.join("agy-homes/acct1"), user.join("agy-homes/acct2"));
@@ -3501,10 +3610,10 @@ mod headless_helper_tests {
         let agy_stub = write_stub_fab(&user, "agy", "printf 'RAN=%s\\n' \"$FLEET_LAUNCH_MODEL\"");
         let fab_flag = user.join("fab-called.txt");
         let fab = write_stub_fab(&user, "fab-claim-3p", &format!("echo 1 >> '{}'; printf '%s\\tlane/{lane}\\tdeadbeef\\t43200\\n' '{}'", fab_flag.display(), hwt.display()));
-        let rec_path = duty.register().own_path("fleet-demodc");
+        let rec_path = duty.register().own_path("fleet-demofc");
         std::fs::create_dir_all(rec_path.parent().unwrap()).unwrap();
         let write_seat = |home: &Path| std::fs::write(&rec_path, json!({
-            "seat": "fleet-demodc", "harness": crate::recipe::VENDOR_CLI, "family": "gemini-agy",
+            "seat": "fleet-demofc", "harness": crate::recipe::VENDOR_CLI, "family": "gemini-agy",
             "model": "gemini-4-neon-high", "worktree": repo,
             "agent_cmd": format!("env HOME={} {} --dangerously-skip-permissions --model gemini-4-neon-high", home.display(), agy_stub.display())
         }).to_string()).unwrap();
@@ -3526,22 +3635,22 @@ mod headless_helper_tests {
         };
         let t_3p = HelperTarget { model: Some("claude-sonnet-5-5-high".into()), ..Default::default() };
         write_meter(0.0, now + 3600.0, 0.95, 0.80);
-        let err = launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
+        let err = launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
         assert!(err.contains("3p-5h") && err.contains("acct2") && !fab_flag.exists(), "{err}");
-        let rec_map = duty.register().get_map("fleet-demodc").unwrap().unwrap();
+        let rec_map = duty.register().get_map("fleet-demofc").unwrap().unwrap();
         let flags = BTreeMap::from([("--model", "claude-sonnet-5-5-high")]);
         let req_live = StartReq { flags: &flags, tail: &[], mode: StartMode::Spawn, inherited: None, exec: false, dry: false, timers: false, helper: true };
-        let err_s = build_start(&duty, "fleet-demodc", &rec_map, &repo, req_live).unwrap_err();
+        let err_s = build_start(&duty, "fleet-demofc", &rec_map, &repo, req_live).unwrap_err();
         assert!(err_s.contains("3p-5h") && err_s.contains("acct2"), "{err_s}");
-        launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, None, fab.as_os_str()).expect("gemini unaffected");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, None, fab.as_os_str()).expect("gemini unaffected");
         write_meter(0.0, now - 5.0, 0.95, 0.80);
-        launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("resumes after reset");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("resumes after reset");
         write_meter(0.50, now + 3600.0, 0.0, 0.80);
-        let err_w = launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
+        let err_w = launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, Some(&t_3p), fab.as_os_str()).unwrap_err();
         assert!(err_w.contains("3p-weekly") && err_w.contains("acct2"), "{err_w}");
         write_meter(0.0, now + 3600.0, 0.95, 0.80);
         write_seat(&a1h);
-        launch_headless_helper_with_fab_for(&duty, "fleet-demodc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("pinned acct1 allowed");
+        launch_headless_helper_with_fab_for(&duty, "fleet-demofc", "task/24882", None, Some(&t_3p), fab.as_os_str()).expect("pinned acct1 allowed");
         let _ = std::fs::remove_dir_all(&user);
     }
 }

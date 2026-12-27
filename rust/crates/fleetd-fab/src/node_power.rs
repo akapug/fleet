@@ -7,13 +7,14 @@ use crate::node_lifecycle::{
 };
 use crate::node_runner::{NodeRunner, SshCallOpts};
 use crate::requirements::{self, Evidence};
-use crate::store::{FabStore, JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
+use crate::engine::job_draws_booking;
+use crate::store::{BookingState, FabStore, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use crate::{now_ms, FabConfig, FabError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 /// How often the power round runs.
@@ -39,11 +40,113 @@ fn held_at(snap: &StoreSnapshot, host: &str, now: u64) -> bool {
         || snap.bookings.live_on(host, now).next().is_some()
 }
 
+/// A node that is off, or answers nobody, because somebody wants it so: who, why and until when, for a person.
+/// None: it answers, or nobody said that it should be off. Beside the words: the end (ms) that was set for it.
+pub(crate) fn off_on_purpose(snap: &StoreSnapshot, node: &NodeRecord, now: u64) -> Option<(String, Option<u64>)> {
+    let up = node.extra.get("up").and_then(Value::as_bool) != Some(false) && node.status != NodeStatus::Sleeping;
+    if up && !crate::probe::unreachable(node) { return None; }
+    let said = node.extra.get("reason").and_then(Value::as_str).filter(|r| r.starts_with("asleep: ") || r.starts_with("down: "));
+    let hold = crate::node_drain::plain(snap, &node.host, now);
+    let power = hold.filter(|h| h.reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX));
+    let word = if said.is_some() || power.is_some() { "off" } else { "silent, and kept" };
+    let name = |who: &str| crate::sqlite_store::holder_name(who, &snap.principals);
+    let until = |ms: Option<u64>| ms.map(|e| e / 1000).filter(|e| *e < crate::node_drain::NO_END_S)
+        .map_or_else(|| "until somebody wakes it".to_owned(), |e| format!("until {}", crate::engine::said(e)));
+    if let Some(b) = snap.bookings.holding(&node.host, now).find(|b| b.is_whole()) {
+        let why = b.extra.get("purpose").and_then(Value::as_str).filter(|p| !p.is_empty()).unwrap_or("its booking");
+        return Some((format!("{word} for {}: {}, {}", name(&b.owner), why.replace(';', ","), until(Some(b.expires_ms))), Some(b.expires_ms)));
+    }
+    if let Some(h) = power {
+        let owner = h.reason.strip_prefix(crate::node_lifecycle::POWER_HOLD_PREFIX).and_then(|d| serde_json::from_str::<Value>(d).ok())
+            .and_then(|d| d["owner"].as_str().map(name)).unwrap_or_else(|| "UNKNOWN".to_owned());
+        return Some((format!("off for {owner}: put to sleep, {}", until(h.expires_ms)), h.expires_ms));
+    }
+    if let Some(h) = hold {
+        let why = crate::node_lifecycle::display_maint_reason(&h.reason).replace(';', ",");
+        return Some((format!("{word} for {}: {why}, {}", name(&h.holder), until(h.expires_ms)), h.expires_ms));
+    }
+    said.map(|why| (format!("off, {why}, {}", until(None)), None))
+}
+
+/// The live jobs that have `host`, one placed there and not launched yet included.
+fn jobs_there<'a>(snap: &'a StoreSnapshot, host: &'a str) -> impl Iterator<Item = &'a JobRecord> {
+    snap.jobs.values().filter(move |j| j.assigned_host.as_deref() == Some(host) && j.state.is_live())
+}
+
+/// The queued jobs that draw on `b`: the booking lets them start on its node.
+fn jobs_next<'a>(snap: &'a StoreSnapshot, b: &'a NodeBooking) -> impl Iterator<Item = &'a JobRecord> {
+    snap.jobs.values().filter(move |j| j.state == JobState::Accepted && j.assigned_host.is_none() && job_draws_booking(b, j))
+}
+
 /// The `node-power:` transition hold on the engine store's `node_holds`.
-pub struct StoreHolds { store: Store }
+pub struct StoreHolds { store: Store, asker: Option<Asker> }
+
+/// Who asks a manual transition, as the client says it: the booking it names (`id`) and its seat and session (`from`).
+struct Asker { actor: String, id: Option<String>, from: Value }
 
 impl StoreHolds {
-    pub fn new(store: Store) -> Self { Self { store } }
+    /// For a transition nobody asked (the round): every booking keeps its node on.
+    pub fn new(store: Store) -> Self { Self { store, asker: None } }
+
+    fn asked_by(store: Store, actor: &str, params: &Value) -> Self {
+        let id = params.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
+        Self { store, asker: Some(Asker { actor: actor.to_owned(), id, from: params["from"].clone() }) }
+    }
+
+    /// The one booking of the node, if the asker may sleep the node inside it: whole, active, standing to its end whether
+    /// or not anything runs (`asked_whole`), and its own by the test `fab book end` asks. That verb always names the booking;
+    /// a sleep that names none is not told apart from another seat's of the same principal, so there `made_by` is not enough.
+    fn own_whole<'a>(&self, snap: &'a StoreSnapshot, node: &str, now: u64) -> Option<&'a NodeBooking> {
+        let asker = self.asker.as_ref()?;
+        let mut live = snap.bookings.live_on(node, now);
+        let (b, None) = (live.next()?, live.next()) else { return None };
+        let own = match asker.id.as_deref() {
+            Some(id) => b.key() == id && b.is_own_of(&asker.actor, &asker.from),
+            None => b.owner == asker.actor || b.made_from(&asker.from),
+        };
+        (own && b.state == BookingState::Active && b.is_whole() && b.asked_whole() && !b.is_yielded()).then_some(b)
+    }
+
+    /// Everything that holds `node`, each with how it ends, and the jobs still there.
+    fn held_words(&self, snap: &StoreSnapshot, node: &str, now: u64) -> String {
+        let zone = fleetd_infra::time::Zone::local();
+        let at = |ms: u64| i64::try_from(ms / 1000).unwrap_or(i64::MAX);
+        let clock = |ms: u64| zone.day_clock(at(ms), zone.date_at(at(now)));
+        // A hold read back after a restart keeps no start.
+        let since = |h: &NodeHold| if h.created_ms == 0 { "since before fabd last started".to_owned() } else { format!("since {}", clock(h.created_ms)) };
+        let until = |h: &NodeHold| h.expires_ms.map_or_else(String::new, |e| format!(" until {}", clock(e)));
+        let under = snap.under_holds.get(node).into_iter().flatten();
+        let holds = snap.node_holds.get(node).into_iter().chain(under).chain(snap.red_holds.get(node)).filter(|h| crate::node_drain::live(h, now));
+        let mut said: Vec<String> = holds.map(|h| {
+            let why = crate::node_lifecycle::display_maint_reason(&h.reason);
+            if h.reason.starts_with(crate::node_lifecycle::POWER_HOLD_PREFIX) {
+                format!("a power change is under way {} (fab up {node} ends it once the node is on and ready)", since(h))
+            } else if h.reason.starts_with("node-reboot:") {
+                format!("a planned restart is under way {}; it ends with the restart", since(h))
+            } else if crate::node_drain::gen_of(h).is_some() {
+                format!("drained by {}{}: {why} (fab node return {node} ends it)", h.holder, until(h))
+            } else {
+                format!("held by {}{}: {why} (its setter ends it: fab maint {node} clear)", h.holder, until(h))
+            }
+        }).collect();
+        let live: Vec<&NodeBooking> = snap.bookings.live_on(node, now).collect();
+        said.extend(live.iter().map(|b| {
+            let what = if b.is_yielded() { "booked, its cores given back,".to_owned() }
+                else if b.is_whole() { "booked whole".to_owned() }
+                else if b.holds_cards_only() { "booked for its cards".to_owned() }
+                else { format!("booked in part ({})", [(b.booked_cores(), "cores"), (b.booked_mem_gb(), "GB of memory")].iter().filter_map(|(n, unit)| Some(format!("{} {unit}", (*n)?))).collect::<Vec<_>>().join(", ")) };
+            // The asker made it, for a name it did not say it is: its id tells its own from another seat's.
+            let yours = self.asker.as_ref().filter(|a| a.id.is_none() && live.len() == 1 && b.is_whole() && !b.is_yielded() && b.made_by(&a.actor) && b.owner != a.actor && !b.made_from(&a.from))
+                .map_or_else(String::new, |_| format!("; if it is yours, fab sleep {node} --id {} sleeps it and keeps the booking", b.key()));
+            format!("{what} by {} until {} (fab book {node} end --id {} ends it{yours})", b.owner, clock(b.expires_ms), b.key())
+        }));
+        let running = jobs_there(snap, node).count();
+        if running > 0 { said.push(format!("{running} job{} still run{} there", if running == 1 { "" } else { "s" }, if running == 1 { "s" } else { "" })); }
+        // A queued job that draws on the booking is held off by nothing but the sleep itself.
+        let next = live.iter().flat_map(|b| jobs_next(snap, b)).count();
+        if next > 0 { said.push(format!("{next} queued job{} of its booking would start there (fab cancel JOB ends one)", if next == 1 { "" } else { "s" })); }
+        said.join("; ")
+    }
 }
 
 impl PowerHolds for StoreHolds {
@@ -53,23 +156,30 @@ impl PowerHolds for StoreHolds {
 
     fn acquire_power_hold(&self, executor_id: &str, node_id: &str, token: &str, now_s: i64) -> Result<String, PowerUnsafe> {
         use crate::node_drain::{gen_of, live, running_jobs, KIND_KEY};
-        use crate::node_lifecycle::{carry_drain, held_refusal};
+        use crate::node_lifecycle::{carry_drain, held_refusal, inside_booking, is_sleep};
         let mut guard = lock_unsafe(&self.store)?;
         let now = epoch_ms(now_s);
         // Else a drain under a hold that ran out would count as another's hold under itself.
         crate::node_drain::rise(guard.snapshot_mut(), node_id, now);
         let snap = guard.snapshot();
-        if snap.bookings.live_on(node_id, now).next().is_some() {
-            return Err(held_refusal());
-        }
+        let held = || held_refusal(self.held_words(snap, node_id, now));
+        let booked = snap.bookings.live_on(node_id, now).next().is_some();
         let mut extra = BTreeMap::from([("executor".to_owned(), json!(executor_id))]);
-        let token = if let Some(h) = crate::node_drain::plain(snap, node_id, now) {
-            let generation = gen_of(h).ok_or_else(held_refusal)?;
+        let token = if booked {
+            // Its caller's own whole booking stands as it is: it still fences the node once this transition's hold ends.
+            let own = self.own_whole(snap, node_id, now).filter(|_| is_sleep(token)).ok_or_else(held)?;
+            if crate::node_drain::holds_on(snap, node_id, now).next().is_some() || jobs_there(snap, node_id).next().is_some()
+                || jobs_next(snap, own).next().is_some() {
+                return Err(held());
+            }
+            inside_booking(token, &own.key())
+        } else if let Some(h) = crate::node_drain::plain(snap, node_id, now) {
+            let generation = gen_of(h).filter(|_| is_sleep(token)).ok_or_else(held)?;
             // Another's hold under the drain (a desk user's reserve) keeps the node's power on, as it would alone.
             if snap.under_holds.get(node_id).is_some_and(|u| u.iter().any(|u| live(u, now)))
                 || !matches!(h.extra.get(KIND_KEY).and_then(Value::as_str), Some("drain" | "maintain"))
                 || running_jobs(snap, node_id).next().is_some() {
-                return Err(held_refusal());
+                return Err(held());
             }
             extra.insert("prior_drain_gen".to_owned(), json!(generation));
             carry_drain(token, h)?
@@ -223,6 +333,11 @@ pub struct NodePower {
     transport: Arc<dyn PowerTransport + Send + Sync>,
     awake: Mutex<BTreeMap<String, NodeAwakeState>>, ledger: Mutex<WakeLedger>,
     waking: Mutex<BTreeSet<String>>, stopped: AtomicBool,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl Drop for NodePower {
+    fn drop(&mut self) { self.stop(); }
 }
 
 impl NodePower {
@@ -243,12 +358,19 @@ impl NodePower {
             holds: StoreHolds::new(Arc::clone(&store)), store, engine: Arc::downgrade(engine), transport,
             awake: Mutex::new(BTreeMap::new()), ledger: Mutex::new(WakeLedger::default()),
             waking: Mutex::new(BTreeSet::new()), stopped: AtomicBool::new(false),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
         })
     }
 
-    pub fn stop(&self) { self.stopped.store(true, Ordering::SeqCst); }
-    fn controller(&self, executor: &str) -> NodeLifecycleController<'_> {
-        NodeLifecycleController::new(executor, &self.holds, self.demand_dir.clone(), self.policy.clone())
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Ok(mut stopped) = self.wake.0.lock() {
+            *stopped = true;
+            self.wake.1.notify_all();
+        }
+    }
+    fn controller<'a>(&self, executor: &str, holds: &'a StoreHolds) -> NodeLifecycleController<'a> {
+        NodeLifecycleController::new(executor, holds, self.demand_dir.clone(), self.policy.clone())
     }
     fn claim_waking(&self, node: &str) -> bool { self.waking.lock().is_ok_and(|mut w| w.insert(node.to_owned())) }
     fn clear_waking(&self, node: &str) { if let Ok(mut w) = self.waking.lock() { w.remove(node); } }
@@ -270,7 +392,7 @@ impl NodePower {
         let (mut reports, mut slept) = (Vec::new(), Vec::new());
         for (executor, binding) in &self.bindings {
             let host = PowerHost { owner: self, executor, binding, caller: None };
-            let ctrl = self.controller(executor);
+            let ctrl = self.controller(executor, &self.holds);
             let Ok(mut awake) = self.awake.lock() else { return reports };
             match ctrl.autosleep_round(&host, &self.policy.autosleep_principal, epoch, &mut awake) {
                 Ok((_, lines)) => reports.extend(lines),
@@ -377,10 +499,11 @@ impl NodePower {
         }.map(|(e, b)| (e.as_str(), b))
     }
 
-    pub fn operate(&self, caller: &str, executor: Option<&str>, node: &str, verb: PowerVerb) -> Result<Value, FabError> {
+    pub fn operate(&self, caller: &str, executor: Option<&str>, node: &str, verb: PowerVerb, params: &Value) -> Result<Value, FabError> {
         let (executor, binding) = self.binding_for(executor, node).ok_or_else(|| power_unsafe("executor has no node power owner"))?;
         let host = PowerHost { owner: self, executor, binding, caller: Some(caller) };
-        let ctrl = self.controller(executor);
+        let holds = StoreHolds::asked_by(Arc::clone(&self.store), caller, params);
+        let ctrl = self.controller(executor, &holds);
         let epoch = now_epoch_s();
         let done = match verb {
             PowerVerb::Sleep => ctrl.node_sleep(&host, Some(caller), node, epoch),
@@ -451,19 +574,17 @@ impl NodePower {
         engine.ring_dispatch();
     }
 
-    /// Wait `d`, in steps short enough to stop with the daemon: false once it is stopping.
+    /// Wait `d`, waking at once if the daemon stops: false once it is stopping.
     fn pause(&self, d: Duration) -> bool {
-        let until = std::time::Instant::now() + d;
-        while std::time::Instant::now() < until {
-            if self.stopped.load(Ordering::SeqCst) { return false; }
-            std::thread::sleep(Duration::from_millis(250).min(until.saturating_duration_since(std::time::Instant::now())));
-        }
-        !self.stopped.load(Ordering::SeqCst)
+        let Ok(guard) = self.wake.0.lock() else { return false };
+        let Ok((stopped, _)) = self.wake.1.wait_timeout_while(guard, d, |s| !*s) else { return false };
+        !*stopped && !self.stopped.load(Ordering::SeqCst)
     }
 
     /// The `fabd-power` loop: a wake round, then a power round, every `POWER_ROUND_S` until the daemon drains or drops.
     pub fn spawn(this: &Arc<Self>) -> std::io::Result<std::thread::JoinHandle<()>> {
         let weak = Arc::downgrade(this);
+        let wake = Arc::clone(&this.wake);
         std::thread::Builder::new().name("fabd-power".to_owned()).spawn(move || loop {
             {
                 let Some(owner) = weak.upgrade() else { return };
@@ -472,10 +593,9 @@ impl NodePower {
                 for node in owner.wake_round(epoch) { Self::spawn_wake(&owner, node); }
                 for line in owner.power_round(epoch) { eprintln!("{line}"); }
             }
-            for _ in 0..POWER_ROUND_S {
-                std::thread::sleep(Duration::from_secs(1));
-                if weak.upgrade().is_none_or(|o| o.stopped.load(Ordering::SeqCst)) { return; }
-            }
+            let Ok(guard) = wake.0.lock() else { return };
+            let Ok((stopped, _)) = wake.1.wait_timeout_while(guard, Duration::from_secs(POWER_ROUND_S), |s| !*s) else { return };
+            if *stopped { return; }
         })
     }
 

@@ -6,7 +6,7 @@
 //! `StoreSnapshot::under_holds` the others, each with its own reason and end. Each is set, renewed and cleared by
 //! its own reason prefix ([`stand`], [`end`]), and when the strictest ends the next rises ([`rise`]).
 
-use crate::store::{JobRecord, JobState, NodeHold, StoreSnapshot};
+use crate::store::{BookingState, JobRecord, JobState, NodeHold, StoreSnapshot};
 use crate::{FabConfig, FabError};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 pub const GEN_KEY: &str = "drain_gen";
 /// `NodeHold.extra` key: `drain` (a hold with `node.drain_ttl_s`), `maintain` (no expiry) or `red` (a RED hold, above).
 pub const KIND_KEY: &str = "drain_kind";
+pub const FROM_KEY: &str = "hold_from";
+/// A hold reason's owner tag: a hold set for a person (`fab maint HOST HOURS 'owner: ...'`). A clear with no prefix
+/// ends one early only for the seat that set it; anyone else names it with --if-reason-prefix.
+pub const OWNER_PREFIX: &str = "owner:";
 /// Job submit field (kept in `JobRecord.extra`): this job is the return canary of that drain generation.
 pub const CANARY_KEY: &str = "drain_canary";
 /// The tag a projected marker line ends with: only a marker carrying it is fabd's to rewrite or remove.
@@ -147,6 +151,65 @@ pub fn rise(snap: &mut StoreSnapshot, host: &str, now: u64) -> bool {
     true
 }
 
+/// The hold `end` with `own` would take off `host`, without taking it: its strictest plain hold `own` names, else the first under it `own` names — end's own order.
+pub fn pick<'a>(snap: &'a StoreSnapshot, host: &str, own: &dyn Fn(&NodeHold) -> bool) -> Option<&'a NodeHold> {
+    if snap.node_holds.get(host).is_some_and(own) {
+        return snap.node_holds.get(host);
+    }
+    snap.under_holds.get(host).and_then(|u| u.iter().find(|h| own(h)))
+}
+
+/// The `from` a hold op carries (`params["from"]`, what the caller's client says of itself: its seat and session),
+/// sanitized as node.book's is (engine.rs): two names, each at most 200 chars.
+pub fn caller_from(params: &Value) -> Value {
+    let from: serde_json::Map<String, Value> = ["seat", "session"].iter()
+        .filter_map(|k| Some(((*k).to_owned(), json!(params["from"].get(*k)?.as_str()?.chars().take(200).collect::<String>()))))
+        .collect();
+    Value::Object(from)
+}
+
+pub fn record_from(hold: &mut NodeHold, from: &Value) {
+    if from.as_object().is_some_and(|o| !o.is_empty()) {
+        hold.extra.insert(FROM_KEY.to_owned(), from.clone());
+    }
+}
+
+/// The seat or session asking now (`from`) is the one that set `hold`: its recorded `hold_from` names it.
+pub fn asked_by_setter(hold: &NodeHold, from: &Value) -> bool {
+    let made = hold.extra.get(FROM_KEY);
+    ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
+}
+
+/// `hold` is tagged for a person (`owner:`): a clear with no prefix ends it early only for the seat that set it.
+pub fn owner_tagged(hold: &NodeHold) -> bool {
+    crate::node_lifecycle::display_maint_reason(&hold.reason).starts_with(OWNER_PREFIX)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn journal(config: &FabConfig, op: &str, host: &str, actor: &str, from: &Value, ended: &[NodeHold], new_reason: Option<&str>, now: u64) {
+    let ended: Vec<Value> = ended.iter().map(|h| {
+        let mut row = json!({
+            "reason": crate::node_lifecycle::display_maint_reason(&h.reason),
+            "minutes_left": h.expires_ms.map(|e| e.saturating_sub(now) / 60_000),
+            "holder": h.holder,
+        });
+        if let Some(f) = h.extra.get(FROM_KEY) { row["from"] = f.clone(); }
+        row
+    }).collect();
+    let mut row = json!({
+        "event": "node.hold", "op": op, "ts_ms": now, "host": host, "node": host, "by": actor,
+        "ended": ended, "new_reason": new_reason,
+    });
+    if let Some(obj) = row.as_object_mut() {
+        for k in ["seat", "session"] {
+            if let Some(v) = from.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) { obj.insert(k.to_owned(), json!(v)); }
+        }
+    }
+    let path = config.data_dir.join(crate::placement_health::DEFAULT_EVENTS_FILE_NAME);
+    let (written, why) = crate::event_ledger::append_checked(&path, &row, crate::event_ledger::AppendOptions::default(), Some(&config.data_dir));
+    if !written { eprintln!("fabd: node hold journal line not written ({host} {op} by {actor}): {}", why.unwrap_or_else(|| "unknown".into())); }
+}
+
 /// `hold` keeps a job off its node: every job while it lives, whoever submitted it, save a drain's own generation's
 /// return canary; a RED hold only land and gate work (`land`).
 pub fn fences(hold: &NodeHold, canary: Option<&str>, land: bool, now: u64) -> bool {
@@ -166,6 +229,23 @@ pub fn launch_withdrawn(holds: &BTreeMap<String, NodeHold>, host: &str, canary: 
     let hold = holds.get(host).filter(|h| live(h, now))?;
     let gen = gen_of(hold)?;
     (canary != Some(gen)).then(|| format!("launch_withdrawn: {host} is draining ({gen})"))
+}
+
+/// "NODE is held: WHY" while `job`'s node takes no new work and waits for its jobs to end, this one too: under a drain or
+/// maintain hold (not a RED one, nor a plain hold, which waits for nobody), or another's booking of the whole node that drains.
+pub fn waits_out(snap: &StoreSnapshot, job: &JobRecord, now: u64) -> Option<String> {
+    let host = job.assigned_host.as_deref()?;
+    let hold = snap.node_holds.get(host).into_iter().chain(snap.under_holds.get(host).into_iter().flatten())
+        .find(|h| gen_of(h).is_some() && fences(h, canary_of(job), false, now)).map(|h| crate::node_lifecycle::display_maint_reason(&h.reason));
+    // One login books and submits for several seats: where the booking and the job each name a seat, another seat's job is
+    // not the holder's own.
+    let served = job.extra.get("serves").and_then(|s| s["seat"].as_str()).filter(|s| !s.is_empty());
+    let others = |b: &crate::store::NodeBooking| b.owner != job.submitted_by || b.extra.get(crate::placement_health::BOOKED_FROM_KEY)
+        .and_then(|f| f["seat"].as_str()).filter(|s| !s.is_empty()).zip(served).is_some_and(|(made, serves)| made != serves);
+    let booked = || snap.bookings.holding(host, now)
+        .find(|b| b.state == BookingState::Draining && b.is_whole() && others(b))
+        .map(|b| format!("booked whole by {}: {}", b.owner, b.extra.get("whole").and_then(Value::as_str).unwrap_or_else(|| b.purpose())));
+    hold.or_else(booked).map(|why| format!("{host} is held: {why}"))
 }
 
 /// The drain generation a job is the return canary of, if any.

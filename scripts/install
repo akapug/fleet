@@ -44,7 +44,8 @@ fi
 runtime="$home/.fleet/_global/artifacts/fleet/runtime"
 profile_root_line='export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"'
 profile_path_line='export PATH="$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$PATH"'
-profile_key_line='export FLEETD_KEY_FILE="$HOME/.fleet/_global/fleetd-front/admin-key.json"'
+# An agent's shell reads the same profile: the key its start gave it stands, else it would act as the administrator.
+profile_key_line='export FLEETD_KEY_FILE="${FLEETD_KEY_FILE:-$HOME/.fleet/_global/fleetd-front/admin-key.json}"'
 
 is_prebuilt=0
 if [ -n "$prebuilt_commit" ] || [ -n "$prebuilt_sha256" ] || [ -n "$prebuilt_sha256_linux_aarch64" ] || [ -n "$prebuilt_sha256_darwin_arm64" ] || [ -n "$prebuilt_sha256_darwin_x86_64" ]; then
@@ -121,6 +122,7 @@ have cargo || missing="$missing cargo(rust)"
 have rustc || missing="$missing rustc(rust)"
 have go || missing="$missing go"
 have cc || missing="$missing cc(C compiler)"
+have python3 || missing="$missing python3"
 if have go; then
     go_major_minor=$(go version 2>/dev/null | sed -n 's/^go version go\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
     if [ -n "$go_major_minor" ]; then
@@ -403,6 +405,12 @@ if [ -n "$restart" ]; then
 elif [ -n "$was" ] && [ "$already" = 0 ]; then
     printf 'install: next: start the server with `fleetd`\n'
 fi
+# A profile saved with an earlier release has the line that gives the administrator's key to every agent whose shell reads it.
+for profile in .bashrc .bash_profile .profile .zshrc .zprofile; do
+    if [ -f "$home/$profile" ] && grep -qF 'FLEETD_KEY_FILE="$HOME/.fleet/_global/fleetd-front/admin-key.json"' "$home/$profile"; then
+        printf 'install: ~/%s gives your own key to each agent whose shell reads it, so the agent acts as you; put this in place of its FLEETD_KEY_FILE line: %s\n' "$profile" "$profile_key_line"
+    fi
+done
 if [ "${FLEET_ARTIFACT_ROOT:-}" = "$runtime" ] && [ -n "${FLEETD_KEY_FILE:-}" ]; then
     printf 'install: this terminal has the three export lines already\n'
     exit 0

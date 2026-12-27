@@ -55,6 +55,7 @@ pub mod hooktext;
 pub mod host;
 pub mod hosted;
 pub mod hubcost;
+pub mod idle_answers;
 pub mod inject;
 pub mod localread;
 mod inject_format;
@@ -63,7 +64,7 @@ pub mod pinned;
 pub mod pinnedlane;
 pub mod plancases;
 pub mod ownerbackfill;
-mod history;
+pub mod history;
 pub mod pa_hint;
 mod panecustody;
 mod peerenv;
@@ -136,6 +137,9 @@ pub fn heap_census() -> Vec<fleetd_infra::heap::Reading> {
 
 /// The stamps that mark a call as not the seat's own: a subagent, a helper, a sidechain or a machine envelope.
 pub(crate) const MACHINE_STAMPS: [&str; 7] = ["agent_id", "agentId", "agent_type", "isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
+
+/// The stamps that mark a prompt as a machine envelope, not a real prompt: a sidechain result, a meta or synthetic message, a compaction summary.
+pub(crate) const MACHINE_ENVELOPE_STAMPS: [&str; 4] = ["isSidechain", "isMeta", "isSynthetic", "isCompactSummary"];
 
 /// Canonical event roots. Vendor spellings are normalized by the adapter, not here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -500,6 +504,12 @@ pub fn decide(host: &mut dyn RuleHost, call: &Call) -> Decision {
         Ok(judgment) => Decision::Settled(judgment),
         Err(error) => Decision::Unresolved(error),
     }
+}
+
+pub fn mount_beat_passes(bones: &fleetd_bones::Bones, global: &std::path::Path) -> Result<(), String> {
+    history::mount_beat(bones, global)?;
+    editcheck::mount_beat(bones, global)?;
+    Ok(())
 }
 
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.

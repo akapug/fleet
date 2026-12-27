@@ -1,7 +1,7 @@
 //! The commits D asks for and main never had, made by the same merge that lets a change in.
 
 use crate::enter_merge::{Merge, Merger, Take, oid};
-use crate::kinds::{Fault, Landed, Oid, Place, TestId};
+use crate::kinds::{Fault, Landed, LineCounts, Oid, Place, TestId};
 use crate::take_out::{Made, Trees};
 use fleetd_infra::glob::glob_matches;
 
@@ -53,6 +53,29 @@ impl Trees for Merger {
         Ok(Made::Place(now))
     }
 
+    fn with(&self, older: &Place, one: &Landed) -> Result<Made, Fault> {
+        let take = Take {
+            tip: one.place.commit.clone(),
+            over: Some(one.place.parent.clone()),
+            joins_history: false,
+            message: format!("a trial with {}", one.change.0),
+        };
+        match self.merge(&older.commit, &take) {
+            Merge::Clean(m) => Ok(Made::Place(m.place)),
+            Merge::Conflict(clashes) => Ok(Made::Clash(clashes.into_keys().collect())),
+            Merge::AlreadyIn => Ok(Made::Place(older.clone())),
+            Merge::Unknown(why) => Err(Fault(why)),
+        }
+    }
+
+    fn only_tests(&self, one: &Landed, tests_at: &[String]) -> Result<bool, Fault> {
+        if tests_at.is_empty() {
+            return Ok(false);
+        }
+        let files = self.between(&one.place.parent, &one.place.commit).map_err(Fault)?;
+        Ok(!files.is_empty() && files.iter().all(|p| tests_at.iter().any(|at| glob_matches(p, at))))
+    }
+
     /// The words of a test are the file its name ends in, where there is one at the newest of these, else the last part of its
     /// name. A git that fails reads as "not there": that is one bad guess, and the lists are asked anyway.
     fn born(&self, came: &[Landed], test: &TestId) -> Option<usize> {
@@ -95,7 +118,9 @@ impl Merger {
     /// (the main right under it) undone, so no line in it is one that main did not hold then or does not hold now. A clash, a
     /// line more or a git that fails is no.
     pub(crate) fn only_takes_out(&self, made: &Place, gone: &Oid, before: &Oid) -> bool {
-        self.git(&["merge-tree", "--write-tree", &format!("--merge-base={gone}"), made.parent.as_str(), before.as_str()]).is_ok_and(|tree| tree == made.tree.as_str())
+        // `--merge-base` is Git 2.40; two commits over it ask every git the same (enter_merge::over_sides).
+        let Ok((a, b)) = self.over_sides(&made.parent, before, gone) else { return false };
+        self.git(&["merge-tree", "--write-tree", a.as_str(), b.as_str()]).is_ok_and(|tree| tree == made.tree.as_str())
     }
 
     /// So many lines this commit adds to these files.
@@ -111,6 +136,50 @@ impl Merger {
         let changed = |l: &&str| l.starts_with(['+', '-']) && !l.starts_with("+++ ") && !l.starts_with("--- ");
         Some(text.lines().filter(changed).collect::<Vec<_>>().join("\n"))
     }
+
+    /// How many lines this change added and took away, split by whether each file it lands in is a test. One `git diff
+    /// --numstat` over the merge the engine already has, so no new git call per file. None where Git does not answer.
+    pub(crate) fn line_counts(&self, of: &Place) -> Option<LineCounts> {
+        let text = self.git(&["-c", "core.quotePath=false", "--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", of.parent.as_str(), of.commit.as_str(), "--"]).ok()?; // fail-open-allow: only the answer's one clause hangs on it
+        let mut counts = LineCounts { tests: (0, 0), code: (0, 0) };
+        for line in text.lines() {
+            // A numstat line is `added<TAB>removed<TAB>path`; a binary file shows `-  -  path`.
+            let mut cols = line.split('\t');
+            let (Some(added), Some(removed), Some(path)) = (cols.next(), cols.next(), cols.next()) else { continue };
+            let (added, removed) = (added.parse::<u64>().ok(), removed.parse::<u64>().ok());
+            let (Some(added), Some(removed)) = (added, removed) else { continue };
+            let slot = if is_test_path(path) { &mut counts.tests } else { &mut counts.code };
+            slot.0 += added;
+            slot.1 += removed;
+        }
+        Some(counts)
+    }
+}
+
+/// Whether a path this change lands in is a test: under a `tests/`/`test/`/`__tests__/` folder, or named as a test in
+/// Rust, Go, Python, JS/TS or shell (`*_test.rs`, `*_tests.rs`, `tests.rs`, `*_test.go`, `test_*.py`, `*_test.py`,
+/// `*_tests.py`, `*_test.js`, `*_tests.js`, `*.test.*`, `*.spec.*`, `*-test`). A cheap tell from the path alone, so the
+/// count needs no read of each file.
+fn is_test_path(path: &str) -> bool {
+    if path.split('/').any(|part| matches!(part, "tests" | "test" | "__tests__")) {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == "tests.rs"
+        || name.ends_with("_test.rs")
+        || name.ends_with("_tests.rs")
+        || name.ends_with("_test.go")
+        || (name.starts_with("test_") && name.ends_with(".py"))
+        || name.ends_with("_test.py")
+        || name.ends_with("_tests.py")
+        || name.ends_with("_test.js")
+        || name.ends_with("_tests.js")
+        || name.ends_with("-test")
+        || matches!(
+            name.rsplit_once('.'),
+            Some((stem, "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs"))
+                if stem.ends_with(".test") || stem.ends_with(".spec")
+        )
 }
 
 #[cfg(test)]
@@ -147,5 +216,16 @@ mod only_takes_out {
         assert!(trees.only_takes_out(&made("one\ntwo\n"), &gone, &before));
         assert!(!trees.only_takes_out(&made("one\ntwo\nthree\n"), &gone, &before));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: false-green: Go, Python, JS/TS and shell tests outside a tests/ folder were counted as product code in the landed answer.
+    #[test]
+    fn non_rust_test_files_count_as_tests_not_code() {
+        for p in ["checks/exportdecides_test.go", "scripts/test_alpha.py", "pkg/a_test.py", "web/app.test.ts", "web/app.spec.js", "web/__tests__/a.js", "scripts/land-gate-test"] {
+            assert!(super::is_test_path(p), "expected test path: {p}");
+        }
+        for p in ["checks/exportdecides.go", "scripts/test-workspace", "rust/src/lib.rs", "web/app.ts"] {
+            assert!(!super::is_test_path(p), "expected code path: {p}");
+        }
     }
 }

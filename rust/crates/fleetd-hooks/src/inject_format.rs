@@ -19,23 +19,21 @@ type Settings = BTreeMap<String, Value>;
 
 pub(crate) const LINE_CAP: usize = 400;
 const FIRST_SENTENCE_MIN: usize = 24;
-const DEFAULT_JIT_ENTRY_CHARS: usize = 200;
-const DEFAULT_COOLDOWN_ESCAPE_PCT: f64 = 200.0;
-const DEFAULT_EXCEPTION_WORDS: &[&str] = &[
-    "unless", "except", "exception", "but", "however", "override", "otherwise",
-    "instead", "only when", "only if", "until", "allowed", "permitted", "is fine",
-];
 pub(crate) const LINE_KINDS: &[&str] = &["store", "who", "nudges", "brief", "posture", "phase", "state", "reflex"];
 
 fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
-fn setting_usize(settings: &Settings, key: &str, default: usize) -> usize {
+fn setting_usize_opt(settings: &Settings, key: &str) -> Option<usize> {
     setting(settings, key)
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(default)
+}
+
+fn setting_usize(settings: &Settings, key: &str) -> usize {
+    setting_usize_opt(settings, key)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_usize(key))
 }
 
 /// `inject.prompt_budget` (0 leaves each lane on its own cap).
@@ -50,13 +48,13 @@ pub(crate) fn prompt_budget(settings: &Settings) -> usize {
 
 /// Pinned share of `prompt_budget` under `inject.prompt_pinned_pct`, capped by `pinned_budget`.
 pub(crate) fn prompt_pinned_budget(settings: &Settings, budget: usize, pinned_budget: usize) -> usize {
-    let pct = setting_usize(settings, "inject.prompt_pinned_pct", 60).min(100);
+    let pct = setting_usize(settings, "inject.prompt_pinned_pct").min(100);
     let share = budget.saturating_mul(pct) / 100;
     pinned_budget.min(share)
 }
 
 pub(crate) fn jit_entry_chars(settings: &Settings) -> usize {
-    setting_usize(settings, "inject.jit_entry_chars", DEFAULT_JIT_ENTRY_CHARS).clamp(24, LINE_CAP)
+    setting_usize(settings, "inject.jit_entry_chars").clamp(24, LINE_CAP)
 }
 
 pub(crate) fn entry_render(settings: &Settings) -> &'static str {
@@ -67,14 +65,14 @@ pub(crate) fn entry_render(settings: &Settings) -> &'static str {
 }
 
 pub(crate) fn pointer_gloss_chars(settings: &Settings) -> usize {
-    setting_usize(settings, "inject.pointer_gloss_chars", 0).min(300)
+    fleetd_infra::settings_read::off_if_unread(setting_usize_opt(settings, "inject.pointer_gloss_chars")).min(300)
 }
 
 pub(crate) fn cooldown_escape(settings: &Settings) -> f64 {
     let pct = setting(settings, "inject.cooldown_escape_pct")
         .and_then(|v| v.as_f64().or_else(|| v.as_i64().map(|i| i as f64)))
         .filter(|v| v.is_finite() && *v >= 100.0)
-        .unwrap_or(DEFAULT_COOLDOWN_ESCAPE_PCT);
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("inject.cooldown_escape_pct"));
     pct / 100.0
 }
 
@@ -184,7 +182,9 @@ fn find_exception_word(rest: &str, words: &[String]) -> Option<String> {
 }
 
 pub(crate) fn cut_mark(settings: &Settings, full_text: &str, shown: &str) -> String {
-    let enabled = setting(settings, "inject.cut_marker").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = setting(settings, "inject.cut_marker")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("inject.cut_marker"));
     if !enabled {
         return String::new();
     }
@@ -195,7 +195,7 @@ pub(crate) fn cut_mark(settings: &Settings, full_text: &str, shown: &str) -> Str
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect(),
-        None => DEFAULT_EXCEPTION_WORDS.iter().map(|s| (*s).to_string()).collect(),
+        None => fleetd_infra::settings_read::fleet_default_words("inject.cut_exception_words"),
     };
     let clean = shown.trim_end_matches('…').trim_end();
     if !full_text.starts_with(clean) {

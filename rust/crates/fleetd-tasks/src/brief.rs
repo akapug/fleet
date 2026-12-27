@@ -25,11 +25,6 @@ pub const TIER_BRIEFS_KEY: &str = "tasks.tier_briefs";
 pub const GRACE_H_KEY: &str = "tasks.tier_brief_grace_h";
 pub const MIN_PCT_KEY: &str = "tasks.tier_brief_min_pct";
 
-pub const DEFAULT_TIER_BRIEFS: [&str; 3] = [
-    "none=claude,codex,gpt,opus,anthropic-api-opus,openai-api-astra",
-    "say=gemini-agy,antigravity,gemini",
-    "default=brief",
-];
 pub const DEFAULT_GRACE_H: f64 = 48.0;
 pub const DEFAULT_MIN_PCT: u64 = 80;
 
@@ -50,25 +45,12 @@ pub enum Policy {
     Brief,
 }
 
-/// Read `tasks.tier_briefs` words from a settings map, merging keyed overrides over
-/// [`DEFAULT_TIER_BRIEFS`] via `fleetd_infra::settings_keyed::merge_words` so a single-word
-/// override (e.g. `tier1=anthropic`) keeps `none=...`, `say=...`, and `default=brief` intact.
-/// An explicit empty list `[]` switches the gate off.
+/// `resident::values_arc` has already merged keyed edits and list deltas. Merging again would
+/// restore a deleted `none=` exemption. An explicit `[]` switches the gate off.
 pub fn tier_brief_words(values: &Map<String, Value>) -> Vec<String> {
-    let base: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
-    match values.get(TIER_BRIEFS_KEY).and_then(Value::as_array) {
-        Some(arr) if arr.is_empty() => Vec::new(),
-        Some(arr) => {
-            let over: Vec<String> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .map(|w| w.trim().to_owned())
-                .filter(|w| !w.is_empty())
-                .collect();
-            fleetd_infra::settings_keyed::merge_words(&base, &over)
-        }
-        None => base,
-    }
+    values.get(TIER_BRIEFS_KEY).and_then(Value::as_array)
+        .and_then(|rows| rows.iter().map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_words(TIER_BRIEFS_KEY))
 }
 
 /// Read `tasks.tier_brief_grace_h` from a settings map.
@@ -156,6 +138,7 @@ pub struct BriefCheck {
     pub has_test_or_cmd: bool,
     pub has_when_to_ask: bool,
     pub has_draft_test: bool,
+    pub has_same_shape: bool,
     /// True when comments/notes written by a brief-requiring seat were ignored because no stronger seat answered on the row.
     pub self_brief_ignored: bool,
 }
@@ -434,9 +417,9 @@ fn row_text_blocks_filtered(
     (blocks, self_brief_ignored)
 }
 
-fn has_labelled_line(blocks: &[String], labels: &[&str]) -> Option<String> {
+fn has_labelled_line<S: AsRef<str>>(blocks: &[S], labels: &[&str]) -> Option<String> {
     for block in blocks {
-        for raw_line in block.lines() {
+        for raw_line in block.as_ref().lines() {
             let line = raw_line.trim().trim_start_matches(['-', '*', ' ']).trim();
             let lower = line.to_ascii_lowercase();
             for label in labels {
@@ -452,12 +435,29 @@ fn has_labelled_line(blocks: &[String], labels: &[&str]) -> Option<String> {
     None
 }
 
-/// Whether `text` contains a `file.ext:line` citation (e.g. `board.rs:1648`, `checks/README.md:92`).
+const PLACE_EXTS: [&str; 20] = [
+    ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh",
+    ".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".sql", ".txt",
+    ".tsv", ".csv", ".log", ".zst",
+];
+
+/// Whether a path token names a place by its shape: a `/` with no `//` (a URL or a doubled slash
+/// never counts), or a bare name ending in one of [`PLACE_EXTS`].
+fn is_place_path(path: &str) -> bool {
+    if path.len() <= 3 {
+        return false;
+    }
+    if path.contains('/') {
+        return !path.contains("//");
+    }
+    let low = path.to_ascii_lowercase();
+    PLACE_EXTS.iter().any(|ext| low.ends_with(ext))
+}
+
+/// Whether `text` contains a `file:line` citation (e.g. `board.rs:1648`, `checks/README.md:92`,
+/// `tools/prior-art:48` — a path holding a `/` counts whatever its ending; a bare name wants one
+/// of [`PLACE_EXTS`]; a time, a `host:port` address and a url never count).
 pub fn has_file_line_citation(text: &str) -> bool {
-    const EXTS: [&str; 16] = [
-        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh",
-        ".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".sql", ".txt",
-    ];
     for token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')) {
         let tok = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
         let Some((path, line_part)) = tok.rsplit_once(':') else { continue };
@@ -465,8 +465,7 @@ pub fn has_file_line_citation(text: &str) -> bool {
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let lower_path = path.to_ascii_lowercase();
-        if EXTS.iter().any(|ext| lower_path.ends_with(ext)) && path.len() > 3 {
+        if is_place_path(path) {
             return true;
         }
     }
@@ -501,11 +500,6 @@ fn has_test_file(blocks: &[String], refs: &[&str]) -> bool {
 
 /// Whether `text` names a concrete input file or directory path (e.g. `/srv/.../input.md`, `rust/crates/foo/src/bar.rs`).
 fn has_path_token(text: &str) -> bool {
-    const EXTS: [&str; 20] = [
-        ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".mjs", ".sh",
-        ".toml", ".json", ".jsonl", ".yaml", ".yml", ".md", ".sql", ".txt",
-        ".tsv", ".csv", ".log", ".zst",
-    ];
     for token in text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | '`' | ',' | ';')) {
         let tok = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
         if tok.starts_with("http://") || tok.starts_with("https://") || tok.starts_with("task/") {
@@ -522,7 +516,7 @@ fn has_path_token(text: &str) -> bool {
             continue;
         }
         let low = path_part.to_ascii_lowercase();
-        if EXTS.iter().any(|ext| low.ends_with(ext)) {
+        if PLACE_EXTS.iter().any(|ext| low.ends_with(ext)) {
             return true;
         }
         let segs: Vec<&str> = path_part.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
@@ -590,6 +584,109 @@ pub(crate) fn red_first_hint(row: &Map<String, Value>) -> Option<String> {
     Some(format!(
         "red first is for a fault that would hurt; name it (danger: {}) or write: shown live by COMMAND",
         words.join(", ")
+    ))
+}
+
+fn row_shape_text(row: &Map<String, Value>) -> String {
+    ["title", "next", "criterion", "criteria"]
+        .iter()
+        .filter_map(|key| row.get(*key))
+        .flat_map(|v| v.as_array().map_or_else(|| std::slice::from_ref(v), Vec::as_slice))
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn text_has_same_shape(text: &str) -> bool {
+    has_labelled_line(&[text], &["same shape:", "same-shape:"]).is_some()
+}
+
+fn same_shape_matches<'a>(
+    row: &Map<String, Value>,
+    open_rows: impl IntoIterator<Item = &'a Map<String, Value>>,
+    limit: usize,
+) -> Vec<(String, String, String, Vec<String>)> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let self_id = row.get("id").and_then(Value::as_str).unwrap_or("");
+    let query = row_shape_text(row);
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<&Map<String, Value>> = Vec::new();
+    let mut docs: Vec<String> = Vec::new();
+    for other in open_rows {
+        let id = other.get("id").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() || id == self_id {
+            continue;
+        }
+        let kind = other.get("kind").and_then(Value::as_str).unwrap_or("task");
+        if !kind.is_empty() && kind != "task" {
+            continue;
+        }
+        let text = row_shape_text(other);
+        if text.is_empty() {
+            continue;
+        }
+        candidates.push(other);
+        docs.push(text);
+    }
+    fleetd_chat::askedbefore::nearest_texts(&query, &docs, limit)
+        .into_iter()
+        .map(|hit| {
+            let other = candidates[hit.index];
+            let id = other.get("id").and_then(Value::as_str).unwrap_or("?").to_owned();
+            let pri = other.get("priority").and_then(Value::as_str).filter(|p| !p.is_empty()).unwrap_or("-").to_owned();
+            let raw_title = other.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            let title = if raw_title.chars().count() > 80 {
+                format!("{}...", raw_title.chars().take(77).collect::<String>())
+            } else {
+                raw_title.to_owned()
+            };
+            (id, pri, title, hit.shared)
+        })
+        .collect()
+}
+
+/// Up to `limit` open tasks nearest in meaning to `row`, ranked by the existing ask reader
+/// (`fleetd_chat::askedbefore::nearest_texts`). Always a note, never a refusal; silent when none match.
+pub fn same_shape_note<'a>(
+    row: &Map<String, Value>,
+    open_rows: impl IntoIterator<Item = &'a Map<String, Value>>,
+    limit: usize,
+) -> Option<String> {
+    let hits = same_shape_matches(row, open_rows, limit);
+    if hits.is_empty() {
+        return None;
+    }
+    let mut lines = vec![
+        "same shape? open tasks nearest in meaning (note, never a refusal — add \"same shape: <ids or search>\" to the brief):".to_owned(),
+    ];
+    for (id, pri, title, shared) in hits {
+        lines.push(format!("  {id} [{pri}] {title} (shares: {})", shared.join(", ")));
+    }
+    Some(lines.join("\n"))
+}
+
+pub fn same_shape_line<'a>(
+    row: &Map<String, Value>,
+    open_rows: impl IntoIterator<Item = &'a Map<String, Value>>,
+    limit: usize,
+) -> Option<String> {
+    let hits = same_shape_matches(row, open_rows, limit);
+    if hits.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = hits
+        .into_iter()
+        .map(|(id, pri, title, shared)| format!("{id} [{pri}] {title} (shares: {})", shared.join(", ")))
+        .collect();
+    Some(format!(
+        "same shape? open tasks nearest in meaning (note, never a refusal — add \"same shape: <ids or search>\" to the brief): {}",
+        items.join("; ")
     ))
 }
 
@@ -745,6 +842,7 @@ fn inspect_with_authors(
         .any(|p| all_lower.contains(p));
 
     let has_draft_test = !read_only && detects_draft_test(&blocks, &refs);
+    let has_same_shape = has_labelled_line(&blocks, &["same shape:", "same-shape:"]).is_some();
 
     BriefCheck {
         read_only,
@@ -755,6 +853,7 @@ fn inspect_with_authors(
         has_test_or_cmd,
         has_when_to_ask,
         has_draft_test,
+        has_same_shape,
         self_brief_ignored,
     }
 }
@@ -975,7 +1074,7 @@ pub fn handoff_note_with(
                 let form = if check.read_only {
                     "Add a comment with labelled lines (INPUT: path, DONE WHEN: / RUN:, STUCK:)."
                 } else {
-                    "Add a comment with labelled lines (wrong:, cause: file:line, keep:, test:/run:/check:, ask:/stuck:)."
+                    "Add a comment with labelled lines (wrong:, cause: file:line, change:, keep:, test:/run:/check:, ask:/stuck:; note — same shape: ids or the search that found none)."
                 };
                 Some(format!(
                     "note: {to} ({fam}) needs a brief before fleet starts {id} (missing: {}){self_note}; owed by {owed} — stands on \"needs a brief\". {form}{draft_ask}",
@@ -1004,6 +1103,12 @@ pub struct StartRecord {
     pub row: String,
     pub brief: bool,
     pub draft_test: bool,
+    #[serde(default = "default_owed")]
+    pub owed: bool,
+}
+
+fn default_owed() -> bool {
+    true
 }
 
 /// One landing outcome from `fleetd-land` logs, projected for the daily counter.
@@ -1023,6 +1128,10 @@ pub struct DailySummary {
     pub with_brief: usize,
     pub with_draft_test: usize,
     pub without_brief: usize,
+    #[serde(default)]
+    pub owing: usize,
+    #[serde(default)]
+    pub owing_none: usize,
     pub landed_clean_brief: usize,
     pub landed_clean_draft_test: usize,
     pub landed_clean_unbriefed: usize,
@@ -1040,7 +1149,7 @@ pub fn utc_day(now: f64) -> String {
 }
 
 /// Append one begun tier-2/3 code job to `<global>/.state/tier-brief-starts.jsonl`.
-/// Read/count/list jobs are not counted (criterion: "of the code jobs a tier 2 or 3 seat began").
+#[allow(clippy::too_many_arguments)]
 pub fn record_code_start(
     global: &Path,
     now: f64,
@@ -1049,6 +1158,7 @@ pub fn record_code_start(
     project: &str,
     row_id: &str,
     check: &BriefCheck,
+    owed: bool,
 ) -> Result<(), String> {
     if check.read_only {
         return Ok(());
@@ -1065,6 +1175,7 @@ pub fn record_code_start(
         row: row_id.to_owned(),
         brief: check.complete(),
         draft_test: check.has_draft_test,
+        owed,
     };
     let mut line = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
     line.push('\n');
@@ -1136,10 +1247,15 @@ pub fn daily_summary(
     }
     for rec in seen.values() {
         out.begun += 1;
-        if rec.brief {
-            out.with_brief += 1;
+        if rec.owed {
+            out.owing += 1;
+            if rec.brief {
+                out.with_brief += 1;
+            } else {
+                out.without_brief += 1;
+            }
         } else {
-            out.without_brief += 1;
+            out.owing_none += 1;
         }
         if rec.draft_test {
             out.with_draft_test += 1;
@@ -1168,8 +1284,8 @@ pub fn daily_summary(
             }
         }
     }
-    if out.begun > 0 {
-        let pct = ((out.with_brief as u64) * 100) / (out.begun as u64);
+    if out.owing > 0 {
+        let pct = ((out.with_brief as u64) * 100) / (out.owing as u64);
         out.brief_pct = Some(pct);
         out.below_floor = min_pct_floor > 0 && pct < min_pct_floor;
     }
@@ -1197,9 +1313,14 @@ pub fn daily_line(s: &DailySummary) -> String {
             s.landed_clean_brief, s.landed_clean_draft_test, s.landed_clean_unbriefed
         ),
     };
+    let owed_tail = if s.owing_none > 0 {
+        format!(", {} begun owed no brief", s.owing_none)
+    } else {
+        String::new()
+    };
     format!(
-        "  tier 2/3 code jobs today ({}): {} begun, {} with brief ({}%{}), {} with draft test; {}",
-        s.day, s.begun, s.with_brief, pct, floor_flag, s.with_draft_test, land_tail
+        "  tier 2/3 code jobs today ({}): {} begun, {} of {} owing a brief with one ({}%{}), {} with draft test{owed_tail}; {}",
+        s.day, s.begun, s.with_brief, s.owing, pct, floor_flag, s.with_draft_test, land_tail
     )
 }
 
@@ -1293,7 +1414,7 @@ mod tests {
 
     #[test]
     fn tier_brief_policy_five_parts_grace_maker_and_draft_only() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         assert_eq!(policy_for_family(Some("claude"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("codex"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt-5"), &words), Policy::None);
@@ -1301,8 +1422,16 @@ mod tests {
         assert_eq!(policy_for_family(Some("qwen4"), &words), Policy::Brief);
         assert_eq!(policy_for_family(Some("brand-new-cheap-fam"), &words), Policy::Brief);
         assert_eq!(policy_for_family(Some("qwen4"), &[]), Policy::Off);
-        // Keyed single-word override in settings.json must merge over DEFAULT_TIER_BRIEFS, never drop none=/say=.
-        let keyed_over = tier_brief_words(json!({"tasks.tier_briefs": ["tier1=anthropic"]}).as_object().unwrap());
+        // The resident resolves a keyed edit once. A new tier keeps the other rows; deleting none= ends the exemption.
+        let resolved = |edit: Value| {
+            let mut values = row_map(json!({TIER_BRIEFS_KEY: edit}));
+            crate::settings::by_word(&mut values);
+            tier_brief_words(&values)
+        };
+        assert_eq!(policy_for_family(Some("codex"), &resolved(json!(["none="]))), Policy::Brief);
+        let exemption = words.iter().find(|w| w.starts_with("none=")).unwrap();
+        assert_eq!(policy_for_family(Some("codex"), &resolved(json!({"drop": [exemption]}))), Policy::Brief);
+        let keyed_over = resolved(json!(["tier1=anthropic"]));
         assert_eq!(policy_for_family(Some("codex"), &keyed_over), Policy::None);
         assert_eq!(policy_for_family(Some("gemini-agy"), &keyed_over), Policy::Say);
         assert_eq!(policy_for_family(Some("qwen4"), &keyed_over), Policy::Brief);
@@ -1329,6 +1458,27 @@ mod tests {
         let rc = inspect(&readonly);
         assert!(rc.read_only && rc.complete(), "read/count/list needs no test: {:?}", rc.missing());
 
+        let no_ending_cause = row_map(json!({
+            "id": "task/9006", "kind": "task", "title": "Fix stale lane", "next": "patch",
+            "comments": [{"by": "lead-a", "text": "wrong: lane stuck\ncause: tools/prior-art:48\nkeep: the sweep\nask: if empty"}]
+        }));
+        assert!(inspect(&no_ending_cause).has_cause_file_line, "cause: tools/prior-art:48 must count as the cause citation");
+        for (text, counts) in [
+            ("cause: tools/prior-art:48", true),
+            ("cause: checks/settings.json:12", true),
+            ("cause: checks/run:92", true),
+            ("cause: x/y.json:5", true),
+            ("cause: a.toml:3", true),
+            ("cause: board.rs:1648", true),
+            ("cause: prior-art:48", false),
+            ("see 12:30", false),
+            ("host:80", false),
+            ("http://x:80", false),
+            ("http://x/y.md:1", false),
+        ] {
+            assert_eq!(has_file_line_citation(text), counts, "text: {text}");
+        }
+
         for (title, criterion, hinted) in [
             ("Fix the page", "red first on the empty list", true),
             ("Failing test first: the page", "it shows", true),
@@ -1354,10 +1504,22 @@ mod tests {
         assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "worker-q"), "lead-a");
 
         let note = handoff_note("task/9001", &bare, "worker-q", Some("qwen4"), &words, "lead-a").unwrap();
-        assert!(note.contains("needs a brief") && note.contains("owed by lead-a") && note.contains("DRAFT ONLY"));
+        assert!(note.contains("needs a brief") && note.contains("owed by lead-a") && note.contains("DRAFT ONLY") && note.contains("same shape:"));
         let say_note = handoff_note("task/9001", &bare, "worker-g", Some("gemini-agy"), &words, "lead-a").unwrap();
         assert!(say_note.contains("not stopped"));
         assert!(handoff_note("task/9001", &bare, "lead-c", Some("claude"), &words, "lead-a").is_none());
+        assert!(!bc.has_same_shape && bc.complete());
+        let with_shape = row_map(json!({
+            "id": "task/9007", "kind": "task", "title": "Fix timeout bug", "next": "update parser",
+            "comments": [{"by": "lead-a", "text": "wrong: parser hangs\ncause: rust/crates/foo/src/bar.rs:42\nkeep: error codes\ntest: fab test -p foo\nask: if unclear\nsame shape: task/9002"}]
+        }));
+        assert!(inspect(&with_shape).has_same_shape);
+        assert!(text_has_same_shape("Work row task/9007\nsame shape: task/9002"));
+        assert!(!text_has_same_shape("Work row task/9007\nno shape line here"));
+        let near = same_shape_note(&with_shape, [&briefed, &readonly], 3).unwrap();
+        assert!(near.contains("task/9002") && !near.contains("task/9003"), "{near}");
+        let inline = same_shape_line(&with_shape, [&briefed, &readonly], 3).unwrap();
+        assert!(!inline.contains('\n') && inline.contains("task/9002") && !inline.contains("task/9003"), "{inline}");
 
         let diff = "+++ b/rust/crates/foo/tests/draft_check.rs\n+// DRAFT ONLY: red test for task/9001\n";
         assert_eq!(draft_only_diff_hits(diff).len(), 1);
@@ -1372,21 +1534,22 @@ mod tests {
         let with_brief = BriefCheck {
             read_only: false, has_input_path: true, has_wrong: true, has_cause_file_line: true,
             has_must_not_change: true, has_test_or_cmd: true, has_when_to_ask: true, has_draft_test: true,
-            self_brief_ignored: false,
+            has_same_shape: false, self_brief_ignored: false,
         };
         let no_brief = BriefCheck {
             read_only: false, has_input_path: false, has_wrong: false, has_cause_file_line: false,
             has_must_not_change: false, has_test_or_cmd: false, has_when_to_ask: false, has_draft_test: false,
-            self_brief_ignored: false,
+            has_same_shape: false, self_brief_ignored: false,
         };
-        record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/101", &with_brief).unwrap();
-        record_code_start(&dir, now + 5.0, "worker-q", "qwen4", "project-a", "task/102", &no_brief).unwrap();
+        record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/101", &with_brief, true).unwrap();
+        record_code_start(&dir, now + 5.0, "worker-q", "qwen4", "project-a", "task/102", &no_brief, true).unwrap();
         let lands = vec![
             LandOutcome { branch: "lane/helper-worker-q-task-101".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: false },
             LandOutcome { branch: "lane/helper-worker-q-task-102".into(), author: "worker-q".into(), at_ms: (now as u64 + 60) * 1000, came_back: true },
         ];
         let sum = daily_summary(&dir, now + 120.0, 80, Some(&lands));
         assert_eq!((sum.begun, sum.with_brief, sum.with_draft_test, sum.without_brief), (2, 1, 1, 1));
+        assert_eq!((sum.owing, sum.owing_none), (2, 0), "both starts owe a brief: no reading job, no landed-commit row");
         assert_eq!((sum.landed_clean_brief, sum.landed_clean_draft_test, sum.landed_clean_unbriefed), (1, 1, 0));
         assert_eq!(sum.brief_pct, Some(50));
         assert!(sum.below_floor);
@@ -1397,11 +1560,37 @@ mod tests {
     }
 
     #[test]
+    fn daily_share_counts_only_starts_that_owe_a_brief() {
+        let dir = std::env::temp_dir().join(format!("g5-15319-owed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 1_800_000_000.0;
+        let with_brief = BriefCheck {
+            read_only: false, has_input_path: true, has_wrong: true, has_cause_file_line: true,
+            has_must_not_change: true, has_test_or_cmd: true, has_when_to_ask: true, has_draft_test: false,
+            has_same_shape: false, self_brief_ignored: false,
+        };
+        record_code_start(&dir, now, "worker-q", "qwen4", "project-a", "task/201", &with_brief, true).unwrap();
+        record_code_start(&dir, now + 1.0, "worker-q", "qwen4", "project-a", "task/202", &BriefCheck { read_only: false, has_input_path: false, has_wrong: false, has_cause_file_line: false, has_must_not_change: false, has_test_or_cmd: false, has_when_to_ask: false, has_draft_test: false, has_same_shape: false, self_brief_ignored: false }, true).unwrap();
+        record_code_start(&dir, now + 2.0, "worker-q", "qwen4", "project-a", "task/203", &with_brief, false).unwrap();
+        record_code_start(&dir, now + 3.0, "worker-q", "qwen4", "project-a", "task/204", &with_brief, false).unwrap();
+        let sum = daily_summary(&dir, now + 120.0, 80, Some(&[]));
+        // Four begun, but only two owe a brief; one of those two had one. The share is 50% of the two that
+        // owe, never 50% of the four; the two that owed none are said, and never lower the share.
+        assert_eq!((sum.begun, sum.with_brief, sum.owing, sum.owing_none), (4, 1, 2, 2));
+        assert_eq!(sum.brief_pct, Some(50));
+        assert!(sum.below_floor, "50% of the two that owe is still below the 80 floor");
+        let line = daily_line(&sum);
+        assert!(line.contains("1 of 2 owing a brief with one (50%"), "the line names begun, owing and with one: {line}");
+        assert!(line.contains("2 begun owed no brief"), "the line says how many owed none: {line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn draft_only_comment_markers_and_frontier_digit_families() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
-        // Frontier digit-suffixed families (e.g. live demozc seat, gpt5) stay tier 1 (Policy::None),
+        let words = tier_brief_words(&Map::new());
+        // Frontier digit-suffixed families (e.g. live demobd seat, gpt5) stay tier 1 (Policy::None),
         // while gptoss must NOT match gpt and stays Policy::Brief.
-        assert_eq!(policy_for_family(Some("demozc"), &words), Policy::None);
+        assert_eq!(policy_for_family(Some("demobd"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt5"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gptoss"), &words), Policy::Brief);
 
@@ -1426,7 +1615,7 @@ mod tests {
 
     #[test]
     fn read_job_and_kind_read_three_parts() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("g5-15046-read-15058-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = 1_800_000_000.0;
@@ -1436,7 +1625,7 @@ mod tests {
             "id": "task/25058",
             "kind": "task",
             "state": "open",
-            "owner": "fleet-demohc-qwen-2",
+            "owner": "fleet-demojc-qwen-2",
             "priority": "P2",
             "created": now,
             "title": "Switches that ship off, first 35: does the help text say what ends that?",
@@ -1444,7 +1633,7 @@ mod tests {
             "criterion": "python3 /srv/fleet/journal/2026-12-25-qwen-supply/grade.py 08-off-switches-a ends with both parts kept, and one comment on task/24079 names the findings file and the counts",
             "refs": ["task/24079"],
             "comments": [{
-                "by": "fleet-demoqc-expert",
+                "by": "fleet-demorc-expert",
                 "at": now,
                 "text": "ROW: task/25058. task/24079 waits: 71 overdue switches, \"end\" = check whether it has happened, \"nothing\" = delete or turn on.\n\
 INPUT: /srv/fleet/journal/2026-12-25-qwen-supply/jobs/08-off-switches-a/input.md, 35 items in parts A and B. All you need stands in it; run none of the commands in it.\n\
@@ -1465,7 +1654,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_ok = row_map(json!({
             "id": "task/25059",
             "kind": "task",
-            "owner": "fleet-demohc-qwen-2",
+            "owner": "fleet-demojc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1481,7 +1670,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_missing_stuck = row_map(json!({
             "id": "task/25060",
             "kind": "task",
-            "owner": "fleet-demohc-qwen-2",
+            "owner": "fleet-demojc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1500,7 +1689,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     // danger: refusal: without this test a cheap seat bypasses the brief door by writing the five labels on its own row without a stronger seat answering.
     #[test]
     fn cheap_seat_self_brief_ignored_until_stronger_seat_answers() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("g5-15046-self-brief-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = 1_800_000_000.0;
@@ -1510,29 +1699,29 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let self_briefed = row_map(json!({
             "id": "task/25061",
             "kind": "task",
-            "owner": "fleet-demohc-qwen-2",
+            "owner": "fleet-demojc-qwen-2",
             "created": now,
             "title": "Fix parser",
             "next": "patch it",
             "comments": [{
-                "by": "fleet-demohc-qwen-2",
+                "by": "fleet-demojc-qwen-2",
                 "at": now + 1.0,
                 "text": "wrong: parser drops blank lines\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags must not change\nrun: cargo test -p foo\nstuck: if schema differs"
             }]
         }));
         let (ck_self, v_self) = gate_row(&dir, &self_briefed, Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_self.self_brief_ignored, "cheap seat self-briefing must set self_brief_ignored");
-        assert!(v_self.blocks_start(), "fleet-demohc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
-        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demohc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
+        assert!(v_self.blocks_start(), "fleet-demojc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
+        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demojc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
         assert!(
             self_note.contains("do not count until a stronger seat answers"),
             "handoff note must explain why cheap-seat lines did not count: {self_note}"
         );
 
-        // Once a stronger seat answers on the row AFTER fleet-demohc-qwen-2's brief comment, it counts and passes!
+        // Once a stronger seat answers on the row AFTER fleet-demojc-qwen-2's brief comment, it counts and passes!
         let mut endorsed = self_briefed.clone();
         endorsed.get_mut("comments").unwrap().as_array_mut().unwrap().push(json!({
-            "by": "fleet-demoqc-expert",
+            "by": "fleet-demorc-expert",
             "at": now + 5.0,
             "text": "confirmed, go ahead"
         }));
@@ -1544,13 +1733,13 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
     #[test]
     fn code_job_rejects_prose_criterion_and_code_kind_beats_no_build() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("g5-15046-tighten-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
         let mk = |id: &str, crit: Option<&str>, by: &str, text: &str| {
-            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demohc-qwen-2", "created": now,
+            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
                 "title": "Fix parser timeout", "next": "patch parser", "comments": [{"by": by, "at": now, "text": text}]});
             if let Some(c) = crit { m["criterion"] = json!(c); }
             row_map(m)
@@ -1558,9 +1747,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
         // (1) Prose criterion alone must stop code jobs; concrete command in criterion passes.
         let base_txt = "wrong: loops on trailing bytes\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags\nask: if schema differs";
-        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demoqc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demorc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1.read_only && v1.blocks_start() && ck1.missing() == vec!["the test or command that decides"]);
-        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demoqc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demorc-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1_ok.read_only && ck1_ok.complete() && !v1_ok.blocks_start());
 
         // (2) KIND: cure/long-build, change:, or "no build on the hub" must stay a CODE job; KIND: read (no build) stays read.
@@ -1571,11 +1760,11 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
             ("task/25066", "change: update bar.rs\nINPUT: /srv/jobs/bar.rs\nRUN: fab test -p fleetd-tasks (no build on the hub)\nSTUCK: ask"),
             ("task/25069", "wrong: bug\ncause: rust/crates/foo/src/bar.rs:42\nrun: fab test -p foo (no build on the hub)\nask: if unclear"),
         ] {
-            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demoqc-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
+            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demorc-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
             assert!(!ck.read_only && v.blocks_start(), "{id} must stay a stopped CODE job: {ck:?} {v:?}");
         }
         let read_txt = "KIND: read (no build)\nINPUT: /srv/jobs/items.md\nDONE WHEN: counts printed\nSTUCK: ask";
-        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demoqc-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demorc-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_rp.read_only && ck_rp.complete() && !v_rp.blocks_start());
 
         // (3) PassCache reads each author seat at most once per pass (and pre-seeded hits memory directly).
@@ -1596,7 +1785,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
     #[test]
     fn anthropic_brief_counts_for_qwen4_row_but_qwen4_brief_does_not() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("g5-15167-anthropic-brief-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = 1_800_000_000.0;
@@ -1609,7 +1798,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let claude_seat = dir.join("seats").join("claude-writer.json");
         std::fs::write(&claude_seat, json!({"seat": "claude-writer", "family": "anthropic"}).to_string()).unwrap();
         let claude_row = row_map(json!({
-            "id": "task/25167", "kind": "task", "owner": "fleet-demohc-qwen-2", "created": now,
+            "id": "task/25167", "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "claude-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1623,7 +1812,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let qwen_seat = dir.join("seats").join("qwen-writer.json");
         std::fs::write(&qwen_seat, json!({"seat": "qwen-writer", "family": "qwen4"}).to_string()).unwrap();
         let qwen_row = row_map(json!({
-            "id": "task/25168", "kind": "task", "owner": "fleet-demohc-qwen-2", "created": now,
+            "id": "task/25168", "kind": "task", "owner": "fleet-demojc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "qwen-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1637,32 +1826,32 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
     #[test]
     fn finished_rows_pass_brief_gate_without_second_done_test() {
-        let words: Vec<String> = DEFAULT_TIER_BRIEFS.iter().map(|s| (*s).to_owned()).collect();
+        let words = tier_brief_words(&Map::new());
         let dir = std::env::temp_dir().join(format!("brief-finished-gate-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
 
         let held_close = row_map(json!({
-            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demohc-qwen-2", "project": "proj",
+            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
-            "ev": "close_proposal", "by": "fleet-demohc-qwen-2", "at": now,
-            "close_proposal": {"by": "fleet-demohc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "ev": "close_proposal", "by": "fleet-demojc-qwen-2", "at": now,
+            "close_proposal": {"by": "fleet-demojc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(matches!(gate_row(&dir, &held_close, Some("qwen4"), &words, 48.0, now + 10.0).1, GateVerdict::Allow));
 
         let superseded = row_map(json!({
-            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demohc-qwen-2", "project": "proj",
+            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [],
             "ev": "comment", "by": "lead-a", "at": now + 5.0,
             "comments": [{"by": "lead-a", "at": now + 5.0, "text": "needs fix"}],
-            "close_proposal": {"by": "fleet-demohc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "close_proposal": {"by": "fleet-demojc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(gate_row(&dir, &superseded, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start());
 
         let sha = "c".repeat(40);
         let cured = row_map(json!({
-            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demohc-qwen-2", "project": "proj",
+            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demojc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
             "observed": {"by": "trunk-meter", "rank": "measured", "ts": now,
                          "commit": {"repo": "/repo", "sha": sha, "trunk": "origin/main"}},

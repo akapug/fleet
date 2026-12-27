@@ -22,10 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::transcript::{in_folder, open_own};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use crate::atrest::HelperVerdict;
 
 pub const WAIT_S: &str = "seats.restart_helpers_wait_s";
@@ -340,7 +341,13 @@ fn records(path: &Path, tail: Option<u64>, head_max: u64) -> io::Result<(Vec<Val
 fn last_records_from(path: &Path, initial: u64, require_spoke: bool) -> io::Result<Vec<Value>> {
     let mut size = initial;
     loop {
-        let (found, whole) = records(path, Some(size), HEAD_BYTES)?;
+        let (bytes, cut) = fleetd_infra::transcript::tail(path, size)?;
+        let whole = !cut;
+        let found: Vec<Value> = bytes
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty())
+            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+            .collect();
         let dated = found.iter().any(|r| epoch(r).is_some());
         let spoke_ok = !require_spoke || size >= TAIL_BYTES || found.iter().any(is_spoke);
         if whole || (dated && spoke_ok) {
@@ -396,10 +403,24 @@ enum TailMode {
 #[derive(Clone, Debug)]
 struct TailDigest {
     mode: TailMode,
+    tail_bytes: u64,
     spoke: bool,
     latest_epoch: Option<f64>,
-    last_spoke_interrupted: Option<bool>,
+    last_spoke_user_texts: Vec<String>,
+    last_spoke_ended: Option<bool>,
     helper: Option<HelperTailDigest>,
+}
+
+impl TailDigest {
+    fn interrupted(&self, marker: &str) -> Option<bool> {
+        if !self.spoke {
+            return None;
+        }
+        if marker.is_empty() {
+            return Some(false);
+        }
+        Some(self.last_spoke_user_texts.iter().any(|t| t.starts_with(marker)))
+    }
 }
 
 type TranscriptStampKey = (Option<FileStamp>, Option<FileStamp>);
@@ -423,15 +444,16 @@ impl DigestCache {
     fn entry_bytes(path: &Path, head: &Option<HeadDigest>, tail: &Option<TailDigest>) -> usize {
         let head_b = head.as_ref().map_or(0, |h| h.brief.len() + 32);
         let tail_b = tail.as_ref().map_or(0, |t| {
-            48 + t.helper.as_ref().map_or(0, |ht| {
-                ht.calls.iter().map(|c| c.len() + 24).sum::<usize>()
-                    + ht.last_act.as_ref().map_or(0, String::len)
-                    + ht.cwd.as_ref().map_or(0, String::len)
-                    + ht.job.as_ref().map_or(0, String::len)
-                    + ht.note.as_ref().map_or(0, String::len)
-                    + ht.call_paths.iter().map(|p| p.len() + 24).sum::<usize>()
-                    + 96
-            })
+            64 + t.last_spoke_user_texts.iter().map(|s| s.len() + 24).sum::<usize>()
+                + t.helper.as_ref().map_or(0, |ht| {
+                    ht.calls.iter().map(|c| c.len() + 24).sum::<usize>()
+                        + ht.last_act.as_ref().map_or(0, String::len)
+                        + ht.cwd.as_ref().map_or(0, String::len)
+                        + ht.job.as_ref().map_or(0, String::len)
+                        + ht.note.as_ref().map_or(0, String::len)
+                        + ht.call_paths.iter().map(|p| p.len() + 24).sum::<usize>()
+                        + 96
+                })
         });
         path.as_os_str().len() + head_b + tail_b + 128
     }
@@ -464,7 +486,13 @@ impl DigestCache {
                 self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
                 if old.stamp == stamp {
                     let merged_tail = match (tail, old.tail) {
-                        (Some(new), Some(prev)) => Some(if new.mode >= prev.mode { new } else { prev }),
+                        (Some(new), Some(prev)) => Some(
+                            if new.mode > prev.mode || (new.mode == prev.mode && new.tail_bytes >= prev.tail_bytes) {
+                                new
+                            } else {
+                                prev
+                            },
+                        ),
                         (new, prev) => new.or(prev),
                     };
                     (head.or(old.head), merged_tail)
@@ -595,34 +623,77 @@ fn summarize_helper_tail(last: &[Value], include_calls: bool) -> HelperTailDiges
     HelperTailDigest { calls: open_calls, last_act, cwd, call_paths, job, note }
 }
 
+fn user_text_heads(r: &Value) -> Vec<String> {
+    if r.get("type").and_then(Value::as_str) != Some("user") {
+        return Vec::new();
+    }
+    let Some(content) = r.pointer("/message/content") else { return Vec::new() };
+    let clip = |s: &str| s.trim_start().chars().take(256).collect::<String>();
+    match content {
+        Value::String(s) => vec![clip(s)],
+        Value::Array(arr) => arr
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .map(clip)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn tail_digest(path: &Path, mode: TailMode) -> io::Result<TailDigest> {
+    tail_digest_sized(path, mode, TAIL_INITIAL_BYTES)
+}
+
+fn tail_digest_sized(path: &Path, mode: TailMode, min_tail_bytes: u64) -> io::Result<TailDigest> {
+    let want = if mode == TailMode::Full { CALLS_BYTES } else { min_tail_bytes.max(TAIL_INITIAL_BYTES) };
     let stamps = transcript_stamps(path);
     if let Some((plain, key, true)) = &stamps {
         if let Some(hit) = digest_cache().lock().unwrap_or_else(|e| e.into_inner()).get_tail(plain, *key) {
-            if hit.mode >= mode {
+            if hit.mode >= mode && hit.tail_bytes >= want {
                 return Ok(hit);
             }
         }
     }
-    let initial = if mode == TailMode::Full { CALLS_BYTES } else { TAIL_INITIAL_BYTES };
     let require_spoke = mode != TailMode::Full;
-    let found = match last_records_from(path, initial, require_spoke) {
+    let found = match last_records_from(path, want, require_spoke) {
         Err(why) if why.kind() == io::ErrorKind::NotFound => Vec::new(),
         other => other?,
     };
     let spoke = found.iter().any(is_spoke);
     let latest_epoch = found.iter().filter_map(epoch).reduce(f64::max);
-    let last_spoke_interrupted = found
-        .iter()
-        .rev()
-        .find(|r| is_spoke(r))
-        .map(|r| r.get("type").and_then(Value::as_str) == Some("user") && said(r).trim_start().starts_with(INTERRUPTED));
+    let last_spoke = found.iter().rev().find(|r| is_spoke(r));
+    let last_spoke_user_texts = last_spoke.map(user_text_heads).unwrap_or_default();
+    let last_spoke_ended = last_spoke.map(|r| {
+        if r.get("type").and_then(Value::as_str) != Some("assistant") {
+            return false;
+        }
+        let Some(msg) = r.get("message") else { return false };
+        let stop = msg.get("stop_reason").and_then(Value::as_str);
+        if !matches!(stop, Some("end_turn" | "stop_sequence")) {
+            return false;
+        }
+        let content = msg.get("content").and_then(Value::as_array);
+        let thinking_only = content.is_some_and(|b| {
+            !b.is_empty() && b.iter().all(|x| matches!(x.get("type").and_then(Value::as_str), Some("thinking" | "redacted_thinking")))
+        });
+        let has_tool = content.is_some_and(|b| b.iter().any(|x| x.get("type").and_then(Value::as_str) == Some("tool_use")));
+        !thinking_only && !has_tool
+    });
     let helper = match mode {
         TailMode::Basic => None,
         TailMode::Brief => Some(summarize_helper_tail(&found, false)),
         TailMode::Full => Some(summarize_helper_tail(&found, true)),
     };
-    let digest = TailDigest { mode, spoke, latest_epoch, last_spoke_interrupted, helper };
+    let digest = TailDigest {
+        mode,
+        tail_bytes: want,
+        spoke,
+        latest_epoch,
+        last_spoke_user_texts,
+        last_spoke_ended,
+        helper,
+    };
     if let Some((plain, key, true)) = stamps {
         if transcript_stamps(path).is_some_and(|(_, after, ok)| ok && after == key) {
             digest_cache().lock().unwrap_or_else(|e| e.into_inner()).upsert(plain, key, None, Some(digest.clone()));
@@ -762,6 +833,11 @@ fn worktree(path: &str) -> Option<(String, Option<String>)> {
     };
     let head = fleetd_infra::filecache::read_bounded(&dir.join("HEAD"), 64 * 1024).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
     Some((root.to_string_lossy().into_owned(), head.and_then(|h| h.trim().strip_prefix("ref: refs/heads/").map(str::to_owned))))
+}
+
+/// The first git tree `text` names that is not on main.
+pub(crate) fn tree_named(text: &str) -> Option<String> {
+    paths_in(text).into_iter().rev().filter_map(worktree).find(|(_, lane)| lane.as_deref() != Some("main")).map(|(root, _)| root)
 }
 
 /// The absolute paths `text` names, last first.
@@ -914,28 +990,57 @@ pub type SubagentCensus = crate::atrest::ClaudeHelperRows;
 /// - WHO WAS CUT, of a process that is gone or about to be ([`ending`]; None): Claude Code's files alone, as a verdict made
 ///   from live processes calls everyone who waited for a shell ended.
 pub fn living(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
-    living_with_detail(dirs, since, census, Detail::Full)
+    living_with_detail(dirs, since, census, Detail::Full, &StopSettings::default())
 }
 
 /// Like [`living`], for callers that only need who runs (`id`, `what`, `kind`, `model`, `parent`, `runs`, `fate`)
 /// and `unread`: never reads `brief`, `worktree()`, or `CALLS_BYTES` (8 MiB).
 pub fn living_summary(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
-    living_with_detail(dirs, since, census, Detail::Summary)
+    living_with_detail(dirs, since, census, Detail::Summary, &StopSettings::default())
 }
 
 /// Like [`living`], for callers that need `brief`, `folder`, and `lane` without open `calls` (`CALLS_BYTES` = 8 MiB).
+#[cfg(test)]
 pub fn living_brief(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>) -> Reading {
-    living_with_detail(dirs, since, census, Detail::Brief)
+    living_with_detail(dirs, since, census, Detail::Brief, &StopSettings::default())
 }
 
-fn living_with_detail(dirs: &[PathBuf], since: f64, census: Option<&SubagentCensus>, detail: Detail) -> Reading {
+/// Like [`living_brief`], using explicit `subagent_cap.*` stop settings (`stop_statuses`, `waiting_marker`,
+/// `interrupt_marker`, `notify_window_bytes`, `tail_bytes`, `count_budget_s`) when `census` is `None`.
+pub fn living_brief_with(
+    dirs: &[PathBuf],
+    since: f64,
+    census: Option<&SubagentCensus>,
+    stop: &StopSettings,
+) -> Reading {
+    living_with_detail(dirs, since, census, Detail::Brief, stop)
+}
+
+fn living_with_detail(
+    dirs: &[PathBuf],
+    since: f64,
+    census: Option<&SubagentCensus>,
+    detail: Detail,
+    stop: &StopSettings,
+) -> Reading {
+    fleetd_bones::clock::note_spent("helper_living", || living_with_detail_read(dirs, since, census, detail, stop))
+}
+
+fn living_with_detail_read(
+    dirs: &[PathBuf],
+    since: f64,
+    census: Option<&SubagentCensus>,
+    detail: Detail,
+    stop: &StopSettings,
+) -> Reading {
+    let deadline = Some(budget_deadline(Instant::now(), stop.count_budget_s));
     let mut seen = BTreeSet::new();
     let mut found = Reading::default();
     for dir in dirs {
         let Some(reader) = census else {
             for (id, meta) in metas(dir, &mut found.unread) {
-                if !seen.insert(id.clone()) || meta.as_ref().is_some_and(finished) { continue; }
-                collect_meta_helper(dirs, dir, since, id, meta, None, detail, &mut found);
+                if !seen.insert(id.clone()) || meta_finished_settled(dir, &id, meta.as_ref(), stop, deadline) { continue; }
+                collect_meta_helper(dirs, dir, since, id, meta, None, detail, stop, deadline, &mut found);
             }
             continue;
         };
@@ -1029,7 +1134,7 @@ fn living_with_detail(dirs: &[PathBuf], since: f64, census: Option<&SubagentCens
                     continue;
                 }
             }
-            collect_meta_helper(dirs, dir, since, id, meta, Some(reader), detail, &mut found);
+            collect_meta_helper(dirs, dir, since, id, meta, Some(reader), detail, stop, deadline, &mut found);
         }
     }
     found
@@ -1065,11 +1170,16 @@ fn collect_meta_helper(
     meta: Option<Value>,
     reader: Option<&SubagentCensus>,
     detail: Detail,
+    stop: &StopSettings,
+    deadline: Option<Instant>,
     found: &mut Reading,
 ) {
     let parts_vec = parts(dirs, &id);
     let tail_mode = if detail == Detail::Brief && parts_vec.len() == 1 { TailMode::Brief } else { TailMode::Basic };
-    let tails = parts_vec.iter().map(|p| tail_digest(p, tail_mode)).collect::<io::Result<Vec<_>>>();
+    let tails = parts_vec
+        .iter()
+        .map(|p| tail_digest_sized(p, tail_mode, stop.tail_bytes))
+        .collect::<io::Result<Vec<_>>>();
     if let Ok(all) = &tails {
         if never_began_with(&parts_vec, all) { return; }
     }
@@ -1087,13 +1197,19 @@ fn collect_meta_helper(
     }
     let file = dir.join(format!("agent-{id}.meta.json"));
     let all = match tails {
-        Ok(all) if interrupted_digests(&all) => return,
         Ok(all) => all,
         Err(why) => { found.unread.push(format!("the transcript of {id} ({why})")); return }
     };
     let written = all.iter().filter_map(|d| d.latest_epoch).reduce(f64::max);
     let at = written.or_else(|| modified(&file));
     if at.is_some_and(|at| at < since) { return; }
+    // Unified no-census verdict shared with `claude_helper_running_with`: checks interrupt_marker, tool-free
+    // end_turn/stop_sequence (with incremental open background-command tracking via BgStartStore), and parent stops.
+    match direct_helper_liveness(dirs, &id, &parts_vec, &all, stop, deadline) {
+        DirectLiveness::Ended => return,
+        DirectLiveness::Unread => { found.unread.push(format!("the transcript of {id} did not read")); return }
+        DirectLiveness::Running | DirectLiveness::TimedOut => {}
+    }
     let single_tail = (parts_vec.len() == 1).then(|| all.into_iter().next()).flatten();
     match meta {
         Some(meta) => found.helpers.push(Helper { runs, ..helper_with_detail(&parts_vec, &id, &meta, detail, single_tail.as_ref()) }),
@@ -1167,10 +1283,1654 @@ fn owed(dirs: &[PathBuf], id: &str, stop: f64) -> bool {
 
 /// The text the harness writes as the last user record of a helper that was stopped, where the subagent census reads it too
 /// (fleetd-planner census.rs, `subagent_cap.interrupt_marker`). The end of its process writes none (scripts/helper-resume-toy).
-const INTERRUPTED: &str = "[Request interrupted by user";
+pub const INTERRUPTED: &str = "[Request interrupted by user";
 
-fn interrupted_digests(parts: &[TailDigest]) -> bool {
-    parts.iter().rev().find_map(|d| d.last_spoke_interrupted) == Some(true)
+fn interrupted_digests(parts: &[TailDigest], marker: &str) -> bool {
+    parts.iter().rev().find_map(|d| d.interrupted(marker)) == Some(true)
+}
+
+fn last_spoke_ended_digests(parts: &[TailDigest]) -> Option<bool> {
+    parts.iter().rev().find(|d| d.spoke).and_then(|d| d.last_spoke_ended)
+}
+
+fn meta_finished_settled(dir: &Path, id: &str, meta: Option<&Value>, stop: &StopSettings, deadline: Option<Instant>) -> bool {
+    if !meta.is_some_and(finished) {
+        return false;
+    }
+    let meta_path = dir.join(format!("agent-{id}.meta.json"));
+    let transcript = dir.join(format!("agent-{id}.jsonl"));
+    meta_finished_at(&meta_path, &transcript)
+        && !modified(&transcript).is_some_and(|at| paused_for_own_work(dir, id, at, stop, deadline))
+}
+
+/// Is the parent's newest word on helper `id`, last written at `at`, that it only paused for work of its own?
+/// Claude Code writes `finished: true` at a pause as at an end, so the flag alone freed the row of one that goes on
+/// when its background command ends. Bounded by `subagent_cap.live_max_age_s`: a pause whose process died is told
+/// by nobody. A search out of time says no, and the flag is believed.
+pub fn paused_for_own_work(dir: &Path, id: &str, at: f64, stop: &StopSettings, deadline: Option<Instant>) -> bool {
+    paused_for_own_work_at(dir, id, at, crate::record::now_epoch(), stop, deadline)
+}
+
+/// Like [`paused_for_own_work`] at an explicit clock `now` (shared by `fleetd-planner::census::is_running_until`).
+pub fn paused_for_own_work_at(
+    dir: &Path,
+    id: &str,
+    at: f64,
+    now: f64,
+    stop: &StopSettings,
+    deadline: Option<Instant>,
+) -> bool {
+    if stop.waiting_marker.is_empty() || now - at >= stop.live_max_age_s {
+        return false;
+    }
+    match parent_stopped_at_with(dir, &pause_key(id), at - PAUSE_NOTE_SLACK_S, stop, deadline) {
+        StopLookup::Stopped(Some(paused), _) => {
+            matches!(parent_stopped_at_with(dir, id, paused, stop, deadline), StopLookup::NotStopped)
+        }
+        _ => false,
+    }
+}
+
+fn meta_finished_at(meta_path: &Path, transcript: &Path) -> bool {
+    let own_mtime = modified(transcript);
+    let meta_mtime = modified(meta_path);
+    own_mtime.zip(meta_mtime).is_none_or(|(o, m)| o <= m + META_FINISH_SLACK_S)
+}
+
+/// Default `<status>` words on a `<task-notification>` that prove a subagent stopped (`subagent_cap.stop_statuses`).
+pub const DEFAULT_STOP_STATUSES: [&str; 4] = ["completed", "failed", "killed", "stopped"];
+/// Default `<note>` substring meaning the agent only paused for its own background work (`subagent_cap.waiting_marker`).
+pub const DEFAULT_WAITING_MARKER: &str = "background work of its own still running";
+/// Default trailing bytes read from a child transcript (`subagent_cap.tail_bytes`).
+pub const DEFAULT_TAIL_BYTES: u64 = 65_536;
+/// Default deadline budget in seconds for parent stop scans (`subagent_cap.count_budget_s`, the spawn door's budget).
+pub const DEFAULT_STOP_BUDGET_S: f64 = 0.7;
+/// Default `subagent_cap.live_max_age_s`.
+pub const DEFAULT_LIVE_MAX_AGE_S: f64 = 14_400.0;
+/// How far before a paused helper's last write its pause note may stand.
+const PAUSE_NOTE_SLACK_S: f64 = 60.0;
+
+const PARENT_STOP_CACHE_CAP: usize = 256;
+const PARENT_STOP_MAX_ENTRIES: usize = 4096;
+const PARENT_STOP_COLD_CHUNK: u64 = 256 << 10;
+const PARENT_STOP_APPEND_CHUNK: u64 = 1 << 20;
+const PARENT_STOP_WINDOW: u64 = 64 << 20;
+const PARENT_STOP_PROOF: u64 = 64;
+const PARENT_STOP_TS_MARGIN_S: f64 = 120.0;
+const LINE_ALIGN_CHUNK: u64 = 4096;
+const TS_SAMPLE_MAX: usize = 16;
+const META_FINISH_SLACK_S: f64 = 2.0;
+
+/// Stop-reading settings matching `subagent_cap.*` (formerly read only by `fleetd_planner::census::Knobs`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StopSettings {
+    /// `subagent_cap.stop_statuses`: `<status>` words on a `<task-notification>` that prove a subagent stopped.
+    pub stop_statuses: Vec<String>,
+    /// `subagent_cap.waiting_marker`: `<note>` substring meaning the agent only paused for its own background work (empty = off).
+    pub waiting_marker: String,
+    /// `subagent_cap.interrupt_marker`: leading text of an interrupted child's last `user` record (empty = off).
+    pub interrupt_marker: String,
+    /// `subagent_cap.notify_window_bytes`: max trailing bytes of the parent transcript searched for stop envelopes.
+    pub notify_window_bytes: u64,
+    /// `subagent_cap.tail_bytes`: trailing bytes read from a child transcript to judge liveness / parked background shells.
+    pub tail_bytes: u64,
+    /// `subagent_cap.count_budget_s`: deadline budget in seconds for parent stop scans (default 0.7 s, the spawn door's budget).
+    pub count_budget_s: f64,
+    /// `subagent_cap.live_max_age_s`: a helper paused over its own work and silent for this long holds no longer.
+    pub live_max_age_s: f64,
+}
+
+impl Default for StopSettings {
+    fn default() -> Self {
+        Self {
+            stop_statuses: DEFAULT_STOP_STATUSES.iter().map(|s| (*s).to_owned()).collect(),
+            waiting_marker: DEFAULT_WAITING_MARKER.to_owned(),
+            interrupt_marker: INTERRUPTED.to_owned(),
+            notify_window_bytes: PARENT_STOP_WINDOW,
+            tail_bytes: DEFAULT_TAIL_BYTES,
+            count_budget_s: DEFAULT_STOP_BUDGET_S,
+            live_max_age_s: DEFAULT_LIVE_MAX_AGE_S,
+        }
+    }
+}
+
+/// Convert a budget in seconds into a monotonic [`Instant`] deadline (clamped to `0..=3600` s; non-finite -> immediate).
+pub fn budget_deadline(start: Instant, budget_s: f64) -> Instant {
+    let secs = if budget_s.is_finite() { budget_s.clamp(0.0, 3600.0) } else { 0.0 };
+    start
+        .checked_add(fleetd_infra::time::safe_duration_secs(secs))
+        .unwrap_or(start)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some((&first, rest)) = needle.split_first() else { return true };
+    let mut off = 0;
+    while off + needle.len() <= haystack.len() {
+        let Some(rel) = haystack[off..].iter().position(|&b| b == first) else { return false };
+        let at = off + rel;
+        if at + needle.len() > haystack.len() {
+            return false;
+        }
+        if &haystack[at + 1..at + needle.len()] == rest {
+            return true;
+        }
+        off = at + 1;
+    }
+    false
+}
+
+/// Fast byte prefilter for a parent transcript line before JSON decoding: skips >99% of unrelated records.
+pub fn line_may_hold_parent_stop(line: &[u8], has_pending_task_stops: bool) -> bool {
+    contains_subslice(line, b"<task-id>")
+        || contains_subslice(line, b"\"TaskStop\"")
+        || (contains_subslice(line, b"\"toolUseResult\"")
+            && (contains_subslice(line, b"\"task_id\"") || contains_subslice(line, b"\"shell_id\"")))
+        || (has_pending_task_stops && contains_subslice(line, b"\"tool_result\""))
+}
+
+/// Record any `TaskStop` `tool_use` calls (`tool_use_id -> task_id`) on an assistant record so a matching non-error
+/// `tool_result` without `toolUseResult` still proves the stop.
+pub fn record_task_stop_calls(rec: &Value, calls: &mut HashMap<String, String>) {
+    if rec.get("type").and_then(Value::as_str) != Some("assistant") {
+        return;
+    }
+    for block in blocks(rec) {
+        if block.get("type").and_then(Value::as_str) != Some("tool_use")
+            || block.get("name").and_then(Value::as_str) != Some("TaskStop")
+        {
+            continue;
+        }
+        let Some(call_id) = block.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else { continue };
+        let Some(tid) = block
+            .get("input")
+            .and_then(|i| i.get("task_id").or_else(|| i.get("shell_id")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !calls.contains_key(call_id) && calls.len() >= PARENT_STOP_MAX_ENTRIES {
+            if let Some(oldest) = calls.keys().next().cloned() {
+                calls.remove(&oldest);
+            }
+        }
+        calls.insert(call_id.to_owned(), tid.to_owned());
+    }
+}
+
+/// Whether `s` is a valid Claude Code background shell / task id (ASCII alphanumeric, `_`, `-`).
+pub fn is_shell_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+}
+
+/// The background shell id a legacy envelope names: `Command running in background with ID: X.` or `Command did not
+/// complete within its Ns timeout and was moved to the background (ID: X).`, optionally `Output is being written to: ...`.
+pub fn bg_start(body: &str) -> Option<String> {
+    let rest = body.strip_prefix("Command ")?;
+    let (id, after) = if let Some(r) = rest.strip_prefix("running in background with ID: ") {
+        let end = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(r.len());
+        (&r[..end], r[end..].strip_prefix('.')?)
+    } else {
+        let r = rest.strip_prefix("did not complete within its ")?;
+        let digits = r.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(r.len());
+        let num = &r[..digits];
+        let ok_num = !num.is_empty()
+            && num.split('.').count() <= 2
+            && num.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        if !ok_num {
+            return None;
+        }
+        let r = r[digits..].strip_prefix("s timeout and was moved to the background (ID: ")?;
+        let end = r.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(r.len());
+        (&r[..end], r[end..].strip_prefix(").")?)
+    };
+    if !is_shell_id(id) {
+        return None;
+    }
+    let tail_ok = after.is_empty()
+        || after
+            .strip_prefix(" Output is being written to: ")
+            .is_some_and(|p| !p.is_empty() && !p.contains(['\r', '\n']));
+    tail_ok.then(|| id.to_owned())
+}
+
+pub fn background_starts(rec: &Value) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if rec.get("type").and_then(Value::as_str) != Some("user") {
+        return out;
+    }
+    let results: Vec<&Value> = blocks(rec)
+        .into_iter()
+        .filter(|x| x.get("type").and_then(Value::as_str) == Some("tool_result"))
+        .collect();
+    if results.is_empty() {
+        return out;
+    }
+    if let Some(result) = rec.get("toolUseResult") {
+        if let Some(id) = result.get("backgroundTaskId").and_then(Value::as_str).filter(|s| is_shell_id(s)) {
+            out.insert(id.to_owned());
+        }
+        return out;
+    }
+    for r in results {
+        if let Some(id) = r.get("content").and_then(Value::as_str).and_then(bg_start) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
+/// Every `<task-id>X</task-id>` in `text` (X of word characters, `/` and `-`).
+pub fn task_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("<task-id>") {
+        rest = &rest[at + 9..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '/' || c == '-')).unwrap_or(rest.len());
+        if end > 0 && rest[end..].starts_with("</task-id>") {
+            out.push(rest[..end].to_owned());
+        }
+    }
+    out
+}
+
+fn xml_first_tag<'a>(text: &'a str, tag: &str, word: bool) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut rest = text;
+    while let Some(at) = rest.find(&open) {
+        let body = &rest[at + open.len()..];
+        let end = body.find(&close)?;
+        let inner = &body[..end];
+        if !word || (!inner.is_empty() && inner.chars().all(|c| c.is_alphanumeric() || c == '_')) {
+            return Some(inner);
+        }
+        rest = body;
+    }
+    None
+}
+
+/// The stop index's key for "`id` only paused for work of its own". No id holds a `:` ([`task_ids`]), so none is met by chance.
+fn pause_key(id: &str) -> String {
+    format!("paused:{id}")
+}
+
+/// THE ONE parent-transcript stop proof parser (shared by `helperdoor` and `fleetd-planner::census`):
+/// returns subagent IDs proven stopped by `rec`, either by a harness `<task-notification>` (in `user`,
+/// `queue-operation`, or `attachment.queued_command`) with a status in `stop_statuses` and without `waiting_marker`,
+/// or by a successful (non-`is_error`) `TaskStop` tool result (`toolUseResult.task_id` or paired `TaskStop` call).
+/// A notification WITH `waiting_marker` proves a pause, not a stop: its ids come back under [`pause_key`].
+pub fn parent_stop_ids(
+    rec: &Value,
+    stop_statuses: &[String],
+    waiting_marker: &str,
+    task_stop_calls: &HashMap<String, String>,
+) -> Vec<String> {
+    let kind = rec.get("type").and_then(Value::as_str);
+    let mut out = Vec::new();
+    let note_body = match kind {
+        Some("queue-operation") => rec.get("content"),
+        Some("user") => rec.get("message").and_then(|m| m.get("content")),
+        Some("attachment")
+            if rec.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command") =>
+        {
+            rec.pointer("/attachment/prompt")
+        }
+        _ => None,
+    };
+    let note_str = match note_body {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|b| b.get("text"))
+            .and_then(Value::as_str),
+        Some(Value::String(s)) => Some(s.as_str()),
+        _ => None,
+    };
+    if let Some(body) = note_str.filter(|s| s.trim_start().starts_with("<task-notification>")) {
+        let head = body.split("<result>").next().unwrap_or_default();
+        let waiting = !waiting_marker.is_empty()
+            && (xml_first_tag(head, "note", false).is_some_and(|n| n.contains(waiting_marker))
+                || xml_first_tag(head, "summary", false)
+                    .is_some_and(|s| s.contains("waiting on its own background")));
+        if let Some(status) = xml_first_tag(head, "status", true) {
+            if stop_statuses.iter().any(|s| s == status) {
+                let ids = task_ids(head).into_iter();
+                if waiting {
+                    out.extend(ids.map(|id| pause_key(&id)));
+                } else {
+                    out.extend(ids);
+                }
+            }
+        }
+    }
+    if kind == Some("user") {
+        let mut any_error = false;
+        for block in blocks(rec) {
+            if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                continue;
+            }
+            if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                any_error = true;
+                continue;
+            }
+            if let Some(tid) = block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .and_then(|cid| task_stop_calls.get(cid))
+            {
+                let text = answer(block);
+                let trimmed = text.trim_start();
+                let refused = trimmed.starts_with("Permission denied")
+                    || trimmed.starts_with("Error")
+                    || trimmed.starts_with("No task found");
+                if !refused && !out.iter().any(|existing| existing == tid) {
+                    out.push(tid.clone());
+                }
+            }
+        }
+        if !any_error {
+            if let Some(tur) = rec.get("toolUseResult").and_then(Value::as_object) {
+                let tid = tur
+                    .get("task_id")
+                    .or_else(|| tur.get("shell_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let ok_shape = tur
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.contains("Successfully stopped"))
+                    || tur
+                        .get("task_type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty());
+                if let Some(tid) = tid.filter(|_| ok_shape) {
+                    if !out.iter().any(|existing| existing == tid) {
+                        out.push(tid.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read `[from, to)` from an open regular file, returning `None` on short read or I/O error.
+pub fn read_at(f: &mut std::fs::File, from: u64, to: u64) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    f.seek(SeekFrom::Start(from)).ok()?;
+    let mut buf = vec![0u8; usize::try_from(to.saturating_sub(from)).ok()?];
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// A slice of a file from the start of the line holding `from` to `to`, addressed in file offsets.
+/// Shared by the parent stop index (`ParentStopStore`) and `fleetd_planner::census` shell-start follower.
+pub struct Region {
+    pub base: u64,
+    pub bytes: Vec<u8>,
+}
+
+impl Region {
+    pub fn load(f: &mut std::fs::File, from: u64, to: u64) -> Option<Region> {
+        // Back to the start of the line holding `from`, so every record a search meets is whole. A cursor sits just past a
+        // newline, and one byte proves it, never a page read back.
+        let mut base = from;
+        let at_line = base == 0 || read_at(f, base - 1, base)?.as_slice() == b"\n";
+        while !at_line && base > 0 {
+            let step = base.min(LINE_ALIGN_CHUNK);
+            let chunk = read_at(f, base - step, base)?;
+            if let Some(at) = chunk.iter().rposition(|&b| b == b'\n') {
+                base = base - step + at as u64 + 1;
+                break;
+            }
+            base -= step;
+        }
+        let bytes = read_at(f, base, to)?;
+        Some(Region { base, bytes })
+    }
+
+    pub fn idx(&self, at: u64) -> usize {
+        (at.saturating_sub(self.base) as usize).min(self.bytes.len())
+    }
+
+    pub fn rfind(&self, needle: &[u8], low: u64, end: u64) -> Option<u64> {
+        let (lo, hi) = (self.idx(low), self.idx(end));
+        if hi < lo + needle.len() {
+            return None;
+        }
+        (lo..=hi - needle.len())
+            .rev()
+            .find(|&i| &self.bytes[i..i + needle.len()] == needle)
+            .map(|i| self.base + i as u64)
+    }
+
+    pub fn slice(&self, a: u64, b: u64) -> &[u8] {
+        &self.bytes[self.idx(a)..self.idx(b)]
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TsProbe<'a> {
+    #[serde(rename = "type", borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Upper-bound conversational wall-clock timestamp at the start of a scanned chunk: takes the maximum timestamp
+/// across up to 16 non-attachment records near the chunk head, ignoring `attachment`/`progress`/
+/// `file-history-snapshot`/`system` records whose timestamps can lag wall clock by minutes.
+fn chunk_head_ts(bytes: &[u8]) -> Option<f64> {
+    let mut max_ts: Option<f64> = None;
+    let mut found = 0usize;
+    for line in bytes.split(|&b| b == b'\n').take(64) {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_slice::<TsProbe<'_>>(line) else {
+            continue;
+        };
+        if matches!(
+            probe.kind.as_deref(),
+            Some("attachment" | "progress" | "file-history-snapshot" | "system")
+        ) {
+            continue;
+        }
+        let Some(ts_str) = probe.timestamp.as_deref() else {
+            continue;
+        };
+        if let Some(ep) = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts_str).map(|t| t.as_unix_f64()) {
+            max_ts = Some(max_ts.map_or(ep, |cur| cur.max(ep)));
+            found += 1;
+            if found >= TS_SAMPLE_MAX {
+                break;
+            }
+        }
+    }
+    max_ts
+}
+
+/// Upper-bound conversational wall-clock timestamp near the end of a scanned chunk (mirror of [`chunk_head_ts`],
+/// scanning backward from the chunk's tail). Used to verify that a transcript's JSON timestamps are calibrated to
+/// filesystem `mtime` before pruning backward scans by timestamp.
+fn chunk_tail_ts(bytes: &[u8]) -> Option<f64> {
+    let mut max_ts: Option<f64> = None;
+    let mut found = 0usize;
+    for line in bytes.rsplit(|&b| b == b'\n').take(64) {
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(probe) = serde_json::from_slice::<TsProbe<'_>>(line) else {
+            continue;
+        };
+        if matches!(
+            probe.kind.as_deref(),
+            Some("attachment" | "progress" | "file-history-snapshot" | "system")
+        ) {
+            continue;
+        }
+        let Some(ts_str) = probe.timestamp.as_deref() else {
+            continue;
+        };
+        if let Some(ep) = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts_str).map(|t| t.as_unix_f64()) {
+            max_ts = Some(max_ts.map_or(ep, |cur| cur.max(ep)));
+            found += 1;
+            if found >= TS_SAMPLE_MAX {
+                break;
+            }
+        }
+    }
+    max_ts
+}
+
+const BG_START_CACHE_CAP: usize = 512;
+const BG_START_MAX_IDS: usize = 4096;
+const BG_START_COLD_CHUNK: u64 = 256 << 10;
+const BG_START_APPEND_CHUNK: u64 = 1 << 20;
+const BG_START_PROOF: u64 = 64;
+const BG_START_MARKS: [&[u8]; 3] = [
+    b"backgroundTaskId",
+    b"running in background with ID: ",
+    b"moved to the background (ID: ",
+];
+const BG_NOTE_MARK: &[u8] = b"<task-notification>";
+
+fn insert_bounded(set: &mut HashSet<String>, id: String) {
+    if set.contains(&id) {
+        return;
+    }
+    if set.len() >= BG_START_MAX_IDS {
+        if let Some(oldest) = set.iter().next().cloned() {
+            set.remove(&oldest);
+        }
+    }
+    set.insert(id);
+}
+
+fn contains_subslice_at(haystack: &[u8], needle: &[u8], anchor: usize) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let anchor_byte = needle[anchor];
+    let tail_len = needle.len() - anchor;
+    let mut pos = anchor;
+    while pos + tail_len <= haystack.len() {
+        let Some(rel) = haystack[pos..=haystack.len() - tail_len]
+            .iter()
+            .position(|&b| b == anchor_byte)
+        else {
+            return false;
+        };
+        let at = pos + rel;
+        let start = at - anchor;
+        if &haystack[start..start + needle.len()] == needle {
+            return true;
+        }
+        pos = at + 1;
+    }
+    false
+}
+
+/// Scan complete JSONL lines in `bytes` for background shell starts (`background_starts`) and `<task-notification>`
+/// completions (`task_ids`).
+fn scan_bg_bytes(bytes: &[u8], starts: &mut HashSet<String>, done: &mut HashSet<String>) {
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        // All three `BG_START_MARKS` contain `b"background"`; anchor on rare byte `b'k'` (index 3) so >99% of lines
+        // skip the three separate `'b'`/`'r'`/`'m'` scans.
+        if contains_subslice_at(line, b"background", 3)
+            && BG_START_MARKS.iter().any(|m| contains_subslice(line, m))
+        {
+            if let Ok(rec) = serde_json::from_slice::<Value>(line) {
+                for id in background_starts(&rec) {
+                    insert_bounded(starts, id);
+                }
+            }
+        }
+        if contains_subslice(line, BG_NOTE_MARK) {
+            if let Ok(text) = std::str::from_utf8(line) {
+                for id in task_ids(text) {
+                    insert_bounded(done, id);
+                }
+            }
+        }
+    }
+}
+
+fn meta_mtime_f64(st: &std::fs::Metadata) -> Option<f64> {
+    st.modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64())
+}
+
+/// Outcome of querying [`BgStartStore::shell_started`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BgStartLookup {
+    Found(bool),
+    TimedOut,
+    Unread,
+}
+
+/// Outcome of querying [`BgStartStore::open_bg_shells`] / [`open_bg_shells_with`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenBgLookup {
+    Open(Vec<String>),
+    TimedOut,
+    Unread,
+}
+
+struct BgStartEntry {
+    stamp: TranscriptStampKey,
+    floor: u64,
+    floor_ts: Option<f64>,
+    cursor: u64,
+    tail_complete: bool,
+    proof: Vec<u8>,
+    starts: HashSet<String>,
+    done: HashSet<String>,
+    tick: u64,
+}
+
+impl BgStartEntry {
+    fn open_shells(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .starts
+            .iter()
+            .filter(|id| !self.done.contains(*id))
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+}
+
+enum BgAdvance {
+    Ready(PathBuf),
+    TimedOut,
+    Unread,
+}
+
+pub struct BgStartStore {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<PathBuf, BgStartEntry>,
+}
+
+impl Default for BgStartStore {
+    fn default() -> Self {
+        Self::new(BG_START_MAX_IDS)
+    }
+}
+
+impl BgStartStore {
+    fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), tick: 0, entries: HashMap::new() }
+    }
+
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn store_entry(&mut self, key: PathBuf, mut ix: BgStartEntry, max_entries: usize) {
+        let bound = max_entries.max(1);
+        while self.entries.len() >= bound && !self.entries.contains_key(&key) {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.tick = self.tick.wrapping_add(1);
+        ix.tick = self.tick;
+        self.entries.insert(key.clone(), ix);
+        while self.entries.len() > bound {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .min_by_key(|(_, e)| e.tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_and_scan(
+        &mut self,
+        path: &Path,
+        window: u64,
+        target_shell: Option<&str>,
+        started: Option<f64>,
+        slack_s: f64,
+        max_entries: usize,
+        deadline: Option<Instant>,
+    ) -> BgAdvance {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return BgAdvance::TimedOut;
+        }
+        let Some((plain, stamp_key, settled)) = transcript_stamps(path) else {
+            return BgAdvance::Unread;
+        };
+
+        // Packed .jsonl.zst fallback: stream/unpack once per settled stamp.
+        if fleetd_infra::transcript::is_packed(path) || fleetd_infra::transcript::partly_packed(path) {
+            if settled {
+                let tick = self.tick.wrapping_add(1);
+                let hit = self
+                    .entries
+                    .get_mut(&plain)
+                    .filter(|e| e.tail_complete && e.stamp == stamp_key)
+                    .is_some_and(|e| {
+                        let covered = target_shell.is_some_and(|s| e.starts.contains(s))
+                            || e.floor == 0
+                            || started.zip(e.floor_ts).is_some_and(|(se, ft)| ft + slack_s < se);
+                        if covered {
+                            e.tick = tick;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                if hit {
+                    self.tick = tick;
+                    return BgAdvance::Ready(plain);
+                }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return BgAdvance::TimedOut;
+            }
+            let Ok(mut f) = open_own(path) else { return BgAdvance::Unread };
+            let Ok(st) = f.metadata() else { return BgAdvance::Unread };
+            let end = st.len();
+            let window_floor = end.saturating_sub(window);
+            let (mut starts, mut done) = (HashSet::new(), HashSet::new());
+            let mut floor = 0;
+            let mut floor_ts = None;
+            let mut cursor = 0;
+            let mut timed_out = false;
+            if end > 0 {
+                let first_want = if started.is_some() || deadline.is_some() {
+                    end.saturating_sub(BG_START_COLD_CHUNK).max(window_floor)
+                } else {
+                    window_floor
+                };
+                let Some(region) = Region::load(&mut f, first_want, end) else { return BgAdvance::Unread };
+                let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
+                let slice = region.slice(region.base, whole);
+                scan_bg_bytes(slice, &mut starts, &mut done);
+                let calibrated = meta_mtime_f64(&st)
+                    .zip(chunk_tail_ts(slice))
+                    .is_some_and(|(mt, tt)| (mt - tt).abs() <= slack_s);
+                floor = region.base;
+                floor_ts = calibrated.then(|| chunk_head_ts(slice)).flatten();
+                cursor = whole;
+                let mut chunk_size = BG_START_COLD_CHUNK.saturating_mul(4);
+                while floor > window_floor {
+                    if target_shell.is_some_and(|s| starts.contains(s)) {
+                        break;
+                    }
+                    if started.zip(floor_ts).is_some_and(|(se, ft)| ft + slack_s < se) {
+                        break;
+                    }
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        timed_out = true;
+                        break;
+                    }
+                    let old_floor = floor;
+                    let want = old_floor.saturating_sub(chunk_size).max(window_floor);
+                    let Some(region) = Region::load(&mut f, want, old_floor) else { return BgAdvance::Unread };
+                    scan_bg_bytes(&region.bytes, &mut starts, &mut done);
+                    floor = region.base;
+                    floor_ts = calibrated.then(|| chunk_head_ts(&region.bytes)).flatten();
+                    if floor >= old_floor {
+                        break;
+                    }
+                    chunk_size = chunk_size.saturating_mul(4);
+                }
+            }
+            let found_target = target_shell.is_some_and(|s| starts.contains(s));
+            self.store_entry(
+                plain.clone(),
+                BgStartEntry {
+                    stamp: stamp_key,
+                    floor,
+                    floor_ts,
+                    cursor,
+                    tail_complete: !timed_out,
+                    proof: Vec::new(),
+                    starts,
+                    done,
+                    tick: 0,
+                },
+                max_entries,
+            );
+            return if timed_out && !found_target { BgAdvance::TimedOut } else { BgAdvance::Ready(plain) };
+        }
+
+        // Fast path: settled unchanged plain file whose cached floor already covers this query needs no open().
+        if settled {
+            let tick = self.tick.wrapping_add(1);
+            let window_floor = stamp_key.0.map_or(0, |s| s.len.saturating_sub(window));
+            let hit = self
+                .entries
+                .get_mut(&plain)
+                .filter(|e| e.tail_complete && e.stamp == stamp_key)
+                .is_some_and(|e| {
+                    let covered = target_shell.is_some_and(|s| e.starts.contains(s))
+                        || e.floor <= window_floor
+                        || started.zip(e.floor_ts).is_some_and(|(se, ft)| ft + slack_s < se);
+                    if covered {
+                        e.tick = tick;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            if hit {
+                self.tick = tick;
+                return BgAdvance::Ready(plain);
+            }
+        }
+
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return BgAdvance::TimedOut;
+        }
+        let mut f = match fleetd_infra::fs::open_no_follow(path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(_) => return BgAdvance::Unread,
+        };
+        let Ok(st) = f.metadata() else { return BgAdvance::Unread };
+        if !st.file_type().is_file() {
+            return BgAdvance::Unread;
+        }
+        let fstamp = FileStamp::from_meta(&st);
+        let end = st.len();
+        let window_floor = end.saturating_sub(window);
+        let cur_key = (Some(fstamp), stamp_key.1);
+
+        let prev = self.entries.remove(&plain);
+        let kept = prev.filter(|ix| {
+            let same_ino = ix.stamp.0.is_some_and(|p| (p.dev, p.ino) == (fstamp.dev, fstamp.ino));
+            let within_window = window == u64::MAX || end.saturating_sub(ix.cursor) <= window;
+            same_ino
+                && ix.cursor <= end
+                && within_window
+                && ((ix.stamp == cur_key && fstamp.settled())
+                    || ((end > ix.stamp.0.map_or(0, |p| p.len) || ix.stamp == cur_key)
+                        && read_at(&mut f, ix.cursor.saturating_sub(BG_START_PROOF), ix.cursor).as_deref()
+                            == Some(ix.proof.as_slice())))
+        });
+
+        let mut timed_out = false;
+        let mut ix = match kept {
+            Some(mut ix) => {
+                if ix.cursor < end {
+                    let mut append_chunk = BG_START_APPEND_CHUNK;
+                    ix.tail_complete = false;
+                    while ix.cursor < end {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            timed_out = true;
+                            break;
+                        }
+                        let chunk_end = end.min(ix.cursor.saturating_add(append_chunk));
+                        let Some(region) = Region::load(&mut f, ix.cursor, chunk_end) else {
+                            return BgAdvance::Unread;
+                        };
+                        let whole = region.rfind(b"\n", region.base, chunk_end).map_or(region.base, |at| at + 1);
+                        if whole > ix.cursor {
+                            scan_bg_bytes(region.slice(region.base, whole), &mut ix.starts, &mut ix.done);
+                            ix.cursor = whole;
+                            ix.proof = read_at(&mut f, whole.saturating_sub(BG_START_PROOF), whole).unwrap_or_default();
+                            append_chunk = BG_START_APPEND_CHUNK;
+                            if chunk_end == end {
+                                ix.tail_complete = true;
+                                break;
+                            }
+                        } else if chunk_end == end {
+                            ix.tail_complete = true;
+                            break;
+                        } else {
+                            append_chunk = append_chunk.saturating_mul(4);
+                        }
+                    }
+                } else {
+                    ix.tail_complete = true;
+                }
+                ix
+            }
+            None => {
+                let (mut starts, mut done) = (HashSet::new(), HashSet::new());
+                if end == 0 {
+                    BgStartEntry {
+                        stamp: cur_key,
+                        floor: 0,
+                        floor_ts: None,
+                        cursor: 0,
+                        tail_complete: true,
+                        proof: Vec::new(),
+                        starts,
+                        done,
+                        tick: 0,
+                    }
+                } else {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return BgAdvance::TimedOut;
+                    }
+                    let first_want = if started.is_some() || deadline.is_some() {
+                        end.saturating_sub(BG_START_COLD_CHUNK).max(window_floor)
+                    } else {
+                        window_floor
+                    };
+                    let Some(region) = Region::load(&mut f, first_want, end) else {
+                        return BgAdvance::Unread;
+                    };
+                    let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
+                    let slice = region.slice(region.base, whole);
+                    scan_bg_bytes(slice, &mut starts, &mut done);
+                    let calibrated = meta_mtime_f64(&st)
+                        .zip(chunk_tail_ts(slice))
+                        .is_some_and(|(mt, tt)| (mt - tt).abs() <= slack_s);
+                    let floor_ts = calibrated.then(|| chunk_head_ts(slice)).flatten();
+                    let proof = read_at(&mut f, whole.saturating_sub(BG_START_PROOF), whole).unwrap_or_default();
+                    BgStartEntry {
+                        stamp: cur_key,
+                        floor: region.base,
+                        floor_ts,
+                        cursor: whole,
+                        tail_complete: true,
+                        proof,
+                        starts,
+                        done,
+                        tick: 0,
+                    }
+                }
+            }
+        };
+
+        let calibrated = ix.floor_ts.is_some();
+        let mut chunk_size = BG_START_COLD_CHUNK.saturating_mul(4);
+        while !timed_out && ix.floor > window_floor {
+            if target_shell.is_some_and(|s| ix.starts.contains(s)) {
+                break;
+            }
+            if started.zip(ix.floor_ts).is_some_and(|(se, ft)| ft + slack_s < se) {
+                break;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                break;
+            }
+            let old_floor = ix.floor;
+            let want = old_floor.saturating_sub(chunk_size).max(window_floor);
+            let Some(region) = Region::load(&mut f, want, old_floor) else {
+                return BgAdvance::Unread;
+            };
+            scan_bg_bytes(&region.bytes, &mut ix.starts, &mut ix.done);
+            ix.floor = region.base;
+            ix.floor_ts = calibrated.then(|| chunk_head_ts(&region.bytes)).flatten();
+            if ix.floor >= old_floor {
+                break;
+            }
+            chunk_size = chunk_size.saturating_mul(4);
+        }
+
+        let found_target = target_shell.is_some_and(|s| ix.starts.contains(s));
+        ix.stamp = cur_key;
+        self.store_entry(plain.clone(), ix, max_entries);
+        if timed_out && !found_target {
+            BgAdvance::TimedOut
+        } else {
+            BgAdvance::Ready(plain)
+        }
+    }
+
+    /// Did `path` start background shell `shell` within `window` bytes (optionally pruned backward by `started`
+    /// epoch within `slack_s`), respecting `max_entries` and `deadline`?
+    #[allow(clippy::too_many_arguments)]
+    pub fn shell_started(
+        &mut self,
+        path: &Path,
+        window: u64,
+        shell: &str,
+        started: Option<f64>,
+        slack_s: f64,
+        max_entries: usize,
+        deadline: Option<Instant>,
+    ) -> BgStartLookup {
+        match self.advance_and_scan(path, window, Some(shell), started, slack_s, max_entries, deadline) {
+            BgAdvance::Ready(plain) => {
+                BgStartLookup::Found(self.entries.get(&plain).is_some_and(|e| e.starts.contains(shell)))
+            }
+            BgAdvance::TimedOut => BgStartLookup::TimedOut,
+            BgAdvance::Unread => BgStartLookup::Unread,
+        }
+    }
+
+    /// All open background shell IDs in `path` (started anywhere in the transcript without a matching
+    /// `<task-notification>` completion), incrementally following appends from the cached cursor and failing safe
+    /// (`TimedOut` / `Unread`) on deadline expiry or unreadable files.
+    pub fn open_bg_shells(&mut self, path: &Path, deadline: Option<Instant>) -> OpenBgLookup {
+        let cap = self.cap;
+        match self.advance_and_scan(path, u64::MAX, None, None, 0.0, cap, deadline) {
+            BgAdvance::Ready(plain) => match self.entries.get(&plain) {
+                Some(entry) => OpenBgLookup::Open(entry.open_shells()),
+                None => OpenBgLookup::Unread,
+            },
+            BgAdvance::TimedOut => OpenBgLookup::TimedOut,
+            BgAdvance::Unread => OpenBgLookup::Unread,
+        }
+    }
+
+    /// Open background shell IDs across one or more transcript parts (oldest first, e.g. across a fold in place):
+    /// unions starts and completions across parts so a background start before a fold completed after it settles cleanly.
+    fn open_bg_shells_parts(&mut self, paths: &[PathBuf], deadline: Option<Instant>) -> OpenBgLookup {
+        match paths {
+            [] => OpenBgLookup::Open(Vec::new()),
+            [single] => self.open_bg_shells(single, deadline),
+            many => {
+                let cap = self.cap;
+                let mut keys = Vec::with_capacity(many.len());
+                for p in many {
+                    match self.advance_and_scan(p, u64::MAX, None, None, 0.0, cap, deadline) {
+                        BgAdvance::Ready(plain) => keys.push(plain),
+                        BgAdvance::TimedOut => return OpenBgLookup::TimedOut,
+                        BgAdvance::Unread => return OpenBgLookup::Unread,
+                    }
+                }
+                let mut starts = BTreeSet::new();
+                let mut done = BTreeSet::new();
+                for key in keys {
+                    let Some(entry) = self.entries.get(&key) else { return OpenBgLookup::Unread };
+                    starts.extend(entry.starts.iter().cloned());
+                    done.extend(entry.done.iter().cloned());
+                }
+                OpenBgLookup::Open(starts.difference(&done).cloned().collect())
+            }
+        }
+    }
+}
+
+fn bg_start_cache() -> &'static Mutex<BgStartStore> {
+    static CACHE: OnceLock<Mutex<BgStartStore>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "seats.helperdoor.bg_starts",
+                "helperdoor.rs:BG_START_CACHE",
+                "incremental helper transcript background-start/completion index",
+            )
+            .bound(BG_START_CACHE_CAP);
+            Some(vec![r.read(bg_start_cache(), |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(BgStartStore::new(BG_START_CACHE_CAP))
+    })
+}
+
+fn open_bg_shells_parts_with(parts: &[PathBuf], deadline: Option<Instant>) -> OpenBgLookup {
+    bg_start_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open_bg_shells_parts(parts, deadline)
+}
+
+/// Shared process-wide [`BgStartStore::open_bg_shells`] lookup backed by `BG_START_CACHE`,
+/// so `fleetd-planner::census::Census` and `helperdoor` share one warm index per helper transcript.
+pub fn open_bg_shells_cached(path: &Path, deadline: Option<Instant>) -> OpenBgLookup {
+    bg_start_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .open_bg_shells(path, deadline)
+}
+
+/// Lower bound for a parent-transcript stop lookup.
+#[derive(Clone, Copy, Debug)]
+pub enum StopSince<'a> {
+    /// Scan the full window and return the newest stop timestamp (census `stop_ts`).
+    Any,
+    /// Stop at or after this RFC3339 timestamp string (census `notified`).
+    Timestamp(&'a str),
+    /// Stop at or after this Unix epoch in seconds (`helperdoor::parent_stopped_at`).
+    Epoch(f64),
+}
+
+impl<'a> StopSince<'a> {
+    fn epoch(&self) -> Option<f64> {
+        match *self {
+            StopSince::Any => None,
+            StopSince::Timestamp(s) => fleetd_infra::time::UtcTimestamp::parse_iso_utc(s).map(|t| t.as_unix_f64()),
+            StopSince::Epoch(e) => Some(e),
+        }
+    }
+
+    fn matches(&self, entry: &(Option<f64>, String)) -> bool {
+        match *self {
+            StopSince::Any => true,
+            StopSince::Timestamp(s) => entry.1.as_str() >= s,
+            StopSince::Epoch(se) => entry.0.is_some_and(|at| at >= se),
+        }
+    }
+}
+
+/// Outcome of one parent-transcript stop lookup.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StopLookup {
+    /// Proven stopped at `(epoch, raw_timestamp)`.
+    Stopped(Option<f64>, String),
+    /// No stop proven within the window / since `since` (or parent absent/unreadable).
+    NotStopped,
+    /// Deadline expired before the stop could be proven: fail safe ("holds").
+    TimedOut,
+}
+
+fn stop_newer(new_ep: Option<f64>, new_ts: &str, old: &(Option<f64>, String)) -> bool {
+    match (new_ep, old.0) {
+        (Some(a), Some(b)) if a != b => a > b,
+        _ => new_ts > old.1.as_str(),
+    }
+}
+
+fn scan_parent_stop_bytes(
+    bytes: &[u8],
+    stop_statuses: &[String],
+    waiting_marker: &str,
+    task_stops: &mut HashMap<String, String>,
+    stops: &mut HashMap<String, (Option<f64>, String)>,
+) {
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() || !line_may_hold_parent_stop(line, !task_stops.is_empty()) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
+        record_task_stop_calls(&rec, task_stops);
+        let Some(ts) = rec.get("timestamp").and_then(Value::as_str) else { continue };
+        let at = fleetd_infra::time::UtcTimestamp::parse_iso_utc(ts).map(|t| t.as_unix_f64());
+        for id in parent_stop_ids(&rec, stop_statuses, waiting_marker, task_stops) {
+            if let Some(existing) = stops.get_mut(&id) {
+                if stop_newer(at, ts, existing) {
+                    *existing = (at, ts.to_owned());
+                }
+            } else {
+                if stops.len() >= PARENT_STOP_MAX_ENTRIES {
+                    if let Some(oldest) = stops.keys().next().cloned() {
+                        stops.remove(&oldest);
+                    }
+                }
+                stops.insert(id, (at, ts.to_owned()));
+            }
+        }
+    }
+}
+
+struct ParentStopEntry {
+    stamp: TranscriptStampKey,
+    stop_statuses: Vec<String>,
+    waiting_marker: String,
+    floor: u64,
+    floor_ts: Option<f64>,
+    cursor: u64,
+    tail_complete: bool,
+    proof: Vec<u8>,
+    task_stops: HashMap<String, String>,
+    stops: HashMap<String, (Option<f64>, String)>,
+    tick: u64,
+}
+
+/// THE ONE incremental, bounded, deadline-aware parent-transcript stop index (shared by `helperdoor` and
+/// `fleetd_planner::census::Census`). Advances forward from `cursor` on appends (0 B when unchanged and settled;
+/// appends larger than `window` are read as cold), expands backward from EOF in 4x chunks on cold starts up to
+/// `window`, stops as soon as `id`'s stop at/after `since` is found or `floor_ts + 120s < since`, and respects
+/// `deadline` (saving partial progress and returning [`StopLookup::TimedOut`] so callers fail safe as "holds").
+pub(crate) struct ParentStopStore {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<PathBuf, ParentStopEntry>,
+}
+
+impl Default for ParentStopStore {
+    fn default() -> Self {
+        Self::new(PARENT_STOP_MAX_ENTRIES)
+    }
+}
+
+impl ParentStopStore {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self { cap: cap.max(1), tick: 0, entries: HashMap::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn store_entry(&mut self, key: PathBuf, mut ix: ParentStopEntry) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
+            if let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        ix.tick = self.tick;
+        self.entries.insert(key, ix);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lookup_stop(
+        &mut self,
+        parent_path: &Path,
+        id: &str,
+        since: StopSince<'_>,
+        stop_statuses: &[String],
+        waiting_marker: &str,
+        window: u64,
+        deadline: Option<Instant>,
+    ) -> StopLookup {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return StopLookup::TimedOut;
+        }
+        let Some((plain, stamp_key, settled)) = transcript_stamps(parent_path) else {
+            return StopLookup::NotStopped;
+        };
+        let since_epoch = since.epoch();
+        let rules_match = |e: &ParentStopEntry| {
+            e.stop_statuses.as_slice() == stop_statuses && e.waiting_marker.as_str() == waiting_marker
+        };
+
+        // Packed .jsonl.zst fallback (rare for live sessions): stream tail once per settled stamp.
+        if fleetd_infra::transcript::is_packed(parent_path) || fleetd_infra::transcript::partly_packed(parent_path) {
+            if settled {
+                let tick = self.tick.wrapping_add(1);
+                if let Some(found) = self
+                    .entries
+                    .get_mut(&plain)
+                    .filter(|e| e.stamp == stamp_key && rules_match(e))
+                    .map(|e| {
+                        e.tick = tick;
+                        e.stops.get(id).filter(|v| since.matches(v)).cloned()
+                    })
+                {
+                    self.tick = tick;
+                    return match found {
+                        Some((ep, ts)) => StopLookup::Stopped(ep, ts),
+                        None => StopLookup::NotStopped,
+                    };
+                }
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return StopLookup::TimedOut;
+            }
+            let Ok((bytes, _)) = fleetd_infra::transcript::tail(parent_path, window.min(PARENT_STOP_COLD_CHUNK * 4)) else {
+                return StopLookup::NotStopped;
+            };
+            let (mut task_stops, mut stops) = (HashMap::new(), HashMap::new());
+            scan_parent_stop_bytes(&bytes, stop_statuses, waiting_marker, &mut task_stops, &mut stops);
+            let hit = stops.get(id).filter(|v| since.matches(v)).cloned();
+            if settled && transcript_stamps(parent_path).is_some_and(|(_, after, ok)| ok && after == stamp_key) {
+                self.store_entry(
+                    plain,
+                    ParentStopEntry {
+                        stamp: stamp_key,
+                        stop_statuses: stop_statuses.to_vec(),
+                        waiting_marker: waiting_marker.to_owned(),
+                        floor: 0,
+                        floor_ts: None,
+                        cursor: 0,
+                        tail_complete: true,
+                        proof: Vec::new(),
+                        task_stops,
+                        stops,
+                        tick: 0,
+                    },
+                );
+            }
+            return match hit {
+                Some((ep, ts)) => StopLookup::Stopped(ep, ts),
+                None => StopLookup::NotStopped,
+            };
+        }
+
+        // Fast path: settled unchanged plain parent whose cached floor already covers `since` needs no open().
+        if settled {
+            let tick = self.tick.wrapping_add(1);
+            let window_floor = stamp_key.0.map_or(0, |s| s.len.saturating_sub(window));
+            if let Some(hit) = self
+                .entries
+                .get_mut(&plain)
+                .filter(|e| e.tail_complete && e.stamp == stamp_key && rules_match(e))
+                .and_then(|e| {
+                    let matched = e.stops.get(id).filter(|v| since.matches(v)).cloned();
+                    let covered = matched.is_some()
+                        || e.floor <= window_floor
+                        || since_epoch.zip(e.floor_ts).is_some_and(|(se, ft)| ft + PARENT_STOP_TS_MARGIN_S < se);
+                    if covered {
+                        e.tick = tick;
+                        Some(matched)
+                    } else {
+                        None
+                    }
+                })
+            {
+                self.tick = tick;
+                return match hit {
+                    Some((ep, ts)) => StopLookup::Stopped(ep, ts),
+                    None => StopLookup::NotStopped,
+                };
+            }
+        }
+
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return StopLookup::TimedOut;
+        }
+        let mut f = match fleetd_infra::fs::open_no_follow(parent_path, std::fs::OpenOptions::new().read(true), true) {
+            Ok(f) => f,
+            Err(_) => return StopLookup::NotStopped,
+        };
+        let Ok(st) = f.metadata() else { return StopLookup::NotStopped };
+        if !st.file_type().is_file() {
+            return StopLookup::NotStopped;
+        }
+        let fstamp = FileStamp::from_meta(&st);
+        let end = st.len();
+        let window_floor = end.saturating_sub(window);
+        let cur_key = (Some(fstamp), stamp_key.1);
+
+        let prev = self.entries.remove(&plain);
+        let kept = prev.filter(|ix| {
+            let same_ino = ix.stamp.0.is_some_and(|p| (p.dev, p.ino) == (fstamp.dev, fstamp.ino));
+            // The window bounds an append too: one larger than it is read as cold.
+            same_ino
+                && rules_match(ix)
+                && ix.cursor <= end
+                && end - ix.cursor <= window
+                && ((ix.stamp == cur_key && fstamp.settled())
+                    || ((end > ix.stamp.0.map_or(0, |p| p.len) || ix.stamp == cur_key)
+                        && read_at(&mut f, ix.cursor.saturating_sub(PARENT_STOP_PROOF), ix.cursor).as_deref()
+                            == Some(ix.proof.as_slice())))
+        });
+
+        let mut timed_out = false;
+        let mut ix = match kept {
+            Some(mut ix) => {
+                if ix.cursor < end {
+                    let mut append_chunk = PARENT_STOP_APPEND_CHUNK;
+                    ix.tail_complete = false;
+                    while ix.cursor < end {
+                        if deadline.is_some_and(|d| Instant::now() >= d) {
+                            timed_out = true;
+                            break;
+                        }
+                        let chunk_end = end.min(ix.cursor.saturating_add(append_chunk));
+                        let Some(region) = Region::load(&mut f, ix.cursor, chunk_end) else {
+                            return StopLookup::NotStopped;
+                        };
+                        let whole = region.rfind(b"\n", region.base, chunk_end).map_or(region.base, |at| at + 1);
+                        if whole > ix.cursor {
+                            scan_parent_stop_bytes(
+                                region.slice(region.base, whole),
+                                stop_statuses,
+                                waiting_marker,
+                                &mut ix.task_stops,
+                                &mut ix.stops,
+                            );
+                            ix.cursor = whole;
+                            ix.proof = read_at(&mut f, whole.saturating_sub(PARENT_STOP_PROOF), whole).unwrap_or_default();
+                            append_chunk = PARENT_STOP_APPEND_CHUNK;
+                            if chunk_end == end {
+                                ix.tail_complete = true;
+                                break;
+                            }
+                        } else if chunk_end == end {
+                            ix.tail_complete = true;
+                            break;
+                        } else {
+                            append_chunk = append_chunk.saturating_mul(4);
+                        }
+                    }
+                } else {
+                    ix.tail_complete = true;
+                }
+                ix
+            }
+            None => {
+                let (mut task_stops, mut stops) = (HashMap::new(), HashMap::new());
+                if end == 0 {
+                    ParentStopEntry {
+                        stamp: cur_key,
+                        stop_statuses: stop_statuses.to_vec(),
+                        waiting_marker: waiting_marker.to_owned(),
+                        floor: 0,
+                        floor_ts: None,
+                        cursor: 0,
+                        tail_complete: true,
+                        proof: Vec::new(),
+                        task_stops,
+                        stops,
+                        tick: 0,
+                    }
+                } else {
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        return StopLookup::TimedOut;
+                    }
+                    let first_want = if since_epoch.is_some() || deadline.is_some() {
+                        end.saturating_sub(PARENT_STOP_COLD_CHUNK).max(window_floor)
+                    } else {
+                        window_floor
+                    };
+                    let Some(region) = Region::load(&mut f, first_want, end) else {
+                        return StopLookup::NotStopped;
+                    };
+                    let whole = region.rfind(b"\n", region.base, end).map_or(region.base, |at| at + 1);
+                    let slice = region.slice(region.base, whole);
+                    scan_parent_stop_bytes(slice, stop_statuses, waiting_marker, &mut task_stops, &mut stops);
+                    let floor_ts = chunk_head_ts(slice);
+                    let proof = read_at(&mut f, whole.saturating_sub(PARENT_STOP_PROOF), whole).unwrap_or_default();
+                    ParentStopEntry {
+                        stamp: cur_key,
+                        stop_statuses: stop_statuses.to_vec(),
+                        waiting_marker: waiting_marker.to_owned(),
+                        floor: region.base,
+                        floor_ts,
+                        cursor: whole,
+                        tail_complete: true,
+                        proof,
+                        task_stops,
+                        stops,
+                        tick: 0,
+                    }
+                }
+            }
+        };
+
+        let mut chunk_size = PARENT_STOP_COLD_CHUNK.saturating_mul(4);
+        while !timed_out && ix.floor > window_floor {
+            if ix.stops.get(id).is_some_and(|v| since.matches(v)) {
+                break;
+            }
+            if since_epoch.zip(ix.floor_ts).is_some_and(|(se, ft)| ft + PARENT_STOP_TS_MARGIN_S < se) {
+                break;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                timed_out = true;
+                break;
+            }
+            let old_floor = ix.floor;
+            let want = old_floor.saturating_sub(chunk_size).max(window_floor);
+            let Some(region) = Region::load(&mut f, want, old_floor) else { break };
+            scan_parent_stop_bytes(&region.bytes, stop_statuses, waiting_marker, &mut ix.task_stops, &mut ix.stops);
+            ix.floor = region.base;
+            ix.floor_ts = chunk_head_ts(&region.bytes);
+            if ix.floor >= old_floor {
+                break;
+            }
+            chunk_size = chunk_size.saturating_mul(4);
+        }
+
+        let matched = ix.stops.get(id).filter(|v| since.matches(v)).cloned();
+        ix.stamp = cur_key;
+        self.store_entry(plain, ix);
+        match matched {
+            Some((ep, ts)) => StopLookup::Stopped(ep, ts),
+            None if timed_out => StopLookup::TimedOut,
+            None => StopLookup::NotStopped,
+        }
+    }
+}
+
+fn parent_stop_cache() -> &'static Mutex<ParentStopStore> {
+    static CACHE: OnceLock<Mutex<ParentStopStore>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            let r = fleetd_infra::heap::Reading::new(
+                "seats.helperdoor.parent_stops",
+                "helperdoor.rs:PARENT_STOP_CACHE",
+                "incremental parent transcript TaskStop/task-notification stop index",
+            )
+            .bound(PARENT_STOP_CACHE_CAP);
+            Some(vec![r.read(parent_stop_cache(), |r, c| r.entries(c.len()))])
+        });
+        Mutex::new(ParentStopStore::new(PARENT_STOP_CACHE_CAP))
+    })
+}
+
+fn parent_transcript_of(subagents_dir: &Path) -> Option<PathBuf> {
+    let sub = if subagents_dir.file_name().is_some_and(|n| n == "subagents") {
+        subagents_dir
+    } else {
+        subagents_dir.ancestors().find(|a| a.file_name().is_some_and(|n| n == "subagents"))?
+    };
+    let session = sub.parent()?;
+    let project = session.parent()?;
+    let sid = session.file_name()?.to_str()?;
+    in_folder(project, sid).map(|(p, _)| p)
+}
+
+/// Shared process-wide [`ParentStopStore::lookup_stop`] backed by `PARENT_STOP_CACHE`,
+/// so `fleetd-planner::census::Census` (`notified_until` / `stop_ts`), `paused_for_own_work_at`,
+/// and fresh `Census::default()` callers (`lane-fill-nudge`, `lane-end`, `helper_census`) share
+/// one incremental parent-transcript index instead of double-scanning up to 64 MiB per seat.
+#[allow(clippy::too_many_arguments)]
+pub fn lookup_parent_stop(
+    parent_path: &Path,
+    id: &str,
+    since: StopSince<'_>,
+    stop_statuses: &[String],
+    waiting_marker: &str,
+    window: u64,
+    deadline: Option<Instant>,
+) -> StopLookup {
+    parent_stop_cache().lock().unwrap_or_else(|e| e.into_inner()).lookup_stop(
+        parent_path,
+        id,
+        since,
+        stop_statuses,
+        waiting_marker,
+        window,
+        deadline,
+    )
+}
+
+/// Look up whether the parent session transcript beside `subagents_dir` proves that helper `id` was stopped at or
+/// after `since_epoch`, honoring `settings` (`subagent_cap.stop_statuses`, `subagent_cap.waiting_marker`,
+/// `subagent_cap.notify_window_bytes`) and `deadline` (returning [`StopLookup::TimedOut`] so callers fail safe as
+/// "holds" when time runs out).
+pub fn parent_stopped_at_with(
+    subagents_dir: &Path,
+    id: &str,
+    since_epoch: f64,
+    settings: &StopSettings,
+    deadline: Option<Instant>,
+) -> StopLookup {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return StopLookup::TimedOut;
+    }
+    let Some(parent_path) = parent_transcript_of(subagents_dir) else {
+        return StopLookup::NotStopped;
+    };
+    parent_stop_cache().lock().unwrap_or_else(|e| e.into_inner()).lookup_stop(
+        &parent_path,
+        id,
+        StopSince::Epoch(since_epoch),
+        &settings.stop_statuses,
+        &settings.waiting_marker,
+        settings.notify_window_bytes,
+        deadline,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectLiveness {
+    Running,
+    Ended,
+    TimedOut,
+    Unread,
+}
+
+/// THE ONE no-census liveness verdict shared by [`claude_helper_running_with`] (used by
+/// `lane_census::running_helper_rows`) and [`collect_meta_helper`] (used by `living*` /
+/// `lane_census::living_in_app_helper_rows_in`): checks `interrupt_marker`, tool-free `end_turn`/`stop_sequence`
+/// guarded by the shared incremental [`BgStartStore`] (so older >64 KiB background starts still hold until their
+/// `<task-notification>` arrives), and parent `TaskStop` / `<task-notification>` stops via [`parent_stopped_at_with`].
+fn direct_helper_liveness(
+    dirs: &[PathBuf],
+    id: &str,
+    parts_vec: &[PathBuf],
+    tails: &[TailDigest],
+    settings: &StopSettings,
+    deadline: Option<Instant>,
+) -> DirectLiveness {
+    if interrupted_digests(tails, &settings.interrupt_marker) {
+        return DirectLiveness::Ended;
+    }
+    if last_spoke_ended_digests(tails) == Some(true) {
+        let written = parts_vec.iter().filter_map(|p| modified(p)).reduce(f64::max);
+        if written.is_some_and(|at| dirs.iter().any(|dir| paused_for_own_work(dir, id, at, settings, deadline))) {
+            return DirectLiveness::Running;
+        }
+        match open_bg_shells_parts_with(parts_vec, deadline) {
+            OpenBgLookup::Open(open) if open.is_empty() => return DirectLiveness::Ended,
+            OpenBgLookup::Open(_) => {}
+            OpenBgLookup::TimedOut => return DirectLiveness::TimedOut,
+            OpenBgLookup::Unread => return DirectLiveness::Unread,
+        }
+    }
+    if let Some(at) = tails.iter().filter_map(|d| d.latest_epoch).reduce(f64::max) {
+        let mut timed_out = false;
+        for dir in dirs {
+            match parent_stopped_at_with(dir, id, at, settings, deadline) {
+                StopLookup::Stopped(..) => return DirectLiveness::Ended,
+                StopLookup::TimedOut => timed_out = true,
+                StopLookup::NotStopped => {}
+            }
+        }
+        if timed_out {
+            return DirectLiveness::TimedOut;
+        }
+    }
+    DirectLiveness::Running
+}
+
+/// THE ONE direct Claude subagent liveness check (used by `lane_census::running_helper_rows` and unified with
+/// `living_brief_with` / `lane_census::living_in_app_helper_rows_in` when no planner census callback is bound):
+/// checks `meta.json` `finished: true`, `subagent_cap.interrupt_marker`, tool-free `end_turn`/`stop_sequence`
+/// (unless a newer `user` message followed it OR the helper has an uncompleted background command anywhere in its
+/// transcript via the shared incremental [`BgStartStore`]), and parent `TaskStop` / `<task-notification>` stop
+/// records via [`parent_stopped_at_with`]. Returns `None` (fail closed / holds) on unreadable files, torn files, or
+/// deadline expiry.
+pub fn claude_helper_running_with(
+    subagents_dir: &Path,
+    id: &str,
+    transcript: &Path,
+    settings: &StopSettings,
+    deadline: Option<Instant>,
+) -> Option<bool> {
+    let plain = fleetd_infra::transcript::plain_name(transcript);
+    let meta_path = plain.with_extension("meta.json");
+    match read_meta_cached(&meta_path) {
+        Ok(Some(meta)) => {
+            if finished(&meta)
+                && meta_finished_at(&meta_path, transcript)
+                && !modified(transcript).is_some_and(|at| paused_for_own_work(subagents_dir, id, at, settings, deadline))
+            {
+                return Some(false);
+            }
+        }
+        Ok(None) => return None,
+        Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let digest = tail_digest_sized(transcript, TailMode::Basic, settings.tail_bytes).ok()?;
+    let dir_buf = subagents_dir.to_path_buf();
+    let tx_buf = transcript.to_path_buf();
+    match direct_helper_liveness(
+        std::slice::from_ref(&dir_buf),
+        id,
+        std::slice::from_ref(&tx_buf),
+        std::slice::from_ref(&digest),
+        settings,
+        deadline,
+    ) {
+        DirectLiveness::Ended => Some(false),
+        DirectLiveness::Running => Some(true),
+        DirectLiveness::TimedOut | DirectLiveness::Unread => None,
+    }
+}
+
+#[cfg(test)]
+fn claude_helper_running(subagents_dir: &Path, id: &str, transcript: &Path) -> Option<bool> {
+    let settings = StopSettings::default();
+    let deadline = Some(budget_deadline(Instant::now(), settings.count_budget_s));
+    claude_helper_running_with(subagents_dir, id, transcript, &settings, deadline)
 }
 
 /// A FOLD MOVES THE SEAT, NOT ITS HELPERS: `/resume` onto another session leaves a running helper's meta and what
@@ -1556,7 +3316,7 @@ fn judged(dirs: &[PathBuf], id: &str) -> bool {
     let Some((flow, child)) = id.split_once('/') else { return dirs.iter().any(|dir| dir.join(format!("agent-{id}.meta.json")).exists()) };
     dirs.iter().map(|dir| dir.join("workflows").join(flow)).any(|dir| {
         let meta = fleetd_infra::filecache::read_bounded(&dir.join(format!("agent-{child}.meta.json")), 1 << 20).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        meta.as_ref().is_some_and(finished) || tail_digest(&dir.join(format!("agent-{child}.jsonl")), TailMode::Basic).is_ok_and(|d| d.last_spoke_interrupted == Some(true))
+        meta.as_ref().is_some_and(finished) || tail_digest(&dir.join(format!("agent-{child}.jsonl")), TailMode::Basic).is_ok_and(|d| d.interrupted(INTERRUPTED) == Some(true))
     })
 }
 

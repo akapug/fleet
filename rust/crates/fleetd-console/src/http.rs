@@ -16,7 +16,9 @@ use crate::render::{
     make_read_only, render_html_with_meta, sign_in_card, sign_out_line, signed_in_line, unmapped_note, Entry, render_json_envelope, render_part_html,
     shipped_js, RenderOptions, ShellMeta, Stamp,
 };
+use crate::sessions::windows::WindowKind;
 use crate::settings::ConsoleSettings;
+use fleetd_chat::store::PostGate;
 use fleetd_infra::ownerwords::{Sender, SentFrom};
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
@@ -24,6 +26,8 @@ use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 
+mod calls;
+pub use calls::CallLine;
 mod device;
 mod enrolment;
 mod window;
@@ -47,6 +51,7 @@ pub trait OwnerAuthority: Send + Sync {
     }
     fn sign_out_device(&self, _token: &str) -> Option<String> { None }
     fn mint_device_cookie(&self, _binding: &str) -> Option<String> { None }
+    fn valid_device_cookie(&self, _token: &str, _binding: &str) -> bool { false }
     fn renew_device_cookie(&self, _token: &str, _binding: &str) -> Option<String> { None }
     fn record_console_write(&self, _path: &str, _status: u16, _device: &str) -> io::Result<()> {
         Err(io::Error::other("no owner receipt writer"))
@@ -95,9 +100,11 @@ pub struct Console {
     /// Why the TLS listener is not up although `console.tls` is on ([`Self::note_tls_down`]).
     tls_down: std::sync::OnceLock<&'static str>,
     owner_device: Option<device::Lookup>,
-    windows: crate::sessions::windows::Windows,
+    device_os: Option<DeviceOs>,
+    windows: Arc<crate::sessions::windows::Windows>,
     window_changes: Mutex<()>,
-    enrolment: enrolment::Ledger,
+    calls: Arc<calls::Calls>,
+    enrolment: Arc<enrolment::Ledger>,
     lan_bind: Option<IpAddr>,
     store: BackingStore,
     cache: Arc<PageCache>,
@@ -114,6 +121,7 @@ pub struct Console {
     seat_walk: Option<Arc<dyn crate::seat_walk::SeatWalk>>,
     tasks: Option<crate::home_work::TaskRows>,
     due_truth: Option<crate::home_work::TaskRows>,
+    task_health: Option<crate::home_work::TaskHealth>,
     child_census: Option<Arc<dyn crate::seat_walk::ChildCensus>>,
     roster_sources: Option<Arc<crate::seat_walk::RosterSources>>,
     live: crate::live::LiveSources,
@@ -126,14 +134,17 @@ pub struct Console {
     last_dots_gen: AtomicU64,
 }
 
+/// A socket's device as the tailnet daemon knows it: (stable node ID, operating system).
+pub type DeviceOs = Arc<dyn Fn(SocketAddr) -> Option<(String, String)> + Send + Sync>;
+
 pub type SliceRead = Arc<dyn Fn(usize) -> Value + Send + Sync>;
 
 static CHAT_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_chat.css")]));
 const LOOK_HOME_CSS: &str = include_str!("../assets/console_look_home.css");
 static HOME_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, LOOK_HOME_CSS, include_str!("../assets/console_homegrid.css")]));
 static ON_YOU_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_on_you.css")]));
-static SEATS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_seats.css")]));
-const LOOK_CSS: &str = include_str!("../assets/console_look.css");
+static SEATS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[include_str!("../assets/console_look.css"), include_str!("../assets/console_seats.css")]));
+const LOOK_CSS: &str = concat!(include_str!("../assets/console_look.css"), include_str!("../assets/console_charts.css"));
 static PRESS_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[crate::press::CSS]));
 static NODES_STYLE: LazyLock<String> = LazyLock::new(|| crate::render::shipped_css(&[LOOK_CSS, include_str!("../assets/console_nodes.css")]));
 static NODES_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console.js"), include_str!("../assets/console_nodes.js")]));
@@ -151,6 +162,8 @@ const VOICE_STT_PATH: &str = "/api/owner/voice/stt";
 const VOICE_EOT_PATH: &str = "/api/owner/voice/eot";
 /// He begins to speak in the voice call: the quick model reads its prompt ahead (`ChatPage::voice_warm`). Answered at once.
 const VOICE_WARM_PATH: &str = "/api/owner/voice/warm";
+const VOICE_CALL_PATH: &str = "/api/owner/voice/call";
+const VOICE_TTS_PATH: &str = "/api/owner/voice/tts";
 /// A picture pasted into the chat box (crate::chat_image): the raw bytes as `image/*`, admitted like every owner write.
 const CHAT_IMAGE_PATH: &str = "/api/owner/chat/image";
 /// The absolute ceiling on one voice/stt request body — above every catalogued
@@ -210,11 +223,11 @@ impl Console {
         let fills = Arc::new(FillPool::new(settings.fill_workers, settings.max_memo_entries));
         let metrics = Arc::new(PageMetrics::new(settings.timings_window));
         Ok(Self {
-            windows: crate::sessions::windows::Windows::new(&state_root), window_changes: Mutex::new(()), enrolment: enrolment::Ledger::default(),
-            state_root, settings, write_token: token, tailnet, tailnet_name: String::new(), tls_down: std::sync::OnceLock::new(), owner_device: None, lan_bind: None, store, cache, fills, metrics,
+            windows: Arc::new(crate::sessions::windows::Windows::new(&state_root)), window_changes: Mutex::new(()), calls: Arc::default(), enrolment: Arc::default(),
+            state_root, settings, write_token: token, tailnet, tailnet_name: String::new(), tls_down: std::sync::OnceLock::new(), owner_device: None, device_os: None, lan_bind: None, store, cache, fills, metrics,
             limiter: ConnectionLimiter::new(), authority, writer,
             chat: None, decisions: None, push: None, front_health: None, slice: None, seat_walk: None,
-            tasks: None, due_truth: None, child_census: None, roster_sources: None,
+            tasks: None, due_truth: None, task_health: None, child_census: None, roster_sources: None,
             live: crate::live::LiveSources::default(), board_cache: crate::live::BoardCache::default(), unread_cache: Arc::default(), voice_briefing_cache: Mutex::new(None),
             last_dots_gen: AtomicU64::new(0),
         }.with_board_cache(crate::live::BoardCache::default()))
@@ -237,7 +250,6 @@ impl Console {
 
     /// Bind duty 9's store to the Chat page and its writes.
     pub fn with_chat(mut self, chat: Arc<ChatPage>) -> Self {
-        chat.bind_voice_lookups(self.voice_lookups());
         self.chat = Some(chat);
         self
     }
@@ -251,6 +263,19 @@ impl Console {
     pub fn with_push(mut self, push: Option<Arc<crate::push::PushHub>>) -> Self {
         self.push = push;
         self
+    }
+
+    /// Ask the tailnet what system a socket's device runs: its "shown" proves a notice kind only from a phone.
+    pub fn with_device_os(mut self, lookup: DeviceOs) -> Self {
+        self.device_os = Some(lookup);
+        self
+    }
+
+    /// False whenever the answer is not known to be about this very device: then ntfy goes on.
+    fn is_phone(&self, addr: SocketAddr, device: &OwnerDevice) -> bool {
+        let peer = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
+        self.device_os.as_ref().and_then(|os| os(peer))
+            .is_some_and(|(id, os)| device.binding.rsplit_once('/').is_some_and(|(_, own)| own == id) && crate::push::phone_os(&os))
     }
 
     /// Bind live in-memory front gauges to the Health page.
@@ -284,6 +309,11 @@ impl Console {
 
     pub fn with_due_truth(mut self, rows: crate::home_work::TaskRows) -> Self {
         self.due_truth = Some(rows);
+        self
+    }
+
+    pub fn with_task_health(mut self, health: crate::home_work::TaskHealth) -> Self {
+        self.task_health = Some(health);
         self
     }
 
@@ -365,7 +395,7 @@ impl Console {
             &self.store, &self.settings,
             self.chat.as_deref(), self.decisions.as_deref(),
             self.front_health.as_deref(), &self.metrics,
-            self.seat_walk.as_deref(), self.slice.as_ref(), self.tasks.as_ref(), self.due_truth.as_ref(),
+            self.seat_walk.as_deref(), self.slice.as_ref(), self.tasks.as_ref(), self.due_truth.as_ref(), self.task_health.as_ref(),
             self.child_census.as_deref(), self.roster_sources.as_deref(), &self.live,
             Some(&self.cache), Some(&refill), Some(&old_orca_refill), Some(&health_readings_refill), inline_cold,
             page, arg, query,
@@ -471,8 +501,10 @@ impl Console {
         let store = self.store.clone();
         crate::voice_lookups::VoiceLookups {
             tasks: self.tasks.clone(),
+            named: None, // the front binds it beside the open rows
             statuses: Some(Arc::new(move |seats: &[(&str, &str, &str)]| store.statuses(seats))),
             replaced_alive: None,
+            agents: Some(Arc::new({ let cache = Arc::clone(&self.cache); move || cache.held("seats").map(|(held, age_s)| (crate::pages_people_trace::seen(&held), age_s)) })),
         }
     }
 
@@ -744,7 +776,8 @@ impl Console {
                         of,
                         head_only,
                         max_events,
-                    } => self.serve_sse(stream, &of, head_only, max_events, closing),
+                        call,
+                    } => self.serve_sse(stream, &of, head_only, max_events, closing, call.as_ref()),
                 }
             }
             HeadRead::TooLarge => {
@@ -803,7 +836,7 @@ impl Console {
         // Assets and fragments never carry controls. Keep them read-only and
         // off the identity pool, even when the browser sends its session cookie.
         let ancillary = matches!(request.method.as_str(), "GET" | "HEAD")
-            && (matches!(target.path.as_str(), "/console_homegrid.css" | "/console_homegrid.js" | "/console_windows.js" | "/console_decide.js" | "/console_seats.js" | "/console_box.js" | "/console_press.js" | "/console_table.js" | "/console_parts.js" | "/console_voice.js" | "/console_voice.css" | "/console_voice_silero.js" | "/console_voice_silero.bin"
+            && (matches!(target.path.as_str(), "/console_homegrid.css" | "/console_homegrid.js" | "/console_windows.js" | "/console_decide.js" | "/console_seats.js" | "/console_box.js" | "/console_press.js" | "/console_table.js" | "/console_parts.js" | "/console_voice.js" | "/console_call.js" | "/console_voice.css" | "/console_voice_silero.js" | "/console_voice_silero.bin"
                 | "/sw.js" | "/console_push.js" | "/manifest.webmanifest" | "/icon-192.png" | "/icon-512.png")
                 || target.query.contains_key("part"));
         let matched = if remote && !ancillary && addr.port() != 0 && !self.drawn_on_hub(listener, peer)
@@ -837,11 +870,19 @@ impl Console {
             };
             if (listener == ListenerKind::Loopback || remote) && (inline || control) {
                 let renewal = if remote {
-                    let Some(cookie) = device.as_ref().and_then(|d| self.device_write(&request, d, listener)) else {
-                        drain_content_length(body_stream, &request, self.settings.max_request_bytes);
-                        return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
-                    };
-                    Some(cookie)
+                    if target.path == crate::push::PATH {
+                        if !device.as_ref().is_some_and(|d| self.device_write_no_renew(&request, d, listener)) {
+                            drain_content_length(body_stream, &request, self.settings.max_request_bytes);
+                            return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
+                        }
+                        None
+                    } else {
+                        let Some(cookie) = device.as_ref().and_then(|d| self.device_write(&request, d, listener)) else {
+                            drain_content_length(body_stream, &request, self.settings.max_request_bytes);
+                            return Dispatch::Response(HttpResponse::json(403, serde_json::json!({"error":"Sign in on an enrolled owner device and reload."})));
+                        };
+                        Some(cookie)
+                    }
                 } else {
                     if let Some(why) = self.write_refusal(&request, peer) {
                         drain_content_length(body_stream, &request, self.settings.max_request_bytes);
@@ -849,7 +890,7 @@ impl Console {
                     }
                     None
                 };
-                let mut response = self.answer_write(&target.path, &request, body_stream, device.as_ref(), listener);
+                let mut response = self.answer_write(&target.path, &request, body_stream, addr, device.as_ref(), listener);
                 if let Some(cookie) = renewal.filter(|_| target.path != device::SIGN_OUT) {
                     response.extra_headers.push_str(&format!(
                         "Set-Cookie: {}\r\n",
@@ -923,6 +964,7 @@ impl Console {
             "/console_parts.js" => Some((include_bytes!("../assets/console_parts.js"), "text/javascript; charset=utf-8", "")),
             "/console_table.js" => Some((include_bytes!("../assets/console_table.js"), "text/javascript; charset=utf-8", "")),
             "/console_voice.js" => Some((include_bytes!("../assets/console_voice.js"), "text/javascript; charset=utf-8", "")),
+            "/console_call.js" => Some((include_bytes!("../assets/console_call.js"), "text/javascript; charset=utf-8", "")),
             "/console_voice_silero.js" => Some((include_bytes!("../assets/console_voice_silero.js"), "text/javascript; charset=utf-8", "")),
             // The speech net's weights: the page asks for them by their version (?v=), so a phone keeps them.
             "/console_voice_silero.bin" => Some((include_bytes!("../assets/console_voice_silero.bin"), "application/octet-stream", "Cache-Control: private, max-age=31536000, immutable\r\n")),
@@ -955,8 +997,9 @@ impl Console {
         // Only HTML gets a request-specific projection. JSON, parts and held
         // data never share controls between an owner, a reader and a window.
         let window = if limited && !is_json && !target.query.contains_key("part") {
-            self.active_window(request)
+            self.active_window(request).filter(|w| w.kind == WindowKind::Tab || self.call_reads(target))
         } else { None };
+        let call = window.as_ref().filter(|w| w.kind == WindowKind::Call);
         // Who may read what the agents say and work on, on every address below: whoever may answer on On you, on his device
         // or in a window he approved, and the owner on the LAN, where lan_gate lets nobody else in.
         let signed_in = owner_ok || window.is_some() || listener == ListenerKind::Lan;
@@ -1001,10 +1044,11 @@ impl Console {
             return Dispatch::Sse {
                 // An agent's lane also moves when the agent speaks in its own session; that is told to whom its words are drawn.
                 of: if page.key == "chat" {
-                    Streamed::Room(arg, target.query.get("said").and_then(Value::as_str).and_then(|n| n.parse().ok()).filter(|_| owner_ok || window.is_some()))
+                    Streamed::Room(arg, target.query.get("said").and_then(Value::as_str).and_then(|n| n.parse().ok()).filter(|_| owner_ok || (window.is_some() && call.is_none())))
                 } else { Streamed::Seat(arg) },
                 head_only: request.method == "HEAD",
                 max_events,
+                call: call.and_then(|w| self.call_gate(&w.id)),
             };
         }
 
@@ -1015,7 +1059,7 @@ impl Console {
         let read_mark = fleetd_infra::proc::thread_read_mark();
         let cpu_mark = fleetd_infra::time::thread_cpu();
         let window_write = window.is_some() && match page.key {
-            "chat" => self.chat.is_some() && self.settings.write_routes.contains("/api/owner/chat"),
+            "chat" => self.chat.is_some() && self.settings.write_routes.contains(if call.is_some() { "/api/owner/dm" } else { "/api/owner/chat" }),
             "on-you" => self.decisions.is_some() && self.settings.write_routes.contains("/api/decisions/verdict"),
             _ => false,
         };
@@ -1033,7 +1077,7 @@ impl Console {
         let own = home.as_deref().and_then(crate::home_path::login);
         let shown = |html: String| crate::home_path::drawn(html, own, !signed_in);
         // Signed in, Chat opens on the agents he talks to (ChatPage::his_agents orders them); signed out, on the rooms.
-        if page.key == "chat" && signed_in && !is_json { target.to_mut().query.insert("his".into(), Value::from("1")); }
+        if page.key == "chat" && signed_in && call.is_none() && !is_json { target.to_mut().query.insert("his".into(), Value::from("1")); }
         let unsearched = page.key == "map" && !signed_in && target.to_mut().query.remove("q").is_some();
 
         // Handle `?part=<name>` (e.g. `/signing?part=receipts`), always fresh & uncached.
@@ -1076,12 +1120,13 @@ impl Console {
             && (target.query.contains_key("entry") || target.query.contains_key("land"));
         let held = ttl_s > 0.0 && !(is_json && page.key == "chat") && !signing_fresh;
         let built_at = UtcTimestamp::now();
+        let mut looked_ms = 0;
         if held && page.key == "landed" { self.seed_landed(false); }
         let (mut data, mut gen, read_at, from_hold, cold_fill) = if held {
             // A new install's first visit (`skip_empty = !gauge`): a held read that found nothing is re-read on
             // visit, and concurrent cold misses coalesce atomically across read_data -> PageCache::put.
             let moved = |facts: &Map<String, Value>| page.key == "chat" && self.chat.as_ref().is_some_and(|c| c.moved(facts, &arg));
-            let looked = match self.cache.lookup_cold(&cache_key, ttl_s, !gauge && page.key != "landed", !is_json) {
+            let looked = match self.cache.lookup_cold(&cache_key, ttl_s, !gauge && !matches!(page.key, "landed" | "home"), !is_json) {
                 ColdLookup::Fresh(cached, _) if moved(&cached.facts) => ColdLookup::Miss,
                 ColdLookup::Stale { data: cached, claim, .. } if moved(&cached.facts) => {
                     if let Some(claim) = claim { self.cache.cancel_fill(&cache_key, claim); }
@@ -1089,6 +1134,7 @@ impl Console {
                 }
                 kept => kept,
             };
+            looked_ms = began.elapsed().as_millis();
             match looked {
                 ColdLookup::Fresh(cached, gen) => {
                     let at = self.cache.read_at(&cache_key);
@@ -1151,11 +1197,16 @@ impl Console {
                 }
             }
         }
+        let mut home = (page.key == "home").then(|| HomeDraw { began, cpu: cpu_mark, laps: vec![(if from_hold { "looked up, held" } else { "looked up, not held" }, looked_ms)] });
+        let mut lap = |part| if let Some(home) = home.as_mut() { home.lap(part) };
+        lap("the held page or its read");
         if page.key == "home" {
             // A held Home still reads its fresh tiles on this draw (home_work::fresh_tiles), and every draw folds its pools
             // by the board as it stands, never waiting for it, so no encoding of it is reused.
             let board = self.board_cache.beside(self.live.op.as_ref(), self.settings.effective_ttl_s("seats", gauge));
+            lap("board");
             data = crate::home_work::refresh_held_home(data.into_inner(), &self.store, &self.settings, self.chat.as_deref(), self.decisions.as_deref(), Some(&self.cache), board, from_hold).into();
+            lap("own tiles and supply");
             gen = 0;
         }
 
@@ -1180,9 +1231,10 @@ impl Console {
             // An HTML draw reads an absent `write` as no, so a held read with no control in it is drawn as it is, uncopied.
             if is_json || ["write", "reacts", "names", "answers"].iter().any(|k| data.facts.contains_key(*k)) { make_read_only(&mut data); }
         } else if let (Some(chat), "chat") = (&self.chat, page.key) {
-            if data.facts.get("room").is_some_and(Value::is_object) {
-                chat.controls(&mut data.facts, &self.settings);
-                self.add_exchanges(&mut data.facts);
+            let opened = data.facts.get("room").is_some_and(Value::is_object);
+            if opened { chat.controls(&mut data.facts, &self.settings); }
+            if opened {
+                if call.is_none() { self.add_exchanges(&mut data.facts); }
                 if window_write { data.facts.insert("window".into(), Value::Bool(true)); }
                 if !self.settings.write_routes.contains("/api/owner/react") { data.facts.remove("reacts"); }
             }
@@ -1192,6 +1244,9 @@ impl Console {
         } else if page.key == "on-you" && device.is_some() && self.settings.write_routes.contains(crate::decisions::PANE_CHOOSE) {
             data.facts.insert("chooses".into(), Value::Bool(true));
         }
+        // After every way above, a read-only one too: the read of a lane names every other one, also where nothing was said yet.
+        if call.is_some() { window::call_page(&mut data.facts); }
+        lap("hiding");
         let status = if data.facts.contains_key("status") { data.facts.remove("status") } else { None };
         let status = status.and_then(|s| s.as_u64()).map_or(200, |s| s as u16);
 
@@ -1289,10 +1344,10 @@ impl Console {
         let query = tray.as_ref().unwrap_or(&target.query);
         let mut main = if chat_page {
             let mut facts = data.facts.clone();
-            if !read_only && !facts.get("room").is_some_and(Value::is_object) {
+            if !read_only && call.is_none() && !facts.get("room").is_some_and(Value::is_object) {
                 if let Some(chat) = &self.chat { chat.controls(&mut facts, &self.settings); }
             }
-            if signed_in { self.add_agents(&mut facts); self.add_doing(&mut facts); }
+            if signed_in && call.is_none() { self.add_agents(&mut facts); self.add_doing(&mut facts); }
             self.count_presence(&mut facts);
             Some(crate::chat::draw(&Value::Object(facts)))
         } else if on_you_page {
@@ -1323,7 +1378,7 @@ impl Console {
             let shown: &PageData = own.as_ref().unwrap_or(&data);
             let limited = board.as_ref().ok().map(|board| crate::live::with_limits(shown.clone(), board));
             let places = if signed_in { board.map(|board| crate::live::free_places(&board)) } else { Ok(Map::new()) };
-            let reads = crate::pages_people_trace::SeatsReads { places: &places, tasks: &|| crate::home_work::task_rows(self.tasks.as_ref()), lane: &lane, starting: &|seat| self.decisions.as_ref().is_some_and(|d| d.starting(seat)) };
+            let reads = crate::pages_people_trace::SeatsReads { places: &places, tasks: &|| crate::home_work::task_rows(self.tasks.as_ref()), open_rows: &|| self.tasks.as_ref().map(|f| f()), lane: &lane, starting: &|seat| self.decisions.as_ref().is_some_and(|d| d.starting(seat)) };
             let can_picture = can_dm && self.settings.write_routes.contains(CHAT_IMAGE_PATH);
             let hand = crate::look_seats::Hand { door: door.as_deref(), can_dm, can_picture, signed_in, missing: missing.as_deref() };
             Some(crate::pages_people_trace::draw_seats_page(limited.as_ref().unwrap_or(shown), hand, &target.query, &zone, &reads))
@@ -1360,6 +1415,11 @@ impl Console {
             if page.key == "settings" && target.query.get("product").and_then(Value::as_str) != Some("fab") && (owner_ok || self.windows_enabled()) {
                 let card = crate::pages_tail::window_life(self.window_ttl(), owner_ok && may);
                 body.insert_str(body.find("<h2>").unwrap_or(body.len()), &card);
+            }
+            if page.key == "settings" && owner_ok && target.query.get("product").and_then(Value::as_str) != Some("fab") {
+                if let Some(hub) = &self.push {
+                    body.insert_str(body.find("<h2>").unwrap_or(body.len()), &hub.notice_table());
+                }
             }
             // Beside an open setting's form, what its history offers to put back: read at the press, for him alone.
             if let (true, Some(asked), Some(at)) = (page.key == "settings" && owner_ok && door.is_some(), target.query.get("setting").and_then(Value::as_str), body.find(crate::pages_tail::SET_ROW)) {
@@ -1411,7 +1471,7 @@ impl Console {
             else { SHELL_SCRIPT.as_str() };
         // Every table sorts and folds the same way; what does it is one file any page with a table asks for.
         let tables = main.as_deref().is_some_and(|m| ["<table", "class=\"agh\""].iter().any(|t| m.contains(t)));
-        let opens = if !page.parts.is_empty() || main.as_deref().is_some_and(|m| m.contains(" data-opens>")) { PARTS_LOAD } else { "" };
+        let opens = if !page.parts.is_empty() || main.as_deref().is_some_and(|m| m.contains(r#"class="ag-list""#)) { PARTS_LOAD } else { "" };
         let script = format!("{script}{opens}{}", if tables { TABLE_LOAD } else { "" });
         let style = match page.key {
             _ if chat_page => CHAT_STYLE.as_str(),
@@ -1522,7 +1582,7 @@ impl Console {
     fn spawn_background_fill(&self, page: &'static Page, cache_key: String, claim: u64, arg: String, query: Map<String, Value>) {
         let (store, settings) = (self.store.clone(), self.settings.clone());
         let (chat, decisions, front_health) = (self.chat.clone(), self.decisions.clone(), self.front_health.clone());
-        let (metrics, seat_walk, slice, tasks, due_truth) = (Arc::clone(&self.metrics), self.seat_walk.clone(), self.slice.clone(), self.tasks.clone(), self.due_truth.clone());
+        let (metrics, seat_walk, slice, tasks, due_truth, task_health) = (Arc::clone(&self.metrics), self.seat_walk.clone(), self.slice.clone(), self.tasks.clone(), self.due_truth.clone(), self.task_health.clone());
         let (child_census, roster_sources, live) = (self.child_census.clone(), self.roster_sources.clone(), self.live.clone());
         let (cache, cancel_key, fills_weak) = (Arc::clone(&self.cache), cache_key.clone(), Arc::downgrade(&self.fills));
         let submitted = self.fills.submit(Box::new(move || {
@@ -1558,7 +1618,7 @@ impl Console {
             let read_mark = fleetd_infra::proc::thread_read_mark();
             let fresh = fleetd_infra::dutyio::spent(&format!("console:fill:{}", page.key), || read_page_data(
                 &store, &settings, chat.as_deref(), decisions.as_deref(),
-                front_health.as_deref(), &metrics, seat_walk.as_deref(), slice.as_ref(), tasks.as_ref(), due_truth.as_ref(),
+                front_health.as_deref(), &metrics, seat_walk.as_deref(), slice.as_ref(), tasks.as_ref(), due_truth.as_ref(), task_health.as_ref(),
                 child_census.as_deref(), roster_sources.as_deref(), &live,
                 Some(&cache), Some(&seats_refill), Some(&old_orca_refill), Some(&health_readings_refill), None,
                 page, &arg, &query,
@@ -1581,7 +1641,11 @@ impl Console {
             st.filling = true;
         }
         let (cap, walk) = (self.settings.chat_unread_cap, Walking(Arc::clone(&self.unread_cache)));
-        let _ = self.fills.submit(Box::new(move || { chat.unread_summary(cap, &walk.0); }));
+        let _ = self.fills.submit(Box::new(move || {
+            fleetd_infra::dutyio::spent("console:fill:unread", || {
+                chat.unread_summary(cap, &walk.0);
+            });
+        }));
     }
 
     /// Returns once no walk of the unread rooms is on its way, so that the next draw carries what it counted.
@@ -1629,6 +1693,7 @@ impl Console {
         head_only: bool,
         max_events: Option<usize>,
         closing: &AtomicBool,
+        call: Option<&PostGate>,
     ) -> io::Result<()> {
         let Some(_stream_guard) = self.limiter.try_admit_stream(self.settings.max_streams()) else {
             let msg = format!(
@@ -1669,8 +1734,13 @@ impl Console {
         let mut beat = Instant::now();
         let mut follow = match of { Streamed::Room(room, Some(at)) => self.store.follow(room, *at), _ => None };
         let mut looked: Option<Instant> = None;
+        let mut asked = Instant::now();
         while Instant::now() < deadline && !closing.load(Ordering::SeqCst) {
             thread::sleep(poll);
+            if let Some(call) = call.filter(|_| asked.elapsed() >= CALL_ASKED_EVERY) {
+                asked = Instant::now();
+                if !call.open() { break; }
+            }
             // A reader who left is only noticed by a write, so a quiet stream says nothing now and then instead of
             // holding its place until the deadline.
             if beat.elapsed() >= STREAM_BEAT {
@@ -1741,9 +1811,10 @@ impl Console {
         // Home's own read keeps the Agents page's fresh; a draw asks for no other.
         let held = self.cache.get("seats", f64::MAX).map(|(held, _)| held);
         let (Some(chat), Some(agents)) = (self.chat.as_deref(), self.agents_here(held.as_ref())) else { return Vec::new() };
-        let first = chat.first_agents(&agents, &self.store.global_dir(), crate::home_work::AGENTS_SHOWN);
+        let global = self.store.global_dir();
+        let first = chat.first_agents(&agents, &global, crate::home_work::AGENTS_SHOWN);
         let nothing = PageData::ready(Vec::new(), Map::new());
-        crate::pages_people_trace::going_of(held.as_deref().unwrap_or(&nothing), &first, &self.board_cache.held().map(|board| crate::live::free_places(&board)).unwrap_or_default(), |seats| self.store.statuses(seats), &crate::render::display_zone(&self.settings))
+        crate::pages_people_trace::going_of(held.as_deref().unwrap_or(&nothing), &first, &self.board_cache.held().map(|board| crate::live::free_places(&board)).unwrap_or_default(), |seats| self.store.statuses(seats), &crate::render::display_zone(&self.settings), &global)
     }
 
     /// The read the Agents page holds. One past its time is used, and refilled behind the draw.
@@ -1889,6 +1960,7 @@ impl Console {
         path: &str,
         request: &HttpRequest,
         body_stream: &mut S,
+        addr: SocketAddr,
         device: Option<&OwnerDevice>,
         listener: ListenerKind,
     ) -> HttpResponse {
@@ -1933,7 +2005,19 @@ impl Console {
             }
         } else if path == crate::push::PATH {
             match device {
-                Some(d) => self.answer_push(&d.binding, fields),
+                // A worker's "shown" is a machine's receipt: nothing goes into the record of the owner's writes
+                // and it never extends the device's session.
+                Some(d) if fields.get("action").and_then(Value::as_str) == Some(crate::push::SHOWN) => return self.answer_push(&d.binding, self.is_phone(addr, d), fields),
+                Some(d) => {
+                    let mut response = self.answer_push(&d.binding, false, fields);
+                    if let Some(cookie) = self.device_cookie(request, d) {
+                        response.extra_headers.push_str(&format!(
+                            "Set-Cookie: {}\r\n",
+                            cookie_for_listener(&cookie, listener)
+                        ));
+                    }
+                    response
+                }
                 None => HttpResponse::json(403, serde_json::json!({"error":"Push subscriptions belong to a signed-in owner device."})),
             }
         } else if path == crate::decisions::PANE_CHOOSE {
@@ -1945,17 +2029,29 @@ impl Console {
             // The history says who chose what, and for whom.
             let of = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
             return self.with_write_receipt(path, HttpResponse::json(status, body), &format!("{} \u{b7} {} \u{b7} {}", d.binding, of("seat"), of("choice")));
-        } else if path == VOICE_WARM_PATH {
+        } else if matches!(path, VOICE_WARM_PATH | VOICE_CALL_PATH | VOICE_TTS_PATH) {
+            self.answer_voice(path, fields)
+        } else {
+            self.dispatch_write(path, payload, from)
+        }
+        };
+        let label = device.map_or("hub:loopback", |d| d.binding.as_str());
+        self.with_write_receipt(path, response, label)
+    }
+
+    /// The voice addresses that take JSON.
+    fn answer_voice(&self, path: &str, fields: &Map<String, Value>) -> HttpResponse {
+        if path == VOICE_WARM_PATH {
             if let Some(chat) = &self.chat {
                 chat.voice_warm();
             }
             HttpResponse { status: 204, content_type: "text/plain; charset=utf-8".into(), body: Vec::new(), extra_headers: String::new(), head_only: false }
-        } else if path == "/api/owner/voice/call" {
+        } else if path == VOICE_CALL_PATH {
             match self.chat.as_ref().map(|chat| chat.voice_call(fields)) {
                 Some((status, body)) => HttpResponse::json(status, body),
                 None => HttpResponse::json(503, serde_json::json!({"error": "the chat page is not mounted"})),
             }
-        } else if path == "/api/owner/voice/tts" {
+        } else {
             match self.chat.as_ref().map(|chat| chat.voice_tts(fields)) {
                 Some(crate::chat::VoiceTts::Audio { status, content_type, body }) => HttpResponse {
                     status,
@@ -1967,19 +2063,14 @@ impl Console {
                 Some(crate::chat::VoiceTts::Json(status, body)) => HttpResponse::json(status, body),
                 None => HttpResponse::json(503, serde_json::json!({"error": "the chat page is not mounted; voice/tts has no upstream"})),
             }
-        } else {
-            self.dispatch_write(path, payload, from)
         }
-        };
-        let label = device.map_or("hub:loopback", |d| d.binding.as_str());
-        self.with_write_receipt(path, response, label)
     }
 
-    fn answer_push(&self, device: &str, fields: &Map<String, Value>) -> HttpResponse {
+    fn answer_push(&self, device: &str, phone: bool, fields: &Map<String, Value>) -> HttpResponse {
         let Some(hub) = &self.push else {
             return HttpResponse::json(503, serde_json::json!({"error":"Push is not configured on this console."}));
         };
-        let (status, body) = hub.handle_post(device, fields);
+        let (status, body) = hub.handle_post(device, phone, fields);
         HttpResponse::json(status, body)
     }
 
@@ -2218,6 +2309,7 @@ impl Console {
         self.renew_unread();
         // /landed waits on the watch over the landing logs, a minute or more after a start: nobody waits for it.
         self.seed_landed(true);
+        self.seed_home();
         if self.seat_walk.is_none() || self.settings.seats_ttl_s <= 0.0 {
             return;
         }
@@ -2237,6 +2329,18 @@ impl Console {
         let _ = self.fills.submit(Box::new(move || {
             let _ = held_seats(Some(&cache), &settings, &store, seat_walk.as_deref(), child_census.as_deref(), roster_sources.as_deref(), None);
         }));
+    }
+
+    /// A new front's first Home is the last front's, dated as read then, with this release's own facts; the tiles that
+    /// can wait for the person are still read on the draw (home_work::fresh_tiles). The read behind it replaces it.
+    fn seed_home(&self) {
+        let Some(page) = page_by_key("home") else { return };
+        if self.settings.effective_ttl_s(page.key, false) <= 0.0 { return; }
+        let Some((mut data, at)) = kept_page(&self.store, KEPT_HOME, KEPT_SEATS_MAX_AGE_S) else { return };
+        crate::home_work::own_facts(&self.store, &mut data.facts);
+        if let Some(claim) = self.cache.seed(page.key, data, UtcTimestamp::from_unix_parts(at as i64, 0)) {
+            self.spawn_background_fill(page, page.key.to_owned(), claim, String::new(), Map::new());
+        }
     }
 
     /// Where nothing of /landed is held, hold the last whole read of it and read it anew behind the page. With nothing
@@ -2261,8 +2365,13 @@ enum Dispatch {
         of: Streamed,
         head_only: bool,
         max_events: Option<usize>,
+        /// A call reads it, and for as long as its window stands.
+        call: Option<PostGate>,
     },
 }
+
+/// How often the stream of a call asks whether its window still stands.
+const CALL_ASKED_EVERY: Duration = Duration::from_millis(500);
 
 /// How often an open lane looks whether its agent wrote, and so the most often that draws the page again.
 const FOLLOW_EVERY: Duration = Duration::from_secs(2);
@@ -2886,6 +2995,7 @@ fn read_page_data(
     metrics: &PageMetrics, seat_walk: Option<&dyn crate::seat_walk::SeatWalk>,
     slice: Option<&SliceRead>, tasks: Option<&crate::home_work::TaskRows>,
     due_truth: Option<&crate::home_work::TaskRows>,
+    task_health: Option<&crate::home_work::TaskHealth>,
     child_census: Option<&dyn crate::seat_walk::ChildCensus>, roster_sources: Option<&crate::seat_walk::RosterSources>,
     live: &crate::live::LiveSources,
     cache: Option<&Arc<PageCache>>, refill: Option<&SeatsRefill<'_>>, old_orca_refill: Option<&SeatsRefill<'_>>,
@@ -2917,9 +3027,11 @@ fn read_page_data(
         }
         "home" => {
             let front = read_front_health(store, settings, front_health, metrics, seat_walk, cache, old_orca_refill, None);
-            crate::home_work::read_home(
-                store, settings, chat, decisions, seat_walk, child_census, roster_sources, tasks, live, cache, refill, front,
-            )
+            let data = crate::home_work::read_home(
+                store, settings, chat, decisions, seat_walk, child_census, roster_sources, tasks, task_health, live, cache, refill, front,
+            );
+            keep_page(store, KEPT_HOME, data.clone());
+            data
         }
         "rainbow-compact" => crate::estate_readers::read_compact(store, settings, live.op.as_ref()),
         "work" => {
@@ -2927,6 +3039,16 @@ fn read_page_data(
                 .unwrap_or_else(|| crate::home_work::read_work(tasks, settings));
             let global = decisions.map(|d| d.global_dir().to_path_buf()).unwrap_or_else(|| store.global_dir());
             data.facts.insert("veto".into(), crate::veto::read_list(&global));
+            if let Some(th) = task_health {
+                data.facts.insert("task_health".into(), crate::work_page::health_fact(th));
+            }
+            data
+        }
+        "burndown" => {
+            let mut data = store.read_page(page, arg, query);
+            if let Some(th) = task_health {
+                data.facts.insert("task_health".into(), crate::work_page::health_fact(th));
+            }
             data
         }
         "capacity" => match crate::registry::served_page("quota") {
@@ -3028,10 +3150,18 @@ pub fn read_seats_unified(
     let began = std::time::Instant::now();
     let mut laps: Vec<(&str, f64)> = Vec::new();
     let mut lap = |part: &'static str| laps.push((part, began.elapsed().as_secs_f64()));
-    // A new front takes the rule readings of unchanged transcripts from the last one's kept read.
+    // A new front takes the rule readings of unchanged transcripts from the last one's kept read,
+    // once per kept-file stamp (never re-reading the same file on every refill when there are no rules).
     if roster_sources.is_some() && !crate::roster::rules_held() {
-        if let Some(kept) = read_kept(store, KEPT_SEATS).as_ref().and_then(|data| data.facts.get("rules_read")) {
-            crate::roster::hold_kept_rules(kept);
+        let kept_path = store.global_path(KEPT_SEATS);
+        let stamp = fleetd_infra::filecache::FileStamp::of_file(&kept_path);
+        if let Some(st) = stamp {
+            if !kept_rules_seen(&kept_path, st) {
+                if let Some(kept) = read_kept(store, KEPT_SEATS).as_ref().and_then(|data| data.facts.get("rules_read")) {
+                    crate::roster::hold_kept_rules(kept);
+                }
+                remember_kept_rules(kept_path, st);
+            }
         }
     }
     // The notary reads the seats' logs and nothing of the records, so it runs beside the walk and the roster.
@@ -3104,6 +3234,10 @@ pub fn read_seats_unified(
         let mut kept = data.clone();
         kept.facts.insert("rules_read".into(), crate::roster::rules_kept());
         keep_page(store, KEPT_SEATS, kept);
+        let kept_path = store.global_path(KEPT_SEATS);
+        if let Some(st) = fleetd_infra::filecache::FileStamp::of_file(&kept_path) {
+            remember_kept_rules(kept_path, st);
+        }
     }
     data
 }
@@ -3111,9 +3245,37 @@ pub fn read_seats_unified(
 /// Where the last read of a slow page is kept for the next front, and how old it may be to be shown.
 const KEPT_SEATS: &str = ".state/console-seats-last.json";
 const KEPT_SEATS_MAX_AGE_S: f64 = 3600.0;
+const KEPT_HOME: &str = ".state/console-home-last.json";
 const KEPT_LANDED: &str = ".state/console-landed-last.json";
 const KEPT_LANDED_MAX_AGE_S: f64 = 86_400.0;
 const KEPT_MAX_BYTES: usize = 8 << 20;
+const KEPT_RULES_SEEN_MAX: usize = 64;
+
+static KEPT_RULES_SEEN: std::sync::OnceLock<std::sync::Mutex<Vec<(std::path::PathBuf, fleetd_infra::filecache::FileStamp)>>> =
+    std::sync::OnceLock::new();
+
+fn kept_rules_seen_store() -> &'static std::sync::Mutex<Vec<(std::path::PathBuf, fleetd_infra::filecache::FileStamp)>> {
+    KEPT_RULES_SEEN.get_or_init(|| {
+        fleetd_infra::heap::register(|| {
+            use fleetd_infra::heap::Reading;
+            let r = Reading::new("console.http.kept_rules_seen", "http.rs:KEPT_RULES_SEEN", "kept seats rules-read file stamps")
+                .bound(KEPT_RULES_SEEN_MAX);
+            let Some(held) = KEPT_RULES_SEEN.get() else { return Some(vec![r.entries(0)]) };
+            Some(vec![r.read(held, |r, c| r.entries(c.len()))])
+        });
+        std::sync::Mutex::new(Vec::new())
+    })
+}
+
+fn kept_rules_seen(path: &std::path::Path, stamp: fleetd_infra::filecache::FileStamp) -> bool {
+    kept_rules_seen_store().lock().is_ok_and(|g| g.iter().any(|(p, s)| p == path && *s == stamp))
+}
+
+fn remember_kept_rules(path: std::path::PathBuf, stamp: fleetd_infra::filecache::FileStamp) {
+    if let Ok(mut g) = kept_rules_seen_store().lock() {
+        fleetd_infra::filecache::hold_newest(&mut g, KEPT_RULES_SEEN_MAX, (path, stamp), |a, b| a.0 == b.0);
+    }
+}
 
 /// Keep what was just read, the agents' words in it, for his eyes only. A file that cannot be written costs the next front
 /// its quick first answers and nothing else.
@@ -3122,7 +3284,8 @@ fn keep_page(store: &BackingStore, file: &str, mut kept: PageData) {
     // Once a minute is enough for the next front; an open page reads far oftener.
     let path = store.global_path(file);
     if std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() < 60)) { return; }
-    kept.facts.insert("kept_at".into(), Value::from(crate::cache::now_unix_s()));
+    // A read laid over the last front's agents keeps their older date.
+    kept.facts.entry("kept_at").or_insert_with(|| Value::from(crate::cache::now_unix_s()));
     let Ok(bytes) = serde_json::to_vec(&kept) else { return };
     if bytes.len() > KEPT_MAX_BYTES {
         eprintln!("console: {file} was not kept: {} bytes", bytes.len());
@@ -3182,6 +3345,20 @@ impl Drop for Walking {
         let mut st = self.0.lock().unwrap_or_else(|p| p.into_inner());
         st.filling = false;
         st.walked.notify_all();
+    }
+}
+
+struct HomeDraw { began: Instant, cpu: Option<std::time::Duration>, laps: Vec<(&'static str, u128)> }
+impl HomeDraw {
+    fn lap(&mut self, part: &'static str) { self.laps.push((part, self.began.elapsed().as_millis())); }
+}
+impl Drop for HomeDraw {
+    fn drop(&mut self) {
+        let ms = self.began.elapsed().as_millis();
+        if ms <= 200 { return; }
+        // Little CPU beside a long wall is a wait, for a lock or a processor.
+        let cpu = self.cpu.zip(fleetd_infra::time::thread_cpu()).map(|(a, b)| b.saturating_sub(a).as_millis());
+        eprintln!("console: Home's draw took {ms} ms, CPU ms {cpu:?}, ms at the end of each: {:?}", self.laps);
     }
 }
 
@@ -3358,6 +3535,9 @@ pub(crate) fn token_equal(got: &str, expected: &str) -> bool {
     }
     diff == 0
 }
+
+#[cfg(test)]
+mod call_tests;
 
 #[cfg(test)]
 #[test]

@@ -696,7 +696,10 @@ func cmdCapacity(argv []string) int {
 		if unread, _ := node["unread_reason"].(string); unread != "" {
 			fmt.Printf("  %s CPU unread: %s\n", fabd.PyStr(node["host"]), unread)
 		}
+		off, _ := node["off"].(string)
 		switch {
+		case off != "":
+			fmt.Printf("  %s %s\n", fabd.PyStr(node["host"]), off)
 		case fabd.Truthy(node["held"]):
 			fmt.Printf("  %s held (booked or excluded)\n", fabd.PyStr(node["host"]))
 		case state == "UNREACHABLE":

@@ -1,6 +1,6 @@
 # commonsense: the full corpus
 
-Read this when a line of the scan needs its whole text, or you are adding to the corpus. Some lines here have a home in another skill, and the home's text wins: diagnosing is `/fix`, the ask list and settings (#11) and the hint questions (#28) are `/best-practices`, verifying is `/build`.
+Read this when a line of the scan needs its whole text, or you are adding to the corpus. Some lines here have a home in another skill, and the home's text wins: diagnosing is `/fix` (Fleet), the ask list and settings (#11) and the hint questions (#28) are `/best-practices`, verifying is `/build` (Fleet).
 
 Two failure families: the *deferral* punt (defer/shrink/fake-finish as
 prudence) and the *narrow-framing* punt (first viable path, or a false binary,
@@ -9,9 +9,9 @@ now / not fully / let me just" OR a "the options are A or B" coming on.
 
 1. **"It's late / needs fresh energy / context is heavy, defer to fresh
    context."** You have NO fatigue, NO time-of-day; context-depth is not a
-   gate either — manage it (board, memory, subagents, tasklist, a fold; never accept a compaction, see /sop) and
+   gate either — manage it (board, memory, subagents, tasklist, a fold; never accept a compaction, see `/sop` with Fleet) and
    proceed. A big task is never deferred for "fresh context"; it is decomposed
-   + tooled. Capacity = real resources remaining (`fleet creds`), not hours,
+   + tooled. Capacity = real resources remaining (Fleet: `fleet creds`; without it, your provider's usage page or quota command), not hours,
    not token-context.
 2. **"This is big → ship a smaller version now."** Size is never a gate.
    Decompose into a dependency graph and orchestrate (subagents, worktrees,
@@ -119,15 +119,16 @@ and proceed.
 - A STRONG DEFAULT FIRES BEFORE ITS GATE: when you notice you are APPLYING a
   rule, run its stated gate first — a rule's headline is not its scope.
 
-## Part 3 - extend the corpus (sub-trigger /learn)
+## Part 3 - extend the corpus (with Fleet: sub-trigger `/learn`; without it: the routing below by hand)
 
-After resolving a miss, sub-trigger `/learn` with the new item and let it
-route by scope:
+After resolving a miss, store the new item where your lessons live — `/learn`
+with Fleet — and route by scope:
 - **Universal obvious-truth that must fire mid-decision** → a `fleet store`
-  entry, or add it to the Part-2 corpus if it's a scan item.
+  entry with Fleet, or your own always-loaded rules file without it; either way
+  add it to the Part-2 corpus if it's a scan item.
 - **Project-specific obvious-truth** → that project's `CLAUDE.md`.
 - **A mechanic / procedure** → the relevant skill.
 - **A recurring live failure** → a self-healing loop (probe + remedy +
   re-probe + one page), not text.
-Same bar as any /learn: reframe to the intent, char-neutral, full-fidelity,
+Same bar as any lesson capture: reframe to the intent, char-neutral, full-fidelity,
 best layer.
